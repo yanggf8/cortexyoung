@@ -433,7 +433,12 @@ pub fn record_with_scan_until(
     ))
 }
 
-/// First non-empty of the kernel hostname, `/etc/hostname`, `$HOSTNAME`; else `unknown`.
+/// First non-empty of the kernel hostname, `/etc/hostname`, the `hostname` command, `$HOSTNAME`;
+/// else `unknown`.
+///
+/// macOS has neither file, and zsh exports `$HOST`, not `$HOSTNAME`, so before the command step a
+/// MacBook uploaded as host `unknown` (2026-12-07, its first measure run). The command answers
+/// what `claudecat fleet` calls it (`MacBook-Pro.local`); Linux never gets that far.
 pub fn host_name() -> String {
     let files = ["/proc/sys/kernel/hostname", "/etc/hostname"];
     for f in files {
@@ -441,6 +446,16 @@ pub fn host_name() -> String {
             if !s.trim().is_empty() {
                 return s.trim().to_string();
             }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !name.is_empty() {
+            return name;
         }
     }
     match std::env::var("HOSTNAME") {
