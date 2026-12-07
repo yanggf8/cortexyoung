@@ -599,6 +599,7 @@ fn rec_env() -> Rec {
         marks_path: tmp.path().join("marks.json"),
         machine_id: "m1".into(),
         host: "box".into(),
+        cort_commit: "0123456789abcdef0123456789abcdef01234567".into(),
         now_ms: cort::telemetry::MEASURE_START_MS,
         events: None,
         health: None,
@@ -1078,4 +1079,73 @@ fn removed_and_unconfigured_measure_commands() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["error"], code, "{args:?} {v}");
     }
+}
+
+const COMMIT_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const COMMIT_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+/// Which build a machine runs is a reading, not a ledger claim: on 2026-12-07 a hand-kept claim
+/// said i51149R3050 was not upgraded ten days after it had been. Each `measure` run stamps its
+/// own commit, so an upgrade reads as a new row with a first-seen time, and the commit before it
+/// stays visible.
+#[test]
+fn record_stamps_the_build_and_the_report_dates_the_upgrade() {
+    let (_t, mut s) = store();
+    let mut rec = rec_env();
+    let t0 = MEASURE_START_MS;
+    for (commit, at) in [
+        (COMMIT_A, t0),
+        (COMMIT_A, t0 + DAY_MS),
+        (COMMIT_B, t0 + 2 * DAY_MS),
+        (COMMIT_B, t0 + 3 * DAY_MS),
+    ] {
+        rec.input.cort_commit = commit.into();
+        rec.input.now_ms = at;
+        record(&mut s, &rec.input).unwrap();
+    }
+    // A machine seen only by a binary older than the stamp: a host row and no build row.
+    s.upsert_machine_host("m0", "old-box", t0).unwrap();
+
+    let v = report(&mut s, &inputs(t0 + 3 * DAY_MS)).unwrap();
+    let machines = v["builds"]["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 2, "{v:#}");
+    let current = &machines[0];
+    assert_eq!(current["host"], "box");
+    assert_eq!(current["commit"], COMMIT_B);
+    assert_eq!(current["previous"], COMMIT_A);
+    assert_eq!(current["first_seen"], format_utc(t0 + 2 * DAY_MS));
+    assert_eq!(current["last_seen"], format_utc(t0 + 3 * DAY_MS));
+    let old = &machines[1];
+    assert_eq!(old["host"], "old-box");
+    assert!(old["commit"].is_null(), "never a guessed commit: {old}");
+
+    let text = render_report(&v, false);
+    assert!(text.contains("cort fedcba98"), "{text}");
+    assert!(text.contains("（之前 01234567）"), "{text}");
+    assert!(
+        text.contains("cort 未知（binary 早於 commit 戳記）"),
+        "{text}"
+    );
+}
+
+/// A database no v3 binary has written to has no `machine_builds`; the report must say it could
+/// not read the builds rather than print an empty section that reads as "no machine".
+#[test]
+fn an_unreadable_builds_table_is_reported_not_emptied() {
+    let v = json!({"builds": {"unavailable": "no such table: machine_builds"}});
+    let text = render_report(&v, false);
+    assert!(
+        text.contains("讀不到（no such table: machine_builds）"),
+        "{text}"
+    );
+}
+
+#[test]
+fn short_commit_keeps_dirty_and_unknown() {
+    assert_eq!(cort::short_commit(COMMIT_A), "01234567");
+    assert_eq!(
+        cort::short_commit(&format!("{COMMIT_A}-dirty")),
+        "01234567-dirty"
+    );
+    assert_eq!(cort::short_commit("unknown"), "unknown");
 }

@@ -46,6 +46,16 @@ pub struct MachineHost {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineBuild {
+    pub machine_id: String,
+    /// `BUILD_COMMIT` of the binary that ran `cort measure`: 40 hex, optionally `-dirty`, or
+    /// `unknown`.
+    pub commit: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateRow {
     pub machine_id: String,
     pub harness: Option<String>,
@@ -88,6 +98,15 @@ pub trait MeasureStore {
         seen_ms: i64,
     ) -> Result<(), String>;
     fn machine_hosts(&mut self) -> Result<Vec<MachineHost>, String>;
+    /// Record that `machine_id` ran a binary built from `commit` at `seen_ms`; the earliest
+    /// `first_seen_ms` and the latest `last_seen_ms` win.
+    fn upsert_machine_build(
+        &mut self,
+        machine_id: &str,
+        commit: &str,
+        seen_ms: i64,
+    ) -> Result<(), String>;
+    fn machine_builds(&mut self) -> Result<Vec<MachineBuild>, String>;
     /// `INSERT OR IGNORE` each event; returns how many were new. One transaction per chunk.
     fn insert_events(&mut self, events: &[TelemetryEvent]) -> Result<usize, String>;
     /// Local rowid (the payload's `id`) -> event_id for what the store holds for this machine.
@@ -188,6 +207,16 @@ pub const MEASURE_SCHEMA: &[&str] = &[
         last_seen_ms INTEGER NOT NULL,
         PRIMARY KEY (machine_id, host)
     )",
+    // Which build each machine ran, one row per commit it was seen with, so an upgrade reads as a
+    // new row and the report can date it. Written by `cort measure` since schema v3; a machine
+    // whose binary predates the stamp has no row, which the report says rather than guesses.
+    "CREATE TABLE IF NOT EXISTS machine_builds (
+        machine_id TEXT NOT NULL,
+        cort_commit TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        last_seen_ms INTEGER NOT NULL,
+        PRIMARY KEY (machine_id, cort_commit)
+    )",
     // Usage counters imported from claudecat's retired CORT-AUDIT.md, one row per host and day.
     // Health rows of the same import are events (`cort_index_health`), not a table of their own.
     "CREATE TABLE IF NOT EXISTS imported_usage (
@@ -237,6 +266,12 @@ const UPSERT_HOST: &str = "INSERT INTO machine_hosts (machine_id, host, last_see
     VALUES (?, ?, ?) ON CONFLICT (machine_id, host) DO UPDATE SET \
     last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)";
 const SELECT_HOSTS: &str = "SELECT machine_id, host, last_seen_ms FROM machine_hosts";
+const UPSERT_BUILD: &str = "INSERT INTO machine_builds (machine_id, cort_commit, first_seen_ms, \
+    last_seen_ms) VALUES (?, ?, ?, ?) ON CONFLICT (machine_id, cort_commit) DO UPDATE SET \
+    first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms), \
+    last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)";
+const SELECT_BUILDS: &str =
+    "SELECT machine_id, cort_commit, first_seen_ms, last_seen_ms FROM machine_builds";
 const INSERT_EVENT: &str = "INSERT OR IGNORE INTO telemetry_events (source, event_id, machine_id, \
     machine_source, project_id, time_ms, payload) VALUES (?, ?, ?, ?, ?, ?, ?)";
 const SELECT_REMOTE: &str =
@@ -390,6 +425,15 @@ fn host_from_cells(c: &[Cell]) -> Result<MachineHost, String> {
         machine_id: text(&c[0])?,
         host: text(&c[1])?,
         last_seen_ms: int(&c[2])?,
+    })
+}
+
+fn build_from_cells(c: &[Cell]) -> Result<MachineBuild, String> {
+    Ok(MachineBuild {
+        machine_id: text(&c[0])?,
+        commit: text(&c[1])?,
+        first_seen_ms: int(&c[2])?,
+        last_seen_ms: int(&c[3])?,
     })
 }
 
@@ -594,6 +638,30 @@ impl MeasureStore for SqliteStore {
             .collect()
     }
 
+    fn upsert_machine_build(
+        &mut self,
+        machine_id: &str,
+        commit: &str,
+        seen_ms: i64,
+    ) -> Result<(), String> {
+        self.exec(
+            UPSERT_BUILD,
+            vec![
+                Cell::Text(machine_id.into()),
+                Cell::Text(commit.into()),
+                Cell::Int(seen_ms),
+                Cell::Int(seen_ms),
+            ],
+        )
+    }
+
+    fn machine_builds(&mut self) -> Result<Vec<MachineBuild>, String> {
+        self.query(SELECT_BUILDS, vec![], 4)?
+            .iter()
+            .map(|r| build_from_cells(r))
+            .collect()
+    }
+
     fn insert_events(&mut self, events: &[TelemetryEvent]) -> Result<usize, String> {
         if self.fail_write && !events.is_empty() {
             return Err("write failed (fail_write set)".into());
@@ -700,7 +768,8 @@ impl MeasureStore for SqliteStore {
 }
 
 const SUBDIR: &str = "turso-measure";
-const MEASURE_SCHEMA_VERSION: u32 = 2;
+// v3 added `machine_builds`; the bump makes every machine run the DDL once more.
+const MEASURE_SCHEMA_VERSION: u32 = 3;
 
 pub(crate) fn config_path() -> PathBuf {
     crate::data_dir::data_dir().join("turso-measure.json")
@@ -996,6 +1065,30 @@ impl MeasureStore for RemoteStore {
         self.query(SELECT_HOSTS, vec![], 3)?
             .iter()
             .map(|r| host_from_cells(r))
+            .collect()
+    }
+
+    fn upsert_machine_build(
+        &mut self,
+        machine_id: &str,
+        commit: &str,
+        seen_ms: i64,
+    ) -> Result<(), String> {
+        self.exec(
+            UPSERT_BUILD,
+            vec![
+                Cell::Text(machine_id.into()),
+                Cell::Text(commit.into()),
+                Cell::Int(seen_ms),
+                Cell::Int(seen_ms),
+            ],
+        )
+    }
+
+    fn machine_builds(&mut self) -> Result<Vec<MachineBuild>, String> {
+        self.query(SELECT_BUILDS, vec![], 4)?
+            .iter()
+            .map(|r| build_from_cells(r))
             .collect()
     }
 

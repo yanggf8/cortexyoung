@@ -4204,6 +4204,7 @@ fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortErr
                 marks_path: cort::measure::Watermarks::default_path(),
                 machine_id: usage::machine_id().to_string(),
                 host: cort::measure::host_name(),
+                cort_commit: cort::BUILD_COMMIT.into(),
                 now_ms,
                 events: event_inputs(),
                 health: None,
@@ -4510,7 +4511,11 @@ fn main() {
     // create a cache directory, a project database or a usage row.
     if wants_version(&args) {
         if !background_measure {
-            println!("cort {} (rust)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "cort {} (rust, {})",
+                env!("CARGO_PKG_VERSION"),
+                cort::short_commit(cort::BUILD_COMMIT)
+            );
         }
         return;
     }

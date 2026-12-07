@@ -959,6 +959,7 @@ fn run_collect_inner(
         marks_path: measure::Watermarks::default_path(),
         machine_id: machine_id.clone(),
         host: measure::host_name(),
+        cort_commit: crate::BUILD_COMMIT.into(),
         now_ms,
         events: Some(UploadInputs {
             usage_db: paths.usage_db.clone(),

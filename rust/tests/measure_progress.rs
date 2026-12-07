@@ -56,6 +56,7 @@ impl MeasureStore for Counted {
     forward! {
         upsert_compaction(row: &CompactionRow) -> Result<(), String>;
         upsert_machine_host(machine_id: &str, host: &str, seen_ms: i64) -> Result<(), String>;
+        upsert_machine_build(machine_id: &str, commit: &str, seen_ms: i64) -> Result<(), String>;
         insert_events(events: &[TelemetryEvent]) -> Result<usize, String>;
         upsert_aliases(rows: &[(String, String, String)]) -> Result<(), String>;
     }
@@ -64,6 +65,7 @@ impl MeasureStore for Counted {
         gate_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::GateRow>, String>;
         recall_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::RecallRow>, String>;
         machine_hosts() -> Result<Vec<MachineHost>, String>;
+        machine_builds() -> Result<Vec<cort::measure_store::MachineBuild>, String>;
         remote_ids(machine_id: &str, source: &str) -> Result<HashMap<i64, String>, String>;
         event_count(machine_id: &str, source: &str) -> Result<usize, String>;
         remote_payload(machine_id: &str, source: &str, event_id: &str) -> Result<Option<String>, String>;
@@ -131,6 +133,7 @@ fn inputs(dir: &Path, usage_db: PathBuf) -> RecordInputs {
         marks_path: dir.join("measure-transcripts.json"),
         machine_id: MACHINE.into(),
         host: "host".into(),
+        cort_commit: "0123456789abcdef0123456789abcdef01234567".into(),
         now_ms: 1_800_000_000_000,
         events: None,
         health: Some(usage_db),

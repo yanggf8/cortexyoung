@@ -4,7 +4,9 @@
 
 use crate::data_dir::{data_dir, write_atomic};
 use crate::measure_progress::{self, Progress};
-use crate::measure_store::{CompactionRow, GateRow, MeasureStore, RecallRow, RECALL_PHASES};
+use crate::measure_store::{
+    CompactionRow, GateRow, MachineBuild, MeasureStore, RecallRow, RECALL_PHASES,
+};
 use crate::memory_store::project_from_git_origin;
 use crate::telemetry::{
     upload_events_with_progress, upload_health_events_with_progress, UploadInputs,
@@ -320,6 +322,9 @@ pub struct RecordInputs {
     pub marks_path: PathBuf,
     pub machine_id: String,
     pub host: String,
+    /// The running binary's [`crate::BUILD_COMMIT`]; stored in `machine_builds` so the report
+    /// can say which build each machine runs.
+    pub cort_commit: String,
     pub now_ms: i64,
     /// Event upload for this run; `None` leaves events out (compaction only).
     pub events: Option<UploadInputs>,
@@ -364,6 +369,7 @@ pub fn record_with_scan_until(
 ) -> Result<(ScanSummary, RecordOutcome), String> {
     if input.now_ms >= crate::telemetry::MEASURE_START_MS {
         store.upsert_machine_host(&input.machine_id, &input.host, input.now_ms)?;
+        store.upsert_machine_build(&input.machine_id, &input.cort_commit, input.now_ms)?;
     }
     let progress_path = input.marks_path.with_file_name("measure-progress.json");
     let usage_db = input
@@ -667,6 +673,47 @@ fn recall_host_section(host: &str, machine_ids: &[String], rows: &[&RecallRow]) 
 }
 
 /// Reads the measurement store as it stands.
+/// One entry per known machine, by host then id: the commit its binary was last seen with, when
+/// that commit was first seen (an upper bound on the upgrade, since it is the first `cort measure`
+/// run after it), and the commit before it. A machine with hosts but no build row ran only
+/// binaries older than the stamp, and its `commit` is `null` -- never a guess.
+fn build_sections(host_of: &BTreeMap<String, String>, rows: &[MachineBuild]) -> Vec<Value> {
+    let mut by_machine: BTreeMap<&str, Vec<&MachineBuild>> = host_of
+        .keys()
+        .map(|machine| (machine.as_str(), Vec::new()))
+        .collect();
+    for row in rows {
+        by_machine
+            .entry(row.machine_id.as_str())
+            .or_default()
+            .push(row);
+    }
+    let mut sections: Vec<Value> = by_machine
+        .into_iter()
+        .map(|(machine, mut builds)| {
+            builds.sort_by_key(|b| std::cmp::Reverse((b.last_seen_ms, b.first_seen_ms)));
+            let host = host_of
+                .get(machine)
+                .cloned()
+                .unwrap_or_else(|| format!("machine {}", short(machine)));
+            let current = builds.first();
+            json!({
+                "host": host,
+                "machine_id": machine,
+                "commit": current.map(|b| b.commit.clone()),
+                "first_seen": current.map(|b| format_utc(b.first_seen_ms)),
+                "last_seen": current.map(|b| format_utc(b.last_seen_ms)),
+                "previous": builds.get(1).map(|b| b.commit.clone()),
+            })
+        })
+        .collect();
+    sections.sort_by(|a, b| {
+        (a["host"].as_str(), a["machine_id"].as_str())
+            .cmp(&(b["host"].as_str(), b["machine_id"].as_str()))
+    });
+    sections
+}
+
 pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Value, String> {
     let since = input.now_ms - input.compaction_days * DAY_MS;
     let rows = store.compactions_since(since)?;
@@ -793,7 +840,14 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
             recall_host_section(host, &ids, rs)
         })
         .collect();
+    // A failed read (a database no v3 binary has written to yet has no table) leaves the rest of
+    // the report standing and says so; it never reads as "no machine has a build".
+    let builds = match store.machine_builds() {
+        Ok(rows) => json!({"machines": build_sections(&host_of, &rows)}),
+        Err(error) => json!({"unavailable": error}),
+    };
     Ok(json!({
+        "builds": builds,
         "collection": input.collection,
         "days": input.days,
         "compactions": {
@@ -1007,6 +1061,43 @@ fn render_recall(recall: &Value, p: &Paint, out: &mut String) {
     }
 }
 
+fn render_builds(builds: &Value, p: &Paint, out: &mut String) {
+    out.push('\n');
+    out.push_str(&p.bold("版本（cort measure 上傳時所跑的 binary）"));
+    out.push('\n');
+    if let Some(why) = builds["unavailable"].as_str() {
+        out.push_str(&format!("讀不到（{why}）\n"));
+        return;
+    }
+    let machines = builds["machines"].as_array().cloned().unwrap_or_default();
+    if machines.is_empty() {
+        out.push_str("沒有任何機器\n");
+    }
+    for m in &machines {
+        let id = m["machine_id"].as_str().unwrap_or("?");
+        out.push_str(&format!(
+            "  {}  ({})  ",
+            m["host"].as_str().unwrap_or("?"),
+            short(id)
+        ));
+        match m["commit"].as_str() {
+            None => out.push_str("cort 未知（binary 早於 commit 戳記）"),
+            Some(commit) => {
+                out.push_str(&format!(
+                    "cort {}  首見 {}  最近 {}",
+                    crate::short_commit(commit),
+                    m["first_seen"].as_str().unwrap_or("?"),
+                    m["last_seen"].as_str().unwrap_or("?"),
+                ));
+                if let Some(previous) = m["previous"].as_str() {
+                    out.push_str(&format!("  （之前 {}）", crate::short_commit(previous)));
+                }
+            }
+        }
+        out.push('\n');
+    }
+}
+
 pub fn render_report(v: &Value, color: bool) -> String {
     let p = Paint(color);
     let mut out = String::new();
@@ -1146,6 +1237,7 @@ pub fn render_report(v: &Value, color: bool) -> String {
         }
     }
     render_recall(&v["recall"], &p, &mut out);
+    render_builds(&v["builds"], &p, &mut out);
     for w in v["warnings"].as_array().cloned().unwrap_or_default() {
         out.push_str(&p.yellow(&format!("警告：{}", w.as_str().unwrap_or(""))));
         out.push('\n');

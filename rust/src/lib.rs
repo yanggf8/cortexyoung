@@ -47,3 +47,16 @@ pub mod telemetry;
 pub mod transcript;
 pub mod upgrade;
 pub mod usage;
+
+/// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
+/// (see `build.rs`). `cort --version` prints its short form and `cort measure` uploads it whole.
+pub const BUILD_COMMIT: &str = env!("CORT_GIT_COMMIT");
+
+/// `BUILD_COMMIT` cut to 8 hex digits, keeping a `-dirty` suffix; `unknown` stays `unknown`.
+pub fn short_commit(commit: &str) -> String {
+    match commit.strip_suffix("-dirty") {
+        Some(head) => format!("{}-dirty", &head[..head.len().min(8)]),
+        None if commit.len() == 40 => commit[..8].to_string(),
+        None => commit.to_string(),
+    }
+}

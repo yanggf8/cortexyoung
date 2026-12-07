@@ -259,11 +259,13 @@ impl MeasureStore for SlowFirstWrite {
 
     forward_to_inner! {
         upsert_compaction(row: &CompactionRow) -> Result<(), String>;
+        upsert_machine_build(machine_id: &str, commit: &str, seen_ms: i64) -> Result<(), String>;
         compaction_owners(machine_id: &str) -> Result<Vec<(String, String)>, String>;
         compactions_since(since_ms: i64) -> Result<Vec<CompactionRow>, String>;
         gate_rows_since(since_ms: i64) -> Result<Vec<GateRow>, String>;
         recall_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::RecallRow>, String>;
         machine_hosts() -> Result<Vec<MachineHost>, String>;
+        machine_builds() -> Result<Vec<cort::measure_store::MachineBuild>, String>;
         insert_events(events: &[TelemetryEvent]) -> Result<usize, String>;
         remote_ids(machine_id: &str, source: &str) -> Result<HashMap<i64, String>, String>;
         event_count(machine_id: &str, source: &str) -> Result<usize, String>;
