@@ -198,9 +198,12 @@ while it still judged, could only ever *say* the index was behind and
 that was measured at 19 re-index runs against 2,700+ fires in 90 days -- and because the staleness it compared was git
 heads, so an edited-but-uncommitted tree read as fresh while its answers were already wrong.
 `hook-refresh` never creates an index, gives up rather than wait on a busy database, and exits 0
-whatever happens. It is silent except for one capture line on a qualifying Claude Code private-memory
-save, prompting the agent to record project facts in the ledger; see
-`docs/superpowers/specs/2026-10-30-memory-capture-nudge-design.md`. Both entries live in the same three files, told apart by their
+whatever happens, and it is silent. From 2026-10-30 to 2026-12-07 it also printed one capture line on a
+qualifying Claude Code private-memory save (`docs/superpowers/specs/2026-10-30-memory-capture-nudge-design.md`);
+the line was removed when its kill criterion held -- the private-only share of memory-writing turns
+read 48% (45 of 93, every project on NUC11i5) and 2 of 4 in this repo, against a 44% baseline (4 of
+9, this repo only; its transcripts have since aged out, so it cannot be re-read) -- and the save is still
+classified in the usage row (`capture`, `qualifying_*`). Both entries live in the same three files, told apart by their
 subcommand rather than by position -- in Kimi's flat `[[hooks]]` array nothing else can tell them
 apart. An install-then-uninstall cycle must hand every one of those files back byte for byte,
 including comments that belong to other owners; that is a test, because it was a bug first

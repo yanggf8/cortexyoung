@@ -500,10 +500,7 @@ fn render_emit(emit: &Emit) -> String {
             .to_string()
     } else if emit.render_command == Some("memory-recall-lean") {
         cort::memory_store::render_keys_lean(&emit.payload)
-    } else if matches!(
-        emit.render_command,
-        Some("hook-recall" | "hook-remind" | "hook-refresh-raw")
-    ) {
+    } else if matches!(emit.render_command, Some("hook-recall" | "hook-remind")) {
         emit.payload.as_str().unwrap_or_default().to_string()
     } else if let Some(verb) = emit
         .render_command
@@ -1491,8 +1488,8 @@ fn harness_of(payload: &Value, declared: &str) -> (String, Option<String>) {
 /// * **It gives up rather than wait.** Another refresh, or a real `cort index`, may hold the write
 ///   lock; a busy database is a reason to do nothing, not to block the agent's next tool call.
 ///   Nothing is lost -- the next edit refreshes it.
-/// * **It always succeeds.** Exit 0; silent except for a capture line on a qualifying
-///   private-memory save. Otherwise it prints `{}`. A
+/// * **It always succeeds.** Exit 0, and it prints `{}`. (Until 2026-12-07 a qualifying
+///   private-memory save also got one capture line; see `notes_kick::capture`.) A
 ///   `PostToolUse` hook that reports failure would put an error in front of the user for a cache
 ///   they did not ask about, on a tool call that already succeeded.
 ///
@@ -1549,27 +1546,15 @@ fn cmd_hook_refresh(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         }
     });
     let notes = cort::notes_kick::kick(edited_for_notes.as_deref());
-    let (capture, context) = cort::notes_kick::capture(
+    let capture = cort::notes_kick::capture(
         &cort::notes_kick::NotesKickPaths::current(),
         &harness,
         edited_for_notes.as_deref(),
     );
-    // A nudge is written raw on one line (`hook-refresh-raw`), like hook-recall's answer; anything
-    // else stays the `{}` this hook has always printed.
-    let output = || match &context {
-        Some(text) => Emit {
-            payload: json!(format!(
-                "{}\n",
-                json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":text}})
-            )),
-            format: Format::Lean,
-            render_command: Some("hook-refresh-raw"),
-        },
-        None => Emit {
-            payload: json!({}),
-            format: Format::Lean,
-            render_command: Some("hook-refresh"),
-        },
+    let output = || Emit {
+        payload: json!({}),
+        format: Format::Lean,
+        render_command: Some("hook-refresh"),
     };
     // Every return from here on knows its harness, so every one kicks collection; `kick`
     // does its own upgrade check, which is why the stand-down below kicks too.

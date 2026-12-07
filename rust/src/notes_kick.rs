@@ -122,39 +122,40 @@ mod capture_tests {
     }
 }
 
-/// Return a closed telemetry tag and, for qualifying saves, the hook context.
-pub fn capture(
-    paths: &NotesKickPaths,
-    harness: &str,
-    edited: Option<&Path>,
-) -> (&'static str, Option<String>) {
+/// Return a closed telemetry tag classifying a private-memory save.
+///
+/// Until 2026-12-07 a `project` or `feedback` save also put one line in front of the agent asking
+/// it to `cort memory record` the fact too (tags `nudged_project`, `nudged_feedback`). Its kill
+/// criterion (ledger key `memory capture nudge`) was that the private-only share of
+/// memory-writing turns fall from the 4 of 9 (44%) baseline; after it, `cort-evals capture-gap`
+/// read 2 of 4 in this repo on NUC11i5, 2 of 4 on i51149R3050 and 45 of 93 (48%) across every
+/// project on NUC11i5, so the line was removed. The classification stays, renamed `qualifying_*`,
+/// so the share can still be measured.
+pub fn capture(paths: &NotesKickPaths, harness: &str, edited: Option<&Path>) -> &'static str {
     if harness != "claude-code" {
-        return ("not_claude", None);
+        return "not_claude";
     }
     let Some(path) = edited.filter(|p| is_memory_edit(p, &paths.claude_projects)) else {
-        return ("not_memory", None);
+        return "not_memory";
     };
     if path.file_name().is_some_and(|n| n == "MEMORY.md") {
-        return ("index_file", None);
+        return "index_file";
     }
     if !paths.memory_config.is_file() {
-        return ("not_configured", None);
+        return "not_configured";
     }
     let kind = match memory_type(path) {
-        Err(()) => return ("read_failed", None),
-        Ok(None) => return ("no_type", None),
+        Err(()) => return "read_failed",
+        Ok(None) => return "no_type",
         Ok(Some(kind)) => kind,
     };
-    let tag = match kind.as_str() {
-        "project" => "nudged_project",
-        "feedback" => "nudged_feedback",
-        "user" => return ("type_user", None),
-        "reference" => return ("type_reference", None),
-        _ => return ("type_other", None),
-    };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let text = format!("cort memory: you saved `{name}` (type `{kind}`) to private memory, which no other machine or harness reads. If it states a project fact, decision or correction and you have not recorded it yet, also run `cort memory record --key <key> --claim <claim>` (cite `--source/--line` only when a line states it). Skip if it only describes how you work.");
-    (tag, Some(text))
+    match kind.as_str() {
+        "project" => "qualifying_project",
+        "feedback" => "qualifying_feedback",
+        "user" => "type_user",
+        "reference" => "type_reference",
+        _ => "type_other",
+    }
 }
 
 pub fn kick_at(

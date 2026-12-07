@@ -181,13 +181,19 @@ fn hook_refresh_kicks_memory_edit_without_an_index_and_records_tag() {
 #[test]
 fn hook_refresh_capture_output_and_tags() {
     for (name, kind, configured, harness, tag) in [
-        ("note.md", "project", true, "claude-code", "nudged_project"),
+        (
+            "note.md",
+            "project",
+            true,
+            "claude-code",
+            "qualifying_project",
+        ),
         (
             "note.md",
             "feedback",
             true,
             "claude-code",
-            "nudged_feedback",
+            "qualifying_feedback",
         ),
         ("note.md", "user", true, "claude-code", "type_user"),
         ("MEMORY.md", "project", true, "claude-code", "index_file"),
@@ -211,7 +217,7 @@ fn hook_refresh_capture_output_and_tags() {
             "project",
             true,
             "claude-code",
-            "nudged_project",
+            "qualifying_project",
         ),
     ] {
         let f = Fixture::new();
@@ -252,12 +258,8 @@ fn hook_refresh_capture_output_and_tags() {
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert_eq!(stdout.matches('\n').count(), 1, "{tag}: {stdout:?}");
         assert!(stdout.ends_with('\n'), "{tag}: {stdout:?}");
-        let expected = if tag.starts_with("nudged_") {
-            let text = format!("cort memory: you saved `{name}` (type `{kind}`) to private memory, which no other machine or harness reads. If it states a project fact, decision or correction and you have not recorded it yet, also run `cort memory record --key <key> --claim <claim>` (cite `--source/--line` only when a line states it). Skip if it only describes how you work.");
-            serde_json::json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":text}})
-        } else {
-            serde_json::json!({})
-        };
+        // No save gets a line any more (removed 2026-12-07); every one prints the same `{}`.
+        let expected = serde_json::json!({});
         let got: Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(got, expected, "{tag}");
         let db = rusqlite::Connection::open(f.cache.join("usage.db")).unwrap();
