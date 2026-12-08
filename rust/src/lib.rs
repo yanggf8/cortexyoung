@@ -55,8 +55,20 @@ pub const BUILD_COMMIT: &str = env!("CORT_GIT_COMMIT");
 /// `BUILD_COMMIT` cut to 8 hex digits, keeping a `-dirty` suffix; `unknown` stays `unknown`.
 pub fn short_commit(commit: &str) -> String {
     match commit.strip_suffix("-dirty") {
-        Some(head) => format!("{}-dirty", &head[..head.len().min(8)]),
-        None if commit.len() == 40 => commit[..8].to_string(),
+        Some(head) => format!("{}-dirty", head.chars().take(8).collect::<String>()),
+        None if commit.len() == 40 => commit.chars().take(8).collect(),
         None => commit.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    #[test]
+    fn short_commit_handles_multibyte_boundaries() {
+        assert_eq!(super::short_commit("abcdefg界-dirty"), "abcdefg界-dirty");
+        assert_eq!(
+            super::short_commit(&format!("abcdefg界{}", "a".repeat(30))),
+            "abcdefg界"
+        );
     }
 }

@@ -821,6 +821,30 @@ fn record_uploads_events_without_marker() {
 }
 
 #[test]
+fn record_continues_when_build_stamp_fails() {
+    let (tmp, mut s) = store();
+    rusqlite::Connection::open(tmp.path().join("s.db"))
+        .unwrap()
+        .execute("DROP TABLE machine_builds", [])
+        .unwrap();
+    let mut r = rec_env();
+    let db = usage_db_with_rows(r._tmp.path());
+    with_events(&mut r, db.clone());
+    r.input.health = Some(db);
+    let (scan, outcome) = record_with_scan(&mut s, &r.input).unwrap();
+    assert_eq!(outcome, RecordOutcome::Uploaded);
+    assert!(scan.to_json()["build_stamp_error"]
+        .as_str()
+        .unwrap()
+        .contains("no such table: machine_builds"));
+    assert_eq!(s.compactions_since(0).unwrap().len(), 1);
+    assert_eq!(s.remote_ids("m1", "cort_command").unwrap().len(), 1);
+    assert_eq!(scan.to_json()["events"]["status"], "uploaded");
+    assert_eq!(scan.to_json()["health"]["status"], "uploaded");
+    assert!(r.input.marks_path.exists());
+}
+
+#[test]
 fn record_keeps_compactions_when_events_fail() {
     let (_t, mut s) = store();
     let mut r = rec_env();
@@ -1132,12 +1156,35 @@ fn record_stamps_the_build_and_the_report_dates_the_upgrade() {
 /// not read the builds rather than print an empty section that reads as "no machine".
 #[test]
 fn an_unreadable_builds_table_is_reported_not_emptied() {
-    let v = json!({"builds": {"unavailable": "no such table: machine_builds"}});
-    let text = render_report(&v, false);
+    let (tmp, mut s) = store();
+    s.upsert_machine_host("m1", "box", MEASURE_START_MS)
+        .unwrap();
+    s.upsert_compaction(&row(
+        "m1",
+        "a",
+        MEASURE_START_MS,
+        w(1, 0, 0, 0, 0),
+        w(1, 0, 0, 0, 0),
+    ))
+    .unwrap();
+    rusqlite::Connection::open(tmp.path().join("s.db"))
+        .unwrap()
+        .execute("DROP TABLE machine_builds", [])
+        .unwrap();
+    let v = report(&mut s, &inputs(MEASURE_START_MS)).unwrap();
     assert!(
-        text.contains("讀不到（no such table: machine_builds）"),
-        "{text}"
+        v["builds"]["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("no such table: machine_builds"),
+        "{v}"
     );
+    assert_eq!(v["compactions"]["total"], 1);
+    assert_eq!(v["compactions"]["hosts"][0]["host"], "box");
+    assert_eq!(v["gate"]["total"], 0);
+    assert_eq!(v["recall"]["total"], 0);
+    let text = render_report(&v, false);
+    assert!(text.contains("no such table: machine_builds"), "{text}");
 }
 
 #[test]

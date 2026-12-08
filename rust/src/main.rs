@@ -70,7 +70,7 @@ fn usage_value() -> Value {
             "remind": "cort remind <add|list|defer|close> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
-            "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and may prompt on a private-memory save; not a verb to type)",
+            "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
@@ -1470,7 +1470,8 @@ fn harness_of(payload: &Value, declared: &str) -> (String, Option<String>) {
 }
 
 /// A `PostToolUse` hook on the edit tools, not a verb anyone types. It brings this project's index
-/// up to the tree it now describes, and may nudge on a private-memory save.
+/// up to the tree it now describes and records private-memory save classification. It always
+/// outputs `{}`; the private-memory nudge was removed on 2026-12-07.
 ///
 /// Why it exists. The `PreToolUse` hook could already tell that the index was behind, and all it
 /// could do was say so -- and measured, saying so is worth almost nothing: 19 `cort index` runs

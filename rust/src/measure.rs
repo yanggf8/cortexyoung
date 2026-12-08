@@ -60,6 +60,8 @@ pub struct ScanSummary {
     /// Health upload for this run (`None` for the existing manual record command).
     pub health: Option<Value>,
     pub progress: Option<String>,
+    /// Auxiliary build stamp failure, independent of the uploads.
+    pub build_stamp_error: Option<String>,
 }
 
 impl ScanSummary {
@@ -79,6 +81,9 @@ impl ScanSummary {
         }
         if let Some(progress) = &self.progress {
             v["progress"] = json!(progress);
+        }
+        if let Some(error) = &self.build_stamp_error {
+            v["build_stamp_error"] = json!(error);
         }
         v
     }
@@ -367,9 +372,12 @@ pub fn record_with_scan_until(
     input: &RecordInputs,
     before_finish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(ScanSummary, RecordOutcome), String> {
+    let mut build_stamp_error = None;
     if input.now_ms >= crate::telemetry::MEASURE_START_MS {
         store.upsert_machine_host(&input.machine_id, &input.host, input.now_ms)?;
-        store.upsert_machine_build(&input.machine_id, &input.cort_commit, input.now_ms)?;
+        build_stamp_error = store
+            .upsert_machine_build(&input.machine_id, &input.cort_commit, input.now_ms)
+            .err();
     }
     let progress_path = input.marks_path.with_file_name("measure-progress.json");
     let usage_db = input
@@ -389,6 +397,7 @@ pub fn record_with_scan_until(
         &progress_path,
     )?;
     scan.progress = Some(progress_label.into());
+    scan.build_stamp_error = build_stamp_error;
     if progress.compactions_complete {
         progress.save(&progress_path)?;
         marks.save(&input.marks_path)?;
@@ -687,7 +696,6 @@ fn recall_host_section(host: &str, machine_ids: &[String], rows: &[&RecallRow]) 
     json!({"host": host, "machine_ids": machine_ids, "harnesses": harnesses})
 }
 
-/// Reads the measurement store as it stands.
 /// One entry per known machine, by host then id: the commit its binary was last seen with, when
 /// that commit was first seen (an upper bound on the upgrade, since it is the first `cort measure`
 /// run after it), and the commit before it. A machine with hosts but no build row ran only
@@ -729,6 +737,7 @@ fn build_sections(host_of: &BTreeMap<String, String>, rows: &[MachineBuild]) -> 
     sections
 }
 
+/// Reads the measurement store as it stands.
 pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Value, String> {
     let since = input.now_ms - input.compaction_days * DAY_MS;
     let rows = store.compactions_since(since)?;

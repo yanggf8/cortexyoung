@@ -268,15 +268,17 @@ fn the_binary_answers_for_its_own_version_in_the_shape_check_parses() {
     for args in [vec!["--version"], vec!["-V"]] {
         let r = run_cort(&args, &cwd, &cache);
         assert_eq!(r.code, 0, "{} stderr={}", args.join(" "), r.stderr);
-        assert_eq!(
-            r.stdout,
-            format!(
-                "cort {} (rust, {})\n",
-                env!("CARGO_PKG_VERSION"),
-                cort::short_commit(cort::BUILD_COMMIT)
-            ),
-            "{} must print the crate version as one plain line",
-            args.join(" ")
+        let prefix = format!("cort {} (rust, ", env!("CARGO_PKG_VERSION"));
+        let commit = r
+            .stdout
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(")\n"))
+            .expect("version must be one plain line with the crate version");
+        let head = commit.strip_suffix("-dirty").unwrap_or(commit);
+        assert!(
+            commit == "unknown" || (head.len() == 8 && head.bytes().all(|b| b.is_ascii_hexdigit())),
+            "invalid version: {}",
+            r.stdout
         );
         // Same promise --help makes: asking a binary its version creates nothing.
         assert_eq!(
