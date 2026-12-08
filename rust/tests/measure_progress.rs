@@ -64,6 +64,7 @@ impl MeasureStore for Counted {
         compactions_since(since_ms: i64) -> Result<Vec<CompactionRow>, String>;
         gate_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::GateRow>, String>;
         recall_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::RecallRow>, String>;
+        question_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::QuestionRow>, String>;
         machine_hosts() -> Result<Vec<MachineHost>, String>;
         machine_builds() -> Result<Vec<cort::measure_store::MachineBuild>, String>;
         remote_ids(machine_id: &str, source: &str) -> Result<HashMap<i64, String>, String>;

@@ -3798,11 +3798,23 @@ fn cmd_question(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortErr
             )
         }
     };
+    if verb == "add" {
+        tag_question_add(&mut row, &payload);
+        usage.args_summary = row.to_string();
+    }
     Ok(Emit {
         render_command: Some(render_command),
         format,
         payload,
     })
+}
+
+/// Tag a `question add` usage row with the outcome `question_store::add` returned: the outcome
+/// string (`added`/`exists`) and how many similar questions the new one was filed beside.
+/// Outcome strings only -- never question text or ids.
+fn tag_question_add(row: &mut serde_json::Value, payload: &serde_json::Value) {
+    row["outcome"] = payload["outcome"].clone();
+    row["similar_count"] = serde_json::json!(payload["similar"].as_array().map_or(0, Vec::len));
 }
 
 fn memory_error(message: String) -> CortError {
@@ -4764,5 +4776,28 @@ mod tests {
             error.detail["message"],
             "supersedes_missing: not all of a1, b2 are in the shared database; nothing was recorded"
         );
+    }
+
+    /// A `question add` usage row carries the outcome and similar count, and nothing of the
+    /// question itself: the payload's text and ids stay out of `args_summary`.
+    #[test]
+    fn question_add_tags_outcome_and_similar_count_only() {
+        let mut row = json!({"v": 1, "verb": "add", "harness_declared": "codex"});
+        super::tag_question_add(
+            &mut row,
+            &json!({"outcome": "added", "question": {"id": "0123456789abcdef", "text": "zebra words"},
+                    "similar": [{"id": "aa11bb22ffffffff"}, {"id": "cc33dd44eeeeeeee"}]}),
+        );
+        assert_eq!(row["outcome"], "added");
+        assert_eq!(row["similar_count"], 2);
+        let summary = row.to_string();
+        for leaked in ["zebra", "0123456789abcdef", "aa11bb22"] {
+            assert!(!summary.contains(leaked), "{leaked} leaked into {summary}");
+        }
+
+        let mut row = json!({"v": 1, "verb": "add"});
+        super::tag_question_add(&mut row, &json!({"outcome": "exists", "questions": []}));
+        assert_eq!(row["outcome"], "exists");
+        assert_eq!(row["similar_count"], 0);
     }
 }

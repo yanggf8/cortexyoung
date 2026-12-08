@@ -312,6 +312,163 @@ fn report_recall_counts_outcomes_stalls_and_net_timings() {
 }
 
 #[test]
+fn report_questions_counts_verbs_add_outcomes_and_sessions() {
+    let (_t, mut s) = store();
+    s.upsert_machine_host("m1", "host-one", 1).unwrap();
+    s.upsert_machine_host("m2", "host-two", 1).unwrap();
+    s.upsert_machine_host("quiet", "quiet-host", 1).unwrap();
+    let now = MEASURE_START_MS + 10 * DAY_MS;
+    let recent = now - DAY_MS;
+    let q = |id: &str, machine: &str, args: &str| gate_event(id, machine, recent, "question", args);
+    let r =
+        |id: &str, machine: &str, args: &str| gate_event(id, machine, recent, "hook-recall", args);
+    let events = vec![
+        // claude-code on host-one: one of each add outcome, plus answer and close.
+        q(
+            "1",
+            "m1",
+            r#"{"v":1,"verb":"add","harness_declared":"claude-code","outcome":"added","similar_count":0}"#,
+        ),
+        q(
+            "2",
+            "m1",
+            r#"{"v":1,"verb":"add","harness_declared":"claude-code","outcome":"added","similar_count":2}"#,
+        ),
+        q(
+            "3",
+            "m1",
+            r#"{"v":1,"verb":"add","harness_declared":"claude-code","outcome":"exists","similar_count":0}"#,
+        ),
+        // Written before the recording tagged outcomes: no `outcome` field at all.
+        q(
+            "4",
+            "m1",
+            r#"{"v":1,"verb":"add","harness_declared":"claude-code"}"#,
+        ),
+        q(
+            "5",
+            "m1",
+            r#"{"v":1,"verb":"answer","harness_declared":"claude-code"}"#,
+        ),
+        q(
+            "6",
+            "m1",
+            r#"{"v":1,"verb":"close","harness_declared":"claude-code"}"#,
+        ),
+        // `list` declares no harness, and this summary does not parse at all.
+        q("7", "m1", r#"{"v":1,"verb":"list"}"#),
+        q("8", "m1", "broken json"),
+        // host-two: a similar add under kimi.
+        q(
+            "9",
+            "m2",
+            r#"{"v":1,"verb":"add","harness_declared":"kimi","outcome":"added","similar_count":1}"#,
+        ),
+        // Another command carrying a verb, and a question row outside the window: both ignored.
+        gate_event(
+            "other",
+            "m1",
+            recent,
+            "impact",
+            r#"{"v":1,"verb":"add","outcome":"added","similar_count":0}"#,
+        ),
+        gate_event(
+            "old",
+            "m1",
+            MEASURE_START_MS - 1,
+            "question",
+            r#"{"v":1,"verb":"add","harness_declared":"claude-code","outcome":"added","similar_count":0}"#,
+        ),
+        // SessionStart recall on host-one: open questions shown, none open, the read dropped,
+        // and one row from before the question fields existed (counts no session).
+        r(
+            "r1",
+            "m1",
+            r#"{"v":6,"hook":"injected","harness":"claude-code","questions_open":3,"questions_shown":2}"#,
+        ),
+        r(
+            "r2",
+            "m1",
+            r#"{"v":6,"hook":"injected","harness":"claude-code","questions_open":0,"questions_shown":0}"#,
+        ),
+        r(
+            "r3",
+            "m1",
+            r#"{"v":6,"hook":"injected","harness":"claude-code","questions":"dropped"}"#,
+        ),
+        r(
+            "r4",
+            "m1",
+            r#"{"v":6,"hook":"injected","harness":"claude-code"}"#,
+        ),
+        r(
+            "r5",
+            "m1",
+            r#"{"v":6,"hook":"injected","harness":"codex","questions_open":1,"questions_shown":1}"#,
+        ),
+        r(
+            "r6",
+            "m2",
+            r#"{"v":6,"hook":"injected","harness":"kimi","questions_open":5,"questions_shown":4}"#,
+        ),
+    ];
+    s.insert_events(&events).unwrap();
+    let v = report(&mut s, &inputs(now)).unwrap();
+    assert_eq!(v["questions"]["days"], 7);
+    // 9 question rows in window (the other command and the old row excluded) plus 5 recall
+    // rows carrying question fields (r4 excluded).
+    assert_eq!(v["questions"]["total"], 14);
+    let hosts = v["questions"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 3);
+    assert_eq!(
+        hosts[0]["harnesses"],
+        json!([
+            {"harness":"claude-code",
+             "commands":{"add":4,"answer":1,"close":1},
+             "add_outcomes":{"written":1,"similar":1,"exists":1,"untagged":1},
+             "sessions":3,"sessions_with_open":1,"questions_shown":2,"questions_dropped":1},
+            {"harness":"codex",
+             "commands":{},"add_outcomes":{},
+             "sessions":1,"sessions_with_open":1,"questions_shown":1,"questions_dropped":0},
+            {"harness":"unknown",
+             "commands":{"list":1,"unparsed":1},"add_outcomes":{},
+             "sessions":0,"sessions_with_open":0,"questions_shown":0,"questions_dropped":0}
+        ])
+    );
+    assert_eq!(
+        hosts[1]["harnesses"],
+        json!([
+            {"harness":"kimi",
+             "commands":{"add":1},"add_outcomes":{"similar":1},
+             "sessions":1,"sessions_with_open":1,"questions_shown":4,"questions_dropped":0}
+        ])
+    );
+    assert_eq!(
+        hosts[2],
+        json!({"host":"quiet-host","machine_ids":["quiet"],"harnesses":[]})
+    );
+    let text = render_report(&v, false);
+    assert!(
+        text.contains("questions（最近 7 天）\n\nhost-one  (m1)\n  claude-code  add 4  answer 1  close 1  written 1  similar 1  exists 1  untagged 1  sessions 3  sessions_with_open 1  questions_shown 2  questions_dropped 1\n  codex  sessions 1  sessions_with_open 1  questions_shown 1\n  unknown  list 1  unparsed 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("host-two  (m2)\n  kimi  add 1  similar 1  sessions 1  sessions_with_open 1  questions_shown 4\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("quiet-host  (quiet)\n  這段期間沒有 questions 列"),
+        "{text}"
+    );
+    let (_t2, mut fresh) = store();
+    let empty = report(&mut fresh, &inputs(now)).unwrap();
+    assert_eq!(empty["questions"], json!({"days":7,"total":0,"hosts":[]}));
+    assert!(
+        render_report(&empty, false).contains("questions（最近 7 天）\n這段期間沒有 questions 列")
+    );
+}
+
+#[test]
 fn report_first_section_shows_collection_state() {
     let (_t, mut s) = store();
     let mut input = inputs(FRI_W43_MS);

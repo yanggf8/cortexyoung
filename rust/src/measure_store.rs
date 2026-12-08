@@ -80,6 +80,24 @@ pub struct RecallRow {
     pub stall_phase: Option<String>,
     /// `net.<phase>_ms` of a successful read (`ledger_invalid` included), in [`RECALL_PHASES`] order.
     pub net_ms: [Option<i64>; 4],
+    /// `questions_open`/`questions_shown` of the session's question read; `None` when the row
+    /// carries neither (written before the fields existed, or the summary is not JSON).
+    pub questions_open: Option<i64>,
+    pub questions_shown: Option<i64>,
+    /// The questions statement was dropped on a SQL error (`questions: "dropped"`).
+    pub questions_dropped: bool,
+}
+
+/// One `cort question` command row: the verb, the harness the caller declared (`None` for
+/// `list`, from before `harness_declared` existed, or when the summary is not JSON), and for
+/// `add` the outcome the recording tagged it with (`None` on rows written before the tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionRow {
+    pub machine_id: String,
+    pub harness: Option<String>,
+    pub verb: Option<String>,
+    pub outcome: Option<String>,
+    pub similar_count: Option<i64>,
 }
 
 pub trait MeasureStore {
@@ -90,6 +108,7 @@ pub trait MeasureStore {
     fn compactions_since(&mut self, since_ms: i64) -> Result<Vec<CompactionRow>, String>;
     fn gate_rows_since(&mut self, since_ms: i64) -> Result<Vec<GateRow>, String>;
     fn recall_rows_since(&mut self, since_ms: i64) -> Result<Vec<RecallRow>, String>;
+    fn question_rows_since(&mut self, since_ms: i64) -> Result<Vec<QuestionRow>, String>;
     /// Record that `host` was seen for `machine_id`; the latest `seen_ms` wins.
     fn upsert_machine_host(
         &mut self,
@@ -322,7 +341,29 @@ SELECT machine_id,
   CAST(json_extract(args_summary, '$.net.dns_ms') AS TEXT),
   CAST(json_extract(args_summary, '$.net.connect_ms') AS TEXT),
   CAST(json_extract(args_summary, '$.net.tls_ms') AS TEXT),
-  CAST(json_extract(args_summary, '$.net.response_ms') AS TEXT)
+  CAST(json_extract(args_summary, '$.net.response_ms') AS TEXT),
+  CAST(json_extract(args_summary, '$.questions_open') AS TEXT),
+  CAST(json_extract(args_summary, '$.questions_shown') AS TEXT),
+  CAST((json_extract(args_summary, '$.questions') = 'dropped') AS TEXT)
+FROM valid_args";
+/// `cort question` rows: verb, declared harness, and the `add` outcome tag. Cast to TEXT and
+/// parsed in Rust, as the gate and recall rows are, so a non-numeric `similar_count` is
+/// dropped rather than failing the whole report.
+const SELECT_QUESTION_ROWS: &str = "WITH candidates AS (
+    SELECT machine_id, json_extract(payload, '$.args_summary') AS args_summary
+    FROM telemetry_events
+    WHERE source = 'cort_command' AND time_ms >= ?
+      AND json_extract(payload, '$.command') = 'question'
+), valid_args AS (
+    SELECT machine_id,
+      CASE WHEN json_valid(args_summary) THEN args_summary END AS args_summary
+    FROM candidates
+)
+SELECT machine_id,
+  CAST(json_extract(args_summary, '$.harness_declared') AS TEXT),
+  CAST(json_extract(args_summary, '$.verb') AS TEXT),
+  CAST(json_extract(args_summary, '$.outcome') AS TEXT),
+  CAST(json_extract(args_summary, '$.similar_count') AS TEXT)
 FROM valid_args";
 /// Events per transaction: a commit per row is minutes on a 130k-row first upload.
 const EVENT_CHUNK: usize = 2000;
@@ -465,6 +506,25 @@ fn recall_from_cells(c: &[Cell]) -> Result<RecallRow, String> {
         hook: optional_text(&c[2])?,
         stall_phase: optional_text(&c[3])?,
         net_ms: [ms(&c[4])?, ms(&c[5])?, ms(&c[6])?, ms(&c[7])?],
+        questions_open: ms(&c[8])?,
+        questions_shown: ms(&c[9])?,
+        // The shared SQL casts the comparison to TEXT: `1` when the questions read was
+        // dropped, `0` or NULL (field absent) otherwise.
+        questions_dropped: matches!(optional_text(&c[10])?.as_deref(), Some("1" | "true")),
+    })
+}
+
+fn question_from_cells(c: &[Cell]) -> Result<QuestionRow, String> {
+    let optional_text = |cell: &Cell| match cell {
+        Cell::Null => Ok(None),
+        other => text(other).map(Some),
+    };
+    Ok(QuestionRow {
+        machine_id: text(&c[0])?,
+        harness: optional_text(&c[1])?,
+        verb: optional_text(&c[2])?,
+        outcome: optional_text(&c[3])?,
+        similar_count: optional_text(&c[4])?.and_then(|s| s.parse::<i64>().ok()),
     })
 }
 
@@ -609,9 +669,16 @@ impl MeasureStore for SqliteStore {
     }
 
     fn recall_rows_since(&mut self, since_ms: i64) -> Result<Vec<RecallRow>, String> {
-        self.query(SELECT_RECALL_ROWS, vec![Cell::Int(since_ms)], 8)?
+        self.query(SELECT_RECALL_ROWS, vec![Cell::Int(since_ms)], 11)?
             .iter()
             .map(|r| recall_from_cells(r))
+            .collect()
+    }
+
+    fn question_rows_since(&mut self, since_ms: i64) -> Result<Vec<QuestionRow>, String> {
+        self.query(SELECT_QUESTION_ROWS, vec![Cell::Int(since_ms)], 5)?
+            .iter()
+            .map(|r| question_from_cells(r))
             .collect()
     }
 
@@ -1039,9 +1106,16 @@ impl MeasureStore for RemoteStore {
     }
 
     fn recall_rows_since(&mut self, since_ms: i64) -> Result<Vec<RecallRow>, String> {
-        self.query(SELECT_RECALL_ROWS, vec![Cell::Int(since_ms)], 8)?
+        self.query(SELECT_RECALL_ROWS, vec![Cell::Int(since_ms)], 11)?
             .iter()
             .map(|r| recall_from_cells(r))
+            .collect()
+    }
+
+    fn question_rows_since(&mut self, since_ms: i64) -> Result<Vec<QuestionRow>, String> {
+        self.query(SELECT_QUESTION_ROWS, vec![Cell::Int(since_ms)], 5)?
+            .iter()
+            .map(|r| question_from_cells(r))
             .collect()
     }
 

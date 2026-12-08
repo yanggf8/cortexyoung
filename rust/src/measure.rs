@@ -5,7 +5,7 @@
 use crate::data_dir::{data_dir, write_atomic};
 use crate::measure_progress::{self, Progress};
 use crate::measure_store::{
-    CompactionRow, GateRow, MachineBuild, MeasureStore, RecallRow, RECALL_PHASES,
+    CompactionRow, GateRow, MachineBuild, MeasureStore, QuestionRow, RecallRow, RECALL_PHASES,
 };
 use crate::memory_store::project_from_git_origin;
 use crate::telemetry::{
@@ -696,6 +696,68 @@ fn recall_host_section(host: &str, machine_ids: &[String], rows: &[&RecallRow]) 
     json!({"host": host, "machine_ids": machine_ids, "harnesses": harnesses})
 }
 
+/// Host -> (machine ids, `cort question` rows, recall rows carrying question fields).
+type QuestionsByHost<'a> =
+    BTreeMap<String, (Vec<String>, Vec<&'a QuestionRow>, Vec<&'a RecallRow>)>;
+
+fn questions_host_section(
+    host: &str,
+    machine_ids: &[String],
+    cmd_rows: &[&QuestionRow],
+    recall_rows: &[&RecallRow],
+) -> Value {
+    // Two populations under one harness key: the `cort question` rows keyed by the harness the
+    // caller declared, and the recall rows that carried question fields keyed by their harness.
+    let mut by_harness: BTreeMap<String, (Vec<&QuestionRow>, Vec<&RecallRow>)> = BTreeMap::new();
+    for row in cmd_rows {
+        by_harness
+            .entry(row.harness.as_deref().unwrap_or("unknown").to_string())
+            .or_default()
+            .0
+            .push(row);
+    }
+    for row in recall_rows {
+        by_harness
+            .entry(row.harness.as_deref().unwrap_or("unknown").to_string())
+            .or_default()
+            .1
+            .push(row);
+    }
+    let harnesses: Vec<Value> = by_harness
+        .into_iter()
+        .map(|(harness, (cmds, recs))| {
+            let mut commands: BTreeMap<String, usize> = BTreeMap::new();
+            let mut add_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+            for row in &cmds {
+                *commands
+                    .entry(row.verb.as_deref().unwrap_or("unparsed").to_string())
+                    .or_default() += 1;
+                if row.verb.as_deref() == Some("add") {
+                    // An `add` row with no outcome was written before the recording tagged it.
+                    let tag = match (row.outcome.as_deref(), row.similar_count.unwrap_or(0)) {
+                        (Some("added"), n) if n > 0 => "similar".to_string(),
+                        (Some("added"), _) => "written".to_string(),
+                        (Some("exists"), _) => "exists".to_string(),
+                        (None, _) => "untagged".to_string(),
+                        (Some(other), _) => other.to_string(),
+                    };
+                    *add_outcomes.entry(tag).or_default() += 1;
+                }
+            }
+            json!({
+                "harness": harness,
+                "commands": commands,
+                "add_outcomes": add_outcomes,
+                "sessions": recs.len(),
+                "sessions_with_open": recs.iter().filter(|r| r.questions_open.unwrap_or(0) > 0).count(),
+                "questions_shown": recs.iter().filter_map(|r| r.questions_shown).sum::<i64>(),
+                "questions_dropped": recs.iter().filter(|r| r.questions_dropped).count(),
+            })
+        })
+        .collect();
+    json!({"host": host, "machine_ids": machine_ids, "harnesses": harnesses})
+}
+
 /// One entry per known machine, by host then id: the commit its binary was last seen with, when
 /// that commit was first seen (an upper bound on the upgrade, since it is the first `cort measure`
 /// run after it), and the commit before it. A machine with hosts but no build row ran only
@@ -864,6 +926,48 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
             recall_host_section(host, &ids, rs)
         })
         .collect();
+    let question_rows = store.question_rows_since(gate_since)?;
+    let mut questions_grouped: QuestionsByHost = grouped
+        .iter()
+        .map(|(host, (ids, _))| (host.clone(), (ids.clone(), Vec::new(), Vec::new())))
+        .collect();
+    for row in &question_rows {
+        let host = host_of
+            .get(&row.machine_id)
+            .cloned()
+            .unwrap_or_else(|| format!("machine {}", short(&row.machine_id)));
+        let entry = questions_grouped.entry(host).or_default();
+        if !entry.0.contains(&row.machine_id) {
+            entry.0.push(row.machine_id.clone());
+        }
+        entry.1.push(row);
+    }
+    // A recall row joins the questions section only when it carries question fields; one
+    // written before them says nothing about questions and must not inflate the session count.
+    let mut counted_recall = 0;
+    for row in &recall_rows {
+        if row.questions_open.is_none() && row.questions_shown.is_none() && !row.questions_dropped {
+            continue;
+        }
+        counted_recall += 1;
+        let host = host_of
+            .get(&row.machine_id)
+            .cloned()
+            .unwrap_or_else(|| format!("machine {}", short(&row.machine_id)));
+        let entry = questions_grouped.entry(host).or_default();
+        if !entry.0.contains(&row.machine_id) {
+            entry.0.push(row.machine_id.clone());
+        }
+        entry.2.push(row);
+    }
+    let questions_sections: Vec<Value> = questions_grouped
+        .iter()
+        .map(|(host, (ids, cmd_rows, recall_for_host))| {
+            let mut ids = ids.clone();
+            ids.sort();
+            questions_host_section(host, &ids, cmd_rows, recall_for_host)
+        })
+        .collect();
     // A failed read (a database no v3 binary has written to yet has no table) leaves the rest of
     // the report standing and says so; it never reads as "no machine has a build".
     let builds = match store.machine_builds() {
@@ -881,6 +985,13 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
         },
         "gate": {"days": input.days, "total": gate_rows.len(), "hosts": gate_sections},
         "recall": {"days": input.days, "total": recall_rows.len(), "hosts": recall_sections},
+        // The questions total counts every row the section is built from: each `cort question`
+        // command row, plus each recall row carrying question fields.
+        "questions": {
+            "days": input.days,
+            "total": question_rows.len() + counted_recall,
+            "hosts": questions_sections,
+        },
         "warnings": warnings,
     }))
 }
@@ -1085,6 +1196,85 @@ fn render_recall(recall: &Value, p: &Paint, out: &mut String) {
     }
 }
 
+/// One line per harness: the question verbs and add outcomes by count, then the session
+/// questions when any recall row for the harness carried question fields. A segment prints
+/// only when its count is nonzero; verbs and outcomes outside the fixed order follow sorted.
+fn render_questions(questions: &Value, p: &Paint, out: &mut String) {
+    let ordered = |map: &Value, fixed: &[&str]| -> Vec<String> {
+        let empty = serde_json::Map::new();
+        let entries = map.as_object().unwrap_or(&empty);
+        let mut items: Vec<String> = fixed
+            .iter()
+            .filter_map(|key| {
+                let n = entries.get(*key)?.as_u64().unwrap_or(0);
+                (n > 0).then(|| format!("{key} {n}"))
+            })
+            .collect();
+        let mut others: Vec<(&String, u64)> = entries
+            .iter()
+            .filter(|(k, _)| !fixed.contains(&k.as_str()))
+            .map(|(k, v)| (k, v.as_u64().unwrap_or(0)))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        others.sort();
+        items.extend(others.into_iter().map(|(k, n)| format!("{k} {n}")));
+        items
+    };
+    out.push('\n');
+    out.push_str(&p.bold(&format!(
+        "questions（最近 {} 天）",
+        questions["days"].as_i64().unwrap_or(0)
+    )));
+    out.push('\n');
+    let hosts = questions["hosts"].as_array().cloned().unwrap_or_default();
+    if hosts.is_empty() {
+        out.push_str("這段期間沒有 questions 列\n");
+    }
+    for host in &hosts {
+        let ids: Vec<&str> = host["machine_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push('\n');
+        out.push_str(&p.bold(&format!(
+            "{}  ({})",
+            host["host"].as_str().unwrap_or("?"),
+            ids.join(", ")
+        )));
+        out.push('\n');
+        let harnesses = host["harnesses"].as_array().cloned().unwrap_or_default();
+        if harnesses.is_empty() {
+            out.push_str("  這段期間沒有 questions 列\n");
+        }
+        for harness in harnesses {
+            out.push_str(&format!(
+                "  {}",
+                harness["harness"].as_str().unwrap_or("unknown")
+            ));
+            for item in ordered(&harness["commands"], &["add", "list", "answer", "close"]) {
+                out.push_str(&format!("  {item}"));
+            }
+            for item in ordered(
+                &harness["add_outcomes"],
+                &["written", "similar", "exists", "untagged"],
+            ) {
+                out.push_str(&format!("  {item}"));
+            }
+            let sessions = harness["sessions"].as_u64().unwrap_or(0);
+            if sessions > 0 {
+                out.push_str(&format!("  sessions {sessions}"));
+                for key in ["sessions_with_open", "questions_shown", "questions_dropped"] {
+                    let n = harness[key].as_u64().unwrap_or(0);
+                    if n > 0 {
+                        out.push_str(&format!("  {key} {n}"));
+                    }
+                }
+            }
+            out.push('\n');
+        }
+    }
+}
+
 fn render_builds(builds: &Value, p: &Paint, out: &mut String) {
     out.push('\n');
     out.push_str(&p.bold("版本（cort measure 上傳時所跑的 binary）"));
@@ -1261,6 +1451,7 @@ pub fn render_report(v: &Value, color: bool) -> String {
         }
     }
     render_recall(&v["recall"], &p, &mut out);
+    render_questions(&v["questions"], &p, &mut out);
     render_builds(&v["builds"], &p, &mut out);
     for w in v["warnings"].as_array().cloned().unwrap_or_default() {
         out.push_str(&p.yellow(&format!("警告：{}", w.as_str().unwrap_or(""))));
