@@ -138,12 +138,14 @@ impl SidecarReport {
 }
 
 /// Which of our events a sidecar event key can hold. `SessionStart` holds two (recall and wake,
-/// told apart by their subcommand, never by position); anything under another key is somebody
+/// told apart by their subcommand, never by position); `UserPromptSubmit` holds the prompt
+/// reminder (`hook-remind`), which import-sync copies like the rest; anything under another key is somebody
 /// else's and can only ever leave as a verified copy.
 fn events_of(key: &str) -> &'static [HookEvent] {
     match key {
         "PreToolUse" => &[HookEvent::Suggest],
         "PostToolUse" => &[HookEvent::Refresh],
+        "UserPromptSubmit" => &[HookEvent::Remind],
         "SessionStart" => &[HookEvent::Recall, HookEvent::Wake],
         "PreCompact" => &[HookEvent::Snap],
         "SessionEnd" => &[HookEvent::Sleep],

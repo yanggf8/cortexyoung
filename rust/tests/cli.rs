@@ -1926,6 +1926,9 @@ fn sidecar_seed_hooks() -> Value {
                 {"hooks": [{"type": "command", "command": "/bin/cort hook-recall --harness claude-code", "timeout": 15}]},
                 {"hooks": [{"type": "command", "command": "/bin/cort hook-wake --harness claude-code", "timeout": 15}]}
             ],
+            "UserPromptSubmit": [
+                {"hooks": [{"type": "command", "command": "/bin/cort hook-remind --harness claude-code", "timeout": 5}]}
+            ],
             "PreCompact": [
                 {"hooks": [{"type": "command", "command": "/bin/cort hook-snap --harness claude-code", "timeout": 5}]},
                 {"hooks": [{"type": "command", "command": "/Users/x/.config/iterm2/cc-status"}]}
@@ -2043,7 +2046,7 @@ fn the_json_report_carries_the_sidecar_sweep() {
         "no config.toml on this machine, so no flag to read"
     );
     let f = &sweep["files"][0];
-    assert_eq!(f["ours_removed"].as_u64(), Some(6));
+    assert_eq!(f["ours_removed"].as_u64(), Some(7));
     assert_eq!(f["foreign_removed"].as_u64(), Some(6));
     assert_eq!(f["foreign_all_copies"].as_bool(), Some(true));
     assert_eq!(f["change"].as_str(), Some("removed"));
@@ -2074,7 +2077,7 @@ fn all_remove_sweeps_ours_from_the_sidecars_and_leaves_the_imports() {
     assert_eq!(payload["codex_sidecar"]["mode"].as_str(), Some("uninstall"));
     assert_eq!(
         payload["codex_sidecar"]["files"][0]["ours_removed"].as_u64(),
-        Some(6),
+        Some(7),
         "{}",
         r.stdout
     );
@@ -2095,7 +2098,13 @@ fn all_remove_sweeps_ours_from_the_sidecars_and_leaves_the_imports() {
     // Every event ours can live under is swept, wake and recall told apart by subcommand, and
     // the other owners' entries beside them stay: three cc-status copies, one per event they
     // share a key with (SessionStart, PreCompact, SessionEnd), plus the two tool events.
-    for gone in ["hook-recall", "hook-wake", "hook-snap", "hook-sleep"] {
+    for gone in [
+        "hook-recall",
+        "hook-wake",
+        "hook-snap",
+        "hook-sleep",
+        "hook-remind",
+    ] {
         assert!(!rendered.contains(gone), "{gone} survived: {rendered}");
     }
     for key in ["SessionStart", "PreCompact", "SessionEnd"] {

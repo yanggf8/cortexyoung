@@ -1,5 +1,5 @@
-//! `cort hook-remind`: Claude Code's `UserPromptSubmit` entry. It reads only the local snapshot
-//! and the session's shown set -- no memory config, no network -- and is silent on every failure.
+//! `cort hook-remind`: the `UserPromptSubmit` entry of Claude Code and Codex. It reads
+//! only the local snapshot and the session's shown set -- no memory config, no network -- and is silent on every failure.
 
 use cort::remind::{parse_event, ReminderEvent};
 use cort::remind_snapshot::{write_snapshot, Snapshot};
@@ -64,8 +64,12 @@ fn seed(data: &Path, repo: &Path, read_at: i128, events: Vec<ReminderEvent>) {
 }
 
 fn run(root: &Path, stdin: &str) -> std::process::Output {
+    run_as(root, stdin, "claude-code")
+}
+
+fn run_as(root: &Path, stdin: &str, harness: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cort"))
-        .args(["hook-remind", "--harness", "claude-code"])
+        .args(["hook-remind", "--harness", harness])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root)
@@ -211,4 +215,43 @@ fn hook_remind_bad_stdin_exit_0() {
         assert_eq!(out.status.code(), Some(0), "stdin {stdin:?}");
         assert!(out.stdout.is_empty(), "stdin {stdin:?}");
     }
+}
+
+/// The `UserPromptSubmit` payload Codex was intercepted sending on 2026-12-09 (spec "Stage 2:
+/// Codex"): same envelope out, and the usage row names the harness that ran.
+#[test]
+fn hook_remind_answers_the_intercepted_codex_payload() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    seed(
+        &root.path().join("data"),
+        &repo,
+        now_ns(),
+        vec![overdue_add(now_ns() - 2 * DAY)],
+    );
+    let stdin = json!({
+        "session_id": "019b0000-0000-7000-8000-000000000001",
+        "turn_id": "019b0000-0000-7000-8000-000000000002",
+        "transcript_path": root.path().join("rollout.jsonl"),
+        "cwd": repo,
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-5.4",
+        "permission_mode": "default",
+        "prompt": "hello"
+    })
+    .to_string();
+
+    let out = run_as(root.path(), &stdin, "codex");
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("Reboot the NUC"), "{text}");
+
+    let rows = outcomes(root.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["hook"], "shown");
+    assert_eq!(rows[0]["harness"], "codex", "{}", rows[0]);
 }

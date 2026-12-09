@@ -1446,9 +1446,9 @@ fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
 
 /// Codex wires the prompt reminder as a `UserPromptSubmit` group with no matcher key (it fired
 /// matcherless in the 2026-12-09 probe) and the short timeout; five events install, and
-/// install-then-uninstall hands the file back byte for byte, other owners' comments included.
+/// the user's own group is left beside ours and trust counts only at our group index.
 #[test]
-fn codex_remind_is_a_matcherless_user_prompt_submit_group_and_round_trips_byte_for_byte() {
+fn codex_remind_is_a_matcherless_user_prompt_submit_group_with_per_index_trust() {
     let (_d, p) = tmp();
     let original = "model = \"m\"\n\n# foreign prompt hook\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\ncommand = \"foreign prompt\" # keep\ntimeout = 30\n\n[other]\nx = 1 # keep\n# the end\n";
     fs::write(&p, original).unwrap();

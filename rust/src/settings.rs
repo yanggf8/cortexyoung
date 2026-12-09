@@ -113,7 +113,7 @@ pub enum HookEvent {
     /// Recall reviewed project memory at session start or Kimi's first prompt.
     Recall,
     /// Show reminders that entered their window since they were last shown in this session, from
-    /// a local snapshot (Claude Code's `UserPromptSubmit`; Codex waits for an intercepted payload).
+    /// a local snapshot (`UserPromptSubmit` on Claude Code and Codex).
     Remind,
     /// The session wake brief (roles, leases) at session start: a second `SessionStart` entry
     /// beside `Recall`, never merged into it (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).

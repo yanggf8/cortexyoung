@@ -459,3 +459,28 @@ fn ours_are_matched_per_event() {
     assert_eq!(f.foreign_left, 1);
     assert!(!f.change.wrote(), "nothing recognisable was removed");
 }
+
+/// Import-sync copies `UserPromptSubmit` too; Codex now runs `hook-remind` from `config.toml`, so
+/// the copy would fire it twice per prompt. Uninstall must take it as ours and leave the foreign
+/// prompt hook beside it.
+#[test]
+fn a_user_prompt_submit_hook_remind_copy_is_ours() {
+    let (_d, home) = tmp();
+    let codex_home = home.join(".codex");
+    let claude = claude_settings_path(&home);
+    let hooks = json!({
+        "UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": "/bin/cort hook-remind --harness claude-code", "timeout": 5}]},
+            {"hooks": [{"type": "command", "command": "/Users/x/.config/iterm2/cc-status"}]}
+        ]
+    });
+    write_json(&claude, json!({"hooks": hooks.clone()}));
+    let sidecar = write_sidecar(&codex_home, hooks);
+
+    let rep = sweep(&codex_home, Some(&claude), false, SidecarMode::Uninstall);
+
+    assert_eq!(rep.files[0].ours_removed, 1);
+    let rendered = fs::read_to_string(&sidecar).unwrap();
+    assert!(!rendered.contains("hook-remind"), "{rendered}");
+    assert!(rendered.contains("cc-status"), "{rendered}");
+}

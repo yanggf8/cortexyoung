@@ -495,10 +495,11 @@ fn trusted_at(path: &Path, hooks: &Table, gi: usize, hi: usize, event: HookEvent
         HookEvent::Suggest => "pre_tool_use",
         HookEvent::Refresh => "post_tool_use",
         HookEvent::Recall | HookEvent::Wake => "session_start",
-        // Read from Codex's own event vocabulary, not yet from a written trust state; `--check`
-        // turning `wired` after the user approves the entry is the live confirmation.
+        // Read from Codex's own event vocabulary, not yet from a written trust state; the live
+        // confirmation is `--check` going from "wired, NOT TRUSTED" to "wired" once the user
+        // approves the entry.
         HookEvent::Remind => "user_prompt_submit",
-        // Not wired for Codex either (events_for omits them); unverified keys, only so the match is total.
+        // Not wired for Codex (events_for omits them); unverified keys, only so the match is total.
         HookEvent::Snap => "pre_compact",
         HookEvent::Sleep => "session_end",
     };

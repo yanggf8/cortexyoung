@@ -1457,6 +1457,7 @@ assert_contains "$CODEX_CFG" "[[hooks.SessionStart]]" "Codex has a SessionStart 
 assert_contains "$CODEX_CFG" "hook-recall --harness codex" "Codex recall is wired"
 # A fresh home has no Codex trust record: wired, and Codex asks the user to review it on first start.
 assert_contains /tmp/smoke20check.log "codex/session: $HOME/.codex/config.toml (wired, NOT TRUSTED" "--check reports Codex session wired and awaiting review"
+assert_contains /tmp/smoke20check.log "codex/prompt: $HOME/.codex/config.toml (wired, NOT TRUSTED" "--check reports Codex prompt reminder wired and awaiting review"
 assert_not_contains "$KIMI_CFG" "SessionStart" "Kimi has no SessionStart entry"
 assert_contains "$KIMI_CFG" "hook-recall --harness kimi-code" "Kimi recall is wired"
 assert_contains "$KIMI_CFG" 'event = "UserPromptSubmit"' "Kimi recall fires on UserPromptSubmit"
@@ -1512,6 +1513,7 @@ for f in "$HOME/.claude/settings.json" "$CODEX_CFG" "$KIMI_CFG"; do
   assert_not_contains "$f" "hook-suggest --harness" "$(basename "$f"): pre-event unwired on uninstall"
   assert_not_contains "$f" "hook-refresh --harness" "$(basename "$f"): post-event unwired on uninstall"
   assert_not_contains "$f" "hook-recall --harness" "$(basename "$f"): session-event unwired on uninstall"
+  assert_not_contains "$f" "hook-remind --harness" "$(basename "$f"): prompt-event unwired on uninstall"
 done
 # No wiring restore: Test 21 brings its own HOME and Test 22 gets a fresh one below, so
 # nothing later reads this machine. (A bare reinstall here would decline since Task 0, and

@@ -114,7 +114,7 @@ pub const RECALL_OUTCOMES: [&str; 13] = [
     "missing_session_id",
     "marker_unavailable",
 ];
-/// Closed outcome vocabulary for `hook-remind`, Claude Code's `UserPromptSubmit` reminder hook
+/// Closed outcome vocabulary for `hook-remind`, the `UserPromptSubmit` reminder hook of Claude Code and Codex
 /// (local snapshot only, no network). `shown`: at least one reminder line printed. `none`:
 /// nothing new to show. `no_snapshot`: this project has no local snapshot yet. `stale_snapshot`:
 /// the snapshot is older than three days and the one-line notice was printed. `missing_session_id`

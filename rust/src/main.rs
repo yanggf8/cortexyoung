@@ -2796,7 +2796,7 @@ fn later_prompt_reminders(
     Some((pick.text?, pick.keys, pick.lines))
 }
 
-/// `UserPromptSubmit` for Claude Code: reminders from the local snapshot that entered their
+/// `UserPromptSubmit` for Claude Code and Codex: reminders from the local snapshot that entered their
 /// window since they were last shown in this session. Reads no memory config and makes no
 /// network call; every failure is empty stdout with exit 0, because a non-zero exit would block
 /// the user's prompt.

@@ -462,7 +462,7 @@ directory). On Claude Code a `UserPromptSubmit` hook (`cort hook-remind`) reads 
 and the session's shown set (`remind-sessions/`), with no network and no memory config, and prints
 each `upcoming`, `due` or `overdue` reminder once per session when it enters its window or is
 deferred to a new date; a timed one therefore appears at the first prompt after its time, and nothing
-rings by itself. Kimi's later prompts do the same through `hook-recall`, and Codex runs `hook-remind` too (since 2026-12-09). A close, defer or
+rings by itself. Kimi's later prompts do the same through `hook-recall`, and Codex runs `hook-remind` too (since 2026-12-09; Codex asks for a one-time trust review of the new entry). A close, defer or
 new reminder made on another machine reaches a running session at its next session start, not its
 next prompt. A snapshot older than 3 days is not replayed: one line says its date and to run
 `cort remind list`, which stays the authoritative answer.
