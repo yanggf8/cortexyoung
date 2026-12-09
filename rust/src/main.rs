@@ -6309,7 +6309,8 @@ fn main() {
         // means the main path is writing, and it gets the same grace before the process ends.
         // The network deadline (`WAKE_DEADLINE`) normally ends the run first; this covers what it
         // cannot bound -- a stalled stdin, a resolver, the local clock. Debug builds read a
-        // shorter delay for tests.
+        // shorter delay for tests (`CORT_TEST_WAKE_WATCHDOG_MS`; its companion
+        // `CORT_TEST_WAKE_PROBE_RESERVE_MS` raises the probe reserve, see `wake::probe_reserve`).
         let watchdog_claim = Arc::clone(&claim);
         let watchdog_args = args.clone();
         let delay = cort::wake::WAKE_WATCHDOG;

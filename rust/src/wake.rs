@@ -339,7 +339,8 @@ fn load_trust() -> (Trust, Option<String>) {
 }
 
 /// Effective watchdog delay for `hook-wake`: [`WAKE_WATCHDOG`], or the debug test override
-/// `CORT_TEST_WAKE_WATCHDOG_MS` clamped to [`WAKE_WATCHDOG`] (matching `main.rs`).
+/// `CORT_TEST_WAKE_WATCHDOG_MS` clamped to [`WAKE_WATCHDOG`] (matching `main.rs`). The probe
+/// reserve under it has its own debug override, see [`probe_reserve`].
 fn wake_watchdog() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(delay) = std::env::var("CORT_TEST_WAKE_WATCHDOG_MS")
@@ -351,6 +352,34 @@ fn wake_watchdog() -> Duration {
         return delay;
     }
     WAKE_WATCHDOG
+}
+
+/// The reserve kept ahead of `watchdog` when probes are budgeted: [`WAKE_PROBE_RESERVE`], or the
+/// debug test override `CORT_TEST_WAKE_PROBE_RESERVE_MS` (the companion of
+/// `CORT_TEST_WAKE_WATCHDOG_MS`), which release builds never read.
+///
+/// A binary test that expects `skipped` with a printed brief needs the time already spent to be
+/// past `watchdog - reserve` and the whole run to be short of `watchdog`. With the default reserve
+/// that window is 700 ms less process startup and post-network work, whatever the watchdog and the
+/// network delay are; raising the reserve is the only thing that widens it.
+fn probe_reserve(watchdog: Duration) -> Duration {
+    #[cfg(debug_assertions)]
+    let raw = std::env::var("CORT_TEST_WAKE_PROBE_RESERVE_MS").ok();
+    #[cfg(not(debug_assertions))]
+    let raw: Option<String> = None;
+    clamp_probe_reserve(raw.as_deref(), watchdog)
+}
+
+/// An override can only raise the reserve, and by no further than `watchdog`; it never takes the
+/// reserve below [`WAKE_PROBE_RESERVE`], even under a watchdog shorter than that.
+fn clamp_probe_reserve(raw: Option<&str>, watchdog: Duration) -> Duration {
+    raw.and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(WAKE_PROBE_RESERVE, |ms| {
+            Duration::from_millis(ms)
+                .min(watchdog)
+                .max(WAKE_PROBE_RESERVE)
+        })
 }
 
 /// The whole hook after the payload is read: configuration, project, one network pipeline, the
@@ -1275,7 +1304,7 @@ fn wake(
         Some((started, limit)) => probe_total.min(
             limit
                 .saturating_sub(started.elapsed())
-                .saturating_sub(WAKE_PROBE_RESERVE),
+                .saturating_sub(probe_reserve(limit)),
         ),
         None => probe_total,
     };
@@ -2271,6 +2300,19 @@ mod tests {
         assert!(WAKE_DEADLINE < WAKE_WATCHDOG);
         assert!(WAKE_WATCHDOG + WAKE_WRITE_GRACE < hook);
         assert!(WAKE_PROBE_RESERVE >= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn probe_reserve_override_only_raises_and_stops_at_the_watchdog() {
+        let reserve = |raw, ms| clamp_probe_reserve(raw, Duration::from_millis(ms));
+        // Absent, unparsable, zero or lower than the default: the default stands.
+        for raw in [None, Some(""), Some("x"), Some("-1"), Some("0"), Some("1")] {
+            assert_eq!(reserve(raw, 4000), WAKE_PROBE_RESERVE, "{raw:?}");
+        }
+        assert_eq!(reserve(Some("3500"), 4000), Duration::from_millis(3500));
+        assert_eq!(reserve(Some("9000"), 4000), Duration::from_millis(4000));
+        // A watchdog shorter than the default reserve never lowers the reserve.
+        assert_eq!(reserve(Some("3500"), 400), WAKE_PROBE_RESERVE);
     }
 
     #[test]

@@ -2545,23 +2545,31 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
     )
     .unwrap();
 
-    // 5 round trips (initial read + claim read/write/re-read + post-claim re-read) * 200 ms
-    // = 1000 ms; watchdog = 1500 ms, WAKE_PROBE_RESERVE = 700 ms -> post-network probe_total
-    // = 0 ms -> probe skipped, brief prints, and the 5 s slow probe never runs!
+    // The window, with E = time since process start when the probes are budgeted:
+    // - skipped needs E >= watchdog - reserve = 4000 - 3500 = 500 ms. 5 round trips (initial read
+    //   + claim read/write/re-read + post-claim re-read) * 200 ms = 1000 ms of sleep alone, and a
+    //   slower machine only adds to E.
+    // - a printed brief needs the whole run inside the 4000 ms watchdog: about 3000 ms is left for
+    //   process startup and the work after the network.
+    // The reserve is raised (debug override) because with the default 700 ms the window is 700 ms
+    // less startup and post-network work whatever the watchdog and delay are, and the macOS runner
+    // did not fit it (CI run 48391398187: the watchdog won, stdout empty).
     let (out, took) = bin.run(
         "hook-wake",
         &bin.payload("s-bin-slow"),
         &[
             ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap()),
             ("CORT_TEST_WAKE_POST_DELAY_MS", "200"),
-            ("CORT_TEST_WAKE_WATCHDOG_MS", "1500"),
+            ("CORT_TEST_WAKE_WATCHDOG_MS", "4000"),
+            ("CORT_TEST_WAKE_PROBE_RESERVE_MS", "3500"),
         ],
     );
     assert_eq!(out.status.code(), Some(0));
-    // The bound only proves the 5 s probe never ran; a watchdog exit would print nothing and
-    // fail the parse below. Not the watchdog's 1500 ms: the macOS runner read 1504.7 ms
-    // end to end (CI run 48354637645, process start and exit included).
-    assert!(took < Duration::from_millis(4000), "took {took:?}");
+    // 3000 ms = the 1000 ms of network sleep + the 2 s per-probe limit (`probe::PER_PROBE`): a run
+    // that gave the `sleep 5` probe its slice cannot finish sooner, and a watchdog exit cannot
+    // either (it comes no earlier than 4000 ms). A skipped run has about 2000 ms for startup and
+    // local work.
+    assert!(took < Duration::from_millis(3000), "took {took:?}");
     let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
     let brief = printed["hookSpecificOutput"]["additionalContext"]
         .as_str()
