@@ -761,9 +761,10 @@ fn claude_code_wires_seven_events_and_round_trips_byte_for_byte() {
 }
 
 #[test]
-fn codex_gets_wake_only_kimi_none_and_both_refuse_the_prompt_reminder() {
-    // Codex: its SessionStart payload was intercepted, PreCompact and SessionEnd never were.
-    assert_eq!(cort::settings::events_for("codex").len(), 4);
+fn codex_gets_remind_and_wake_only_kimi_none_and_kimi_refuses_the_prompt_reminder() {
+    // Codex: its SessionStart and UserPromptSubmit payloads were intercepted, PreCompact and
+    // SessionEnd never were.
+    assert_eq!(cort::settings::events_for("codex").len(), 5);
     assert!(cort::settings::events_for("codex").contains(&HookEvent::Wake));
     assert!(!cort::settings::events_for("codex").contains(&HookEvent::Snap));
     assert!(!cort::settings::events_for("codex").contains(&HookEvent::Sleep));
@@ -771,16 +772,10 @@ fn codex_gets_wake_only_kimi_none_and_both_refuse_the_prompt_reminder() {
     for wake in [HookEvent::Wake, HookEvent::Snap, HookEvent::Sleep] {
         assert!(!cort::settings::events_for("kimi-code").contains(&wake));
     }
-    assert!(!cort::settings::events_for("codex").contains(&HookEvent::Remind));
+    assert!(cort::settings::events_for("codex").contains(&HookEvent::Remind));
     assert!(!cort::settings::events_for("kimi-code").contains(&HookEvent::Remind));
     let (d, _) = tmp();
     let toml = d.path().join("config.toml");
-    assert!(cort::settings_toml::install_hook(
-        &toml,
-        "/bin/cort hook-remind --harness codex",
-        HookEvent::Remind
-    )
-    .is_err());
     let kimi = d.path().join("kimi.toml");
     assert!(cort::settings_kimi::install_hook(
         &kimi,

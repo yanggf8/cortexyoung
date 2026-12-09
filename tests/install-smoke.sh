@@ -1413,16 +1413,18 @@ fi
 # No wiring restore: Test 20 below brings its own HOME, so nothing later reads this one.
 rm -rf "$STALEBIN"
 
-# ── 20. all ten wired entries, not just the one this file used to check ──
-# Ten entries ship: each of three harnesses has two tool events and recall -- SessionStart for Claude
-# Code and Codex, UserPromptSubmit for Kimi, which discards SessionStart output -- and Claude Code
-# also has the UserPromptSubmit reminder entry (Claude Code 4, Codex 3, Kimi 3). Until 2026-09-03 every hook assertion in this
+# ── 20. all fifteen wired entries, not just the one this file used to check ──
+# Fifteen entries ship (`HOOK_TARGETS`): each of three harnesses has two tool events and recall --
+# SessionStart for Claude Code and Codex, UserPromptSubmit for Kimi, which discards SessionStart
+# output -- Claude Code and Codex also have the UserPromptSubmit reminder entry, and both get the
+# SessionStart wake entry, Claude Code alone PreCompact snap and SessionEnd sleep (Claude Code 7,
+# Codex 5, Kimi 3). Until 2026-09-03 every hook assertion in this
 # file pointed at `~/.claude/settings.json` and at the pre event, so five of the six were deployed
 # with no install-level test at all -- including both of Kimi's, whose file is a third TOML dialect,
 # and both post events. A deploy path with no assertion is the failure mode this whole file exists
 # for; `--check` reading green is not the same claim, because `--check` asks the same binary that
 # wrote the entry.
-echo "--- Test 20: all ten hook entries are deployed, per harness per shipped event ---"
+echo "--- Test 20: all fifteen hook entries are deployed, per harness per shipped event ---"
 fresh_home_with_install
 CLAUDE_CFG="$HOME/.claude/settings.json"
 assert_contains "$CLAUDE_CFG" "hook-remind --harness claude-code" "Claude Code prompt reminder is wired"
@@ -1440,7 +1442,11 @@ CODEX_CFG="$HOME/.codex/config.toml"
 KIMI_CFG="$HOME/.kimi-code/config.toml"
 assert_file_exists "$CODEX_CFG" "Codex config.toml written by the hook deploy"
 assert_file_exists "$KIMI_CFG"  "Kimi config.toml written by the hook deploy"
-assert_not_contains "$CODEX_CFG" "hook-remind" "Codex has no prompt reminder entry (stage 2)"
+assert_contains "$CODEX_CFG" "[[hooks.UserPromptSubmit]]" "Codex has a UserPromptSubmit group"
+assert_contains "$CODEX_CFG" "hook-remind --harness codex" "Codex prompt reminder is wired"
+REMIND_COUNT="$(grep -c 'hook-remind --harness codex' "$CODEX_CFG" || true)"
+if [ "$REMIND_COUNT" = "1" ]; then pass "Codex holds exactly one hook-remind entry"
+else fail "Codex holds $REMIND_COUNT hook-remind entries"; fi
 assert_not_contains "$KIMI_CFG" "hook-remind" "Kimi has no prompt reminder entry (its recall entry does it)"
 for pair in "claude-code:$HOME/.claude/settings.json" "codex:$CODEX_CFG" "kimi-code:$KIMI_CFG"; do
   h="${pair%%:*}"; f="${pair#*:}"

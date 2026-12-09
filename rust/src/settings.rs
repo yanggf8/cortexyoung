@@ -137,14 +137,16 @@ pub const EVENTS: [HookEvent; 7] = [
     HookEvent::Sleep,
 ];
 
-/// Codex keeps four: no `Remind` (its `UserPromptSubmit` payload has not been intercepted yet,
-/// stage 2), and `Wake` only of the three wake events -- its `SessionStart` payload was
-/// intercepted on 2026-10-29, its `PreCompact` and `SessionEnd` payloads never were, and the
-/// repo's rule is to wire only what an intercepted payload has shown.
-const EVENTS_CODEX: [HookEvent; 4] = [
+/// Codex keeps five: `Remind` is wired from the `UserPromptSubmit` payload intercepted on 2026-12-09
+/// (`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`, "Stage 2: Codex"), and
+/// `Wake` is the only wake event -- its `SessionStart` payload was intercepted on 2026-10-29, while
+/// `Snap` and `Sleep` stay unwired because no `PreCompact` or `SessionEnd` payload was ever
+/// intercepted, and the repo's rule is to wire only what an intercepted payload has shown.
+const EVENTS_CODEX: [HookEvent; 5] = [
     HookEvent::Suggest,
     HookEvent::Refresh,
     HookEvent::Recall,
+    HookEvent::Remind,
     HookEvent::Wake,
 ];
 

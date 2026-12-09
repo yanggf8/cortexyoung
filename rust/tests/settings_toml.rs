@@ -1370,7 +1370,7 @@ fn a_kimi_remove_never_loses_a_comment() {
     );
 }
 
-/// Codex wires wake as a second `SessionStart` group beside recall: all four events install,
+/// Codex wires wake as a second `SessionStart` group beside recall: all five events install,
 /// reinstall changes nothing, trust is looked up under `session_start` at wake's own group index,
 /// and install-then-uninstall hands the file back byte for byte (comments and the user's own
 /// groups included).
@@ -1383,7 +1383,7 @@ fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
     fs::write(&p, &body).unwrap();
     let before = fs::read(&p).unwrap();
     let events = cort::settings::events_for("codex");
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
     for &event in events {
         let command = format!("/bin/cort {} --harness codex", event.subcommand());
         install_hook(&p, &command, event).unwrap();
@@ -1442,4 +1442,75 @@ fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
         Some(false),
         "wake's trust row does not vouch for recall"
     );
+}
+
+/// Codex wires the prompt reminder as a `UserPromptSubmit` group with no matcher key (it fired
+/// matcherless in the 2026-12-09 probe) and the short timeout; five events install, and
+/// install-then-uninstall hands the file back byte for byte, other owners' comments included.
+#[test]
+fn codex_remind_is_a_matcherless_user_prompt_submit_group_and_round_trips_byte_for_byte() {
+    let (_d, p) = tmp();
+    let original = "model = \"m\"\n\n# foreign prompt hook\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\ncommand = \"foreign prompt\" # keep\ntimeout = 30\n\n[other]\nx = 1 # keep\n# the end\n";
+    fs::write(&p, original).unwrap();
+    let events = cort::settings::events_for("codex");
+    assert_eq!(events.len(), 5);
+    assert!(events.contains(&HookEvent::Remind));
+    for &event in events {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        install_hook(&p, &command, event).unwrap();
+    }
+    let doc = read(&p);
+    let groups = doc["hooks"]["UserPromptSubmit"]
+        .as_array_of_tables()
+        .unwrap();
+    assert_eq!(groups.len(), 2, "the user's group and ours");
+    let ours = &groups.get(1).unwrap();
+    assert!(ours.get("matcher").is_none(), "no matcher key");
+    let hook = ours["hooks"].as_array_of_tables().unwrap().get(0).unwrap();
+    assert!(hook["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("hook-remind --harness codex"));
+    assert_eq!(timeout_of(hook), Some(5));
+    // Trust: only a row under `user_prompt_submit` at our own group index counts.
+    let before_trust = installed_entry(&p, HookEvent::Remind).unwrap();
+    assert!(!before_trust.1, "no state row, not trusted");
+    append(
+        &p,
+        &trust_block("config.toml", 0, 0).replace("pre_tool_use", "user_prompt_submit"),
+    );
+    assert!(
+        !installed_entry(&p, HookEvent::Remind).unwrap().1,
+        "a row at the user's group index does not vouch for ours"
+    );
+    append(
+        &p,
+        &trust_block("config.toml", 1, 0).replace("pre_tool_use", "session_start"),
+    );
+    assert!(
+        !installed_entry(&p, HookEvent::Remind).unwrap().1,
+        "a session_start row at our index is the wrong event"
+    );
+    append(
+        &p,
+        &trust_block("config.toml", 1, 0).replace("pre_tool_use", "user_prompt_submit"),
+    );
+    assert!(installed_entry(&p, HookEvent::Remind).unwrap().1);
+    // Snap and sleep remain refused for Codex.
+    assert!(install_hook(&p, "/bin/cort hook-snap --harness codex", HookEvent::Snap).is_err());
+    assert!(install_hook(&p, "/bin/cort hook-sleep --harness codex", HookEvent::Sleep).is_err());
+}
+
+#[test]
+fn codex_remind_install_then_uninstall_returns_the_file_byte_for_byte() {
+    let (_d, p) = tmp();
+    let original = "model = \"m\"\n\n# foreign prompt hook\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\ncommand = \"foreign prompt\" # keep\ntimeout = 30\n\n[other]\nx = 1 # keep\n# the end\n";
+    fs::write(&p, original).unwrap();
+    for &event in cort::settings::events_for("codex") {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        install_hook(&p, &command, event).unwrap();
+    }
+    assert_ne!(fs::read_to_string(&p).unwrap(), original);
+    remove_hook(&p).unwrap();
+    assert_eq!(fs::read_to_string(&p).unwrap(), original);
 }

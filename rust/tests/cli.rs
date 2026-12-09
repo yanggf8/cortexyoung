@@ -1768,8 +1768,8 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     let lines: Vec<&str> = r.stdout.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(
         lines.len(),
-        14,
-        "claude-code 7 events, codex 4 (wake, no snap/sleep), kimi 3: {lines:?}"
+        15,
+        "claude-code 7 events, codex 5 (remind and wake, no snap/sleep), kimi 3: {lines:?}"
     );
     assert_eq!(
         lines
@@ -1777,8 +1777,8 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
             .filter(|l| l.split('\t').nth(1) == Some("prompt"))
             .map(|l| l.split('\t').next().unwrap())
             .collect::<Vec<_>>(),
-        vec!["claude-code"],
-        "only Claude Code wires the prompt reminder: {lines:?}"
+        vec!["claude-code", "codex"],
+        "Claude Code and Codex wire the prompt reminder: {lines:?}"
     );
     for l in &lines {
         let f: Vec<&str> = l.split('\t').collect();
@@ -1813,7 +1813,7 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
         .filter(|l| !l.is_empty())
         .map(|l| l.split('\t').nth(3).unwrap())
         .collect();
-    assert_eq!(files.len(), 14);
+    assert_eq!(files.len(), 15);
     // Which harness gets which wake event: claude-code all three, codex wake only, kimi none.
     let events_of = |harness: &str| -> Vec<String> {
         s.stdout
@@ -1832,8 +1832,8 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
             .filter(|l| l.split('\t').nth(1) == Some("prompt"))
             .map(|l| l.split('\t').next().unwrap())
             .collect::<Vec<_>>(),
-        vec!["claude-code"],
-        "--status lists the prompt event for claude-code only"
+        vec!["claude-code", "codex"],
+        "--status lists the prompt event for claude-code and codex"
     );
     assert_eq!(
         s.stdout
@@ -1859,12 +1859,12 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     assert_eq!(
         files.iter().collect::<std::collections::HashSet<_>>().len(),
         3,
-        "fourteen entries across three files: {files:?}"
+        "fifteen entries across three files: {files:?}"
     );
     let removed = run(&["--all", "--remove", "--lean"]);
     assert_eq!(removed.code, 0, "{}", removed.stderr);
     let removed_rows: Vec<&str> = removed.stdout.lines().collect();
-    assert_eq!(removed_rows.len(), 14);
+    assert_eq!(removed_rows.len(), 15);
     assert_eq!(
         removed_rows
             .iter()

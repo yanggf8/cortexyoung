@@ -244,7 +244,7 @@ the first prompt of each session only (a local marker per session id under the m
 Claude Code also has a `UserPromptSubmit` entry (`cort hook-remind`) that shows, once per session, the
 reminders from a local snapshot (written by session-start recall and by `cort remind` commands; it
 reads no config and makes no network call) that entered their window since they were last shown; Kimi's
-later prompts do the same through `hook-recall`, and Codex waits for an intercepted payload
+later prompts do the same through `hook-recall`, and Codex runs `hook-remind` too, since 2026-12-09
 (`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`).
 
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`

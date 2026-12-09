@@ -69,8 +69,7 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
         HookEvent::Suggest => Some(MATCHER),
         HookEvent::Refresh => Some(EDIT_MATCHER),
         // The 2026-10-29 Codex SessionStart probe fired without a matcher key.
-        // Remind is never wired for Codex (`events_for("codex")` omits it, `install` refuses it
-        // with `Unsupported`); no matcher keeps this arm harmless if that ever changes.
+        // Remind fired with no matcher key in the 2026-12-09 Codex `UserPromptSubmit` probe.
         HookEvent::Recall
         | HookEvent::Remind
         | HookEvent::Wake
@@ -496,7 +495,8 @@ fn trusted_at(path: &Path, hooks: &Table, gi: usize, hi: usize, event: HookEvent
         HookEvent::Suggest => "pre_tool_use",
         HookEvent::Refresh => "post_tool_use",
         HookEvent::Recall | HookEvent::Wake => "session_start",
-        // Not wired for Codex; the key Codex would use for a `UserPromptSubmit` entry, unverified.
+        // Read from Codex's own event vocabulary, not yet from a written trust state; `--check`
+        // turning `wired` after the user approves the entry is the live confirmation.
         HookEvent::Remind => "user_prompt_submit",
         // Not wired for Codex either (events_for omits them); unverified keys, only so the match is total.
         HookEvent::Snap => "pre_compact",
