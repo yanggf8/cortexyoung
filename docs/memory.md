@@ -615,8 +615,13 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   Items another session already adopted or dropped (after an explicit takeover of this
   idle-but-alive session) are left out of that sleep. On a cold shared database `hook-sleep` may end
   `remote_timeout` (cold reads ~3.3 s, timeouts completing at 4.0-4.8 s; see `HOOK_END_DEADLINE` in
-  `rust/src/wake.rs`): nothing is written, the lease stays live up to stale-after and the snap items
-  stay with the holder until an explicit takeover -- the same as before `hook-sleep` existed. Each
+  `rust/src/wake.rs`): the write's outcome may be unknown, since a timed-out write can have
+  committed with its response lost and the read-back may not fit the deadline. If it did not
+  commit, the lease stays live up to stale-after and the snap items stay with the holder until an
+  explicit takeover (the same as before `hook-sleep` existed); the next wake sees a live or idle
+  holder. If it did commit, the next wake sees the sleep's `unhandled` items as adoptable and the
+  lease released (or still held, if only the sleep landed). A session whose snap items were all
+  adopted or dropped elsewhere writes no sleep and is not reported as "ended without sleep". Each
   `cort snap --item` replaces the previous snap: snap every item still in flight.
   Both enforce a 4 s network deadline (and a 4.5 s watchdog) derived from their 5 s hook limit
   (to be measured on the fleet later).

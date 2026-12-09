@@ -2762,6 +2762,57 @@ fn hook_sleep_leaves_out_items_another_session_adopted_or_dropped() {
     assert_eq!(after, before, "no empty sleep");
 }
 
+/// S1 snaps one item and goes idle, S2 takes over and adopts it, S1's hook-sleep writes nothing:
+/// S1 handed nothing over, so no later wake may say it "ended without sleep".
+#[test]
+fn session_whose_snap_items_were_all_taken_is_not_ended_without_sleep() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "s1", &f.host, 45);
+    f.snap("dev", "s1", vec![handoff_item("only item", None, None)]);
+    let project = memory_store::project(f.root()).unwrap();
+    f.wake("s2", Source::Startup, Some("dev"));
+    let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
+    let id = cort::handoff::fold(events, now_ns()).items[0].id.clone();
+    cort::handoff_store::adopt_with(f.root(), &id, "s2", None, &f.ledger).unwrap();
+    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "noop");
+    // S2 releases (its own sleep), then a third session wakes on the role.
+    wake::run_sleep_with(&f.ledger, f.root(), "s2", None, "claude-code").unwrap();
+    let t = text(&f.wake("s3", Source::Startup, None)).to_string();
+    assert!(!t.contains("ended without sleep"), "{t}");
+    let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
+    let folded = cort::handoff::fold(events, now_ns());
+    let (adoption, _) = wake::filtered_adoption(&folded, "dev", "s3", None);
+    assert_eq!(adoption.ended_without_sleep, None);
+}
+
+/// The takeover command is display-only but is meant to be pasted: a session id or role with a
+/// space or shell metacharacters is one quoted argument, a plain one stays bare.
+#[test]
+fn takeover_command_quotes_session_ids_with_shell_metacharacters() {
+    for (session, quoted) in [
+        ("has space", "'has space'"),
+        ("$(x)", "'$(x)'"),
+        ("it's", "'it'\\''s'"),
+        ("plain-id_1.2:a@b/c+d=e", "plain-id_1.2:a@b/c+d=e"),
+    ] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.foreign_claim("dev", "stale-only", "watch-host", 45);
+        f.snap(
+            "dev",
+            "stale-only",
+            vec![handoff_item("in flight", None, None)],
+        );
+        let t = text(&f.wake(session, Source::Startup, None)).to_string();
+        assert!(
+            t.contains(&format!("cort wake --role dev --claim --session {quoted} ")),
+            "{session}: {t}"
+        );
+    }
+}
+
 #[test]
 fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
     let f = Fixture::new();
@@ -2783,4 +2834,23 @@ fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
     assert_eq!(releases.len(), 1, "{releases:?}");
     assert_eq!(releases[0]["session"], "s1");
     assert_eq!(releases[0]["role"], "dev");
+}
+
+#[test]
+fn takeover_command_joins_a_dash_id_and_never_prints_an_altered_one() {
+    for (session, expected) in [
+        ("-abc", "--claim --session=-abc "),
+        ("a\u{2028}b", "--claim --session <this session's id> "),
+    ] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.foreign_claim("dev", "stale-only", "watch-host", 45);
+        f.snap(
+            "dev",
+            "stale-only",
+            vec![handoff_item("in flight", None, None)],
+        );
+        let t = text(&f.wake(session, Source::Startup, None)).to_string();
+        assert!(t.contains(expected), "{session:?}: {t}");
+    }
 }
