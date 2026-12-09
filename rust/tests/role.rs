@@ -844,3 +844,62 @@ fn a_host_name_past_64_characters_is_a_valid_placement_host() {
     assert!(cort::role::validate_host(&"m".repeat(253)).is_ok());
     assert!(cort::role::validate_host(&"m".repeat(254)).is_err());
 }
+
+fn undefine(id: &str, at: i128, name: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Undefine, at);
+    event.role = Some(name.to_string());
+    event
+}
+
+#[test]
+fn an_undefine_body_parses_and_an_unknown_kind_still_reads_as_unknown() {
+    let body = r#"{"id":"a000000000000009","kind":"undefine","role":"dev","session":"s1","recorded_at":"7"}"#;
+    let event = role::parse_event(body).unwrap();
+    assert_eq!(event.kind, RoleEventKind::Undefine);
+    assert_eq!(role::kind_name(RoleEventKind::Undefine), "undefine");
+    assert_eq!(event.role.as_deref(), Some("dev"));
+    let unknown = role::parse_event(
+        r#"{"id":"a000000000000008","kind":"undefine-later","role":"dev","recorded_at":"7"}"#,
+    )
+    .unwrap();
+    assert_eq!(unknown.kind, RoleEventKind::Unknown);
+    // A known kind whose fields do not parse is an error, undefine included.
+    assert!(role::parse_event(
+        r#"{"id":"x","kind":"undefine","stale_after":"soon","recorded_at":"1"}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn define_undefine_define_folds_to_the_second_card_with_a_fresh_first_defined_at() {
+    let mut second = define("a000000000000003", 30, "dev");
+    second.duties = Some("second card".into());
+    let mut first = define("a000000000000001", 10, "dev");
+    first.duties = Some("first card".into());
+    // Shuffled input: the fold orders by (recorded_at, id) over define and undefine alike.
+    let cast = fold(
+        vec![
+            second.clone(),
+            undefine("a000000000000002", 20, "dev"),
+            first,
+        ],
+        NOW,
+    );
+    assert_eq!(
+        cast.definitions["dev"].duties.as_deref(),
+        Some("second card")
+    );
+    assert_eq!(cast.first_defined_at["dev"], "30");
+    // Without the later define the card is gone, and so is its first-define instant.
+    let gone = fold(
+        vec![
+            define("a000000000000001", 10, "dev"),
+            undefine("a000000000000002", 20, "dev"),
+        ],
+        NOW,
+    );
+    assert!(gone.definitions.is_empty() && gone.first_defined_at.is_empty());
+    // An undefine of a role never defined changes nothing.
+    let none = fold(vec![undefine("a000000000000002", 20, "dev")], NOW);
+    assert!(none.definitions.is_empty());
+}

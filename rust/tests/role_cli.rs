@@ -114,7 +114,10 @@ fn role_help_lists_the_verbs() {
         verbs.sort();
         assert_eq!(
             verbs,
-            ["assign", "claim", "define", "release", "renew", "show", "unassign", "who"],
+            [
+                "assign", "claim", "define", "release", "renew", "show", "unassign", "undefine",
+                "who"
+            ],
             "{args:?}"
         );
         let define = value["commands"]["define"].as_str().unwrap();
@@ -164,7 +167,7 @@ fn top_level_usage_lists_role() {
     assert!(output.status.success());
     let line = value["commands"]["role"].as_str().unwrap();
     for verb in [
-        "define", "show", "assign", "unassign", "claim", "release", "renew", "who",
+        "define", "undefine", "show", "assign", "unassign", "claim", "release", "renew", "who",
     ] {
         assert!(line.contains(verb), "{line}");
     }
@@ -228,6 +231,7 @@ fn unconfigured_verbs_report_the_memory_config_error() {
     ]);
     f.assert_unconfigured(&["role", "assign", "dev", "--host", "nuc"]);
     f.assert_unconfigured(&["role", "unassign", "dev", "--host", "nuc"]);
+    f.assert_unconfigured(&["role", "undefine", "dev"]);
     f.assert_unconfigured(&["role", "claim", "dev"]);
     f.assert_unconfigured(&[
         "role",
@@ -438,4 +442,18 @@ fn background_false_is_an_ordinary_argument_error_not_a_silent_background_run() 
         assert_eq!(value["error"], "invalid_argument", "{arg}: {value}");
         assert!(!output.stdout.is_empty(), "{arg}: the error is printed");
     }
+}
+
+#[test]
+fn help_states_the_coordinator_name_rule_and_that_answers_to_is_a_role() {
+    let f = Fixture::new();
+    let (_, value) = f.run(&["role", "--help"]);
+    let note = value["note"].as_str().unwrap();
+    assert!(note.contains("named exactly `coordinator`"), "{note}");
+    assert!(note.contains("--answers-to takes a role name"), "{note}");
+    assert!(note.contains("not a person"), "{note}");
+    assert!(value["commands"]["undefine"].as_str().is_some());
+    let (_, value) = f.run(&["role", "undefine", "Bad_Name"]);
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("role_name_invalid"), "{value}");
 }

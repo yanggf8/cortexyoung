@@ -75,7 +75,7 @@ fn usage_value() -> Value {
             "usage": "cort usage [days] [-f json|lean]",
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
-            "role": "cort role <define|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
+            "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
@@ -143,7 +143,7 @@ fn role_usage_value() -> Value {
     verbs_usage_value(
         RoleArgs::command(),
         "cort role",
-        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign and releasing another session's lease need the live coordinator lease or --as human.",
+        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale and undefine removes it (only when no host is assigned and no lease is held); the coordinator lease belongs only to the role named exactly `coordinator` (the exact name is the only way it is recognised); --answers-to takes a role name (same pattern as role names), not a person; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign, undefine and releasing another session's lease need the live coordinator lease or --as human.",
     )
 }
 
@@ -1487,6 +1487,8 @@ struct RoleArgs {
 #[derive(Subcommand, Debug)]
 enum RoleAction {
     /// Define (or replace wholesale) a role's card; a field not given is absent, not inherited.
+    /// The coordinator role is recognised only by the exact name `coordinator`; a name that merely
+    /// contains it defines an ordinary role (the output carries a `hint`).
     Define {
         role: String,
         #[arg(long)]
@@ -1497,6 +1499,7 @@ enum RoleAction {
         may: Option<String>,
         #[arg(long = "must-not")]
         must_not: Option<String>,
+        /// A role name (same pattern as role names, e.g. `coordinator`), not a person.
         #[arg(long = "answers-to")]
         answers_to: Option<String>,
         #[arg(long = "if-coordinator-absent")]
@@ -1554,6 +1557,21 @@ enum RoleAction {
         role: String,
         #[arg(long)]
         host: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Remove a role's card; needs the live coordinator lease or --as human. Refused
+    /// (`role_undefine_blocked`, listing every blocker) while a host is assigned or a lease is held.
+    Undefine {
+        role: String,
         #[arg(long)]
         session: Option<String>,
         #[arg(long = "as", value_parser = ["human"])]
@@ -4769,6 +4787,12 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             format,
             ..
         } => ("unassign", harness, root, format),
+        RoleAction::Undefine {
+            harness,
+            root,
+            format,
+            ..
+        } => ("undefine", harness, root, format),
         RoleAction::Claim {
             harness,
             root,
@@ -4886,6 +4910,22 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             (
                 "role-unassign",
                 role_store::unassign(&root, &role, &host, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
+            )
+        }
+        RoleAction::Undefine {
+            role,
+            session,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-undefine",
+                role_store::undefine(&root, &role, &identity, as_human.as_deref(), harness)
                     .map_err(role_error)?,
             )
         }

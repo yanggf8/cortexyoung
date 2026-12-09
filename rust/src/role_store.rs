@@ -300,7 +300,98 @@ pub fn define_with(
         .get(&args.role)
         .map(|d| serde_json::to_value(d).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    Ok(json!({"outcome": "defined", "definition": definition}))
+    let mut out = json!({"outcome": "defined", "definition": definition});
+    if let Some(hint) = coordinator_hint(&args.role) {
+        out["hint"] = json!(hint);
+    }
+    Ok(out)
+}
+
+/// A name that mentions `coordinator` without being it defines a plain role: only the role named
+/// exactly `coordinator` carries the coordinator lease and its authority.
+pub fn coordinator_hint(role_name: &str) -> Option<String> {
+    (role_name != COORDINATOR && role_name.contains(COORDINATOR)).then(|| {
+        format!(
+            "the coordinator lease and its authority belong only to the role named exactly `{COORDINATOR}`; `{role_name}` is an ordinary role"
+        )
+    })
+}
+
+/// `cort role undefine`: remove a role's card. Authority is assign's; refused (nothing written)
+/// unless the role is defined and has no placement and no lease that is not released.
+pub fn undefine(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    undefine_with(
+        root,
+        role_name,
+        identity,
+        as_human,
+        harness,
+        &Ledger::open()?,
+    )
+}
+
+pub fn undefine_with(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    role::check_role_name(role_name)?;
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    authority(&cast, &identity.session, as_human)?;
+    if !cast.definitions.contains_key(role_name) {
+        return Err(LedgerError::Refused {
+            code: "role_not_defined",
+            message: format!("role {role_name} is not defined; there is no card to remove"),
+            detail: json!({"role": role_name}),
+        });
+    }
+    let hosts = hosts_of(&cast, role_name);
+    let holder = held(&cast, role_name).filter(|l| l.state != LeaseState::Released);
+    if !hosts.is_empty() || holder.is_some() {
+        let mut parts = Vec::new();
+        if !hosts.is_empty() {
+            parts.push(format!(
+                "assigned to host{} {} (cort role unassign {role_name} --host <host>)",
+                if hosts.len() == 1 { "" } else { "s" },
+                hosts.join(", ")
+            ));
+        }
+        if let Some(lease) = holder {
+            parts.push(format!(
+                "held {} by session {} (cort role release {role_name} --holder {})",
+                lease.state.as_str(),
+                lease.session,
+                lease.session
+            ));
+        }
+        return Err(LedgerError::Refused {
+            code: "role_undefine_blocked",
+            message: format!("role {role_name} cannot be undefined: {}", parts.join("; ")),
+            detail: json!({
+                "role": role_name,
+                "assigned_hosts": hosts,
+                "holder": holder.map(|l| json!({"session": l.session, "state": l.state.as_str()})),
+            }),
+        });
+    }
+    let mut event = new_event(RoleEventKind::Undefine, role_name, harness)?;
+    event.role = Some(role_name.to_string());
+    event.session = Some(identity.session.clone());
+    if let Some(as_human) = as_human {
+        event.as_human = Some(as_human.to_string());
+    }
+    write_event(ledger, &project, &event)?;
+    Ok(json!({"outcome": "undefined", "role": role_name, "event": event.id}))
 }
 
 pub fn show(root: &Path, role_name: Option<&str>) -> Result<Value, LedgerError> {

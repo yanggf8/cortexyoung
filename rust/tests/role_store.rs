@@ -1461,3 +1461,200 @@ fn a_loser_whose_release_outcome_is_unknown_is_never_told_it_was_not_written() {
     assert!(!text.contains("could not be written"), "{text}");
     assert!(!text.contains("cort role release"), "{text}");
 }
+
+fn define_card(f: &Fixture, role: &str) -> Value {
+    let args = cort::role::DefineArgs {
+        role: role.into(),
+        duties: Some("a card".into()),
+        ..Default::default()
+    };
+    role_store::define_with(f.root(), args, None, &f.ledger).unwrap()
+}
+
+fn undefine(
+    f: &Fixture,
+    role: &str,
+    session: &str,
+    as_human: Option<&str>,
+) -> Result<Value, LedgerError> {
+    role_store::undefine_with(
+        f.root(),
+        role,
+        &f.identity(session),
+        as_human,
+        None,
+        &f.ledger,
+    )
+}
+
+fn refused_full(error: LedgerError) -> (String, String, Value) {
+    match error {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => (code.to_string(), message, detail),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn undefine_removes_a_bare_card_and_a_later_define_starts_afresh() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    let out = undefine(&f, "dev", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "undefined", "{out}");
+    assert_eq!(out["role"], "dev");
+    let id = out["event"].as_str().unwrap();
+    let event = f.events().into_iter().find(|e| e["id"] == id).unwrap();
+    assert_eq!(event["kind"], "undefine");
+    assert_eq!(event["as"], "human");
+    let shown = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(shown["role"]["defined"], false, "{shown}");
+    // Authority is assign's: the live coordinator lease works too.
+    define_card(&f, "ops");
+    f.claim("coordinator", "boss").unwrap();
+    assert_eq!(
+        undefine(&f, "ops", "boss", None).unwrap()["outcome"],
+        "undefined"
+    );
+}
+
+#[test]
+fn undefine_is_refused_with_every_blocker_listed_and_writes_nothing() {
+    // One host.
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    f.assign("dev", "nuc", "p", Some("human")).unwrap();
+    let before = f.events().len();
+    let (code, message, detail) =
+        refused_full(undefine(&f, "dev", "p", Some("human")).unwrap_err());
+    assert_eq!(code, "role_undefine_blocked");
+    assert!(message.contains("nuc"), "{message}");
+    assert_eq!(detail["assigned_hosts"], json!(["nuc"]));
+    assert!(detail["holder"].is_null(), "{detail}");
+    assert_eq!(f.events().len(), before);
+
+    // Two hosts.
+    f.assign("dev", "think", "p", Some("human")).unwrap();
+    let before = f.events().len();
+    let (_, message, detail) = refused_full(undefine(&f, "dev", "p", Some("human")).unwrap_err());
+    assert!(
+        message.contains("nuc") && message.contains("think"),
+        "{message}"
+    );
+    assert_eq!(detail["assigned_hosts"], json!(["nuc", "think"]));
+    assert_eq!(f.events().len(), before);
+
+    // A live holder.
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    f.claim("dev", "holder-a").unwrap();
+    let before = f.events().len();
+    let (code, message, detail) =
+        refused_full(undefine(&f, "dev", "p", Some("human")).unwrap_err());
+    assert_eq!(code, "role_undefine_blocked");
+    assert!(
+        message.contains("holder-a") && message.contains("live"),
+        "{message}"
+    );
+    assert_eq!(
+        detail["holder"],
+        json!({"session": "holder-a", "state": "live"})
+    );
+    assert_eq!(detail["assigned_hosts"], json!([]));
+    assert_eq!(f.events().len(), before);
+
+    // A stale holder.
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    let stale_at = now_ns() - 45 * 60_000_000_000;
+    f.insert_event(&json!({
+        "id": "c0a1000000000002", "kind": "claim", "role": "dev",
+        "session": "sleepy", "host": "nuc", "recorded_at": stale_at.to_string(),
+    }));
+    let before = f.events().len();
+    let (_, message, detail) = refused_full(undefine(&f, "dev", "p", Some("human")).unwrap_err());
+    assert!(
+        message.contains("sleepy") && message.contains("stale"),
+        "{message}"
+    );
+    assert_eq!(
+        detail["holder"],
+        json!({"session": "sleepy", "state": "stale"})
+    );
+    assert_eq!(f.events().len(), before);
+
+    // Host and holder together: both are listed, and once both are cleared it succeeds.
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    f.assign("dev", "nuc", "p", Some("human")).unwrap();
+    f.claim("dev", "holder-a").unwrap();
+    let before = f.events().len();
+    let (_, message, detail) = refused_full(undefine(&f, "dev", "p", Some("human")).unwrap_err());
+    assert!(
+        message.contains("nuc") && message.contains("holder-a"),
+        "{message}"
+    );
+    assert_eq!(detail["assigned_hosts"], json!(["nuc"]));
+    assert_eq!(detail["holder"]["session"], "holder-a");
+    assert_eq!(f.events().len(), before);
+    role_store::unassign_with(
+        f.root(),
+        "dev",
+        "nuc",
+        &f.identity("p"),
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("holder-a"),
+        None,
+        None,
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(
+        undefine(&f, "dev", "p", Some("human")).unwrap()["outcome"],
+        "undefined"
+    );
+}
+
+#[test]
+fn undefine_without_authority_or_for_an_undefined_role_is_refused_and_writes_nothing() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    let before = f.events().len();
+    let (code, _) = refused(undefine(&f, "dev", "plain", None).unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    let (code, _) = refused(undefine(&f, "dev", "plain", Some("root")).unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(f.events().len(), before);
+    let (code, _) = refused(undefine(&f, "ghost", "plain", Some("human")).unwrap_err());
+    assert_eq!(code, "role_not_defined");
+    assert_eq!(f.events().len(), before);
+}
+
+#[test]
+fn define_hints_only_for_a_name_that_contains_but_is_not_coordinator() {
+    let f = Fixture::new();
+    for (name, hint) in [
+        ("bsr-coordinator", true),
+        ("coordinator", false),
+        ("reviewer", false),
+    ] {
+        let out = define_card(&f, name);
+        assert_eq!(out["outcome"], "defined", "{out}");
+        assert_eq!(out.get("hint").is_some(), hint, "{name}: {out}");
+        if hint {
+            let text = out["hint"].as_str().unwrap();
+            assert!(text.contains("exactly `coordinator`"), "{text}");
+        }
+    }
+}

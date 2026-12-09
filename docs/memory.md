@@ -492,6 +492,7 @@ cort role define dev --duties "ship the CLI" --model glm-5.3 --account yanggf [-
 cort role show [dev]                  # the cast list, or one role card
 cort role assign dev --host nuc       # needs the live coordinator lease or --as human
 cort role unassign dev --host nuc
+cort role undefine dev                 # card removed; refused while a host is assigned or a lease is held
 cort role claim dev [--session S] [--model M] [--account A]
 cort role release dev [--session S] [--why T] [--holder S]
 cort role renew [--session S] [--background]   # one renew per role this session still holds
@@ -522,7 +523,8 @@ cort role who                          # role, session, host, model, account, li
   `stale-after` with nobody taking over; a lease another session took over is never renewed.
 - **Drift.** A live lease whose model or account differs from the role's profile, when the
   profile names the field. Shown in `who`, never enforced.
-- **Authority.** Assign, unassign and releasing another session's lease (via `--holder`) are
+- **Undefine.** `undefine <role>` writes an `undefine` event (same authority as assign) that removes the card; it is refused with `role_not_defined` for a role without a card and with `role_undefine_blocked` while any host is assigned or any lease is live or stale, listing every blocker. A later `define` creates the card afresh. A cort older than this reads the event as unknown and still shows the card. The coordinator lease belongs only to the role named exactly `coordinator`; `define` of a name that merely contains it succeeds with a `hint`.
+- **Authority.** Assign, unassign, undefine and releasing another session's lease (via `--holder`) are
   refused unless the acting session holds the live `coordinator` lease or `--as human` is given
   (recorded on the event, not verified). Releasing one's own lease needs no authority; a lease
   nobody holds refuses a release with `role_not_held`.

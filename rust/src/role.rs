@@ -41,6 +41,9 @@ pub enum RoleEventKind {
     Claim,
     Renew,
     Release,
+    /// Removes a role's card (a later `define` creates it afresh). A cort older than this kind
+    /// reads it as `Unknown`, so on such a version the card still shows; that is acceptable.
+    Undefine,
     /// A kind written by a newer cort. The fold keeps the event out of every answer: it changes
     /// no definition, no placement and no lease, so a newer cort's rows cannot break this one.
     #[serde(other)]
@@ -56,6 +59,7 @@ pub fn kind_name(kind: RoleEventKind) -> &'static str {
         RoleEventKind::Claim => "claim",
         RoleEventKind::Renew => "renew",
         RoleEventKind::Release => "release",
+        RoleEventKind::Undefine => "undefine",
         RoleEventKind::Unknown => "unknown",
     }
 }
@@ -127,9 +131,8 @@ pub fn parse_event(body: &str) -> Result<RoleEvent, String> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("define" | "assign" | "unassign" | "claim" | "renew" | "release") | None => {
-            return Err(error)
-        }
+        Some("define" | "assign" | "unassign" | "claim" | "renew" | "release" | "undefine")
+        | None => return Err(error),
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
@@ -472,7 +475,8 @@ struct LastEnd<'a> {
 
 /// Fold every role event of a project into its cast.
 ///
-/// * Definitions: the latest `define` per role wins wholesale (recorded_at, then id).
+/// * Definitions: the latest `define` per role wins wholesale (recorded_at, then id); an `undefine` removes the card
+///   and its first-define instant, and a later `define` starts afresh.
 /// * Placements: every (role, host) whose latest event is an `assign`.
 /// * Leases: a chronological state machine per role, see [`fold_lease`].
 pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
@@ -480,7 +484,12 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
     events.sort_by(order);
     let mut cast = Cast::default();
     for event in &events {
-        if event.kind == RoleEventKind::Define {
+        if event.kind == RoleEventKind::Undefine {
+            if let Some(role) = &event.role {
+                cast.definitions.remove(role);
+                cast.first_defined_at.remove(role);
+            }
+        } else if event.kind == RoleEventKind::Define {
             if let Some(role) = &event.role {
                 // Sorted ascending, so a later define replaces the earlier one wholesale, while
                 // the first define ever recorded keeps its instant for resolution ties.
@@ -603,6 +612,7 @@ fn fold_lease(
             RoleEventKind::Define
             | RoleEventKind::Assign
             | RoleEventKind::Unassign
+            | RoleEventKind::Undefine
             | RoleEventKind::Unknown => {}
         }
     }
