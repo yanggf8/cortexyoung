@@ -4,7 +4,7 @@ Source: GitHub yanggf8/cortexyoung #13, body plus Revisions 1-5; **Revision 5 go
 (the fleet tool manages machines and processes; cort manages sessions and roles; neither calls the other;
 no `CORT_ROLE` injection, no hostname map, no fleet drift flag). Integrator: cortgpu (i514400RTX4060Ti),
 2026-12-09. Open design questions went to NUC as aib claude-code #7990; the defaults below are the ones
-proposed there and change if NUC answers otherwise.
+proposed there; NUC accepted all seven in #7996 (adding: wrapper-reported models are recorded as reported; `--as human` is recorded; multi-role placement follows `--priority` then define order).
 
 ## 1. Storage
 
@@ -28,7 +28,7 @@ store module only reads and writes.
 ```
 cort role define <role> [--duties T] [--keeps T] [--may T] [--must-not T] [--answers-to <role>]
                         [--if-coordinator-absent T] [--deputy] [--model M] [--account A]
-                        [--host-kind T] [--stale-after <minutes>] [--quote "<human's words>"]
+                        [--host-kind T] [--stale-after <minutes>] [--priority <n>] [--quote "<human's words>"]
 cort role show [<role>]          # the cast list, or one role card
 ```
 
@@ -114,7 +114,7 @@ cort wake trust <probe-sha8|all-listed>     # local, per machine
 (9.5 kB) are untouched. `cort wake [--role R]` prints the same brief by hand.
 
 Steps: read the three tables in one pipeline → resolve the role (`--role` > a role assigned to this
-host for this project whose lease is free or stale, first by name > the role this session already holds
+host for this project whose lease is free or stale, in `--priority` order (integer, default 100, lower first), ties by first-define time then name — never database order (NUC #7996) > the role this session already holds
 > `unknown`) → on `startup`/`clear`, claim it (a `resume`/`compact` re-reads its own lease and renews it)
 → run trusted probes → print.
 
