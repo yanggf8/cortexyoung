@@ -1387,7 +1387,7 @@ fn a_loser_whose_release_outcome_is_unknown_is_never_told_it_was_not_written() {
     let text = message(f.claim("dev", "session-late").unwrap_err());
     assert!(text.contains("IS written, lost"), "{text}");
     assert!(text.contains("may or may not have been written"), "{text}");
-    assert!(text.contains("cort role who"), "{text}");
+    assert!(text.contains("harmless either way"), "{text}");
     assert!(!text.contains("could not be written"), "{text}");
     assert!(!text.contains("cort role release"), "{text}");
 }

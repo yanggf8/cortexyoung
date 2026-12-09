@@ -553,7 +553,7 @@ fn withdrawn(error: LedgerError, id: &str) -> LedgerError {
 fn lost_claim_unreleased(id: &str, role_name: &str, cause: &LedgerError) -> LedgerError {
     let release = match cause {
         LedgerError::OutcomeUnknown { .. } => format!(
-            "its release {}; `cort role who` shows which",
+            "its release {}",
             release_outcome(cause)
         ),
         other => format!("its release could not be written ({other:?})"),
