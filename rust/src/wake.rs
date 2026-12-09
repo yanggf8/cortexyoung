@@ -16,12 +16,14 @@
 //! (`HookEvent::timeout_secs`, 15 s) holds both with room to spare. `hook-snap` and `hook-sleep`
 //! run under a 4 s network deadline (`HOOK_END_DEADLINE`) inside their 5 s hook limit.
 
-use crate::handoff::{self, Adoption, HandoffItem, SnapBrief};
+use crate::handoff::{self, Adoption, EventKind, HandoffEvent, HandoffItem, SnapBrief};
 use crate::handoff_store;
-use crate::memory_store::{pipeline_provisioned, Ledger, LedgerError, SessionProjectError};
+use crate::memory_store::{
+    outcome_unknown, pipeline_provisioned, Ledger, LedgerError, SessionProjectError,
+};
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
-use crate::remote::{ErrorKind, RemoteError, Transport, UreqTransport};
-use crate::role::{self, Cast, Definition, Lease, LeaseState, Resolution};
+use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
+use crate::role::{self, Cast, Definition, Lease, LeaseState, Resolution, RoleEvent};
 use crate::role_store::{self, Identity, COORDINATOR};
 use crate::wake_check::{self, Check};
 use crate::wake_check_store;
@@ -36,9 +38,21 @@ use std::time::{Duration, Instant};
 pub const WAKE_DEADLINE: Duration = Duration::from_millis(8_000);
 /// The watchdog exits 0, silently, this long after process start.
 pub const WAKE_WATCHDOG: Duration = Duration::from_millis(9_500);
-/// Network deadline for `hook-snap` and `hook-sleep`, inside their 5 s hook limit.
+/// Margin kept after probes finish so brief assembly, stdout flush, usage row write, and a
+/// timed-out probe's bounded reap (`KILL_WAIT`) stay ahead of [`WAKE_WATCHDOG`] (at least 500 ms).
+pub const WAKE_PROBE_RESERVE: Duration = Duration::from_millis(700);
+/// Network deadline and watchdog for `hook-snap` and `hook-sleep`.
+///
+/// Derivation from the 5 s harness hook limit (`HookEvent::Snap` / `HookEvent::Sleep`):
+/// - `HOOK_END_WATCHDOG` (4.5 s) + `WAKE_WRITE_GRACE` (300 ms) = 4.8 s, leaving 200 ms headroom
+///   before the harness kills the process at 5 s.
+/// - `HOOK_END_DEADLINE` (4.0 s) leaves a 500 ms watchdog margin (`4.5 s - 4.0 s`) for socket
+///   timeout overshoot, local fold/assembly, and recording the usage row.
+///
+/// Unlike recall's 12 s bound, these 4 s / 4.5 s bounds are derived from the 5 s harness limit,
+/// not measured from fleet latency yet; they will be measured on the fleet later.
 pub const HOOK_END_DEADLINE: Duration = Duration::from_millis(4_000);
-/// Watchdog for `hook-snap` and `hook-sleep` inside their 5 s hook limit.
+/// Watchdog for `hook-snap` and `hook-sleep` inside their 5 s hook limit (see derivation above).
 pub const HOOK_END_WATCHDOG: Duration = Duration::from_millis(4_500);
 /// Name resolution, connect and TLS together, as for recall: only the response phase is slow on a
 /// cold database, so a network that answers nothing must not spend the whole budget.
@@ -71,8 +85,9 @@ pub const WAKE_OUTCOMES: [&str; 9] = [
 ];
 
 /// The closed `hook` vocabulary of a `hook-snap` usage row.
-pub const SNAP_OUTCOMES: [&str; 10] = [
+pub const SNAP_OUTCOMES: [&str; 11] = [
     "snapped",
+    "noop",
     "no_role",
     "watchdog",
     "not_configured",
@@ -85,9 +100,10 @@ pub const SNAP_OUTCOMES: [&str; 10] = [
 ];
 
 /// The closed `hook` vocabulary of a `hook-sleep` usage row.
-pub const SLEEP_OUTCOMES: [&str; 11] = [
+pub const SLEEP_OUTCOMES: [&str; 12] = [
     "slept",
     "released",
+    "partial",
     "noop",
     "watchdog",
     "not_configured",
@@ -311,6 +327,21 @@ fn load_trust() -> (Trust, Option<String>) {
     }
 }
 
+/// Effective watchdog delay for `hook-wake`: [`WAKE_WATCHDOG`], or the debug test override
+/// `CORT_TEST_WAKE_WATCHDOG_MS` clamped to [`WAKE_WATCHDOG`] (matching `main.rs`).
+fn wake_watchdog() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(delay) = std::env::var("CORT_TEST_WAKE_WATCHDOG_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(ms).min(WAKE_WATCHDOG))
+    {
+        return delay;
+    }
+    WAKE_WATCHDOG
+}
+
 /// The whole hook after the payload is read: configuration, project, one network pipeline, the
 /// lease action, probes, the brief. Every failure is a one-line [`WakeResult`], never an error,
 /// because the hook must never block a session.
@@ -343,7 +374,49 @@ pub fn run(
         }
         Err(SessionProjectError::Failed(_)) => return unavailable("failed"),
     }
-    let ledger = match Ledger::with_transport(&url, &token, Box::new(WakeTransport { started })) {
+    let transport: Box<dyn Transport> = {
+        #[cfg(debug_assertions)]
+        {
+            if let Ok(db_path) = std::env::var("CORT_TEST_WAKE_SQLITE_DB") {
+                struct TestTransport {
+                    inner: crate::remote::SqliteTransport,
+                    delay: Option<Duration>,
+                }
+                impl Transport for TestTransport {
+                    fn post(
+                        &self,
+                        url: &str,
+                        body: &[u8],
+                        headers: &[(&str, &str)],
+                    ) -> Result<Vec<u8>, RemoteError> {
+                        if let Some(delay) = self.delay {
+                            std::thread::sleep(delay);
+                        }
+                        self.inner.post(url, body, headers)
+                    }
+                }
+                let inner = match crate::remote::SqliteTransport::open(Path::new(&db_path)) {
+                    Ok(inner) => inner,
+                    Err(error) => {
+                        return unavailable(failure_outcome(&LedgerError::Remote(error.kind)))
+                    }
+                };
+                let delay = std::env::var("CORT_TEST_WAKE_POST_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|ms| *ms > 0)
+                    .map(Duration::from_millis);
+                Box::new(TestTransport { inner, delay })
+            } else {
+                Box::new(WakeTransport { started })
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Box::new(WakeTransport { started })
+        }
+    };
+    let ledger = match Ledger::with_transport(&url, &token, transport) {
         Ok(ledger) => ledger,
         Err(error) => return unavailable(failure_outcome(&error)),
     };
@@ -352,11 +425,6 @@ pub fn run(
         std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
     );
     let (trust, trust_invalid) = load_trust();
-    let probe_total = probe::TOTAL.min(
-        WAKE_WATCHDOG
-            .saturating_sub(started.elapsed())
-            .saturating_sub(Duration::from_millis(200)),
-    );
     match wake(
         &ledger,
         root,
@@ -369,7 +437,8 @@ pub fn run(
         &trust,
         trust_invalid.as_deref(),
         probe::PER_PROBE,
-        probe_total,
+        probe::TOTAL,
+        Some((started, wake_watchdog())),
     ) {
         Ok(cli) => cli.result,
         Err(error) => unavailable(failure_outcome(&error)),
@@ -419,7 +488,45 @@ pub fn run_with_trust(
 ) -> WakeResult {
     match wake(
         ledger, root, session, source, model, explicit, no_claim, false, trust, None, per_probe,
+        total, None,
+    ) {
+        Ok(cli) => cli.result,
+        Err(error) => unavailable(failure_outcome(&error)),
+    }
+}
+
+/// [`run_with_trust`] with a watchdog budget `(started, watchdog)` so tests can exercise the
+/// post-network probe budget recomputation against slow transports and slow probes (test seam).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_watchdog(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    trust: &Trust,
+    per_probe: Duration,
+    total: Duration,
+    started: Instant,
+    watchdog: Duration,
+) -> WakeResult {
+    match wake(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        false,
+        trust,
+        None,
+        per_probe,
         total,
+        Some((started, watchdog)),
     ) {
         Ok(cli) => cli.result,
         Err(error) => unavailable(failure_outcome(&error)),
@@ -487,11 +594,91 @@ pub fn run_cli_with(
         trust_invalid,
         per_probe,
         total,
+        None,
     )
 }
 
-/// `cort hook-snap`: write a zero-item snap for each role this session holds (carrying items
-/// forward). No role held -> no write. Silent `{}` on every path, exit 0.
+enum EndWrite<'a> {
+    Handoff(&'a HandoffEvent),
+    Role(&'a RoleEvent),
+}
+
+/// Execute `ops` in ONE pipeline, checking each statement individually and settling any lost
+/// answer (`outcome_unknown`) with one read-back `FIND` pipeline across the uncertain ids.
+/// Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if committed,
+/// `Some(false)` if confirmed not written, or `None` if still unknown after settlement.
+fn write_end_pipeline(
+    ledger: &Ledger,
+    project: &str,
+    ops: &[EndWrite<'_>],
+) -> Result<(Vec<Option<bool>>, Option<ErrorKind>), LedgerError> {
+    let mut stmts = Vec::with_capacity(ops.len());
+    for op in ops {
+        stmts.push(match op {
+            EndWrite::Handoff(ev) => handoff_store::insert_stmt(project, ev)?,
+            EndWrite::Role(ev) => role_store::insert_stmt(project, ev)?,
+        });
+    }
+    let mut landed = vec![None; ops.len()];
+    let mut unknown = Vec::new();
+    let mut first_err: Option<ErrorKind> = None;
+
+    match ledger.db().pipeline_each(&stmts) {
+        Ok(results) if results.len() == ops.len() => {
+            for (i, res) in results.into_iter().enumerate() {
+                match res {
+                    Ok(r) if r.affected_row_count == 1 => landed[i] = Some(true),
+                    Ok(_) => landed[i] = Some(false),
+                    Err(err) if outcome_unknown(err.kind) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.kind);
+                        }
+                        unknown.push(i);
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.kind);
+                        }
+                        landed[i] = Some(false);
+                    }
+                }
+            }
+        }
+        Ok(_) => {
+            unknown.extend(0..ops.len());
+        }
+        Err(err) if outcome_unknown(err.kind) => {
+            first_err = Some(err.kind);
+            unknown.extend(0..ops.len());
+        }
+        Err(err) => return Err(LedgerError::Remote(err.kind)),
+    }
+
+    if !unknown.is_empty() {
+        let find_stmts: Vec<Stmt> = unknown
+            .iter()
+            .map(|&i| match ops[i] {
+                EndWrite::Handoff(ev) => handoff_store::find_stmt(project, &ev.id),
+                EndWrite::Role(ev) => role_store::find_stmt(project, &ev.id),
+            })
+            .collect();
+        if let Ok(find_results) = ledger.db().pipeline_each(&find_stmts) {
+            if find_results.len() == unknown.len() {
+                for (idx, res) in unknown.into_iter().zip(find_results) {
+                    if let Ok(found) = res {
+                        landed[idx] = Some(!found.rows.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((landed, first_err))
+}
+
+/// `cort hook-snap`: write a zero-item snap for each role this session holds when it has active
+/// snap items to carry forward. No role held or nothing to carry forward -> no write. Silent `{}`
+/// on every path, exit 0.
 pub fn run_snap(
     root: &Path,
     session: Option<&str>,
@@ -552,9 +739,22 @@ pub fn run_snap_with(
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
-    let events = role_store::read_events_with(ledger, &project)?;
+    let stmts = [
+        role_store::read_stmt(&project),
+        handoff_store::read_stmt(&project),
+    ];
+    let results =
+        pipeline_provisioned(ledger.db(), &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
+    if results.len() != 2 {
+        return Err(LedgerError::Message(
+            "missing remote role/handoff result".into(),
+        ));
+    }
+    let role_events = role_store::parse_rows(&results[0].rows)?;
+    let handoff_events = handoff_store::parse_rows(&results[1].rows)?;
     let now = crate::remind_store::now_ns()?;
-    let cast = role::fold(events, now);
+    let cast = role::fold(role_events, now);
+    let handoffs = handoff::fold(handoff_events, now);
     let mut roles: Vec<String> = cast
         .held_by(&session)
         .into_iter()
@@ -564,22 +764,34 @@ pub fn run_snap_with(
     if roles.is_empty() {
         return Ok(HookEndResult { outcome: "no_role" });
     }
-    for role in roles {
-        handoff_store::snap_for_with(
-            root,
-            Some(&role),
+    // Do not write an empty snap at compaction when there is nothing to carry forward.
+    if handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty()) {
+        return Ok(HookEndResult { outcome: "noop" });
+    }
+    let mut snap_events = Vec::with_capacity(roles.len());
+    for role in &roles {
+        snap_events.push(handoff_store::build_session_event(
+            EventKind::Snap,
+            role,
             &session,
             Vec::new(),
             Some(harness.to_string()),
-            ledger,
-        )?;
+        )?);
     }
-    Ok(HookEndResult { outcome: "snapped" })
+    let ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
+    let (landed, first_err) = write_end_pipeline(ledger, &project, &ops)?;
+    if landed.contains(&Some(true)) {
+        Ok(HookEndResult { outcome: "snapped" })
+    } else if let Some(kind) = first_err {
+        Err(LedgerError::Remote(kind))
+    } else {
+        Err(LedgerError::Message("snap insert did not commit".into()))
+    }
 }
 
-/// `cort hook-sleep`: if the session's last handoff event is not already a sleep, write a sleep
-/// with its last snap's items marked `unhandled`, then release every lease the session holds
-/// (`why: "sleep"`). Must finish inside the 5 s hook limit (4 s network deadline).
+/// `cort hook-sleep`: if the session snapped in its current epoch (unslept), write a sleep with
+/// its last snap's items marked `unhandled`, and release every lease the session holds
+/// (`why: "sleep"`), in one pipeline. Must finish inside the 5 s hook limit (4 s network deadline).
 pub fn run_sleep(
     root: &Path,
     session: Option<&str>,
@@ -637,11 +849,10 @@ pub fn run_sleep_with(
     ledger: &Ledger,
     root: &Path,
     session: &str,
-    model: Option<&str>,
+    _model: Option<&str>,
     harness: &str,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
-    let identity = Identity::new(Some(&session), model, None)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
     let stmts = [
         role_store::read_stmt(&project),
@@ -669,69 +880,79 @@ pub fn run_sleep_with(
         .collect();
     held_roles.sort();
 
-    let mut wrote_sleep = false;
-    if !already_slept {
-        let last_snap = session_state.and_then(|s| s.last_snap.as_ref());
-        let sleep_role = last_snap
-            .map(|s| s.role.clone())
-            .or_else(|| held_roles.first().cloned())
-            .or_else(|| session_state.and_then(|s| s.role.clone()));
-        if let Some(role) = sleep_role {
-            let items: Vec<HandoffItem> = last_snap
-                .map(|s| {
-                    s.items
-                        .iter()
-                        .map(|item| HandoffItem {
-                            text: item.text.clone(),
-                            probe: item.probe.clone(),
-                            until: item.until.clone(),
-                            status: Some("unhandled".to_string()),
-                            why: None,
-                        })
-                        .collect()
+    // Do not write an empty sleep for a session that never snapped (or has no items in its
+    // current epoch): the release's `why: sleep` already marks a clean end.
+    let sleep_event = if !already_slept {
+        if let Some(snap) = session_state
+            .and_then(|s| s.last_snap.as_ref())
+            .filter(|s| !s.items.is_empty())
+        {
+            let items: Vec<HandoffItem> = snap
+                .items
+                .iter()
+                .map(|item| HandoffItem {
+                    text: item.text.clone(),
+                    probe: item.probe.clone(),
+                    until: item.until.clone(),
+                    status: Some("unhandled".to_string()),
+                    why: None,
                 })
-                .unwrap_or_default();
-            handoff_store::write_sleep_raw(
-                ledger,
-                &project,
-                &role,
+                .collect();
+            Some(handoff_store::build_session_event(
+                EventKind::Sleep,
+                &snap.role,
                 &session,
                 items,
                 Some(harness.to_string()),
-            )?;
-            wrote_sleep = true;
+            )?)
+        } else {
+            None
         }
-    }
-
-    let mut released_any = false;
-    for role in held_roles {
-        match role_store::release_with(
-            root,
-            &role,
-            &identity,
-            None,
-            Some("sleep".to_string()),
-            None,
-            Some(harness.to_string()),
-            ledger,
-        ) {
-            Ok(_) => released_any = true,
-            Err(LedgerError::Refused {
-                code: "role_not_held",
-                ..
-            }) => {}
-            Err(err) => return Err(err),
-        }
-    }
-
-    let outcome = if wrote_sleep {
-        "slept"
-    } else if released_any {
-        "released"
     } else {
-        "noop"
+        None
     };
-    Ok(HookEndResult { outcome })
+
+    let mut release_events = Vec::with_capacity(held_roles.len());
+    for role in &held_roles {
+        release_events.push(role_store::build_release_event(
+            role,
+            &session,
+            "sleep",
+            Some(harness.to_string()),
+        )?);
+    }
+
+    let mut ops = Vec::with_capacity(usize::from(sleep_event.is_some()) + release_events.len());
+    if let Some(ev) = &sleep_event {
+        ops.push(EndWrite::Handoff(ev));
+    }
+    for ev in &release_events {
+        ops.push(EndWrite::Role(ev));
+    }
+    if ops.is_empty() {
+        return Ok(HookEndResult { outcome: "noop" });
+    }
+
+    let (landed, first_err) = write_end_pipeline(ledger, &project, &ops)?;
+    let all_landed = landed.iter().all(|x| *x == Some(true));
+    let any_landed = landed.contains(&Some(true));
+    if all_landed {
+        Ok(HookEndResult {
+            outcome: if sleep_event.is_some() {
+                "slept"
+            } else {
+                "released"
+            },
+        })
+    } else if any_landed {
+        Ok(HookEndResult { outcome: "partial" })
+    } else if let Some(kind) = first_err {
+        Err(LedgerError::Remote(kind))
+    } else {
+        Err(LedgerError::Message(
+            "sleep/release insert did not commit".into(),
+        ))
+    }
 }
 
 /// What the lease step reported, for the lease line.
@@ -783,6 +1004,13 @@ impl LeaseStep {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct InFlightNotice {
+    count: usize,
+    holder: String,
+    idle_since: String,
+}
+
 enum HandoffView {
     None,
     Continuation {
@@ -792,6 +1020,7 @@ enum HandoffView {
     Adoption {
         role: String,
         adoption: Adoption,
+        in_flight: Option<InFlightNotice>,
         probes: BTreeMap<usize, ProbeResult>,
     },
 }
@@ -800,31 +1029,44 @@ fn filtered_adoption(
     handoffs: &handoff::Handoffs,
     role: &str,
     current_session: &str,
-    cast: &Cast,
-) -> Adoption {
-    // A live holder's snap items are its own in-flight work, never adoptable; likewise it has
-    // not ended without sleep.
-    let live_other_holder = cast
-        .leases
-        .get(role)
-        .filter(|l| l.state == LeaseState::Live && l.session != current_session)
-        .map(|l| l.session.as_str());
+    held_by_other: Option<&Lease>,
+) -> (Adoption, Option<InFlightNotice>) {
+    // Another session whose lease on the role is not released (live OR stale) owns its
+    // in-flight snap items until this session explicitly takes the lease over. Items from sleeps
+    // (handed over) stay adoptable.
+    let mut in_flight_count = 0usize;
     let items = handoffs
         .items
         .iter()
         .filter(|item| {
-            item.role == role
-                && item.state == handoff::ItemState::Open
-                && (item.session != current_session || item.from_sleep)
-                && live_other_holder != Some(item.session.as_str())
+            if item.role != role
+                || item.state != handoff::ItemState::Open
+                || (item.session == current_session && !item.from_sleep)
+            {
+                return false;
+            }
+            if !item.from_sleep && held_by_other.is_some_and(|h| h.session == item.session) {
+                in_flight_count += 1;
+                return false;
+            }
+            true
         })
         .cloned()
         .collect();
-    let ended_without_sleep = handoffs
+    let in_flight = held_by_other
+        .filter(|h| h.state == LeaseState::Stale && in_flight_count > 0)
+        .map(|h| InFlightNotice {
+            count: in_flight_count,
+            holder: h.session.clone(),
+            idle_since: h.last_seen.clone(),
+        });
+    // Compute ended-without-sleep over all snapped sessions for this role without first dropping
+    // the current holder, then suppress it when that latest session IS the current holder
+    // (never fall back to an older, already taken-over crash).
+    let latest_session = handoffs
         .sessions
         .iter()
         .filter(|s| s.session != current_session)
-        .filter(|s| live_other_holder != Some(s.session.as_str()))
         .filter(|s| s.role.as_deref() == Some(role) && s.snapped)
         .max_by(|a, b| {
             a.last_activity
@@ -832,13 +1074,18 @@ fn filtered_adoption(
                 .unwrap_or(0)
                 .cmp(&b.last_activity.parse::<i128>().unwrap_or(0))
                 .then_with(|| a.session.cmp(&b.session))
-        })
+        });
+    let ended_without_sleep = latest_session
+        .filter(|s| held_by_other.is_none_or(|h| h.session != s.session))
         .filter(|s| !s.slept)
         .and_then(|s| s.last_snap.as_ref().map(|snap| snap.recorded_at.clone()));
-    Adoption {
-        items,
-        ended_without_sleep,
-    }
+    (
+        Adoption {
+            items,
+            ended_without_sleep,
+        },
+        in_flight,
+    )
 }
 
 fn read_only_step(cast: &Cast, role: Option<&str>, session: &str) -> LeaseStep {
@@ -879,6 +1126,7 @@ fn wake(
     trust_invalid: Option<&str>,
     per_probe: Duration,
     probe_total: Duration,
+    watchdog: Option<(Instant, Duration)>,
 ) -> Result<CliWake, LedgerError> {
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
     let identity = Identity::new(Some(session), model, None)?;
@@ -970,8 +1218,19 @@ fn wake(
         _ => cast,
     };
 
-    // Probes share one 5 s budget: startup checks run first, handoff item probes use the
+    // Probes share one 5 s budget, recomputed *after* the network reads/writes against the
+    // remaining watchdog budget (keeping at least WAKE_PROBE_RESERVE to assemble and write), so
+    // slow reads + probes cannot blow past WAKE_WATCHDOG. When nothing is left, probes mark
+    // `skipped` and the brief still prints. Startup checks run first, handoff probes use the
     // remainder.
+    let probe_total = match watchdog {
+        Some((started, limit)) => probe_total.min(
+            limit
+                .saturating_sub(started.elapsed())
+                .saturating_sub(WAKE_PROBE_RESERVE),
+        ),
+        None => probe_total,
+    };
     let probe_started = Instant::now();
     let applicable_checks: Vec<&Check> = checks_folded
         .checks
@@ -996,6 +1255,32 @@ fn wake(
         probe::run_probes(root, &check_specs, trust, per_probe, probe_total)
     };
 
+    let held_by_other: Option<&Lease> =
+        if matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }) {
+            None
+        } else {
+            role.as_deref().and_then(|r| {
+                cast.leases
+                    .get(r)
+                    .filter(|l| l.state != LeaseState::Released && l.session != session)
+            })
+        };
+    let make_adoption = |r: &str| {
+        let (adoption, in_flight) = filtered_adoption(&handoffs, r, session, held_by_other);
+        if adoption.items.is_empty()
+            && adoption.ended_without_sleep.is_none()
+            && in_flight.is_none()
+        {
+            HandoffView::None
+        } else {
+            HandoffView::Adoption {
+                role: r.to_string(),
+                adoption,
+                in_flight,
+                probes: BTreeMap::new(),
+            }
+        }
+    };
     let mut handoff_view = if source.continues() {
         if let Some(snap) = handoff::continuation(&handoffs, session) {
             HandoffView::Continuation {
@@ -1003,36 +1288,12 @@ fn wake(
                 probes: BTreeMap::new(),
             }
         } else if source == Source::Resume {
-            if let Some(role) = role.as_deref() {
-                let adoption = filtered_adoption(&handoffs, role, session, &cast);
-                if adoption.items.is_empty() && adoption.ended_without_sleep.is_none() {
-                    HandoffView::None
-                } else {
-                    HandoffView::Adoption {
-                        role: role.to_string(),
-                        adoption,
-                        probes: BTreeMap::new(),
-                    }
-                }
-            } else {
-                HandoffView::None
-            }
+            role.as_deref().map_or(HandoffView::None, make_adoption)
         } else {
             HandoffView::None
-        }
-    } else if let Some(role) = role.as_deref() {
-        let adoption = filtered_adoption(&handoffs, role, session, &cast);
-        if adoption.items.is_empty() && adoption.ended_without_sleep.is_none() {
-            HandoffView::None
-        } else {
-            HandoffView::Adoption {
-                role: role.to_string(),
-                adoption,
-                probes: BTreeMap::new(),
-            }
         }
     } else {
-        HandoffView::None
+        role.as_deref().map_or(HandoffView::None, make_adoption)
     };
 
     let remaining = probe_total.saturating_sub(probe_started.elapsed());
@@ -1249,6 +1510,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         HandoffView::Adoption {
             role,
             adoption,
+            in_flight,
             probes,
         } => {
             let items: Vec<Value> = adoption
@@ -1267,12 +1529,16 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
                     v
                 })
                 .collect();
-            json!({
+            let mut obj = json!({
                 "mode": "adoption",
                 "role": role,
                 "ended_without_sleep": adoption.ended_without_sleep,
                 "items": items,
-            })
+            });
+            if let Some(info) = in_flight {
+                obj["in_flight"] = serde_json::to_value(info).unwrap_or(Value::Null);
+            }
+            obj
         }
     };
     let untrusted = view
@@ -1471,9 +1737,13 @@ fn handoff_section(view: &View) -> Section {
         HandoffView::Adoption {
             role,
             adoption,
+            in_flight,
             probes,
         } => {
-            if adoption.items.is_empty() && adoption.ended_without_sleep.is_none() {
+            if adoption.items.is_empty()
+                && adoption.ended_without_sleep.is_none()
+                && in_flight.is_none()
+            {
                 return Section::fixed(Vec::new());
             }
             let mut full = Vec::new();
@@ -1485,6 +1755,17 @@ fn handoff_section(view: &View) -> Section {
                 );
                 full.push(warn.clone());
                 degraded.push(warn);
+            }
+            if let Some(info) = in_flight {
+                let line = format!(
+                    "handoff: {} in-flight items stay with holder {} (idle since {}); take over with --role {} to adopt them",
+                    info.count,
+                    session8(&info.holder),
+                    local_time(&info.idle_since),
+                    clean(role),
+                );
+                full.push(line.clone());
+                degraded.push(line);
             }
             if !adoption.items.is_empty() {
                 full.push(format!(
@@ -1877,6 +2158,19 @@ mod tests {
         let hook = Duration::from_secs(u64::from(crate::settings::HookEvent::Wake.timeout_secs()));
         assert!(WAKE_DEADLINE < WAKE_WATCHDOG);
         assert!(WAKE_WATCHDOG + WAKE_WRITE_GRACE < hook);
+        assert!(WAKE_PROBE_RESERVE >= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn end_envelope_fits_its_hook_limit() {
+        for event in [
+            crate::settings::HookEvent::Snap,
+            crate::settings::HookEvent::Sleep,
+        ] {
+            let hook = Duration::from_secs(u64::from(event.timeout_secs()));
+            assert!(HOOK_END_DEADLINE < HOOK_END_WATCHDOG);
+            assert!(HOOK_END_WATCHDOG + WAKE_WRITE_GRACE < hook);
+        }
     }
 
     #[test]

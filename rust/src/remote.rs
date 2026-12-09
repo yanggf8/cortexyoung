@@ -1015,6 +1015,17 @@ impl SqliteTransport {
             failures: std::sync::Mutex::new(Vec::new()),
         })
     }
+    /// File-backed Hrana test double, so subprocess tests can share a ledger with the harness.
+    #[doc(hidden)]
+    pub fn open(path: &std::path::Path) -> Result<Self, RemoteError> {
+        Ok(Self {
+            conn: std::sync::Mutex::new(
+                rusqlite::Connection::open(path)
+                    .map_err(|_| RemoteError::sql("SQLite open failed"))?,
+            ),
+            failures: std::sync::Mutex::new(Vec::new()),
+        })
+    }
     pub fn fail_next_status(&self, status: u16) {
         if let Ok(mut q) = self.failures.lock() {
             q.push(InjectedFailure::Status(status));

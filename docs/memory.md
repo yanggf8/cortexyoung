@@ -533,20 +533,28 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   `CORT_WAKE_CLAIM=0`.** An unknown `source` reads as `startup`.
 - **Handoffs in the brief.** On `compact` and `resume` (when this session has an active snap in the
   current epoch), the brief shows continuation: this session's last snap items, each with its
-  probe result when it carries a probe. On `startup` and `clear` (and `resume` after a `sleep`),
-  it shows adoption for the resolved role: open items from other sessions **whose lease on the role
-  is not live** (a live holder's snap items are its own in-flight work and are never adoptable),
-  each with its id, text, `from <session8>/<host>`, `until`, and probe result (`stale` when the
-  probe is not `ok`), plus `previous session ended without sleep; last snap <local time> — run
-  every probe` when that is the case, and `adopt: cort handoff adopt <id> --session <this session>`.
+  probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome>`) when it carries a
+  probe. On `startup` and `clear` (and `resume` after a `sleep`), it shows adoption for the
+  resolved role: open items from other sessions **whose lease on the role is not held** (when
+  another session holds an unreleased live or stale lease and this session did not take it over,
+  that holder's in-flight snap items are not adoptable; for a stale holder the brief prints
+  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with --role <role> to adopt them`,
+  while sleep/handed-over items stay adoptable and an explicit takeover makes the previous holder's
+  snap items adoptable). Each adoptable item shows its id, text, `from <session8>/<host>`, `until`,
+  and probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
+  non-ok outcomes), plus `previous session ended without sleep; last snap <local time> — run every
+  probe` when the role's latest snapped session is not the current holder and never slept, and
+  `adopt: cort handoff adopt <id> --session <this session>`.
 - **Checks in the brief.** Startup checks matching the resolved role or having no `--role` run
   through `probe::run_probes`, showing one line per trusted check (`ok|missing|timeout|skipped|error`,
   plus `--if-missing` text for non-ok outcomes) and a count line for untrusted checks pointing to
   `cort wake check list` and `cort wake trust`. Check probes run first and share one 5 s probe
   budget with the handoff item probes (which use whatever budget remains).
-- **Budget.** Network deadline 8 s from process start, no retries; probes share 5 s after the
-  read; a watchdog exits 0 without printing at 9.5 s, after writing one `watchdog` usage row
-  within a 300 ms grace (the same grace as recall's); the harness entry carries the 15 s limit. A
+- **Budget.** Network deadline 8 s from process start, no retries; probes share up to 5 s of what
+  remains before the 9.5 s watchdog (keeping at least 700 ms to assemble and write; when nothing
+  remains, probes are `skipped` and the brief still prints); the watchdog kills any active probe
+  group and exits 0 without printing at 9.5 s, after writing one `watchdog` usage row within a
+  300 ms grace (the same grace as recall's); the harness entry carries the 15 s limit. A
   missing config or a failed read is one line, `wake: unavailable (<kind>); run cort role who`,
   and exit 0. A directory with no project prints nothing.
 - **Usage row.** `{"hook":"<outcome>","resolution":"explicit|held|assigned|unknown",
@@ -560,17 +568,21 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   machine with no memory config. The fire's row records `renew` (`spawned`, `not_due`,
   `not_configured`, `stamp_failed`, `spawn_failed`).
 - **`hook-snap` and `hook-sleep`.** `PreCompact` runs `cort hook-snap`: it reads `session_id` and
-  `cwd`, writes a zero-item snap for each role the session holds (carrying the epoch's snap items
-  forward; no role held writes nothing), prints `{}`, exits 0, and records `{"hook":"<outcome>",
-  "v":1}`. `SessionEnd` runs `cort hook-sleep`: if the session's last handoff event is not already
-  a sleep, it writes a sleep marking its last snap's items `unhandled`, then releases every lease
-  the session holds (`why: "sleep"`), prints `{}`, exits 0, and records `{"hook":"<outcome>","v":1}`.
-  Both enforce a 4 s network deadline (and a 4.5 s watchdog) inside their 5 s hook limit.
+  `cwd`, writes a zero-item snap for each held role only when the session has active snap items to
+  carry forward (no role held or nothing to carry forward writes nothing), prints `{}`, exits 0,
+  and records `{"hook":"<outcome>","v":1}`. `SessionEnd` runs `cort hook-sleep`: if the session
+  snapped in its current epoch (unslept), it writes a sleep marking its last snap's items
+  `unhandled` (never writing an empty sleep for a session that never snapped), and releases every
+  lease the session holds (`why: "sleep"`) in one checked pipeline (reporting `partial` when sleep
+  landed and release did not), prints `{}`, exits 0, and records `{"hook":"<outcome>","v":1}`.
+  Both enforce a 4 s network deadline (and a 4.5 s watchdog) derived from their 5 s hook limit
+  (to be measured on the fleet later).
 - **Wiring.** Claude Code gets `hook-wake` (`SessionStart`, 15 s, a separate entry from recall),
   `hook-snap` (`PreCompact`, 5 s) and `hook-sleep` (`SessionEnd`, 5 s); Codex gets `hook-wake`
   only, because only its `SessionStart` payload has been intercepted; Kimi gets none. Run
   `./install.sh` (or `cort hook-install --all`) to wire them; on Codex the new entry needs the
   usual one-time trust review.
+
 ## Session handoffs: snap, sleep, handoff
 
 `cort snap`, `cort sleep` and `cort handoff` carry a role's open work from one agent session to
@@ -630,6 +642,7 @@ cort handoff drop <item-id> [--why T]    # close it without taking it
   cort does not know change nothing. `alias add` counts handoff events as rows of the old
   project, and `alias remove` refuses (`alias_in_use`) when it would separate a session's
   events or an adopt/drop from the event that wrote its item.
+
 ## Startup checks (`cort wake check`)
 
 `cort wake check` holds the project's startup probes: read-only shell commands whose result

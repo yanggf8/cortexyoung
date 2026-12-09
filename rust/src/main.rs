@@ -2541,8 +2541,8 @@ fn parse_hook_stdin(
     (parsed, harness, differs, model, session_id, root)
 }
 
-/// `PreCompact` (`hook-snap`): write a zero-item snap for each role this session holds, silent `{}`
-/// and exit 0 on every path.
+/// `PreCompact` (`hook-snap`): write a zero-item snap for each held role when this session has
+/// active snap items to carry forward, silent `{}` and exit 0 on every path.
 fn cmd_hook_snap(
     args: &[String],
     usage: &mut UsageEvent,
@@ -6120,6 +6120,7 @@ fn main() {
                 } else {
                     std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
                 }
+                cort::probe::kill_active_probe_group();
                 std::process::exit(0);
             });
     }

@@ -1117,6 +1117,12 @@ fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeou
         assert_eq!(rows[0]["harness"], "claude-code");
         assert!(!rows[0].to_string().contains("s-secret-id"));
         assert!(!rows[0].to_string().contains("pending_wiring"));
+        let outcomes = if subcommand == "hook-snap" {
+            wake::SNAP_OUTCOMES.as_slice()
+        } else {
+            wake::SLEEP_OUTCOMES.as_slice()
+        };
+        assert!(outcomes.contains(&rows[0]["hook"].as_str().unwrap()));
 
         // Unreachable -> silent `{}` and exit 0, outcome `remote_*`.
         bin.configure("https://127.0.0.1:1");
@@ -1124,13 +1130,20 @@ fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeou
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let rows = bin.rows(subcommand);
-        assert!(rows[1]["hook"].as_str().unwrap().starts_with("remote_"));
+        let outcome = rows[1]["hook"].as_str().unwrap();
+        assert!(outcome.starts_with("remote_"), "{outcome}");
+        assert!(outcomes.contains(&outcome), "{outcome}");
 
         // No session id -> silent `{}` and exit 0, outcome `no_session_id`.
         let (out, _) = bin.run(subcommand, &json!({"cwd": bin.root}).to_string(), &[]);
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
-        assert_eq!(bin.rows(subcommand)[2]["hook"], "no_session_id");
+        let outcome = bin.rows(subcommand)[2]["hook"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(outcome, "no_session_id");
+        assert!(outcomes.contains(&outcome.as_str()));
     }
 
     // Network blackhole on `hook-sleep` (real 4 s deadline, no test override): exits 0 within 5 s.
@@ -1160,8 +1173,55 @@ fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeou
         matches!(row["hook"].as_str(), Some("remote_timeout" | "watchdog")),
         "{row}"
     );
+    assert!(wake::SLEEP_OUTCOMES.contains(&row["hook"].as_str().unwrap()));
     assert!(!row.to_string().contains("s-timeout"));
     drop(holder);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn end_hooks_watchdog_exits_zero_silently_via_test_override() {
+    for (subcommand, event, outcomes) in [
+        ("hook-snap", "PreCompact", wake::SNAP_OUTCOMES.as_slice()),
+        ("hook-sleep", "SessionEnd", wake::SLEEP_OUTCOMES.as_slice()),
+    ] {
+        let bin = Bin::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holder = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            listener.set_nonblocking(false).unwrap();
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+        bin.configure(&format!("https://127.0.0.1:{port}"));
+        let payload = json!({"hook_event_name": event, "session_id": "s-end-wd",
+            "model": "glm-5.3", "cwd": bin.root})
+        .to_string();
+        let (out, took) = bin.run(
+            subcommand,
+            &payload,
+            &[("CORT_TEST_END_WATCHDOG_MS", "400")],
+        );
+        assert_eq!(out.status.code(), Some(0), "{subcommand}");
+        assert!(
+            out.stdout.is_empty(),
+            "{subcommand}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(took < Duration::from_secs(3), "{subcommand}: {took:?}");
+        let rows = bin.rows(subcommand);
+        assert_eq!(rows.len(), 1, "{subcommand}: {rows:?}");
+        assert_eq!(rows[0]["hook"], "watchdog");
+        assert_eq!(rows[0]["v"], 1);
+        assert_eq!(rows[0]["harness"], "claude-code");
+        assert_eq!(rows[0]["model"], "glm-5.3");
+        assert!(outcomes.contains(&"watchdog"));
+        assert!(!rows[0].to_string().contains("s-end-wd"));
+        drop(holder);
+    }
 }
 
 #[test]
@@ -1452,15 +1512,41 @@ fn brief_checks_and_handoff_probes_share_the_probe_budget_checks_first() {
 #[test]
 fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
     let f = Fixture::new();
-    // No role held -> no write.
+    let role_count = |f: &Fixture| -> i64 {
+        f.sql("SELECT COUNT(*) FROM project_roles")[0][0]["value"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let handoff_count = |f: &Fixture| -> i64 {
+        f.sql("SELECT COUNT(*) FROM project_handoffs")[0][0]["value"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    // No role held -> no write (row counts stay unchanged).
+    let roles_before = role_count(&f);
+    let handoffs_before = handoff_count(&f);
     let res = wake::run_snap_with(&f.ledger, f.root(), "s-none", "claude-code").unwrap();
     assert_eq!(res.outcome, "no_role");
-    let listed = cort::handoff_store::list_with(f.root(), None, true, &f.ledger).unwrap();
-    assert!(listed["items"].as_array().unwrap().is_empty());
+    assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
+    assert_eq!(role_count(&f), roles_before);
+    assert_eq!(handoff_count(&f), handoffs_before);
 
-    // Role held with an active snap -> writes a zero-item snap carrying items forward.
+    // Role held, never snapped (nothing to carry forward) -> no empty snap written!
     f.assign_here("dev");
     f.wake("s1", Source::Startup, None);
+    let roles_before = role_count(&f);
+    let handoffs_before = handoff_count(&f);
+    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    assert_eq!(res.outcome, "noop");
+    assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
+    assert_eq!(role_count(&f), roles_before);
+    assert_eq!(handoff_count(&f), handoffs_before);
+
+    // Role held with an active snap -> writes a zero-item snap carrying items forward.
     let first = f.snap(
         "dev",
         "s1",
@@ -1472,6 +1558,8 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
     let first_id = first["event"].as_str().unwrap().to_string();
     let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
     assert_eq!(res.outcome, "snapped");
+    assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
+    assert_eq!(handoff_count(&f), 2);
     let raw =
         cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
             .unwrap();
@@ -1480,6 +1568,13 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
     let cont = cort::handoff::continuation(&folded, "s1").unwrap();
     assert_eq!(cont.carried_from.as_deref(), Some(first_id.as_str()));
     assert_eq!(cont.items.len(), 2);
+
+    // After sleeping (new epoch with nothing to carry forward), hook-snap writes nothing.
+    f.insert_sleep_only("dev", "s1");
+    let before = handoff_count(&f);
+    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    assert_eq!(res.outcome, "noop");
+    assert_eq!(handoff_count(&f), before);
 }
 
 #[test]
@@ -1509,6 +1604,7 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
     let res =
         wake::run_sleep_with(&f.ledger, f.root(), "s1", Some("glm-5.3"), "claude-code").unwrap();
     assert_eq!(res.outcome, "slept");
+    assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     let who = role_store::who_with(f.root(), &f.ledger).unwrap();
     assert!(who["holders"].as_array().unwrap().is_empty(), "{who}");
     let events =
@@ -1543,6 +1639,7 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
             .len();
     let res = wake::run_sleep_with(&f.ledger, f.root(), "s-already", None, "claude-code").unwrap();
     assert_eq!(res.outcome, "released");
+    assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     let after_handoffs =
         cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
             .unwrap()
@@ -1554,6 +1651,222 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline() {
+    struct CountingTransport {
+        inner: Arc<SqliteTransport>,
+        posts: Arc<AtomicU64>,
+    }
+    impl Transport for CountingTransport {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            self.posts.fetch_add(1, Ordering::Relaxed);
+            self.inner.post(url, body, headers)
+        }
+    }
+
+    // 1. Session holds a role and never snapped -> releases with `why: "sleep"`, writes NO empty
+    //    sleep in `project_handoffs`, and makes only 2 network round trips (1 read + 1 write).
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s-nosnap", Source::Startup, None);
+    let posts = Arc::new(AtomicU64::new(0));
+    let counted = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(CountingTransport {
+            inner: f.inner.clone(),
+            posts: posts.clone(),
+        }),
+    )
+    .unwrap();
+    let res = wake::run_sleep_with(&counted, f.root(), "s-nosnap", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "released");
+    assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
+    assert_eq!(posts.load(Ordering::Relaxed), 2);
+    assert!(cort::handoff_store::read_events_with(
+        &f.ledger,
+        &memory_store::project(f.root()).unwrap()
+    )
+    .unwrap()
+    .is_empty());
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(f.count("release"), 1);
+
+    // 2. Session snapped with items -> sleep insert + release insert go in ONE write pipeline
+    //    (total 2 network round trips: 1 read + 1 write).
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s-snapped", Source::Startup, None);
+    f.snap(
+        "dev",
+        "s-snapped",
+        vec![handoff_item("carry me", None, None)],
+    );
+    let posts = Arc::new(AtomicU64::new(0));
+    let counted = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(CountingTransport {
+            inner: f.inner.clone(),
+            posts: posts.clone(),
+        }),
+    )
+    .unwrap();
+    let res = wake::run_sleep_with(&counted, f.root(), "s-snapped", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "slept");
+    assert_eq!(posts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(f.count("release"), 1);
+
+    // 3. No role held and never snapped -> noop, 0 writes (only 1 read round trip).
+    let f = Fixture::new();
+    let posts = Arc::new(AtomicU64::new(0));
+    let counted = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(CountingTransport {
+            inner: f.inner.clone(),
+            posts: posts.clone(),
+        }),
+    )
+    .unwrap();
+    let res = wake::run_sleep_with(&counted, f.root(), "s-empty", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "noop");
+    assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
+    assert_eq!(posts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn hook_sleep_reports_partial_completion_and_settles_lost_answers() {
+    enum Mode {
+        /// Execute step 0 (sleep) and fail step 1 (release) with a per-statement timeout.
+        FailReleaseInPipeline,
+        /// Commit step 0 (sleep) only, drop step 1 (release), and return HTTP 504 so the lost
+        /// answer settles via FIND into `partial`.
+        LostAfterSleepOnly,
+        /// Commit BOTH steps on the server, then return HTTP 504 so FIND settles into `slept`.
+        LostAfterBoth,
+    }
+    struct PartialTransport {
+        inner: Arc<SqliteTransport>,
+        mode: Mode,
+        armed: Arc<AtomicU64>,
+    }
+    impl Transport for PartialTransport {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            let parsed: Value = serde_json::from_slice(body).unwrap();
+            let reqs = parsed["requests"].as_array().unwrap();
+            let is_write_pipeline = reqs.iter().any(|r| {
+                r["stmt"]["sql"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("INSERT OR IGNORE"))
+            });
+            if is_write_pipeline && self.armed.fetch_add(1, Ordering::Relaxed) == 0 {
+                match self.mode {
+                    Mode::FailReleaseInPipeline => {
+                        let only_sleep = json!({
+                            "requests": [reqs[0].clone(), {"type": "close"}]
+                        });
+                        let resp: Value = serde_json::from_slice(
+                            &self
+                                .inner
+                                .post(url, only_sleep.to_string().as_bytes(), headers)
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let results = vec![
+                            resp["results"][0].clone(),
+                            json!({"type": "error", "error": {"code": "SQLITE_BUSY", "message": "timeout"}, "response": null}),
+                            json!({"type": "ok", "response": null}),
+                        ];
+                        return Ok(json!({"results": results}).to_string().into_bytes());
+                    }
+                    Mode::LostAfterSleepOnly => {
+                        let only_sleep = json!({
+                            "requests": [reqs[0].clone(), {"type": "close"}]
+                        });
+                        let _ = self
+                            .inner
+                            .post(url, only_sleep.to_string().as_bytes(), headers)
+                            .unwrap();
+                        let t = SqliteTransport::new().unwrap();
+                        t.fail_next_status(504);
+                        return t.post(url, body, headers);
+                    }
+                    Mode::LostAfterBoth => {
+                        let _ = self.inner.post(url, body, headers).unwrap();
+                        let t = SqliteTransport::new().unwrap();
+                        t.fail_next_status(504);
+                        return t.post(url, body, headers);
+                    }
+                }
+            }
+            self.inner.post(url, body, headers)
+        }
+    }
+
+    for (mode, expected_outcome, expected_holders) in [
+        (Mode::FailReleaseInPipeline, "partial", 1usize),
+        (Mode::LostAfterSleepOnly, "partial", 1usize),
+        (Mode::LostAfterBoth, "slept", 0usize),
+    ] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.wake("s-p", Source::Startup, None);
+        f.snap("dev", "s-p", vec![handoff_item("partial work", None, None)]);
+        let ledger = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(PartialTransport {
+                inner: f.inner.clone(),
+                mode,
+                armed: Arc::new(AtomicU64::new(0)),
+            }),
+        )
+        .unwrap();
+        let res = wake::run_sleep_with(&ledger, f.root(), "s-p", None, "claude-code").unwrap();
+        assert_eq!(res.outcome, expected_outcome);
+        assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
+        let handoffs = cort::handoff_store::read_events_with(
+            &f.ledger,
+            &memory_store::project(f.root()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            handoffs
+                .iter()
+                .filter(|e| e.kind == cort::handoff::EventKind::Sleep)
+                .count(),
+            1
+        );
+        let holders = role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(holders, expected_holders);
+    }
 }
 
 #[test]
@@ -1796,4 +2109,477 @@ fn hook_suggest_kicks_the_renewal_only_for_a_session_with_a_configured_memory() 
     let anonymous = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}).to_string();
     bin.run("hook-suggest", &anonymous, &[]);
     assert!(bin.rows("hook-suggest")[3].get("renew").is_none());
+}
+
+#[test]
+fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() {
+    struct SlowTransport {
+        inner: Arc<SqliteTransport>,
+        delay: Duration,
+    }
+    impl Transport for SlowTransport {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            std::thread::sleep(self.delay);
+            self.inner.post(url, body, headers)
+        }
+    }
+
+    // 1. Network reads/writes spend more than (watchdog - WAKE_PROBE_RESERVE): probe_total is
+    //    recomputed *after* the network part to 0, so both check and item probes show `skipped`
+    //    without spawning, and the brief still prints.
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    let check_sentinel = f.root().join("slow-net-check.sentinel");
+    let item_sentinel = f.root().join("slow-net-item.sentinel");
+    let slow_check = format!("touch '{}' && sleep 5", check_sentinel.display());
+    let slow_item = format!("touch '{}' && sleep 5", item_sentinel.display());
+    f.add_check("c-slow", &slow_check, None, Some("dev"));
+    f.snap(
+        "dev",
+        "s1",
+        vec![handoff_item("slow item", Some(&slow_item), None)],
+    );
+    let trust = trust_cmds(&[&slow_check, &slow_item]);
+    // 3 round trips (read + renew + re-read) * 250 ms = 750 ms; with watchdog = 1200 ms and
+    // WAKE_PROBE_RESERVE = 700 ms, pre-network budget was 500 ms but post-network budget is 0 ms.
+    let slow_ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SlowTransport {
+            inner: f.inner.clone(),
+            delay: Duration::from_millis(250),
+        }),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let watchdog = Duration::from_millis(1200);
+    let res = wake::run_with_watchdog(
+        &slow_ledger,
+        f.root(),
+        "s1",
+        Source::Compact,
+        Some("glm-5.3"),
+        None,
+        None,
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        started,
+        watchdog,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(res.outcome, "injected");
+    assert!(elapsed < watchdog, "elapsed {elapsed:?} >= {watchdog:?}");
+    let t = text(&res);
+    assert!(t.contains("- c-slow: skipped\n"), "{t}");
+    assert!(t.contains("(probe skipped)"), "{t}");
+    assert!(!check_sentinel.exists(), "skipped check must not run");
+    assert!(!item_sentinel.exists(), "skipped item probe must not run");
+
+    // 2. Network leaves a small positive slice (~150 ms) inside watchdog: first slow probe times
+    //    out inside that slice, remaining probes are skipped, and the brief still prints ahead
+    //    of the watchdog.
+    let slow_only = "sleep 5";
+    let f2 = Fixture::new();
+    f2.assign_here("dev");
+    f2.wake("s2", Source::Startup, None);
+    f2.add_check("a-timeout", slow_only, Some("slow"), Some("dev"));
+    f2.add_check("b-after", &slow_check, None, Some("dev"));
+    let trust2 = trust_cmds(&[slow_only, &slow_check]);
+    let slow_ledger2 = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SlowTransport {
+            inner: f2.inner.clone(),
+            delay: Duration::from_millis(150),
+        }),
+    )
+    .unwrap();
+    let started = Instant::now();
+    // 3 round trips * 150 ms = 450 ms; watchdog = 1350 ms; remaining - 700 ms = ~200 ms.
+    let watchdog = Duration::from_millis(1350);
+    let res = wake::run_with_watchdog(
+        &slow_ledger2,
+        f2.root(),
+        "s2",
+        Source::Compact,
+        Some("glm-5.3"),
+        None,
+        None,
+        &trust2,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        started,
+        watchdog,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(res.outcome, "injected");
+    assert!(elapsed < watchdog, "elapsed {elapsed:?} >= {watchdog:?}");
+    let t = text(&res);
+    assert!(t.contains("- a-timeout: timeout — slow\n"), "{t}");
+    assert!(t.contains("- b-after: skipped\n"), "{t}");
+    assert!(!check_sentinel.exists());
+}
+
+#[test]
+fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    // Earlier slept handover item stays adoptable even when a stale holder exists.
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "earlier-slept".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "handed over earlier".into(),
+                probe: None,
+                until: None,
+                status: Some("handed_over".into()),
+                why: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
+
+    // Stale holder (45 min old) with two in-flight snap items carrying a probe.
+    f.foreign_claim("dev", "stale-h1", "watch-host", 45);
+    let probe_sentinel = f.root().join("stale-holder-probe.sentinel");
+    let probe_cmd = format!("touch '{}'", probe_sentinel.display());
+    f.snap(
+        "dev",
+        "stale-h1",
+        vec![
+            handoff_item("in-flight alpha", Some(&probe_cmd), None),
+            handoff_item("in-flight beta", None, None),
+        ],
+    );
+    let trust = trust_cmds(&[&probe_cmd]);
+
+    // 1. Another session starts up without explicit takeover: stale holder is NOT taken over,
+    //    its snap items are NOT adoptable, sleep item stays adoptable, and its probe does NOT run.
+    let res = f.wake_with_trust(
+        "observer-1",
+        Source::Startup,
+        None,
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t = text(&res);
+    assert!(
+        t.contains("lease: dev holder stale-h1 on watch-host idle since "),
+        "{t}"
+    );
+    assert!(
+        t.contains("2 in-flight items stay with holder stale-h1 (idle since ")
+            && t.contains("); take over with --role dev to adopt them"),
+        "{t}"
+    );
+    assert!(!t.contains("in-flight alpha"), "{t}");
+    assert!(!t.contains("in-flight beta"), "{t}");
+    assert!(!t.contains("previous session ended without sleep"), "{t}");
+    assert!(t.contains("handed over earlier"), "{t}");
+    assert!(
+        t.contains("adopt: cort handoff adopt <id> --session observer-1"),
+        "{t}"
+    );
+    assert!(
+        !probe_sentinel.exists(),
+        "stale holder's item probe must not run"
+    );
+
+    // 2. When there are ONLY the stale holder's snap items (no sleep items), there is NO `adopt:` line.
+    let f_only = Fixture::new();
+    f_only.assign_here("dev");
+    f_only.foreign_claim("dev", "stale-only", "watch-host", 45);
+    f_only.snap(
+        "dev",
+        "stale-only",
+        vec![handoff_item("only in-flight", None, None)],
+    );
+    let res_only = f_only.wake("observer-2", Source::Startup, None);
+    let t_only = text(&res_only);
+    assert!(
+        t_only.contains("1 in-flight items stay with holder stale-ol")
+            || t_only.contains("1 in-flight items stay with holder stale-on"),
+        "{t_only}"
+    );
+    assert!(!t_only.contains("only in-flight"), "{t_only}");
+    assert!(!t_only.contains("adopt:"), "{t_only}");
+    assert!(
+        !t_only.contains("previous session ended without sleep"),
+        "{t_only}"
+    );
+
+    // 3. Explicit takeover (`explicit = Some("dev")`): this session now holds the lease, so the
+    //    previous holder's snap items ARE adoptable and its probes run.
+    let res_take = f.wake_with_trust(
+        "taker-1",
+        Source::Startup,
+        Some("dev"),
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t_take = text(&res_take);
+    assert!(t_take.contains("lease: takeover from stale-h1"), "{t_take}");
+    assert!(!t_take.contains("stay with holder"), "{t_take}");
+    assert!(t_take.contains("in-flight alpha"), "{t_take}");
+    assert!(t_take.contains("in-flight beta"), "{t_take}");
+    assert!(
+        t_take.contains("adopt: cort handoff adopt <id> --session taker-1"),
+        "{t_take}"
+    );
+    assert!(
+        t_take.contains("previous session ended without sleep"),
+        "{t_take}"
+    );
+    assert!(probe_sentinel.exists());
+}
+
+#[test]
+fn ended_without_sleep_suppresses_live_holder_without_falling_back_to_older_crash() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    // Older session s1 crashed without sleeping (snapped, no sleep).
+    f.foreign_claim("dev", "crashed-older", "host-a", 60);
+    f.snap(
+        "dev",
+        "crashed-older",
+        vec![handoff_item("older crash item", None, None)],
+    );
+    // Newer session s2 took over `dev`, is currently the LIVE holder, and also snapped.
+    f.foreign_claim("dev", "live-newer", "host-b", 1);
+    f.snap(
+        "dev",
+        "live-newer",
+        vec![handoff_item("live newer item", None, None)],
+    );
+
+    // Observer s3 inspects `dev`: the latest session on `dev` is `live-newer` (the live holder),
+    // so `ended without sleep` must be suppressed — never falling back to `crashed-older`.
+    let res = f.wake("observer-3", Source::Startup, Some("dev"));
+    let t = text(&res);
+    assert!(
+        !t.contains("previous session ended without sleep"),
+        "must not fall back to older crash while live holder is latest: {t}"
+    );
+    assert!(!t.contains("live newer item"), "{t}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
+    let bin = Bin::new();
+    let db_path = bin.root.parent().unwrap().join("remote.db");
+    let inner = cort::remote::SqliteTransport::open(&db_path).unwrap();
+    struct Owned(cort::remote::SqliteTransport);
+    impl Transport for Owned {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            self.0.post(url, body, headers)
+        }
+    }
+    let ledger =
+        Ledger::with_transport("https://example.test", "test", Box::new(Owned(inner))).unwrap();
+    role_store::who_with(&bin.root, &ledger).unwrap();
+    let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
+    let secret_role = "secret-role-bin";
+    let secret_session = "secret-session-bin";
+    let secret_item = "SECRET ITEM TEXT BIN";
+    let secret_probe = "echo SECRET-PROBE-BIN";
+    let secret_missing = "SECRET-IF-MISSING-BIN";
+    role_store::assign_with(
+        &bin.root,
+        secret_role,
+        &identity.host,
+        &identity,
+        Some("human"),
+        None,
+        &ledger,
+    )
+    .unwrap();
+    cort::wake_check_store::add_with(
+        &bin.root,
+        cort::wake_check_store::AddArgs {
+            name: "secret-check-name".into(),
+            probe: secret_probe.into(),
+            expect: None,
+            if_missing: Some(secret_missing.into()),
+            role: Some(secret_role.into()),
+            harness: None,
+        },
+        &ledger,
+    )
+    .unwrap();
+    cort::handoff_store::snap_with(
+        &bin.root,
+        cort::handoff_store::SnapArgs {
+            role: secret_role.into(),
+            session: secret_session.into(),
+            items: vec![handoff_item(secret_item, Some(secret_probe), None)],
+            harness: None,
+        },
+        &ledger,
+    )
+    .unwrap();
+    bin.configure("https://example.test");
+    cort::probe::Trust::write(
+        &bin.data,
+        &[cort::probe::Trust::hash(secret_probe)]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": secret_session,
+        "source": "compact",
+        "model": "glm-5.3",
+        "cwd": bin.root,
+    })
+    .to_string();
+    let (out, _) = bin.run(
+        "hook-wake",
+        &payload,
+        &[("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let brief = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains(secret_item), "{brief}");
+    assert!(brief.contains("probe ok"), "{brief}");
+
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["hook"], "injected");
+    assert_eq!(row["v"], 1);
+    assert_eq!(row["probes"]["ok"], 2);
+    let raw_row = row.to_string();
+    for secret in [
+        secret_role,
+        secret_session,
+        secret_item,
+        "SECRET-PROBE-BIN",
+        secret_missing,
+        "secret-check-name",
+    ] {
+        assert!(!raw_row.contains(secret), "{secret} leaked in {raw_row}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
+    let bin = Bin::new();
+    let db_path = bin.root.parent().unwrap().join("slow-net.db");
+    let inner = cort::remote::SqliteTransport::open(&db_path).unwrap();
+    struct Owned(cort::remote::SqliteTransport);
+    impl Transport for Owned {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            self.0.post(url, body, headers)
+        }
+    }
+    let ledger =
+        Ledger::with_transport("https://example.test", "test", Box::new(Owned(inner))).unwrap();
+    role_store::who_with(&bin.root, &ledger).unwrap();
+    let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
+    role_store::assign_with(
+        &bin.root,
+        "dev",
+        &identity.host,
+        &identity,
+        Some("human"),
+        None,
+        &ledger,
+    )
+    .unwrap();
+    let sentinel = bin.root.join("bin-slow-net.sentinel");
+    let slow_probe = format!("touch '{}' && sleep 5", sentinel.display());
+    cort::wake_check_store::add_with(
+        &bin.root,
+        cort::wake_check_store::AddArgs {
+            name: "slow-chk".into(),
+            probe: slow_probe.clone(),
+            expect: None,
+            if_missing: Some("missing".into()),
+            role: Some("dev".into()),
+            harness: None,
+        },
+        &ledger,
+    )
+    .unwrap();
+    bin.configure("https://example.test");
+    cort::probe::Trust::write(
+        &bin.data,
+        &[cort::probe::Trust::hash(&slow_probe)]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+
+    // 5 round trips (initial read + claim read/write/re-read + post-claim re-read) * 200 ms
+    // = 1000 ms; watchdog = 1500 ms, WAKE_PROBE_RESERVE = 700 ms -> post-network probe_total
+    // = 0 ms -> probe skipped, brief prints, and the 5 s slow probe never runs!
+    let (out, took) = bin.run(
+        "hook-wake",
+        &bin.payload("s-bin-slow"),
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap()),
+            ("CORT_TEST_WAKE_POST_DELAY_MS", "200"),
+            ("CORT_TEST_WAKE_WATCHDOG_MS", "1500"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let brief = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains("- slow-chk: skipped"), "{brief}");
+    assert!(!sentinel.exists(), "skipped probe must not spawn");
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows[0]["hook"], "injected", "{rows:?}");
+    assert_eq!(rows[0]["probes"]["skipped"], 1, "{rows:?}");
+}
+
+#[test]
+fn docs_and_skill_reflect_wake_and_handoff_rules() {
+    let memory_doc = include_str!("../../docs/memory.md");
+    assert!(memory_doc.contains("probe untrusted (<sha8>)"));
+    assert!(memory_doc.contains("\n\n## Session handoffs: snap, sleep, handoff"));
+
+    let agents_doc = include_str!("../../AGENTS.md");
+    assert!(!agents_doc.contains("pending_wiring"));
+
+    let settings_src = include_str!("../src/settings.rs");
+    assert!(!settings_src.contains("pending_wiring"));
+
+    let skill_doc = include_str!("../../skills/cort/SKILL.md");
+    assert!(skill_doc.contains("cort wake [--session <id>]"));
+    assert!(skill_doc.contains("--session <id>"));
+    assert!(skill_doc.contains("--role <role>"));
+    assert!(skill_doc.contains("--claim"));
 }

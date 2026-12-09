@@ -197,6 +197,31 @@ fn kill_group(leader: u32) {
     let _ = leader;
 }
 
+/// Leader PID of the currently running probe's process group (0 when none).
+static ACTIVE_PROBE_PGID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Kill whichever probe process group is currently running, if any. Called by the `hook-wake`
+/// watchdog before exiting the process so no probe child outlives the hook.
+pub fn kill_active_probe_group() {
+    let pid = ACTIVE_PROBE_PGID.load(std::sync::atomic::Ordering::Acquire);
+    if pid != 0 {
+        kill_group(pid);
+    }
+}
+
+struct ActiveGroupGuard(u32);
+
+impl Drop for ActiveGroupGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_PROBE_PGID.compare_exchange(
+            self.0,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
 /// How one probe ended.
 enum Ended {
     Exited(std::process::ExitStatus),
@@ -294,6 +319,9 @@ fn run_one(root: &Path, spec: &ProbeSpec, per_probe: Duration, shell: &str) -> P
             };
         }
     };
+    let pid = child.id();
+    ACTIVE_PROBE_PGID.store(pid, std::sync::atomic::Ordering::Release);
+    let _active_group = ActiveGroupGuard(pid);
     // A reader thread drains stdout, appending into shared storage (capped at
     // STDOUT_CAP) as the bytes arrive, and signals once it reaches the pipe's end. A
     // holder that outlives every grace (a setsid'd daemon keeping the write end open)
@@ -409,5 +437,52 @@ fn run_one(root: &Path, spec: &ProbeSpec, per_probe: Duration, shell: &str) -> P
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_active_probe_group_stops_running_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = "sleep 30";
+        let trust = Trust::from_commands([Trust::hash(cmd)].into_iter().collect());
+        let root = dir.path().to_path_buf();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let spec = ProbeSpec {
+                name: "slow".into(),
+                cmd: cmd.into(),
+                expect: None,
+            };
+            run_probes(
+                &root,
+                &[spec],
+                &trust,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            )
+        });
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while ACTIVE_PROBE_PGID.load(std::sync::atomic::Ordering::Acquire) == 0
+            && Instant::now() < wait_until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(
+            ACTIVE_PROBE_PGID.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "probe should have registered its active process group"
+        );
+        kill_active_probe_group();
+        let results = handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            ACTIVE_PROBE_PGID.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
     }
 }

@@ -89,7 +89,7 @@ fn not_recorded(error: LedgerError) -> LedgerError {
     }
 }
 
-fn new_event(
+pub(crate) fn new_event(
     kind: EventKind,
     seed: &str,
     harness: Option<String>,
@@ -117,6 +117,25 @@ fn new_event(
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
         harness,
     })
+}
+
+pub(crate) fn insert_stmt(project: &str, event: &HandoffEvent) -> Result<Stmt, LedgerError> {
+    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    Ok(Stmt::new(
+        INSERT,
+        vec![
+            Cell::Text(project.into()),
+            Cell::Text(event.id.clone()),
+            Cell::Text(body),
+        ],
+    ))
+}
+
+pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
+    Stmt::new(
+        FIND,
+        vec![Cell::Text(project.into()), Cell::Text(id.into())],
+    )
 }
 
 /// Insert one event by id. A lost response is settled by reading the id back: found means it
@@ -191,16 +210,15 @@ fn read_roles_and_handoffs(
     Ok((role_events, handoff_events, now))
 }
 
-pub(crate) fn write_sleep_raw(
-    ledger: &Ledger,
-    project: &str,
+pub(crate) fn build_session_event(
+    kind: EventKind,
     role: &str,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
-) -> Result<(), LedgerError> {
+) -> Result<HandoffEvent, LedgerError> {
     let mut event = new_event(
-        EventKind::Sleep,
+        kind,
         &format!("{role}\0{session}\0{}", items.len()),
         harness,
     )?;
@@ -208,7 +226,7 @@ pub(crate) fn write_sleep_raw(
     event.session = Some(session.to_string());
     event.host = Some(crate::measure::host_name());
     event.items = (!items.is_empty()).then_some(items);
-    write_event(ledger, project, &event)
+    Ok(event)
 }
 
 pub fn snap(root: &Path, args: SnapArgs) -> Result<Value, LedgerError> {

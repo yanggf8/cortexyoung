@@ -100,7 +100,7 @@ fn load(ledger: &Ledger, project: &str) -> Result<(Cast, i128), LedgerError> {
     Ok((role::fold(events, now), now))
 }
 
-fn new_event(
+pub(crate) fn new_event(
     kind: RoleEventKind,
     seed: &str,
     harness: Option<String>,
@@ -137,6 +137,25 @@ fn new_event(
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
         harness,
     })
+}
+
+pub(crate) fn insert_stmt(project: &str, event: &RoleEvent) -> Result<Stmt, LedgerError> {
+    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    Ok(Stmt::new(
+        INSERT,
+        vec![
+            Cell::Text(project.into()),
+            Cell::Text(event.id.clone()),
+            Cell::Text(body),
+        ],
+    ))
+}
+
+pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
+    Stmt::new(
+        FIND,
+        vec![Cell::Text(project.into()), Cell::Text(id.into())],
+    )
 }
 
 /// Insert one event by id. A lost response is settled by reading the id back: found means it
@@ -482,6 +501,23 @@ pub fn claim(
     claim_with(root, role_name, identity, harness, &Ledger::open()?)
 }
 
+pub(crate) fn build_release_event(
+    role_name: &str,
+    session: &str,
+    why: &str,
+    harness: Option<String>,
+) -> Result<RoleEvent, LedgerError> {
+    let mut release = new_event(
+        RoleEventKind::Release,
+        &format!("{role_name}\0{session}"),
+        harness,
+    )?;
+    release.role = Some(role_name.to_string());
+    release.session = Some(session.to_string());
+    release.why = Some(why.to_string());
+    Ok(release)
+}
+
 /// Append a `release` for `session`'s tenure in `role`, as a loser or a superseded holder does.
 fn write_release(
     ledger: &Ledger,
@@ -490,14 +526,7 @@ fn write_release(
     session: &str,
     why: &str,
 ) -> Result<(), LedgerError> {
-    let mut release = new_event(
-        RoleEventKind::Release,
-        &format!("{role_name}\0{session}"),
-        None,
-    )?;
-    release.role = Some(role_name.to_string());
-    release.session = Some(session.to_string());
-    release.why = Some(why.to_string());
+    let release = build_release_event(role_name, session, why, None)?;
     write_event(ledger, project, &release)
 }
 

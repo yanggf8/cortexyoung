@@ -118,9 +118,11 @@ pub enum HookEvent {
     /// The session wake brief (roles, leases) at session start: a second `SessionStart` entry
     /// beside `Recall`, never merged into it (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).
     Wake,
-    /// `PreCompact`: the handoff ticket fills it; until then a silent no-op row.
+    /// `PreCompact` (`cort hook-snap`): carry forward active snap items for each held role
+    /// (silent `{}` and exit 0 on every path).
     Snap,
-    /// `SessionEnd`: the handoff ticket fills it; until then a silent no-op row.
+    /// `SessionEnd` (`cort hook-sleep`): write an `unhandled` sleep for unslept snap items and
+    /// release the session's leases in one pipeline (silent `{}` and exit 0 on every path).
     Sleep,
 }
 
