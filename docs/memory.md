@@ -602,6 +602,53 @@ cort handoff drop <item-id> [--why T]    # close it without taking it
   cort does not know change nothing. `alias add` counts handoff events as rows of the old
   project, and `alias remove` refuses (`alias_in_use`) when it would separate a session's
   events or an adopt/drop from the event that wrote its item.
+## Startup checks (`cort wake check`)
+
+`cort wake check` holds the project's startup probes: read-only shell commands whose result
+(`ok`, or `missing` with the `--if-missing` text) tells an agent starting work what is already
+down. Events are append-only rows in `project_wake_checks`, scoped to the project id and its
+aliases and written through the same checked-write path as reminders.
+
+```sh
+cort wake check add nuc-online --probe 'ping -c1 nuc.local' [--expect 'bytes from'] \
+                               [--if-missing 'start the NUC'] [--role coordinator]
+cort wake check remove nuc-online
+cort wake check list                 # each check with its probe's sha8 and trusted|untrusted
+cort wake trust <probe-sha8|all-listed>   # local, per machine
+cort wake run-checks                 # run the trusted checks now and print the results
+```
+
+- **Trust.** A probe is a shell command written into a **shared** database by any machine, so
+  running it is a decision each machine makes for itself: it runs only after `cort wake trust`
+  recorded the SHA-256 of the command's bytes in `wake-trust.json` under the memory data
+  directory. `list` shows each check's `sha8` and `trusted|untrusted` on this machine;
+  `cort wake trust all-listed` trusts whatever the shared database holds at that moment: review
+  `cort wake check list` first. It re-reads the shared table, so a probe added after that list
+  is trusted too; the `added` lines record what was newly trusted. Prefer a sha8 prefix for
+  any probe that was not just listed. Trust covers
+  only the probe text, not `--expect`, `--if-missing`, or role, and is per machine, not per
+  project. Trusting never revokes: entries are kept until the file is edited by hand. An invalid
+  file is reported (`trust_file_invalid`); trust refuses to overwrite it. The lean trust output
+  encodes the full probe as a JSON string so tabs and newlines remain distinguishable.
+- **Runner.** `sh -c`, null stdin, stdout captured up to 16 KiB, stderr discarded, 2 s per
+  probe and 5 s in total — a probe's own budget is clamped by the total's remainder, so one
+  started late dies at the total, not at its own deadline. When a probe ends (timeout or its
+  own exit) its whole process group is killed; a child that leaves the group (setsid/daemonize)
+  is outside cort's reach. An overrun reads `timeout`. After SIGKILL cort waits at most 500 ms
+  for the leader; if it remains stuck in D state, it reports `timeout` and leaves it unreaped.
+  Probes run with the project root (`--root`) as their working directory. Reading stdout keeps
+  a 100 ms floor past its deadline, subject to the overall 500 ms limit,
+  so a probe that exits just before it is still graded on what it printed. `ok` needs exit 0
+  and, when given, `--expect` matching stdout. Probes run sequentially in name order; a check
+  past the total budget is `skipped`. cort never starts, restarts or kills anything but its
+  own probes' process groups, and never interprets output beyond the match.
+- **Names and roles.** A check name is `[a-z0-9][a-z0-9-]{0,39}`; the latest add for a name
+  wins and a `remove` deletes it. `--role` is an optional filter (`check list --role R`,
+  `run-checks --role R`) for the wake brief's role resolution. The usage row records the verb
+  only — probe text never enters `usage.db`.
+- **Deploy.** On an older database that lacks `project_wake_checks`, a `cort wake check` or
+  `cort wake trust` command creates it; `cort wake check list` once on any machine provisions
+  the table for the fleet.
 
 ## Deployment evidence and the next gate
 

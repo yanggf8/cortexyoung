@@ -48,6 +48,9 @@ webpki-roots = "1"
 rustls-native-certs = "0.8.5"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
+# `cort wake check --expect` is a regex. Already in the tree through ast-grep, so a direct
+# dependency adds no new compilation; pinned to the same major the lock already carries.
+regex = "1"
 # The scan hot path runs the rule pack in-process (src/scan.rs); the CLI stays only for
 # `struct --pattern` and as CORT_SCAN_BACKEND=cli. Pinned to the same minor the installed CLI
 # carries; `cargo update` moves these together with the pin check and the parity probe.

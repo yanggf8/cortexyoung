@@ -24,19 +24,21 @@ pub(crate) const CREATE_QUESTIONS: &str = "CREATE TABLE IF NOT EXISTS project_qu
 pub(crate) const CREATE_REMINDERS: &str = "CREATE TABLE IF NOT EXISTS project_reminders (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS project_roles (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_HANDOFFS: &str = "CREATE TABLE IF NOT EXISTS project_handoffs (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
+pub(crate) const CREATE_WAKE_CHECKS: &str = "CREATE TABLE IF NOT EXISTS project_wake_checks (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 
-/// Every table the ledger, questions, reminders, roles, handoffs, lifecycle and aliases commands
-/// read or write. Sent only when a statement meets a missing table (`pipeline_provisioned`): a
-/// `CREATE TABLE IF NOT EXISTS` is a write to the server, and a read that carries one waits
-/// behind any open writer.
-pub(crate) const SCHEMA: [&str; 7] = [
+/// Every table the ledger, questions, reminders, roles, handoffs, wake checks, lifecycle and
+/// aliases commands read or write. Sent only when a statement meets a missing table
+/// (`pipeline_provisioned`): a `CREATE TABLE IF NOT EXISTS` is a write to the server, and a read
+/// that carries one waits behind any open writer.
+pub(crate) const SCHEMA: [&str; 8] = [
     CREATE_TABLE,
     CREATE_ALIASES,
     CREATE_QUESTIONS,
     CREATE_REMINDERS,
     CREATE_ROLES,
     CREATE_HANDOFFS,
+    CREATE_WAKE_CHECKS,
     CREATE_LIFECYCLE,
 ];
 
