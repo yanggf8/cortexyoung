@@ -372,7 +372,7 @@ fn renew_background_with_a_bad_flag_or_format_exits_zero_and_prints_nothing() {
         vec!["role", "renew", "--background", "--no-such-flag"],
         vec!["role", "renew", "--background", "-f", "xml"],
         vec!["role", "renew", "--background", "--harness", "nobody"],
-        vec!["role", "renew", "--background=true", "--session"],
+        vec!["role", "renew", "--background", "--session"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_cort"))
             .current_dir(&f.repo)
@@ -396,4 +396,46 @@ fn renew_background_with_a_bad_flag_or_format_exits_zero_and_prints_nothing() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+#[test]
+fn out_of_range_bounds_and_a_robot_actor_are_refused_before_the_config() {
+    let f = Fixture::new();
+    for (flag, value, prefix) in [
+        ("--stale-after", "0", "role_stale_after_invalid"),
+        ("--stale-after", "1441", "role_stale_after_invalid"),
+        ("--priority", "1000001", "role_priority_invalid"),
+    ] {
+        let (output, out) = f.run(&["role", "define", "dev", flag, value]);
+        assert!(!output.status.success(), "{flag} {value}");
+        let message = out["detail"]["message"].as_str().unwrap();
+        assert!(message.starts_with(prefix), "{flag} {value}: {out}");
+    }
+    for args in [
+        vec!["role", "unassign", "dev", "--host", "nuc", "--as", "robot"],
+        vec!["role", "release", "dev", "--as", "robot"],
+    ] {
+        let (output, out) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(out["error"], "unknown_command", "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn background_false_is_an_ordinary_argument_error_not_a_silent_background_run() {
+    let f = Fixture::new();
+    for arg in ["--background=false", "--background=true"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cort"))
+            .current_dir(&f.repo)
+            .env("CORT_MEMORY_DIR", &f.memory)
+            .env("CORT_CACHE_DIR", &f.cache)
+            .env("HOME", &f.home)
+            .args(["role", "renew", arg])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{arg}: clap takes no value");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"], "unknown_command", "{arg}: {value}");
+        assert!(!output.stdout.is_empty(), "{arg}: the error is printed");
+    }
 }

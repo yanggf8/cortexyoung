@@ -745,3 +745,94 @@ fn a_held_but_stale_role_is_not_resolved_as_held() {
         Resolution::Unknown { .. }
     ));
 }
+
+#[test]
+fn the_fold_orders_a_shuffled_multi_event_history_by_recorded_at() {
+    // Written release s1, claim s2, renew s2 in this order of arrival, recorded the other way
+    // round: the fold must replay by (recorded_at, id), never by input position.
+    let events = vec![
+        renew("a000000000000001", NOW - 10 * MIN, "dev", "s2"),
+        claim("a000000000000002", NOW - 30 * MIN, "dev", "s2"),
+        release("a000000000000003", NOW - 40 * MIN, "dev", "s1"),
+        claim("a000000000000004", NOW - 50 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.claimed_at, (NOW - 30 * MIN).to_string());
+    assert_eq!(lease.last_seen, (NOW - 10 * MIN).to_string());
+}
+
+#[test]
+fn a_self_reclaim_while_holding_is_not_a_takeover_and_restarts_claimed_at() {
+    let events = vec![
+        claim("a000000000000001", NOW - 20 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 5 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events.clone(), NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.claimed_at, (NOW - 5 * MIN).to_string());
+    assert_eq!(lease.last_seen, (NOW - 5 * MIN).to_string());
+    // The tenure restarted (the fold keeps no separate `taken_over` mark for it: that mark is only
+    // visible through the ended tenure, which a later release overwrites; the store test
+    // `a_self_reclaim_reports_no_takeover` covers the reported side). Releasing ends the new one.
+    let mut events = events;
+    events.push(release("a000000000000003", NOW - MIN, "dev", "s1"));
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.claimed_at, (NOW - 5 * MIN).to_string());
+    assert!(!lease.ended_with_sleep);
+}
+
+#[test]
+fn renew_and_release_with_no_holder_change_nothing() {
+    let cast = fold(
+        vec![
+            renew("a000000000000001", NOW - 5 * MIN, "dev", "s1"),
+            release("a000000000000002", NOW - 4 * MIN, "dev", "s1"),
+        ],
+        NOW,
+    );
+    assert!(cast.leases.is_empty(), "{:?}", cast.leases);
+    // After the holder released, its late renew does not revive it and another's release is
+    // ignored: the ended tenure keeps its own last_seen.
+    let events = vec![
+        claim("a000000000000001", NOW - 20 * MIN, "dev", "s1"),
+        release("a000000000000002", NOW - 10 * MIN, "dev", "s1"),
+        renew("a000000000000003", NOW - 5 * MIN, "dev", "s1"),
+        release("a000000000000004", NOW - 4 * MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(lease.last_seen, (NOW - 20 * MIN).to_string());
+    // A foreign release of a live tenure changes nothing: s1 still holds.
+    let live = fold(
+        vec![
+            claim("a000000000000001", NOW - 5 * MIN, "dev", "s1"),
+            release("a000000000000002", NOW - 4 * MIN, "dev", "s2"),
+        ],
+        NOW,
+    );
+    assert_eq!(live.leases["dev"].session, "s1");
+    assert_eq!(live.leases["dev"].state, LeaseState::Live);
+}
+
+#[test]
+fn a_takeover_happens_at_exactly_stale_after_and_not_one_nanosecond_before() {
+    // The default stale_after is 30 minutes; the holder is live while t - last_seen < 30 min.
+    let held = claim("a000000000000001", NOW - 40 * MIN, "dev", "s1");
+    let at = NOW - 40 * MIN + 30 * MIN;
+    let taken = fold(
+        vec![held.clone(), claim("a000000000000002", at, "dev", "s2")],
+        NOW,
+    );
+    assert_eq!(taken.leases["dev"].session, "s2");
+    let early = fold(
+        vec![held, claim("a000000000000002", at - 1, "dev", "s2")],
+        NOW,
+    );
+    assert_eq!(early.leases["dev"].session, "s1");
+}
