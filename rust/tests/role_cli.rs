@@ -421,6 +421,8 @@ fn background_false_is_an_ordinary_argument_error_not_a_silent_background_run() 
             .output()
             .unwrap();
         assert!(!output.status.success(), "{arg}: clap takes no value");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"], "unknown_command", "{arg}: {value}");
         assert!(!output.stdout.is_empty(), "{arg}: the error is printed");
     }
 }

@@ -751,10 +751,10 @@ fn the_fold_orders_a_shuffled_multi_event_history_by_recorded_at() {
     // Written release s1, claim s2, renew s2 in this order of arrival, recorded the other way
     // round: the fold must replay by (recorded_at, id), never by input position.
     let events = vec![
-        renew("a000000000000004", NOW - 10 * MIN, "dev", "s2"),
-        claim("a000000000000003", NOW - 30 * MIN, "dev", "s2"),
-        release("a000000000000002", NOW - 40 * MIN, "dev", "s1"),
-        claim("a000000000000001", NOW - 50 * MIN, "dev", "s1"),
+        renew("a000000000000001", NOW - 10 * MIN, "dev", "s2"),
+        claim("a000000000000002", NOW - 30 * MIN, "dev", "s2"),
+        release("a000000000000003", NOW - 40 * MIN, "dev", "s1"),
+        claim("a000000000000004", NOW - 50 * MIN, "dev", "s1"),
     ];
     let lease = &fold(events, NOW).leases["dev"];
     assert_eq!(lease.session, "s2");
@@ -805,8 +805,19 @@ fn renew_and_release_with_no_holder_change_nothing() {
         release("a000000000000004", NOW - 4 * MIN, "dev", "s2"),
     ];
     let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
     assert_eq!(lease.state, LeaseState::Released);
     assert_eq!(lease.last_seen, (NOW - 20 * MIN).to_string());
+    // A foreign release of a live tenure changes nothing: s1 still holds.
+    let live = fold(
+        vec![
+            claim("a000000000000001", NOW - 5 * MIN, "dev", "s1"),
+            release("a000000000000002", NOW - 4 * MIN, "dev", "s2"),
+        ],
+        NOW,
+    );
+    assert_eq!(live.leases["dev"].session, "s1");
+    assert_eq!(live.leases["dev"].state, LeaseState::Live);
 }
 
 #[test]

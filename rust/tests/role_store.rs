@@ -22,6 +22,8 @@ enum Action {
     /// shared connection before returning: another session's write arriving between this
     /// command's read and its re-read, which is the claim race.
     ForwardThenInject { project: String, event: Value },
+    /// As `ForwardThenInject`, several rows.
+    ForwardThenInjectMany { project: String, events: Vec<Value> },
 }
 
 #[derive(Default)]
@@ -85,6 +87,20 @@ impl Transport for Wrapped {
                 })
                 .to_string();
                 self.inner.post(url, insert.as_bytes(), headers)?;
+                Ok(answer)
+            }
+            Some(Action::ForwardThenInjectMany { project, events }) => {
+                let answer = self.inner.post(url, body, headers)?;
+                for event in events {
+                    let insert = json!({
+                        "requests": [
+                            {"type":"execute","stmt":{"sql": raw_insert(&project, &event), "args":[]}},
+                            {"type":"close"}
+                        ]
+                    })
+                    .to_string();
+                    self.inner.post(url, insert.as_bytes(), headers)?;
+                }
                 Ok(answer)
             }
             None => self.inner.post(url, body, headers),
@@ -1098,4 +1114,121 @@ fn a_self_reclaim_reports_no_takeover() {
     let again = g.claim("dev", "session-a").unwrap();
     assert_eq!(again["outcome"], "claimed", "{again}");
     assert!(again.get("takeover").is_none(), "{again}");
+}
+
+fn stale_json(id: &str, role: &str, session: &str) -> Value {
+    json!({
+        "id": id, "kind": "claim", "role": role,
+        "session": session, "host": "old-host",
+        "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+    })
+}
+
+#[test]
+fn a_claim_whose_write_fails_with_any_error_kind_still_names_the_pre_claim_release() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a8e00000000001", "dev", "session-a");
+    // Post 1 read, 2 the release of dev (lands), 3 the claim insert and 4 its read-back both
+    // lost: OutcomeUnknown, not NotRecorded.
+    f.arm(3, Action::TimeoutOnly);
+    f.arm(4, Action::TimeoutOnly);
+    let text = message(f.claim("ops", "session-a").unwrap_err());
+    assert!(text.contains("release of dev"), "{text}");
+    assert!(text.contains("WAS written"), "{text}");
+    assert!(text.contains("claim of ops"), "{text}");
+    assert!(text.contains("OutcomeUnknown"), "{text}");
+}
+
+#[test]
+fn role_held_after_a_pre_claim_release_names_the_release_and_keeps_its_code() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a9e00000000001", "old", "session-late");
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 the release of old, 3 the claim insert (an earlier rival lands), 4 re-read.
+    f.arm(
+        3,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a9e00000000002", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-late").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_held");
+            assert!(message.contains("release of old"), "{message}");
+            assert!(message.contains("WAS written"), "{message}");
+        }
+        other => panic!("expected role_held, got {other:?}"),
+    }
+}
+
+#[test]
+fn second_role_refusal_after_a_pre_claim_release_names_the_release() {
+    let f = Fixture::new();
+    stale_claim(&f, "57aae00000000001", "old", "session-a");
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        3,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57aae00000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-a").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_not_permitted");
+            assert!(message.contains("release of old"), "{message}");
+        }
+        other => panic!("expected role_not_permitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_post_claim_loop_names_earlier_releases_the_pre_claim_ones_and_the_failed_one() {
+    let f = Fixture::new();
+    stale_claim(&f, "57abe00000000001", "old", "session-a");
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 release of old, 3 claim insert (two stale second roles land), 4 re-read,
+    // 5 the first stale release (lands), 6 the second: lost.
+    f.arm(
+        3,
+        Action::ForwardThenInjectMany {
+            project,
+            events: vec![
+                stale_json("57abe00000000002", "ops", "session-a"),
+                stale_json("57abe00000000003", "web", "session-a"),
+            ],
+        },
+    );
+    f.arm(6, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    let released: Vec<String> = f
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "release" && e["why"] == "superseded_by_claim")
+        .map(|e| e["role"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(released.len(), 2, "old plus one loop release: {released:?}");
+    let first = released.iter().find(|r| *r != "old").unwrap();
+    let failed = if first == "ops" { "web" } else { "ops" };
+    assert!(
+        text.contains(&format!("release of stale {failed} was not")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "release of stale {first} (superseded_by_claim) WAS written"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("release of old"), "{text}");
+    assert!(text.contains("claim of dev WAS written"), "{text}");
 }
