@@ -417,7 +417,7 @@ fn out_of_range_bounds_and_a_robot_actor_are_refused_before_the_config() {
     ] {
         let (output, out) = f.run(&args);
         assert!(!output.status.success(), "{args:?}");
-        assert_eq!(out["error"], "unknown_command", "{args:?}: {out}");
+        assert_eq!(out["error"], "invalid_argument", "{args:?}: {out}");
     }
 }
 
@@ -435,7 +435,7 @@ fn background_false_is_an_ordinary_argument_error_not_a_silent_background_run() 
             .unwrap();
         assert!(!output.status.success(), "{arg}: clap takes no value");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["error"], "unknown_command", "{arg}: {value}");
+        assert_eq!(value["error"], "invalid_argument", "{arg}: {value}");
         assert!(!output.stdout.is_empty(), "{arg}: the error is printed");
     }
 }
