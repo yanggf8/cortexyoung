@@ -711,3 +711,143 @@ fn unknown_kind_with_an_odd_at_is_still_kept() {
     let e = parse_event(r#"{"id":"u1","kind":"snooze","at":5,"recorded_at":"1"}"#).unwrap();
     assert_eq!((e.kind, e.at), (EventKind::Unknown, None));
 }
+
+/// Issue #12: a `superseded` close carries the newer reminder in `by`, and the closed label
+/// names the other reminder exactly where a duplicate's close names its `of`.
+#[test]
+fn closed_labels_name_the_other_reminder() {
+    let superseded = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close_with_target("c1", "a1", "superseded", "a2ffffff00000001", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(superseded.state, State::Closed);
+    assert_eq!(superseded.label, "superseded by a2ffffff");
+    let duplicate = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close_with_target("c2", "a1", "duplicate", "a3ffffff00000002", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(duplicate.label, "duplicate of a3ffffff");
+    // A plain reason, with or without a target it does not read, stays the bare word.
+    let done = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close("c3", "a1", "done", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(done.label, "done");
+    // A close event with no reason at all keeps the historical fallback.
+    let bare = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            ev("c4", EventKind::Close, Some("a1"), 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(bare.label, "closed");
+    // A superseded close without its `by` (a row some other writer mangled) is still the word.
+    let targetless = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close("c5", "a1", "superseded", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(targetless.label, "superseded");
+}
+
+/// A close event with a target id (`of` for duplicate, `by` for superseded), as the store
+/// writes one.
+fn close_with_target(
+    id: &str,
+    reminder: &str,
+    reason: &str,
+    target: &str,
+    at: i128,
+) -> ReminderEvent {
+    let mut e = close(id, reminder, reason, at);
+    match reason {
+        "duplicate" => e.of = Some(target.to_string()),
+        "superseded" => e.by = Some(target.to_string()),
+        _ => {}
+    }
+    e
+}
+
+/// The stored body of a superseded close round-trips through `parse_event` with its `by`, and
+/// the serialized body keeps `by` beside `reason` and drops it when absent.
+#[test]
+fn a_superseded_close_body_round_trips_with_by() {
+    let mut event = close_with_target("c1", "a1", "superseded", "a2ffffff00000001", 2);
+    let body = serde_json::to_string(&event).unwrap();
+    assert_eq!(
+        body,
+        r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","by":"a2ffffff00000001","recorded_at":"2"}"#
+    );
+    let back = parse_event(&body).unwrap();
+    assert_eq!(
+        (back.kind, back.reason.as_deref(), back.by.as_deref()),
+        (
+            EventKind::Close,
+            Some("superseded"),
+            Some("a2ffffff00000001")
+        )
+    );
+    assert_eq!(back.of, None);
+    // A close without a target serializes exactly as before: no empty `"by":null`.
+    event.by = None;
+    assert_eq!(
+        serde_json::to_string(&event).unwrap(),
+        r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","recorded_at":"2"}"#
+    );
+    // A body straight from a hypothetical other writer, `by` before `reason` in key order,
+    // reads the same.
+    let shuffled = parse_event(
+        r#"{"recorded_at":"9","by":"a2ffffff00000001","reason":"superseded","kind":"close","reminder":"a1","id":"c2"}"#,
+    )
+    .unwrap();
+    assert_eq!(shuffled.by.as_deref(), Some("a2ffffff00000001"));
+    // A field this version does not know is ignored, not refused -- the same lenience an older
+    // binary extends to `by` itself.
+    let future = parse_event(
+        r#"{"id":"c3","kind":"close","reminder":"a1","reason":"done","future":"x","recorded_at":"3"}"#,
+    )
+    .unwrap();
+    assert_eq!(future.reason.as_deref(), Some("done"));
+}
+
+/// The stored shape a cort before `superseded` reads: every field it knew (`of`, no `by`) and
+/// no `deny_unknown_fields`, so serde's default ignores the new key. This is the in-tree proof
+/// an older binary parses the new body: it reads a close whose reason is the opaque word
+/// `superseded` and acts on nothing `by` names.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct OldCloseEvent {
+    id: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<String>,
+    recorded_at: String,
+}
+
+#[test]
+fn an_older_cort_parses_a_superseded_close_body() {
+    let body = r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","by":"a2ffffff00000001","recorded_at":"2"}"#;
+    let old: OldCloseEvent = serde_json::from_str(body).unwrap();
+    assert_eq!(old.kind, "close");
+    assert_eq!(old.reason.as_deref(), Some("superseded"));
+    assert_eq!(old.of, None);
+    // And the current `parse_event` path, given the body the old struct would write back.
+    let back = parse_event(&serde_json::to_string(&old).unwrap()).unwrap();
+    assert_eq!(back.kind, EventKind::Close);
+    assert_eq!(back.by, None);
+}

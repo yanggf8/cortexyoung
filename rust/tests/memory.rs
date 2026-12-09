@@ -96,7 +96,10 @@ fn alias_write_requires_exactly_one_source() {
                 .unwrap();
             assert!(!output.status.success());
             let error: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(error["error"], "unknown_command");
+            // An argument error since issue #12, with the path clap refused, not
+            // `unknown_command` with the top-level list.
+            assert_eq!(error["error"], "invalid_argument", "{error}");
+            assert_eq!(error["detail"]["command"], format!("memory alias {action}"));
         }
     }
 }

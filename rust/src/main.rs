@@ -14,7 +14,7 @@ use cort::incremental::{incremental_index, RebuildPolicy};
 use cort::indexer::{
     canonicalize_root, full_index, git_head_of, status_of, CanonicalRoot, IndexError,
 };
-use cort::render::{parse_format, render, render_error, Format};
+use cort::render::{parse_format, render, render_error, ErrorOutput, Format};
 use cort::settings;
 use cort::settings_kimi;
 use cort::settings_toml;
@@ -113,7 +113,7 @@ fn remind_usage_value() -> Value {
     verbs_usage_value(
         RemindArgs::command(),
         "cort remind",
-        "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset).",
+        "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>.",
     )
 }
 
@@ -563,15 +563,221 @@ fn also_query(raw: &str) -> Result<String, String> {
     }
 }
 
-fn clap_fail(err: clap::Error) -> CortError {
-    CortError::new(
-        "unknown_command",
-        json!({
-            "command": Value::Null,
-            "known": KNOWN_COMMANDS,
-            "message": err.to_string(),
-        }),
-    )
+/// The subcommand path `args` reached inside `command`, and the node that path names: positional
+/// values and flags never name a subcommand, so the walk stops at the first token that is not
+/// one and the path is never polluted by an id or a date ("remind close", never
+/// "remind close 9681143d").
+fn subcommand_walk<'a>(
+    path: &str,
+    args: &[String],
+    command: &'a clap::Command,
+) -> (String, &'a clap::Command) {
+    let mut node = command;
+    let mut reached = path.to_string();
+    for token in before_separator(args) {
+        let Some(sub) = node.find_subcommand(token.as_str()) else {
+            break;
+        };
+        reached.push(' ');
+        reached.push_str(token);
+        node = sub;
+    }
+    (reached, node)
+}
+
+/// The argument a clap context string names: its first word (`--reason <REASON>` is `--reason`),
+/// with the angle brackets of a group spelling (`<--a <A>|--b <B>>`) taken off first so the
+/// answer still starts with a flag.
+fn clap_arg_name(raw: &str) -> &str {
+    let stripped = raw
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(raw);
+    stripped.split_whitespace().next().unwrap_or(stripped)
+}
+
+/// Drop ANSI styling from a clap-rendered fragment. Kept defensively: clap colours its
+/// rendered errors when its stderr is a TTY (ColorChoice::Auto), and neither detail JSON nor a
+/// lean stderr line may carry escape codes. The tests run on pipes and never exercise this, so
+/// without the strip a stray `ESC[` would first appear in a line an agent pipes somewhere
+/// else.
+fn plain_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // `ESC [ ... m`: skip the sequence; anything else malformed keeps the byte, it is
+        // content.
+        if chars.next() != Some('[') {
+            out.push(c);
+            continue;
+        }
+        for c in chars.by_ref() {
+            if c.is_ascii_alphabetic() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// clap's message with the usage dump dropped but the `tip:` lines kept: everything from the
+/// diagnosis up to the `Usage:` line, minus blanks and the `For more information` trailer. The
+/// usage block carries the whole option list -- exactly what buried the real error in issue #12
+/// -- while a `tip: a similar argument exists: '--reason'` line is part of the diagnosis itself,
+/// so it stays (round 2).
+fn clap_message(err: &clap::Error) -> String {
+    let rendered = plain_ansi(&err.to_string());
+    let kept: Vec<&str> = rendered
+        .lines()
+        .take_while(|line| !line.starts_with("Usage:"))
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("For more information"))
+        .collect();
+    if kept.is_empty() {
+        rendered.trim_end().to_string()
+    } else {
+        kept.join("\n")
+    }
+}
+
+/// A clap parse failure of the command named `path` ("remind"), mapped to cort's error
+/// vocabulary. `args` are the words clap was parsing (the slice after the command word) and
+/// `command` the same group's `Command`; together they name the subcommand path the caller
+/// actually reached, so `detail.command` is `"remind close"`, never null.
+///
+/// An unrecognized subcommand keeps `unknown_command` and answers with the valid continuations
+/// of the path reached (the top level answers from `dispatch` with `KNOWN_COMMANDS`); so does
+/// clap's help-on-missing-subcommand, which is the same question ("which verbs exist") and was
+/// answered the same way before. Every other failure -- a bad value, an unknown flag, a missing
+/// or conflicting argument -- is `invalid_argument` naming the argument clap refused. Before
+/// this split every one of them reported `unknown_command` with the whole top-level command
+/// list, and an agent piping `--format lean` output read the failure as success (issue #12).
+/// `--help`/`--version` never arrive here: `main` intercepts them first, and the arg structs
+/// carry no such flag.
+fn clap_fail(path: &str, args: &[String], command: &clap::Command, err: clap::Error) -> CortError {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let (reached, node) = subcommand_walk(path, args, command);
+    let context_string = |kind: ContextKind| -> Option<String> {
+        match err.get(kind) {
+            Some(ContextValue::String(one)) => Some(one.clone()),
+            _ => None,
+        }
+    };
+    // clap's did-you-mean, when it has one: the argument it thinks was mistyped
+    // (`--reson` → `--reason`), else the value, else the first suggested subcommand. It rides
+    // in detail as `suggest` and the lean error line ends with `(did you mean '--reason'?)`.
+    let suggest = context_string(ContextKind::SuggestedArg)
+        .or_else(|| context_string(ContextKind::SuggestedValue))
+        .or_else(|| match err.get(ContextKind::SuggestedSubcommand) {
+            Some(ContextValue::Strings(list)) => list.first().cloned(),
+            _ => None,
+        });
+    match err.kind() {
+        ErrorKind::InvalidSubcommand
+        | ErrorKind::DisplayHelp
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        | ErrorKind::DisplayVersion => {
+            let typed = context_string(ContextKind::InvalidSubcommand);
+            let command =
+                typed.map_or_else(|| reached.clone(), |typed| format!("{reached} {typed}"));
+            let known: Vec<String> = node
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_string())
+                .collect();
+            // clap's help-shaped errors keep their whole rendered text as the message: it is
+            // the usage the caller asked for by omitting the verb, not a dump hiding a
+            // diagnosis.
+            let message = if err.kind() == ErrorKind::InvalidSubcommand {
+                clap_message(&err)
+            } else {
+                plain_ansi(&err.to_string())
+            };
+            let mut detail = json!({
+                "command": command,
+                "known": known,
+                "message": message,
+            });
+            if let Some(suggest) = suggest {
+                detail["suggest"] = json!(suggest);
+            }
+            CortError::new("unknown_command", detail)
+        }
+        _ => {
+            let argument = match err.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(one)) => Some(clap_arg_name(one).to_string()),
+                Some(ContextValue::Strings(list)) => {
+                    let names: Vec<String> =
+                        list.iter().map(|s| clap_arg_name(s).to_string()).collect();
+                    (!names.is_empty()).then(|| names.join(", "))
+                }
+                _ => None,
+            };
+            // A conflict built with `Command::error` (the `--of`/`--by` pairing refusal) carries
+            // no InvalidArg context; its message opens with the flag it refuses, so that word is
+            // the argument. Genuine clap conflicts carry the context and never reach this.
+            let argument = argument.or_else(|| {
+                (err.kind() == ErrorKind::ArgumentConflict)
+                    .then(|| {
+                        plain_ansi(&err.to_string())
+                            .split_whitespace()
+                            .find(|word| word.starts_with("--"))
+                            .map(|word| {
+                                word.chars()
+                                    .take_while(|c| {
+                                        c.is_ascii_alphanumeric() || *c == '-' || *c == '_'
+                                    })
+                                    .collect::<String>()
+                            })
+                            .filter(|word| word.len() > 2)
+                    })
+                    .flatten()
+            });
+            let expected = match err.get(ContextKind::ValidValue) {
+                Some(ContextValue::Strings(list)) => json!(list),
+                _ => Value::Null,
+            };
+            let value = context_string(ContextKind::InvalidValue);
+            let mut detail = json!({
+                "command": reached,
+                "message": clap_message(&err),
+            });
+            if let Some(argument) = argument {
+                detail["argument"] = json!(argument);
+            }
+            if !expected.is_null() {
+                detail["expected"] = expected;
+            }
+            if let Some(value) = value {
+                detail["value"] = json!(value);
+            }
+            if let Some(suggest) = suggest {
+                detail["suggest"] = json!(suggest);
+            }
+            CortError::new("invalid_argument", detail)
+        }
+    }
+}
+
+/// The extra-direction half of the `--of`/`--by` pairing rule. The missing direction is
+/// declared on the arguments themselves (`required_if_eq("reason", "duplicate")` on `--of`,
+/// `required_if_eq("reason", "superseded")` on `--by`), so clap refuses it as its own
+/// MissingRequiredArgument naming the flag. The other direction -- `--of` beside a reason that
+/// is not duplicate, `--by` beside one that is not superseded -- has no declarative form in
+/// clap 4: conflicts are unconditional argument-id pairs, and there is no conflicts-if-equal.
+/// So the refusal is built with clap's own `Command::error(ArgumentConflict, …)` and mapped by
+/// `clap_fail` exactly like a parse refusal, coming back `invalid_argument` naming the flag
+/// rather than as a hand-built error shape. The store re-checks both directions for library
+/// callers.
+fn pairing_fail(args: &[String], flag: &str, allowed: &str) -> CortError {
+    let mut cmd = RemindArgs::command();
+    let err = cmd.error(
+        clap::error::ErrorKind::ArgumentConflict,
+        format!("{flag} is only for --reason {allowed}"),
+    );
+    clap_fail("remind", args, &cmd, err)
 }
 
 fn cwd() -> PathBuf {
@@ -1097,13 +1303,17 @@ enum RemindAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
-    /// Close as done, moot, or a duplicate of another reminder.
+    /// Close as done, moot, a duplicate of another reminder, or superseded by a newer one.
     Close {
         id: String,
-        #[arg(long, value_parser = ["done", "moot", "duplicate"])]
+        #[arg(long, value_parser = ["done", "moot", "duplicate", "superseded"])]
         reason: String,
-        #[arg(long)]
+        /// The kept reminder, when the reason is duplicate.
+        #[arg(long, value_name = "ID", required_if_eq("reason", "duplicate"))]
         of: Option<String>,
+        /// The newer reminder's id.
+        #[arg(long, value_name = "ID", required_if_eq("reason", "superseded"))]
+        by: Option<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
@@ -2523,7 +2733,8 @@ fn remove_from(fmt: SettingsFormat, path: &Path) -> Result<cort::settings::Outco
 }
 
 fn cmd_internal_shim(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = InternalShimArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = InternalShimArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("internal-shim", args, &InternalShimArgs::command(), e))?;
     Ok(Emit {
         render_command: Some("internal-shim-lean"),
         format: Format::Lean,
@@ -2557,7 +2768,8 @@ fn cmd_internal_manifest_keys(_usage: &mut UsageEvent) -> Result<Emit, CortError
 }
 
 fn cmd_hook_install(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = HookInstallArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = HookInstallArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("hook-install", args, &HookInstallArgs::command(), e))?;
     if a.all {
         return hook_install_all(&a);
     }
@@ -2669,7 +2881,8 @@ fn cmd_hook_install(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, Co
 }
 
 fn cmd_index(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = IndexArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = IndexArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("index", args, &IndexArgs::command(), e))?;
     let bin = pin_bin()?;
     let root = a.root.unwrap_or_else(cwd);
     // Unlike the hooks, a foreground index WAITS (spec §3c: killing user foreground work
@@ -2802,7 +3015,8 @@ fn cmd_index(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError>
 }
 
 fn cmd_status(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = RootArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = RootArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("status", args, &RootArgs::command(), e))?;
     let root = a.root.unwrap_or_else(cwd);
     let canon = match canonicalize_root(&root) {
         Ok(c) => c,
@@ -2878,7 +3092,8 @@ fn cmd_status(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
 }
 
 fn cmd_projects(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = ProjectsArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = ProjectsArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("projects", args, &ProjectsArgs::command(), e))?;
 
     let mut n_drifted = 0u64;
     let mut n_unreadable = 0u64;
@@ -2960,7 +3175,8 @@ fn cmd_projects(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortEr
 }
 
 fn cmd_delete(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = RootArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = RootArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("delete", args, &RootArgs::command(), e))?;
     let root = a.root.unwrap_or_else(cwd);
     let canon = match canonicalize_root(&root) {
         Ok(c) => c,
@@ -3005,7 +3221,8 @@ fn cmd_delete(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
 }
 
 fn cmd_impact(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = ImpactArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = ImpactArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("impact", args, &ImpactArgs::command(), e))?;
     let symbol = a.symbol.filter(|s| !s.is_empty()).ok_or_else(|| {
         CortError::new(
             "missing_symbol",
@@ -3051,7 +3268,8 @@ fn cmd_impact(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
 }
 
 fn cmd_usage(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = UsageArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = UsageArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("usage", args, &UsageArgs::command(), e))?;
     let days = usage::parse_usage_days(a.days.as_deref())?;
     let format = resolve_fmt(a.format.as_deref())?;
     let payload = match usage::usage_db_path() {
@@ -3066,7 +3284,8 @@ fn cmd_usage(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError
 }
 
 fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = MemoryArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = MemoryArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("memory", args, &MemoryArgs::command(), e))?;
     let value = match a.action {
         MemoryAction::Alias { action } => match action {
             AliasAction::Add(args) => serde_json::to_value(
@@ -3520,7 +3739,8 @@ fn remind_error(error: cort::memory_store::LedgerError) -> CortError {
 
 fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     use cort::remind_store::{self, AddArgs, CloseReason, ListFilter};
-    let a = RemindArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = RemindArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("remind", args, &RemindArgs::command(), e))?;
     // The row names the verb and the declared harness only: reminder text, notes, ids,
     // dates and search terms are the user's words and never enter usage.db.
     let (verb, harness, root, format) = match &a.action {
@@ -3621,34 +3841,32 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             id,
             reason,
             of,
+            by,
             note,
             harness,
             root,
             format: _,
         } => {
-            // The --of rule needs no network either: duplicate requires --of, and --of is
-            // only for duplicate. Same words as the store, which re-checks them.
-            match (reason == "duplicate", of.as_deref()) {
-                (true, None) => {
-                    return Err(memory_error(
-                        "remind_of_required: --reason duplicate needs --of <id>".into(),
-                    ))
-                }
-                (false, Some(_)) => {
-                    return Err(memory_error(
-                        "remind_of_unexpected: --of is only for --reason duplicate".into(),
-                    ))
-                }
-                _ => {}
+            // The pairing rules need no network: clap itself refuses the missing direction
+            // (`required_if_eq` on --of/--by); the extra direction is refused through clap's
+            // own error machinery (`pairing_fail`), and the store re-checks both for library
+            // callers.
+            if reason != "duplicate" && of.is_some() {
+                return Err(pairing_fail(args, "--of", "duplicate"));
+            }
+            if reason != "superseded" && by.is_some() {
+                return Err(pairing_fail(args, "--by", "superseded"));
             }
             let reason = match reason.as_str() {
                 "done" => CloseReason::Done,
                 "moot" => CloseReason::Moot,
+                "superseded" => CloseReason::Superseded,
                 _ => CloseReason::Duplicate,
             };
             (
                 "remind-close",
-                remind_store::close(&root, &id, reason, of, note, harness).map_err(remind_error)?,
+                remind_store::close(&root, &id, reason, of, by, note, harness)
+                    .map_err(remind_error)?,
             )
         }
     };
@@ -3661,7 +3879,8 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
 
 fn cmd_question(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     use cort::question_store::{self, AddArgs, CloseReason, ListFilter};
-    let a = QuestionArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = QuestionArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("question", args, &QuestionArgs::command(), e))?;
     // The row names the verb and the declared harness only: question text, answers, quotes,
     // option text, search terms and labels are the user's words and never enter usage.db.
     let (verb, harness, root, format) = match &a.action {
@@ -4072,7 +4291,8 @@ fn require_measure_config(code: &'static str) -> Result<(), CortError> {
 }
 
 fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = MeasureArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    let a = MeasureArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("measure", args, &MeasureArgs::command(), e))?;
     let value = match a.action {
         MeasureAction::Configure { url, token_stdin } => {
             if !token_stdin {
@@ -4366,23 +4586,27 @@ fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortErr
     })
 }
 
+/// The format to render an error in when parsing itself failed and no parsed `--format`
+/// exists: the words are read the way clap reads them -- `-f lean` and `--format lean` as
+/// pairs, `-f=lean`, `-flean` and `--format=lean` attached (clap strips a leading `=` from an
+/// attached short value) -- and never past a `--`, after which the words are a value, not
+/// cort's to interpret (`cort hook-gate set -- /path/gate --format lean` configures a gate
+/// that takes `--format`).
 fn peek_format(args: &[String]) -> Format {
+    let tokens: Vec<&String> = before_separator(args).collect();
     let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-f" || args[i] == "--format" {
-            if let Some(v) = args.get(i + 1) {
-                if let Some(fmt) = parse_format(Some(v)) {
-                    return fmt;
-                }
-            }
-        } else if let Some(rest) = args[i].strip_prefix("-f=") {
-            if let Some(fmt) = parse_format(Some(rest)) {
-                return fmt;
-            }
-        } else if let Some(rest) = args[i].strip_prefix("--format=") {
-            if let Some(fmt) = parse_format(Some(rest)) {
-                return fmt;
-            }
+    while i < tokens.len() {
+        let value = if tokens[i] == "-f" || tokens[i] == "--format" {
+            i += 1;
+            tokens.get(i).map(|v| v.as_str())
+        } else {
+            tokens[i]
+                .strip_prefix("--format=")
+                .or_else(|| tokens[i].strip_prefix("-f="))
+                .or_else(|| tokens[i].strip_prefix("-f"))
+        };
+        if let Some(fmt) = value.and_then(|v| parse_format(Some(v))) {
+            return fmt;
         }
         i += 1;
     }
@@ -4566,19 +4790,28 @@ fn main() {
                 }
             }
             let format = peek_format(&args);
-            let rendered = render_error(format, &err);
-            if !background_measure {
-                print!("{rendered}");
-            }
+            // A lean error is one line on stderr and nothing on stdout: the JSON error kept
+            // printing pretty JSON, so a `--format lean` caller piping through `tail` saw only
+            // `}` and read the failure as success (issue #12).
+            let rendered = match render_error(format, &err) {
+                ErrorOutput::Stdout(text) => {
+                    if !background_measure {
+                        print!("{text}");
+                    }
+                    text.len()
+                }
+                ErrorOutput::Stderr(line) => {
+                    if !background_measure {
+                        eprint!("{line}");
+                    }
+                    line.len()
+                }
+            };
             finish_record(
                 &usage_ev,
                 "error",
                 Some(&err.code),
-                if background_measure {
-                    0
-                } else {
-                    rendered.len()
-                },
+                if background_measure { 0 } else { rendered },
             );
             std::process::exit(1);
         }

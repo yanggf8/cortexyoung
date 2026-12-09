@@ -476,6 +476,51 @@ fn an_unknown_command_is_still_a_failure_not_usage() {
     let p = payload(&r);
     assert_eq!(p["error"], "unknown_command");
     assert_eq!(p["detail"]["command"], "nope");
+    // The top level still answers with the whole command list (issue #12 kept this and only
+    // split argument errors off).
+    assert!(p["detail"]["known"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("remind")));
+    // Round 2: the top-level detail carries no message, so lean keeps `command=` and the
+    // `known=` list (joined with `|`) rather than the bare code.
+    let lean = run_cort(&["nope", "--format", "lean"], &cwd, &cache);
+    assert_eq!(lean.code, 1);
+    assert_eq!(lean.stdout, "", "stdout must stay empty");
+    assert_eq!(lean.stderr.lines().count(), 1, "stderr={:?}", lean.stderr);
+    assert!(
+        lean.stderr
+            .starts_with("error: unknown_command command=nope known="),
+        "stderr={:?}",
+        lean.stderr
+    );
+    assert!(lean.stderr.contains("remind"), "stderr={:?}", lean.stderr);
+}
+
+/// Issue #12: an argument error is `invalid_argument` naming the command path and the argument
+/// clap refused, never `unknown_command` with the whole top-level list and a null command.
+#[test]
+fn an_argument_error_is_invalid_argument_with_the_command_path() {
+    let (_p, cwd, _c, cache) = sandbox();
+    // `--format` is not a flag of `memory recall`; requested as json, the error is the pretty
+    // envelope on stdout exactly as before.
+    let r = run_cort(&["memory", "recall", "x", "--format", "json"], &cwd, &cache);
+    assert_eq!(r.code, 1);
+    let p = payload(&r);
+    assert_eq!(p["error"], "invalid_argument", "stdout={:?}", r.stdout);
+    assert_eq!(p["detail"]["command"], "memory recall");
+    assert_eq!(p["detail"]["argument"], "--format");
+    assert!(p["detail"].get("known").is_none(), "stdout={:?}", r.stdout);
+    // Requested as lean, the same refusal is exactly one `error:` line on stderr and nothing
+    // on stdout: the JSON envelope under `| tail -1` showed only `}` and read as success.
+    let lean = run_cort(&["memory", "recall", "x", "--format", "lean"], &cwd, &cache);
+    assert_eq!(lean.code, 1);
+    assert_eq!(lean.stdout, "", "stdout must stay empty");
+    assert_eq!(
+        lean.stderr, "error: invalid_argument --format: unexpected argument '--format' found\n",
+        "stderr={:?}",
+        lean.stderr
+    );
 }
 
 /// D-46
@@ -585,6 +630,16 @@ fn missing_symbol_is_a_structured_error_not_a_panic() {
     let impact = run_cort(&["impact"], &cwd, &cache);
     assert_eq!(impact.code, 1);
     assert_eq!(payload(&impact)["error"], "missing_symbol");
+    // Round 2: the detail carries no message, so the lean line keeps its scalar fields instead
+    // of dropping to the bare code -- the hint is the whole diagnosis here.
+    let lean = run_cort(&["impact", "--format", "lean"], &cwd, &cache);
+    assert_eq!(lean.code, 1);
+    assert_eq!(lean.stdout, "", "stdout must stay empty");
+    assert_eq!(
+        lean.stderr, "error: missing_symbol hint='cort impact --symbol <name>'\n",
+        "stderr={:?}",
+        lean.stderr
+    );
 }
 
 /// The coverage screen reached only through its `attach()` unit tests until now -- the audit noted
@@ -3336,7 +3391,9 @@ fn a_query_word_help_is_a_query_and_not_a_request_for_usage() {
 }
 
 /// Several queries take `--also`; a second positional word is still clap's error, so an
-/// unquoted `recall deploy plan` can never silently become two one-word queries.
+/// unquoted `recall deploy plan` can never silently become two one-word queries. Since issue
+/// #12 that is `invalid_argument` naming the command path, not `unknown_command` with the whole
+/// top-level list.
 #[test]
 fn unquoted_two_word_query_is_refused() {
     let (_p, cwd, _c, cache) = sandbox();
@@ -3350,7 +3407,13 @@ fn unquoted_two_word_query_is_refused() {
     );
     assert_ne!(r.code, 0);
     let p = payload(&r);
-    assert_eq!(p["error"], "unknown_command", "stdout={:?}", r.stdout);
+    assert_eq!(p["error"], "invalid_argument", "stdout={:?}", r.stdout);
+    assert_eq!(
+        p["detail"]["command"], "memory recall",
+        "stdout={:?}",
+        r.stdout
+    );
+    assert_eq!(p["detail"]["argument"], "plan", "stdout={:?}", r.stdout);
     assert!(
         p["detail"]["message"]
             .as_str()
@@ -3359,6 +3422,7 @@ fn unquoted_two_word_query_is_refused() {
         "stdout={:?}",
         r.stdout
     );
+    assert!(p["detail"].get("known").is_none(), "stdout={:?}", r.stdout);
 }
 
 /// `--also` and `--keys [--lean]` parse and reach the read (here: no connection configured,
@@ -3396,7 +3460,13 @@ fn recall_also_keys_and_lean_parse() {
     );
     assert_ne!(r.code, 0);
     let p = payload(&r);
-    assert_eq!(p["error"], "unknown_command", "stdout={:?}", r.stdout);
+    assert_eq!(p["error"], "invalid_argument", "stdout={:?}", r.stdout);
+    assert_eq!(
+        p["detail"]["command"], "memory recall",
+        "stdout={:?}",
+        r.stdout
+    );
+    assert_eq!(p["detail"]["argument"], "--keys", "stdout={:?}", r.stdout);
     let message = p["detail"]["message"].as_str().unwrap();
     assert!(message.contains("--keys"), "{message}");
 }
@@ -3417,7 +3487,8 @@ fn blank_also_is_refused() {
         );
         assert_ne!(r.code, 0);
         let p = payload(&r);
-        assert_eq!(p["error"], "unknown_command", "stdout={:?}", r.stdout);
+        assert_eq!(p["error"], "invalid_argument", "stdout={:?}", r.stdout);
+        assert_eq!(p["detail"]["argument"], "--also", "stdout={:?}", r.stdout);
         let message = p["detail"]["message"].as_str().unwrap();
         assert!(message.contains("--also needs a query"), "{message}");
     }
