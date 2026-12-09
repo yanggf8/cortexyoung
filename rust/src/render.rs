@@ -383,6 +383,12 @@ fn error_line(err: &CortError) -> String {
                 err.code
             )
         }
+        // A `remind_too_long` message already opens with its argument
+        // (`--text is 700 characters; ...`), so the generic `argument:` prefix
+        // would print it twice.
+        _ if err.code == "remind_too_long" && message().is_some() => {
+            format!("{} {}", err.code, message().unwrap())
+        }
         (Some(argument), _, _) if message().is_some() => {
             format!("{} {argument}: {}", err.code, message().unwrap())
         }
@@ -421,6 +427,14 @@ fn error_line(err: &CortError) -> String {
     }
     if let Some(suggest) = detail.get("suggest").and_then(Value::as_str) {
         line.push_str(&format!(" (did you mean '{suggest}'?)"));
+    }
+    // A structured hint rides along in the same `hint='<text>'` shape the scalar
+    // fallback above prints for a message-less error, so a lean caller sees it on a
+    // message-carrying one too (issue #14: `hint='free text goes in --note'`).
+    if message().is_some() {
+        if let Some(hint) = detail.get("hint").and_then(Value::as_str) {
+            line.push_str(&format!(" hint='{hint}'"));
+        }
     }
     line.replace(['\n', '\r', '\t'], " ")
 }

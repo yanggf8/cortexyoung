@@ -10,7 +10,7 @@ use crate::question;
 use crate::question::Dedup;
 use crate::remind::{
     self, check_not_past, classify, fold, kind_name, parse_on, resolve_prefix, validate_add,
-    validate_note, EventKind, Folded, Reminder, ReminderEvent, State,
+    validate_note, validate_text, EventKind, Folded, Reminder, ReminderEvent, State,
 };
 use crate::remote::{Cell, Stmt};
 use serde_json::{json, Value};
@@ -29,6 +29,10 @@ pub struct AddArgs {
     pub blocks: Option<String>,
     pub harness: Option<String>,
     pub force: bool,
+    /// Close this reminder as `superseded --by` the new one, in the same write.
+    pub supersedes: Option<String>,
+    /// Run every check and report the event that would be written; write nothing.
+    pub dry_run: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,8 @@ struct Snap<'a> {
     read_at: i128,
     now: i128,
     events: Vec<ReminderEvent>,
+    /// A dry run never settles a snapshot: no probe ever writes, locally either.
+    dry_run: bool,
 }
 
 impl<'a> Snap<'a> {
@@ -130,23 +136,35 @@ impl<'a> Snap<'a> {
             read_at,
             now,
             events: crate::remind_snapshot::snapshot_events(&folded.reminders),
+            dry_run: false,
         }
     }
 
+    fn probing(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
     fn save(&self, written: Option<&ReminderEvent>) {
+        self.save_many(written.map(std::slice::from_ref).unwrap_or(&[]))
+    }
+
+    fn save_many(&self, written: &[ReminderEvent]) {
+        if self.dry_run {
+            return;
+        }
         // A confirmed write is stamped with the clock after the confirmation, not before the
         // read: otherwise a recall that started between this read and the write, and so never
         // saw the event, would look newer and could drop a close this machine just confirmed.
-        let (events, read_at) = match written {
-            None => (self.events.clone(), self.read_at),
-            Some(event) => {
-                let mut all = self.events.clone();
-                all.push(event.clone());
-                (
-                    crate::remind_snapshot::snapshot_events(&fold(all, self.now).reminders),
-                    now_ns().unwrap_or(self.read_at),
-                )
-            }
+        let (events, read_at) = if written.is_empty() {
+            (self.events.clone(), self.read_at)
+        } else {
+            let mut all = self.events.clone();
+            all.extend(written.iter().cloned());
+            (
+                crate::remind_snapshot::snapshot_events(&fold(all, self.now).reminders),
+                now_ns().unwrap_or(self.read_at),
+            )
         };
         let snapshot = crate::remind_snapshot::Snapshot::new(self.project, read_at, events);
         let _ = crate::remind_snapshot::write_snapshot(&crate::data_dir::data_dir(), &snapshot);
@@ -158,6 +176,24 @@ impl<'a> Snap<'a> {
         let result = write_event(ledger, self.project, event);
         match &result {
             Ok(()) => self.save(Some(event)),
+            Err(LedgerError::OutcomeUnknown { .. }) => {}
+            Err(_) => self.save(None),
+        }
+        result
+    }
+
+    /// Write the add and its superseded close in one pipeline request, settling the
+    /// snapshot from what actually landed.
+    fn write_pair(
+        &self,
+        ledger: &Ledger,
+        add: &ReminderEvent,
+        close: &ReminderEvent,
+    ) -> Result<PairWrite, LedgerError> {
+        let result = write_pair_events(ledger, self.project, add, close);
+        match &result {
+            Ok(PairWrite::Written) => self.save_many(&[add.clone(), close.clone()]),
+            Ok(PairWrite::AddedOnly) => self.save(Some(add)),
             Err(LedgerError::OutcomeUnknown { .. }) => {}
             Err(_) => self.save(None),
         }
@@ -190,6 +226,8 @@ fn new_event(
         of: None,
         by: None,
         note: None,
+        retracts: None,
+        retract_note: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
@@ -231,6 +269,97 @@ fn write_event(ledger: &Ledger, project: &str, event: &ReminderEvent) -> Result<
     }
 }
 
+/// What a paired add+close write landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairWrite {
+    /// Both events are in the database.
+    Written,
+    /// The add landed but its superseded close did not: the older reminder is still
+    /// open and the caller is told the exact command that closes it.
+    AddedOnly,
+}
+
+fn insert_stmt(project: &str, event: &ReminderEvent) -> Result<Stmt, LedgerError> {
+    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    Ok(Stmt::new(
+        INSERT,
+        vec![
+            Cell::Text(project.into()),
+            Cell::Text(event.id.clone()),
+            Cell::Text(body),
+        ],
+    ))
+}
+
+/// Whether `id` is in the database. An unreadable answer is `OutcomeUnknown` for it,
+/// the same settlement `write_event` makes for one event.
+fn find_id(
+    ledger: &Ledger,
+    project: &str,
+    id: &str,
+    kind: crate::remote::ErrorKind,
+) -> Result<bool, LedgerError> {
+    match ledger.db().execute(
+        FIND,
+        vec![Cell::Text(project.into()), Cell::Text(id.into())],
+    ) {
+        Ok(found) => Ok(!found.rows.is_empty()),
+        Err(_) => Err(LedgerError::OutcomeUnknown {
+            id: id.to_string(),
+            key: None,
+            kind,
+        }),
+    }
+}
+
+/// Insert the add and the superseded close as two statements of one pipeline request,
+/// so they land together or (on a lost answer) are settled by reading both ids back.
+fn write_pair_events(
+    ledger: &Ledger,
+    project: &str,
+    add: &ReminderEvent,
+    close: &ReminderEvent,
+) -> Result<PairWrite, LedgerError> {
+    let settle =
+        |ledger: &Ledger, kind: crate::remote::ErrorKind| -> Result<PairWrite, LedgerError> {
+            match (
+                find_id(ledger, project, &add.id, kind)?,
+                find_id(ledger, project, &close.id, kind)?,
+            ) {
+                (true, true) => Ok(PairWrite::Written),
+                (true, false) => Ok(PairWrite::AddedOnly),
+                (false, _) => Err(LedgerError::NotRecorded { kind }),
+            }
+        };
+    let stmts = [insert_stmt(project, add)?, insert_stmt(project, close)?];
+    match pipeline_provisioned(ledger.db(), &stmts) {
+        Ok(results) if results.len() == 2 && results.iter().all(|r| r.affected_row_count == 1) => {
+            Ok(PairWrite::Written)
+        }
+        // An affected count that is not one each (an id collision) settles by reads,
+        // like a lost answer; there is no remote kind to blame, so the read-back's own
+        // failure is reported for the add.
+        Ok(_) => settle(ledger, crate::remote::ErrorKind::Sql),
+        Err(error) if outcome_unknown(error.kind) => settle(ledger, error.kind),
+        Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+    }
+}
+
+/// The dry-run answer: the event(s) the real command would have written, nothing
+/// written. `would_write` keeps the stored `kind`, unlike [`event_json`].
+fn dry_payload(events: &[ReminderEvent]) -> Value {
+    let values: Vec<Value> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap_or_else(|_| json!({"id": e.id})))
+        .collect();
+    let would_write = if values.len() == 1 {
+        values.into_iter().next().unwrap_or(Value::Null)
+    } else {
+        Value::Array(values)
+    };
+    json!({"dry_run": true, "would_write": would_write})
+}
+
 fn event_json(event: &ReminderEvent) -> Value {
     let mut value = serde_json::to_value(event).unwrap_or_else(|_| json!({"id": event.id}));
     if let Some(map) = value.as_object_mut() {
@@ -240,7 +369,11 @@ fn event_json(event: &ReminderEvent) -> Value {
 }
 
 /// One reminder as it stands: the effective date (the newest defer before the close, else the
-/// add) with its lead, the state and label at `now`, and the add's text.
+/// add) with its lead, the state and label at `now`, the current text (the newest `edit`
+/// before the close, else the add's) and the latest unretracted note under it. With
+/// `with_events` (one reminder, `list <id>`) the history follows: every event, each `edit`
+/// carrying the `previous_text` it replaced, and `notes` numbering every note by the
+/// position `note rm <id> <n>` takes, retracted ones flagged.
 fn reminder_json(r: &Reminder, with_events: bool) -> Value {
     let mut value = json!({
         "id": r.add.id,
@@ -249,10 +382,13 @@ fn reminder_json(r: &Reminder, with_events: bool) -> Value {
         "due_at": r.effective.due_at.to_string(),
         "state": r.state,
         "label": r.label,
-        "text": r.add.text.clone().unwrap_or_default(),
+        "text": r.text,
         "lead": r.lead,
         "last_activity": r.last_activity,
     });
+    if let Some(note) = &r.latest_note {
+        value["note"] = json!(note);
+    }
     if let Some(at) = &r.effective.at {
         value["at"] = json!(at);
     }
@@ -266,12 +402,22 @@ fn reminder_json(r: &Reminder, with_events: bool) -> Value {
         value["close"] = event_json(close);
     }
     if with_events {
-        value["events"] = Value::Array(
-            r.events
-                .iter()
-                .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
-                .collect(),
-        );
+        let mut current = r.add.text.clone().unwrap_or_default();
+        let mut events = Vec::with_capacity(r.events.len());
+        for e in &r.events {
+            let mut shown = serde_json::to_value(e).unwrap_or(Value::Null);
+            if e.kind == EventKind::Edit {
+                if let Some(map) = shown.as_object_mut() {
+                    map.insert("previous_text".into(), json!(current));
+                }
+            }
+            if let Some(t) = &e.text {
+                current = t.clone();
+            }
+            events.push(shown);
+        }
+        value["events"] = Value::Array(events);
+        value["notes"] = serde_json::to_value(&r.notes).unwrap_or(Value::Null);
     }
     value
 }
@@ -310,47 +456,105 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
     // Refused before any network round trip: a past date needs no read to answer.
     check_not_past(&due, now_ns()?)?;
     let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
-    let snap = Snap::new(&project, &folded, read_at, now);
+    let snap = Snap::new(&project, &folded, read_at, now).probing(args.dry_run);
     let by_id = |id: &String| folded.reminders.iter().find(|r| &r.add.id == id);
+    // `--supersedes` is validated against the fold before anything is written: the
+    // target must exist and still be open. A same-text, same-instant `exists` naming
+    // only that target is a re-file of it, not a duplicate of something else.
+    let superseded_id = match &args.supersedes {
+        Some(prefix) => {
+            let target = find(&folded, prefix).inspect_err(|_| snap.save(None))?;
+            let target_id = target.add.id.clone();
+            if let Some(close) = &target.close {
+                snap.save(None);
+                return Err(LedgerError::Message(format!(
+                    "remind_closed: {target_id} is already closed ({})",
+                    close.reason.as_deref().unwrap_or("-")
+                )));
+            }
+            Some(target_id)
+        }
+        None => None,
+    };
     let similar = match classify(&args.text, due.due_at, &folded.reminders) {
         Dedup::Exists(ids) if !args.force => {
-            snap.save(None);
-            let earlier = by_id(ids.first().ok_or_else(|| {
-                LedgerError::Message("matched reminder is missing from the fold".into())
-            })?)
-            .ok_or_else(|| {
-                LedgerError::Message("matched reminder is missing from the fold".into())
-            })?;
-            return Ok(json!({
-                "outcome": "exists",
-                "reminder": reminder_json(earlier, false),
-            }));
+            if superseded_id
+                .as_ref()
+                .is_none_or(|target| ids != vec![target.clone()])
+            {
+                snap.save(None);
+                let earlier = by_id(ids.first().ok_or_else(|| {
+                    LedgerError::Message("matched reminder is missing from the fold".into())
+                })?)
+                .ok_or_else(|| {
+                    LedgerError::Message("matched reminder is missing from the fold".into())
+                })?;
+                let mut out = json!({
+                    "outcome": "exists",
+                    "reminder": reminder_json(earlier, false),
+                });
+                if args.dry_run {
+                    out["dry_run"] = json!(true);
+                    out["would_write"] = Value::Null;
+                }
+                return Ok(out);
+            }
+            Vec::new()
         }
         // `--force` writes past an exists without reporting one, as question does.
         Dedup::Exists(_) | Dedup::New => Vec::new(),
-        Dedup::Similar(ids) => ids,
+        Dedup::Similar(ids) => ids
+            .into_iter()
+            // The superseded target is closed by this very add, so it is not a
+            // `similar` duplicate of the new reminder.
+            .filter(|id| Some(id) != superseded_id.as_ref())
+            .collect(),
     };
-    let mut event = new_event(EventKind::Add, &args.text, args.harness)?;
-    event.text = Some(args.text);
+    let mut event = new_event(EventKind::Add, &args.text, args.harness.clone())?;
+    event.text = Some(args.text.clone());
     event.blocks = args.blocks;
     event.lead = Some(args.lead.unwrap_or_else(|| due.default_lead()));
     event.on = Some(due.on.clone());
     event.at = due.at.clone();
     event.utc_offset = Some(due.utc_offset.clone());
     event.due_at = Some(due.due_at.to_string());
-    snap.write(ledger, &event)?;
-    let similar: Vec<Value> = similar
-        .iter()
-        .filter_map(by_id)
-        .map(|r| {
-            let mut value = reminder_json(r, false);
-            value["duplicate_command"] = json!(format!(
-                "cort remind close {} --reason duplicate --of {}",
-                event.id, r.add.id
-            ));
-            value
-        })
-        .collect();
+    let close_event = match &superseded_id {
+        Some(target_id) => {
+            let mut close = new_event(
+                EventKind::Close,
+                &format!("{target_id} superseded by"),
+                args.harness.clone(),
+            )?;
+            close.reminder = Some(target_id.clone());
+            close.reason = Some(CloseReason::Superseded.as_str().to_string());
+            close.by = Some(event.id.clone());
+            Some(close)
+        }
+        None => None,
+    };
+    let similar_json = |ids: &[String]| -> Vec<Value> {
+        ids.iter()
+            .filter_map(by_id)
+            .map(|r| {
+                let mut value = reminder_json(r, false);
+                value["duplicate_command"] = json!(format!(
+                    "cort remind close {} --reason duplicate --of {}",
+                    event.id, r.add.id
+                ));
+                value
+            })
+            .collect()
+    };
+    if args.dry_run {
+        let mut events = vec![event.clone()];
+        events.extend(close_event.iter().cloned());
+        let mut out = dry_payload(&events);
+        let similar = similar_json(&similar);
+        if !similar.is_empty() {
+            out["similar"] = Value::Array(similar);
+        }
+        return Ok(out);
+    }
     let reminder = fold(vec![event.clone()], now)
         .reminders
         .into_iter()
@@ -358,6 +562,27 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
         .map(|r| reminder_json(&r, false))
         .unwrap_or(Value::Null);
     let mut out = json!({"outcome": "added", "reminder": reminder});
+    if let (Some(target_id), Some(close)) = (&superseded_id, &close_event) {
+        out["superseded"] = json!(target_id);
+        match snap.write_pair(ledger, &event, close)? {
+            PairWrite::Written => {}
+            PairWrite::AddedOnly => {
+                let command = format!(
+                    "cort remind close {target_id} --reason superseded --by {}",
+                    event.id
+                );
+                out["superseded_close_failed"] = json!(true);
+                out["close_command"] = json!(command);
+                out["message"] = json!(format!(
+                    "{} is still open; close it with: {command}",
+                    target_id
+                ));
+            }
+        }
+    } else {
+        snap.write(ledger, &event)?;
+    }
+    let similar = similar_json(&similar);
     if !similar.is_empty() {
         out["similar"] = Value::Array(similar);
     }
@@ -398,12 +623,12 @@ pub fn list_with(
             .reminders
             .iter()
             .filter_map(|r| {
-                let mut hay = r.add.text.clone().unwrap_or_default();
-                for event in &r.events {
-                    if let Some(note) = &event.note {
-                        hay.push(' ');
-                        hay.push_str(note);
-                    }
+                // The current text plus its unretracted notes: a retracted note is
+                // hidden everywhere, the search haystack included.
+                let mut hay = r.text.clone();
+                for view in r.notes.iter().filter(|v| !v.retracted) {
+                    hay.push(' ');
+                    hay.push_str(&view.note);
                 }
                 let hay = hay.to_lowercase();
                 let found = wanted.iter().filter(|t| question::occurs(&hay, t)).count();
@@ -450,8 +675,9 @@ pub fn defer(
     on: &str,
     note: Option<String>,
     harness: Option<String>,
+    dry_run: bool,
 ) -> Result<Value, LedgerError> {
-    defer_with(root, id, on, note, harness, &Ledger::open()?)
+    defer_with(root, id, on, note, harness, dry_run, &Ledger::open()?)
 }
 
 pub fn defer_with(
@@ -460,6 +686,7 @@ pub fn defer_with(
     on: &str,
     note: Option<String>,
     harness: Option<String>,
+    dry_run: bool,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
     if let Some(note) = note.as_deref() {
@@ -471,7 +698,7 @@ pub fn defer_with(
     // to answer.
     check_not_past(&due, now_ns()?)?;
     let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
-    let snap = Snap::new(&project, &folded, read_at, now);
+    let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
     let r = find(&folded, id).inspect_err(|_| snap.save(None))?;
     let rid = r.add.id.clone();
     if let Some(close) = &r.close {
@@ -494,6 +721,9 @@ pub fn defer_with(
     event.utc_offset = Some(due.utc_offset.clone());
     event.due_at = Some(due.due_at.to_string());
     event.note = note;
+    if dry_run {
+        return Ok(dry_payload(&[event]));
+    }
     snap.write(ledger, &event)?;
     Ok(json!({
         "outcome": "deferred",
@@ -501,6 +731,7 @@ pub fn defer_with(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn close(
     root: &Path,
     id: &str,
@@ -509,8 +740,19 @@ pub fn close(
     by: Option<String>,
     note: Option<String>,
     harness: Option<String>,
+    dry_run: bool,
 ) -> Result<Value, LedgerError> {
-    close_with(root, id, reason, of, by, note, harness, &Ledger::open()?)
+    close_with(
+        root,
+        id,
+        reason,
+        of,
+        by,
+        note,
+        harness,
+        dry_run,
+        &Ledger::open()?,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,6 +764,7 @@ pub fn close_with(
     by: Option<String>,
     note: Option<String>,
     harness: Option<String>,
+    dry_run: bool,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
     if let Some(note) = note.as_deref() {
@@ -552,7 +795,7 @@ pub fn close_with(
     };
     let project = project(root)?;
     let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
-    let snap = Snap::new(&project, &folded, read_at, now);
+    let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
     let r = find(&folded, id).inspect_err(|_| snap.save(None))?;
     let rid = r.add.id.clone();
     if let Some(close) = &r.close {
@@ -595,10 +838,127 @@ pub fn close_with(
     event.of = of;
     event.by = by;
     event.note = note;
+    if dry_run {
+        return Ok(dry_payload(&[event]));
+    }
     snap.write(ledger, &event)?;
     Ok(json!({
         "outcome": "closed",
         "reminder": after_write(r, &event, now),
+    }))
+}
+
+pub fn edit(
+    root: &Path,
+    id: &str,
+    text: &str,
+    note: Option<String>,
+    harness: Option<String>,
+    dry_run: bool,
+) -> Result<Value, LedgerError> {
+    edit_with(root, id, text, note, harness, dry_run, &Ledger::open()?)
+}
+
+/// Correct a reminder's text. The fold's current text is the newest `edit` before the
+/// close; the event history keeps every text it replaced (`previous_text` in
+/// `list <id>`). Refused on a closed reminder, with the same bounds as `add --text`.
+pub fn edit_with(
+    root: &Path,
+    id: &str,
+    text: &str,
+    note: Option<String>,
+    harness: Option<String>,
+    dry_run: bool,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    validate_text(text)?;
+    if let Some(note) = note.as_deref() {
+        validate_note(note)?;
+    }
+    let project = project(root)?;
+    let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
+    let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
+    let r = find(&folded, id).inspect_err(|_| snap.save(None))?;
+    let rid = r.add.id.clone();
+    if let Some(close) = &r.close {
+        snap.save(None);
+        return Err(LedgerError::Message(format!(
+            "remind_closed: {rid} is already closed ({})",
+            close.reason.as_deref().unwrap_or("-")
+        )));
+    }
+    let mut event = new_event(EventKind::Edit, &format!("{rid}\0{text}"), harness)?;
+    event.reminder = Some(rid);
+    event.text = Some(text.to_string());
+    event.note = note;
+    if dry_run {
+        return Ok(dry_payload(&[event]));
+    }
+    snap.write(ledger, &event)?;
+    Ok(json!({
+        "outcome": "edited",
+        "reminder": after_write(r, &event, now),
+    }))
+}
+
+pub fn note_rm(
+    root: &Path,
+    id: &str,
+    n: u32,
+    harness: Option<String>,
+    dry_run: bool,
+) -> Result<Value, LedgerError> {
+    note_rm_with(root, id, n, harness, dry_run, &Ledger::open()?)
+}
+
+/// Retract one note by its 1-based position as `list <id>` numbers it (the numbering
+/// counts retracted notes too, so a position never moves). Appends a `note_retract`
+/// event naming the note's event and position; the fold then hides that note
+/// everywhere. A missing note and an already retracted one are refused, and nothing
+/// is written either way.
+pub fn note_rm_with(
+    root: &Path,
+    id: &str,
+    n: u32,
+    harness: Option<String>,
+    dry_run: bool,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    let project = project(root)?;
+    let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
+    let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
+    let r = find(&folded, id).inspect_err(|_| snap.save(None))?;
+    let rid = r.add.id.clone();
+    let Some(view) = r.notes.iter().find(|v| v.n == n) else {
+        snap.save(None);
+        return Err(LedgerError::Message(format!(
+            "remind_note_missing: {rid} has no note {n}"
+        )));
+    };
+    if view.retracted {
+        snap.save(None);
+        return Err(LedgerError::Message(format!(
+            "remind_note_retracted: note {n} of {rid} is already retracted"
+        )));
+    }
+    let event_id = view.event_id.clone();
+    let mut event = new_event(
+        EventKind::NoteRetract,
+        &format!("{rid}\0{event_id}\0{n}"),
+        harness,
+    )?;
+    event.reminder = Some(rid);
+    event.retracts = Some(event_id.clone());
+    event.retract_note = Some(n);
+    if dry_run {
+        return Ok(dry_payload(&[event]));
+    }
+    snap.write(ledger, &event)?;
+    Ok(json!({
+        "outcome": "note_retracted",
+        "reminder": after_write(r, &event, now),
+        "retracted_note_n": n,
+        "retracted_event_id": event_id,
     }))
 }
 
@@ -637,15 +997,76 @@ fn lean_on(r: &Value) -> String {
     ))
 }
 
+/// The one lean line of a dry run: `dry-run: <kind> <id> ...` for the event that would
+/// have been written (for `add --supersedes`, both events: the add, then `supersedes
+/// <old id>`), or `dry-run: exists <id> <on> <state>` when the add would have answered
+/// `exists`. A `similar=` tail rides along exactly as on a real add.
+fn render_lean_dry_run(payload: &Value) -> String {
+    if payload["outcome"] == "exists" {
+        let r = &payload["reminder"];
+        return format!(
+            "dry-run: exists {} {} {}\n",
+            lean_field(r["id"].as_str().unwrap_or("")),
+            lean_on(r),
+            lean_field(r["state"].as_str().unwrap_or(""))
+        );
+    }
+    let events: Vec<Value> = match &payload["would_write"] {
+        Value::Array(list) => list.clone(),
+        other => vec![other.clone()],
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        let kind = lean_field(event["kind"].as_str().unwrap_or(""));
+        let target = event["reminder"]
+            .as_str()
+            .or_else(|| event["id"].as_str())
+            .unwrap_or("");
+        if i == 0 {
+            parts.push(kind);
+            parts.push(lean_field(target));
+            if event["kind"] == "close" {
+                if let Some(reason) = event["reason"].as_str() {
+                    parts.push(lean_field(reason));
+                }
+            }
+            if event["kind"] == "note_retract" {
+                parts.push(lean_field(&event["retract_note"].to_string()));
+            }
+        } else {
+            // The second event of an `add --supersedes` pair is its close.
+            parts.push("supersedes".to_string());
+            parts.push(lean_field(target));
+        }
+    }
+    let similar: Vec<String> = payload["similar"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(lean_id8)
+        .collect();
+    if !similar.is_empty() {
+        parts.push(format!("similar={}", similar.join(",")));
+    }
+    format!("dry-run: {}\n", parts.join(" "))
+}
+
 /// `-f lean` for `cort remind <verb>`: `add` prints `added <id> <on> <utc_offset>` (plus
 /// ` similar=<id8>,...` when similar reminders exist) or `exists <id> <on> <state>`; `defer`
 /// prints `deferred <id> <on> <utc_offset>` (the offset is always shown so the agent can check
 /// it against the user's zone); `close` prints `closed <id> <label>`, where the label is the
 /// close reason plus the other reminder for a duplicate or superseded close
-/// (`superseded by <id8>`); `list` one TSV row per
-/// reminder (`<id8> <on> <state> <label> <text> <blocks|->`, labels with `_` for spaces). No
-/// field is ever empty. `<on>` is the date, or `YYYY-MM-DDTHH:MM±HH:MM` for a timed reminder.
+/// (`superseded by <id8>`); `edit` prints `edited <id> <on> <utc_offset>` like defer;
+/// `note-rm` prints `note_retracted <id> <n>`; `list` and its alias `show` print one TSV
+/// row per reminder (`<id8> <on> <state> <label> <text> <note|-> <blocks|->`, labels with
+/// `_` for spaces, the note being the latest unretracted one). No field is ever empty.
+/// `<on>` is the date, or `YYYY-MM-DDTHH:MM±HH:MM` for a timed reminder. A dry run prints
+/// one `dry-run: <kind> <id> ...` line naming the event that would have been written.
 pub fn render_lean(verb: &str, payload: &Value) -> String {
+    if payload["dry_run"] == true {
+        return render_lean_dry_run(payload);
+    }
     let mut out = String::new();
     match verb {
         "add" if payload["outcome"] == "exists" => {
@@ -676,7 +1097,37 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
             if !similar.is_empty() {
                 out.push_str(&format!(" similar={}", similar.join(",")));
             }
+            if let Some(old) = payload["superseded"].as_str() {
+                if payload["superseded_close_failed"] == true {
+                    out.push_str(&format!(
+                        " close_failed={} close_command=\"{}\"",
+                        lean_field(&old.chars().take(8).collect::<String>()),
+                        lean_field(payload["close_command"].as_str().unwrap_or(""))
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        " superseded={}",
+                        lean_field(&old.chars().take(8).collect::<String>())
+                    ));
+                }
+            }
             out.push('\n');
+        }
+        "edit" => {
+            let r = &payload["reminder"];
+            out.push_str(&format!(
+                "edited {} {} {}\n",
+                lean_field(r["id"].as_str().unwrap_or("")),
+                lean_on(r),
+                lean_field(r["utc_offset"].as_str().unwrap_or(""))
+            ));
+        }
+        "note-rm" => {
+            out.push_str(&format!(
+                "note_retracted {} {}\n",
+                lean_field(payload["reminder"]["id"].as_str().unwrap_or("")),
+                lean_field(&payload["retracted_note_n"].to_string())
+            ));
         }
         "close" => {
             // The label, not the bare reason: a duplicate and a superseded close name the
@@ -693,7 +1144,7 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                 lean_field(label)
             ));
         }
-        "list" => {
+        "list" | "show" => {
             for r in payload["reminders"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -701,12 +1152,13 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
             {
                 let label = lean_field(r["label"].as_str().unwrap_or("")).replace(' ', "_");
                 out.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     lean_id8(r),
                     lean_on(r),
                     lean_field(r["state"].as_str().unwrap_or("")),
                     label,
                     lean_field(r["text"].as_str().unwrap_or("")),
+                    lean_field(r["note"].as_str().unwrap_or("")),
                     lean_field(r["blocks"].as_str().unwrap_or("")),
                 ));
             }

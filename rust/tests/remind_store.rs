@@ -18,6 +18,9 @@ enum Action {
     ForwardThenTimeout,
     /// Lose the answer without forwarding: the write never lands.
     TimeoutOnly,
+    /// Forward only the first statement of a pipeline (plus its close), then lose the
+    /// answer: the add of an `add --supersedes` pair lands, its close does not.
+    ForwardFirstThenTimeout,
 }
 
 #[derive(Default)]
@@ -59,6 +62,17 @@ impl Transport for Wrapped {
                 Err(transport.post(url, body, headers).unwrap_err())
             }
             Some(Action::TimeoutOnly) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::ForwardFirstThenTimeout) => {
+                let mut value: Value = serde_json::from_slice(body).unwrap();
+                let requests = value["requests"].as_array().unwrap().clone();
+                value["requests"] =
+                    json!([requests[0].clone(), requests[requests.len() - 1].clone()]);
+                self.inner
+                    .post(url, value.to_string().as_bytes(), headers)?;
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
                 Err(transport.post(url, body, headers).unwrap_err())
@@ -186,7 +200,10 @@ impl Fixture {
         note: Option<String>,
         harness: Option<String>,
     ) -> Result<Value, LedgerError> {
-        remind_store::defer_with(self.root(), id, on, note, harness, &self.ledger)
+        remind_store::defer_with(self.root(), id, on, note, harness, false, &self.ledger)
+    }
+    fn defer_dry(&self, id: &str, on: &str, note: Option<String>) -> Result<Value, LedgerError> {
+        remind_store::defer_with(self.root(), id, on, note, None, true, &self.ledger)
     }
     fn close(
         &self,
@@ -197,7 +214,49 @@ impl Fixture {
         note: Option<String>,
         harness: Option<String>,
     ) -> Result<Value, LedgerError> {
-        remind_store::close_with(self.root(), id, reason, of, by, note, harness, &self.ledger)
+        remind_store::close_with(
+            self.root(),
+            id,
+            reason,
+            of,
+            by,
+            note,
+            harness,
+            false,
+            &self.ledger,
+        )
+    }
+    fn close_dry(
+        &self,
+        id: &str,
+        reason: CloseReason,
+        of: Option<String>,
+        by: Option<String>,
+        note: Option<String>,
+    ) -> Result<Value, LedgerError> {
+        remind_store::close_with(
+            self.root(),
+            id,
+            reason,
+            of,
+            by,
+            note,
+            None,
+            true,
+            &self.ledger,
+        )
+    }
+    fn edit(
+        &self,
+        id: &str,
+        text: &str,
+        note: Option<String>,
+        dry_run: bool,
+    ) -> Result<Value, LedgerError> {
+        remind_store::edit_with(self.root(), id, text, note, None, dry_run, &self.ledger)
+    }
+    fn note_rm(&self, id: &str, n: u32, dry_run: bool) -> Result<Value, LedgerError> {
+        remind_store::note_rm_with(self.root(), id, n, None, dry_run, &self.ledger)
     }
     fn list(&self, filter: ListFilter) -> Value {
         remind_store::list_with(self.root(), filter, None, None, &self.ledger).unwrap()
@@ -212,6 +271,8 @@ fn args(text: &str, on: &str) -> AddArgs {
         blocks: None,
         harness: None,
         force: false,
+        supersedes: None,
+        dry_run: false,
     }
 }
 
@@ -748,12 +809,13 @@ fn lean_list_has_no_empty_field() {
     let mut saw_overdue = false;
     for line in &lines {
         let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(fields.len(), 6, "{line}");
+        assert_eq!(fields.len(), 7, "{line}");
         assert!(
             fields.iter().all(|field| !field.is_empty()),
             "empty field in {line:?}"
         );
-        saw_dash |= fields[5] == "-";
+        // Field 6 is the latest note (none here), field 7 the blocks.
+        saw_dash |= fields[6] == "-";
         assert_eq!(fields[1], fields[1].trim(), "{line}");
         if fields[2] == "overdue" {
             saw_overdue = true;
@@ -1130,11 +1192,357 @@ fn lean_timed_records_print_a_form_on_accepts() {
     assert_eq!(rows.len(), 2, "{lean}");
     assert!(
         rows.iter()
-            .all(|r| r.len() == 6 && r.iter().all(|field| !field.is_empty())),
+            .all(|r| r.len() == 7 && r.iter().all(|field| !field.is_empty())),
         "{lean}"
     );
     assert_eq!(rows[0][1], moved);
     assert_eq!(rows[0][3], "in_11h");
     assert_eq!(rows[1][1], &date[..10]);
     cort::remind::parse_on(rows[0][1]).unwrap();
+}
+
+/// Issue #14 (item 6): `show` renders byte-identically to `list <id>` in lean (and
+/// the payload is the same one-reminder history, by construction in `cmd_remind`).
+#[test]
+fn show_renders_identically_to_list_for_one_reminder() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    let one =
+        remind_store::list_with(f.root(), ListFilter::Open, Some(&id), None, &f.ledger).unwrap();
+    assert_eq!(
+        remind_store::render_lean("show", &one),
+        remind_store::render_lean("list", &one)
+    );
+    assert_eq!(one["reminders"][0]["id"], id.as_str(), "{one}");
+    assert!(one["reminders"][0].get("events").is_some(), "{one}");
+}
+
+/// Issue #14 (item 1): a dry-run add runs the exists/similar read and writes nothing;
+/// its payload names the event that would have been written.
+#[test]
+fn dry_run_add_writes_nothing_and_reports_would_write() {
+    let f = Fixture::new();
+    let on = on_in_days(5);
+    let first = added_id(&f.add_on("Reboot the NUC", &on));
+    let before = f.rows();
+    // A new task on another day: the dry run names its add event and still finds the
+    // similar reminder the real add would report.
+    let mut a = args("reboot NUC", &on_in_days(12));
+    a.dry_run = true;
+    let out = f.add_args(a).unwrap();
+    assert_eq!(out["dry_run"], true, "{out}");
+    assert_eq!(out["would_write"]["kind"], "add", "{out}");
+    assert_eq!(out["would_write"]["text"], "reboot NUC", "{out}");
+    assert_eq!(out["similar"][0]["id"], first.as_str(), "{out}");
+    assert_eq!(f.rows(), before);
+    // The lean dry-run is one `dry-run:` line carrying the similar tail.
+    let lean = remind_store::render_lean("add", &out);
+    assert!(lean.starts_with("dry-run: add "), "{lean}");
+    assert_eq!(lean.lines().count(), 1, "{lean}");
+    assert!(lean.contains(&format!("similar={}", &first[..8])), "{lean}");
+    // An exact exists still answers exists, with nothing to write.
+    let mut a = args("reboot NUC", &on);
+    a.dry_run = true;
+    let out = f.add_args(a).unwrap();
+    assert_eq!(out["dry_run"], true, "{out}");
+    assert_eq!(out["outcome"], "exists", "{out}");
+    assert_eq!(out["would_write"], Value::Null, "{out}");
+    assert_eq!(f.rows(), before);
+    let lean = remind_store::render_lean("add", &out);
+    assert!(lean.starts_with("dry-run: exists "), "{lean}");
+}
+
+/// Issue #14 (item 1): dry-run defer and close run every check (unknown id, closed,
+/// the --of/--by pairing) and write nothing.
+#[test]
+fn dry_run_defer_and_close_write_nothing_and_still_refuse() {
+    let f = Fixture::new();
+    let on = on_in_days(4);
+    let id = added_id(&f.add_on("Reboot the NUC", &on));
+    let before = f.rows();
+    let out = f
+        .defer_dry(&id, &on_in_days(9), Some("later".into()))
+        .unwrap();
+    assert_eq!(out["dry_run"], true, "{out}");
+    assert_eq!(out["would_write"]["kind"], "defer", "{out}");
+    assert_eq!(out["would_write"]["reminder"], id.as_str(), "{out}");
+    assert_eq!(f.rows(), before);
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"][0]["on"], json!(&on[..10]), "{listed}");
+    let out = f
+        .close_dry(&id, CloseReason::Done, None, None, Some("done?".into()))
+        .unwrap();
+    assert_eq!(out["would_write"]["kind"], "close", "{out}");
+    assert_eq!(out["would_write"]["reason"], "done", "{out}");
+    assert_eq!(f.rows(), before);
+    assert_ne!(f.list(ListFilter::Open)["reminders"][0]["state"], "closed");
+    // The refusals of the real commands fire identically under a dry run.
+    let err = message(
+        f.defer_dry("ffffffffffffffff", &on_in_days(9), None)
+            .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_not_found"), "{err}");
+    let err = message(f.defer_dry(&id, &on_in_days(-2), None).unwrap_err());
+    assert!(err.starts_with("remind_date_past"), "{err}");
+    let err = message(
+        f.close_dry(&id, CloseReason::Duplicate, None, None, None)
+            .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_of_required"), "{err}");
+    f.close(&id, CloseReason::Done, None, None, None, None)
+        .unwrap();
+    let err = message(f.defer_dry(&id, &on_in_days(9), None).unwrap_err());
+    assert!(err.starts_with("remind_closed"), "{err}");
+    let err = message(
+        f.close_dry(&id, CloseReason::Moot, None, None, None)
+            .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_closed"), "{err}");
+    // Only the real close landed.
+    assert_eq!(f.rows(), before + 1);
+}
+
+/// Issue #14 (item 3): `edit` changes the current text everywhere a reader looks,
+/// keeps the replaced texts in `list <id>`'s history, and is refused once closed.
+#[test]
+fn edit_changes_text_and_history_shows_the_previous_text() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    // Dry first: nothing changes.
+    let dry = f
+        .edit(
+            &id,
+            "Reboot the NUC after the move",
+            Some("moved".into()),
+            true,
+        )
+        .unwrap();
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["would_write"]["kind"], "edit", "{dry}");
+    assert_eq!(
+        f.list(ListFilter::Open)["reminders"][0]["text"],
+        "Reboot the NUC"
+    );
+    let out = f
+        .edit(
+            &id,
+            "Reboot the NUC after the move",
+            Some("moved".into()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "edited", "{out}");
+    assert_eq!(
+        out["reminder"]["text"], "Reboot the NUC after the move",
+        "{out}"
+    );
+    // The edit's note is the latest note, shown under the text in list JSON.
+    assert_eq!(out["reminder"]["note"], "moved", "{out}");
+    // A second edit replaces the first as the current text.
+    f.edit(&id, "Reboot the NUC next month", None, false)
+        .unwrap();
+    let one =
+        remind_store::list_with(f.root(), ListFilter::Open, Some(&id), None, &f.ledger).unwrap();
+    let r = &one["reminders"][0];
+    assert_eq!(r["text"], "Reboot the NUC next month", "{one}");
+    let events = r["events"].as_array().unwrap();
+    let edits: Vec<&Value> = events.iter().filter(|e| e["kind"] == "edit").collect();
+    assert_eq!(edits.len(), 2, "{events:?}");
+    assert_eq!(edits[0]["previous_text"], "Reboot the NUC", "{edits:?}");
+    assert_eq!(
+        edits[1]["previous_text"], "Reboot the NUC after the move",
+        "{edits:?}"
+    );
+    assert_eq!(edits[0]["note"], "moved", "{edits:?}");
+    // Lean: edited carries the id, on and offset like defer.
+    let listed = f.list(ListFilter::Open);
+    let first = &listed["reminders"][0];
+    assert_eq!(first["note"], "moved", "{listed}");
+    let lean = remind_store::render_lean("list", &listed);
+    let fields: Vec<&str> = lean.trim_end().split('\t').collect();
+    assert_eq!(fields.len(), 7, "{lean}");
+    assert_eq!(fields[4], "Reboot the NUC next month", "{lean}");
+    assert_eq!(fields[5], "moved", "{lean}");
+    // Closed reminders refuse edits; a too-long text is the structured refusal.
+    f.close(&id, CloseReason::Done, None, None, None, None)
+        .unwrap();
+    let err = message(f.edit(&id, "anything", None, false).unwrap_err());
+    assert!(err.starts_with("remind_closed"), "{err}");
+    let id2 = added_id(&f.add_on("Second task", &on_in_days(6)));
+    match f.edit(&id2, &"x".repeat(601), None, false).unwrap_err() {
+        LedgerError::TooLong {
+            argument,
+            length,
+            limit,
+        } => assert_eq!((argument.as_str(), length, limit), ("--text", 601, 600)),
+        other => panic!("expected TooLong, got {other:?}"),
+    }
+}
+
+/// Issue #14 (items 1+3): `note rm` retracts by the position `list <id>` shows, the
+/// fold and every reader hide the note, the numbering never moves, and a missing or
+/// already retracted note is refused without a write.
+#[test]
+fn note_rm_retracts_by_position_and_the_readers_hide_it() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    // No notes yet: any position is missing.
+    let err = message(f.note_rm(&id, 1, false).unwrap_err());
+    assert!(err.starts_with("remind_note_missing"), "{err}");
+    f.defer(&id, &on_in_days(8), Some("first note".into()), None)
+        .unwrap();
+    f.defer(&id, &on_in_days(9), Some("second note".into()), None)
+        .unwrap();
+    let before = f.rows();
+    // Dry run: names the retract event, writes nothing.
+    let dry = f.note_rm(&id, 2, true).unwrap();
+    assert_eq!(dry["would_write"]["kind"], "note_retract", "{dry}");
+    assert_eq!(dry["would_write"]["retract_note"], 2, "{dry}");
+    assert_eq!(f.rows(), before);
+    let out = f.note_rm(&id, 2, false).unwrap();
+    assert_eq!(out["outcome"], "note_retracted", "{out}");
+    assert_eq!(out["retracted_note_n"], 2, "{out}");
+    assert_eq!(f.rows(), before + 1);
+    // The latest note falls back to the unretracted first one, everywhere.
+    assert_eq!(out["reminder"]["note"], "first note", "{out}");
+    let lean = remind_store::render_lean("note-rm", &out);
+    assert_eq!(lean, format!("note_retracted {id} 2\n"), "{lean}");
+    let listed = f.list(ListFilter::Open);
+    let lean_list = remind_store::render_lean("list", &listed);
+    let fields: Vec<&str> = lean_list.trim_end().split('\t').collect();
+    assert_eq!(fields[5], "first note", "{listed}");
+    // --match no longer finds the retracted note's words.
+    let out = remind_store::list_with(f.root(), ListFilter::Open, None, Some("second"), &f.ledger)
+        .unwrap();
+    assert_eq!(out["reminders"].as_array().unwrap().len(), 0, "{out}");
+    // Positions never move: note 2 is still the (retracted) second note, so asking
+    // again refuses instead of retracting the first.
+    let err = message(f.note_rm(&id, 2, false).unwrap_err());
+    assert!(err.starts_with("remind_note_retracted"), "{err}");
+    let err = message(f.note_rm(&id, 3, false).unwrap_err());
+    assert!(err.starts_with("remind_note_missing"), "{err}");
+    assert_eq!(f.rows(), before + 1);
+    // `list <id>` numbers both notes and flags the retracted one.
+    let one =
+        remind_store::list_with(f.root(), ListFilter::Open, Some(&id), None, &f.ledger).unwrap();
+    let notes = one["reminders"][0]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{one}");
+    assert_eq!(notes[0]["n"], 1, "{notes:?}");
+    assert_eq!(notes[0]["retracted"], false, "{notes:?}");
+    assert_eq!(notes[1]["n"], 2, "{notes:?}");
+    assert_eq!(notes[1]["retracted"], true, "{notes:?}");
+    // Retracting the last visible note leaves no latest note to show.
+    f.note_rm(&id, 1, false).unwrap();
+    let listed = f.list(ListFilter::Open);
+    assert!(listed["reminders"][0].get("note").is_none(), "{listed}");
+}
+
+/// Issue #14 (item 7): `add --supersedes` files the new reminder and closes the old
+/// one as superseded, both inserts in one pipeline request.
+#[test]
+fn add_supersedes_writes_both_events_in_one_pipeline() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    f.list(ListFilter::All);
+    f.control.lock().unwrap().bodies.clear();
+    let posts = f.posts();
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old[..8].to_string());
+    let out = f.add_args(a).unwrap();
+    let new = added_id(&out);
+    assert_eq!(out["superseded"], old.as_str(), "{out}");
+    // One read post plus one write post; the write post carries both inserts.
+    assert_eq!(f.posts() - posts, 2, "posts: {}", f.posts());
+    let bodies = f.control.lock().unwrap().bodies.clone();
+    let write_body = bodies.last().unwrap();
+    assert_eq!(write_body.matches("INSERT").count(), 2, "{write_body}");
+    assert!(write_body.contains(&new), "{write_body}");
+    assert!(write_body.contains(&old), "{write_body}");
+    // The old reminder stands closed as superseded by the new one.
+    let closed = f.list(ListFilter::Closed);
+    assert_eq!(closed["reminders"][0]["id"], old.as_str(), "{closed}");
+    assert_eq!(
+        closed["reminders"][0]["label"],
+        format!("superseded by {}", &new[..8])
+    );
+    assert_eq!(closed["reminders"][0]["close"]["by"], new.as_str());
+    let lean = remind_store::render_lean("add", &out);
+    assert!(
+        lean.contains(&format!("superseded={}", &old[..8])),
+        "{lean}"
+    );
+}
+
+/// Issue #14 (item 7): when the superseded close does not land, the reply reports the
+/// new id, says the old one is still open, and carries the exact close command.
+#[test]
+fn add_supersedes_reports_the_still_open_old_reminder_when_the_close_is_lost() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    f.list(ListFilter::All);
+    // Post 1 reads, post 2 is the paired write: only its first statement lands.
+    f.arm(2, Action::ForwardFirstThenTimeout);
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old.clone());
+    let out = f.add_args(a).unwrap();
+    let new = added_id(&out);
+    assert_eq!(out["superseded_close_failed"], true, "{out}");
+    let command = format!("cort remind close {old} --reason superseded --by {new}");
+    assert_eq!(out["close_command"], command.as_str(), "{out}");
+    assert!(out["message"].as_str().unwrap().contains(&old), "{out}");
+    assert_eq!(f.rows(), 2);
+    // The old reminder is indeed still open; the new one is filed.
+    let open = f.list(ListFilter::Open);
+    let ids: Vec<&str> = open["reminders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&old.as_str()) && ids.contains(&new.as_str()),
+        "{open}"
+    );
+    let lean = remind_store::render_lean("add", &out);
+    assert!(lean.contains(&command), "{lean}");
+}
+
+/// Issue #14 (item 7): `--supersedes` validates both sides before writing -- an
+/// unknown target and a closed one are refused, and a dry run writes neither event.
+#[test]
+fn add_supersedes_refuses_unknown_and_closed_and_dry_runs_clean() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    let before = f.rows();
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some("ffffffffffffffff".into());
+    let err = message(f.add_args(a).unwrap_err());
+    assert!(err.starts_with("remind_not_found"), "{err}");
+    assert_eq!(f.rows(), before);
+    // Dry run over a valid target: both events named, nothing written, old still open.
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old.clone());
+    a.dry_run = true;
+    let out = f.add_args(a).unwrap();
+    assert_eq!(out["dry_run"], true, "{out}");
+    let would = out["would_write"].as_array().unwrap();
+    assert_eq!(would.len(), 2, "{out}");
+    assert_eq!(would[0]["kind"], "add", "{out}");
+    assert_eq!(would[1]["kind"], "close", "{out}");
+    assert_eq!(would[1]["reason"], "superseded", "{out}");
+    assert_eq!(would[1]["reminder"], old.as_str(), "{out}");
+    assert_eq!(would[1]["by"], would[0]["id"], "{out}");
+    assert_eq!(f.rows(), before);
+    let lean = remind_store::render_lean("add", &out);
+    assert!(lean.starts_with("dry-run: add "), "{lean}");
+    assert!(lean.contains(&format!("supersedes {old}")), "{lean}");
+    // Once closed, the target refuses a superseding add outright (dry or not).
+    f.close(&old, CloseReason::Done, None, None, None, None)
+        .unwrap();
+    let mid = f.rows();
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old.clone());
+    let err = message(f.add_args(a).unwrap_err());
+    assert!(err.starts_with("remind_closed"), "{err}");
+    assert_eq!(f.rows(), mid);
 }

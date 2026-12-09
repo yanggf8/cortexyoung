@@ -2103,6 +2103,8 @@ fn reminder_insert_survives_its_table_dropped_after_the_read() {
             blocks: None,
             harness: None,
             force: false,
+            supersedes: None,
+            dry_run: false,
         },
         &f.ledger,
     )

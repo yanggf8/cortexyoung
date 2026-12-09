@@ -324,29 +324,70 @@ fn defer_with_bad_due_at_is_an_error() {
 
 #[test]
 fn bounds() {
-    assert!(validate_add(&"x".repeat(601), None, Some(1))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
-    assert!(validate_add("ok", Some(&"b".repeat(65)), Some(1))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
-    assert!(validate_note(&"n".repeat(301))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
+    assert_eq!(
+        validate_add(&"x".repeat(601), None, Some(1)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--text".into(),
+            length: 601,
+            limit: 600,
+        }
+    );
+    assert_eq!(
+        validate_add("ok", Some(&"b".repeat(65)), Some(1)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--blocks".into(),
+            length: 65,
+            limit: 64,
+        }
+    );
+    assert_eq!(
+        validate_note(&"n".repeat(301)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--note".into(),
+            length: 301,
+            limit: 300,
+        }
+    );
     assert!(validate_add("has \u{7} beep", None, Some(1))
         .unwrap_err()
+        .message()
         .starts_with("remind_control_chars"));
     assert!(validate_note("note \u{7}")
         .unwrap_err()
+        .message()
         .starts_with("remind_control_chars"));
     assert!(validate_add("ok", None, Some(31))
         .unwrap_err()
+        .message()
         .starts_with("remind_lead_invalid"));
     assert!(validate_add("   ", None, Some(1))
         .unwrap_err()
+        .message()
         .starts_with("remind_text_empty"));
     assert_eq!(validate_add("ok", Some("nuc-boot"), Some(30)), Ok(()));
     assert_eq!(validate_note("fine"), Ok(()));
+    // The limit counts characters, not bytes: 700 CJK characters (2,100 bytes in
+    // UTF-8, 1,400 in UTF-16) are 700 against the 600 limit, and the message says so.
+    let err = validate_add(&"重".repeat(700), None, Some(1)).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::TooLong {
+            argument: "--text".into(),
+            length: 700,
+            limit: 600,
+        }
+    );
+    assert_eq!(
+        err.message(),
+        "--text is 700 characters; the limit is 600 characters"
+    );
+    // Exactly at the limit passes, CJK included.
+    assert_eq!(validate_add(&"重".repeat(600), None, Some(1)), Ok(()));
+    assert_eq!(validate_note(&"註".repeat(300)), Ok(()));
+    assert_eq!(
+        validate_text(&"x".repeat(601)).unwrap_err().message(),
+        "--text is 601 characters; the limit is 600 characters"
+    );
 }
 
 #[test]
@@ -850,4 +891,133 @@ fn an_older_cort_parses_a_superseded_close_body() {
     let back = parse_event(&serde_json::to_string(&old).unwrap()).unwrap();
     assert_eq!(back.kind, EventKind::Close);
     assert_eq!(back.by, None);
+}
+
+fn edit(id: &str, reminder: &str, text: &str, note: Option<&str>, at: i128) -> ReminderEvent {
+    let mut e = ev(id, EventKind::Edit, Some(reminder), at);
+    e.text = Some(text.to_string());
+    e.note = note.map(str::to_string);
+    e
+}
+
+fn note_of(id: &str, reminder: &str, note: &str, at: i128) -> ReminderEvent {
+    let mut e = defer(id, reminder, "2026-12-01", DUE + 10 * DAY, at);
+    e.note = Some(note.to_string());
+    e
+}
+
+fn retract(id: &str, reminder: &str, target: &str, n: u32, at: i128) -> ReminderEvent {
+    let mut e = ev(id, EventKind::NoteRetract, Some(reminder), at);
+    e.retracts = Some(target.to_string());
+    e.retract_note = Some(n);
+    e
+}
+
+/// Issue #14 (item 3): the fold's current text is the newest `edit` before the close,
+/// and the latest unretracted note is the one readers show.
+#[test]
+fn edit_changes_the_current_text_and_a_close_still_wins() {
+    let r = one(
+        vec![
+            add("a1", "first wording", "2026-11-21+08:00", DUE, 1),
+            edit("e1", "a1", "second wording", Some("typo"), 10),
+            edit("e2", "a1", "third wording", None, 20),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.text, "third wording");
+    assert_eq!(r.latest_note.as_deref(), Some("typo"));
+    // An edit that lands after a close is history only, like a late defer.
+    let r = one(
+        vec![
+            add("a1", "first wording", "2026-11-21+08:00", DUE, 1),
+            edit("e1", "a1", "second wording", None, 10),
+            close("c1", "a1", "done", 15),
+            edit("e2", "a1", "third wording", None, 20),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.state, State::Closed);
+    assert_eq!(r.text, "second wording");
+    assert_eq!(r.events.len(), 3);
+}
+
+/// Issue #14 (item 1): a `note_retract` hides its note in the fold, the numbering
+/// counts retracted notes too (so positions never move), and the latest-note reader
+/// falls back to the newest unretracted one.
+#[test]
+fn note_retract_hides_its_note_and_keeps_numbering_stable() {
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            note_of("d2", "a1", "second note", 20),
+            retract("r1", "a1", "d2", 2, 30),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(
+        r.notes
+            .iter()
+            .map(|v| (v.n, v.note.as_str(), v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, "first note", false), (2, "second note", true),]
+    );
+    assert_eq!(r.latest_note.as_deref(), Some("first note"));
+    // Retracting the remaining note leaves none to show.
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            note_of("d2", "a1", "second note", 20),
+            retract("r1", "a1", "d2", 2, 30),
+            retract("r2", "a1", "d1", 1, 40),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.latest_note, None);
+    assert!(r.notes.iter().all(|v| v.retracted));
+    // A retract naming only a position (no event id) still matches that position.
+    let mut bare = ev("r9", EventKind::NoteRetract, Some("a1"), 30);
+    bare.retract_note = Some(1);
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            bare,
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.latest_note, None);
+}
+
+/// The stored bodies of the new kinds round-trip, spell `note_retract` with the
+/// underscore, and stay parseable by the shape an older cort reads: an unknown kind
+/// whose `reminder`/`of`/`by` string fields survive, everything else ignored.
+#[test]
+fn edit_and_note_retract_bodies_round_trip_and_read_leniently() {
+    let e = edit("e1", "a1", "new wording", Some("why"), 10);
+    let body = serde_json::to_string(&e).unwrap();
+    assert!(body.contains(r#""kind":"edit""#), "{body}");
+    assert_eq!(parse_event(&body).unwrap(), e);
+    let r = retract("r1", "a1", "d1", 1, 30);
+    let body = serde_json::to_string(&r).unwrap();
+    assert!(body.contains(r#""kind":"note_retract""#), "{body}");
+    assert!(body.contains(r#""retracts":"d1""#), "{body}");
+    assert!(body.contains(r#""retract_note":1"#), "{body}");
+    assert_eq!(parse_event(&body).unwrap(), r);
+    // The lenient path an older binary takes for a kind it does not know: the row
+    // parses, keeps its reminder, and changes nothing in the fold.
+    let unknown = parse_event(&body.replace("note_retract", "future_kind")).unwrap();
+    assert_eq!(unknown.kind, EventKind::Unknown);
+    assert_eq!(unknown.reminder.as_deref(), Some("a1"));
+    let folded = fold(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "n", 10),
+            unknown,
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(folded.reminders[0].latest_note.as_deref(), Some("n"));
 }
