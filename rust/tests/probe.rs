@@ -421,7 +421,17 @@ fn no_process_outlives_an_ok_probe() {
 
 #[test]
 fn stdout_read_keeps_a_grace_floor_after_exit() {
-    // An escaped child delivers its bytes only after the leader has exited.
+    // An escaped child delivers its bytes only after the leader has exited. macOS has no
+    // `setsid` binary (CI run 48277953938 read Missing there), so the test skips without it.
+    if !Command::new("setsid")
+        .arg("-V")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("SKIP: setsid not available");
+        return;
+    }
     let specs = [ProbeSpec {
         name: "grace".into(),
         cmd: "setsid sh -c 'sleep 0.05; echo ok' & sleep 0.02".into(),
