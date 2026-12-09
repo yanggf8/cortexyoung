@@ -595,3 +595,153 @@ fn account_resolution_follows_the_documented_order() {
         "default"
     );
 }
+
+#[test]
+fn a_takeover_ends_the_previous_tenure_so_it_cannot_come_back() {
+    // s1 went idle, s2 took over, then s2 released: nobody holds the role. The old per-session
+    // fold handed it back to s1 (its claim was never ended).
+    let events = vec![
+        claim("a000000000000001", NOW - 60 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 20 * MIN, "dev", "s2"),
+        release("a000000000000003", NOW - 10 * MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.claimed_at, (NOW - 20 * MIN).to_string());
+}
+
+#[test]
+fn the_old_holders_renew_after_a_takeover_is_ignored() {
+    // Well after the takeover.
+    let events = vec![
+        claim("a000000000000001", NOW - 60 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 20 * MIN, "dev", "s2"),
+        renew("a000000000000003", NOW - 10 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.last_seen, (NOW - 20 * MIN).to_string());
+    // Recorded one nanosecond after the takeover claim, the race the integrator named.
+    let events = vec![
+        claim("a000000000000001", NOW - 60 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 20 * MIN, "dev", "s2"),
+        renew("a000000000000003", NOW - 20 * MIN + 1, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.last_seen, (NOW - 20 * MIN).to_string());
+    // The same renew arriving before the claim is the holder's own, and it keeps the lease live
+    // at the claim: s2's claim is then the rejected one.
+    let events = vec![
+        claim("a000000000000001", NOW - 40 * MIN, "dev", "s1"),
+        renew("a000000000000003", NOW - 20 * MIN - 1, "dev", "s1"),
+        claim("a000000000000002", NOW - 20 * MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.state, LeaseState::Live);
+}
+
+#[test]
+fn release_then_reclaim_by_the_same_or_another_session() {
+    let events = vec![
+        claim("a000000000000001", NOW - 50 * MIN, "dev", "s1"),
+        release("a000000000000002", NOW - 40 * MIN, "dev", "s1"),
+        claim("a000000000000003", NOW - 30 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.claimed_at, (NOW - 30 * MIN).to_string());
+    assert_eq!(lease.state, LeaseState::Stale);
+    // A different session claims straight after the release, while s1 would still be live.
+    let events = vec![
+        claim("a000000000000001", NOW - 5 * MIN, "dev", "s1"),
+        release("a000000000000002", NOW - 4 * MIN, "dev", "s1"),
+        claim("a000000000000003", NOW - 3 * MIN, "dev", "s2"),
+        release("a000000000000004", NOW - 2 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    // s1's second release is not the holder's: ignored.
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.state, LeaseState::Live);
+}
+
+#[test]
+fn a_same_nanosecond_tie_is_broken_by_id_whatever_the_input_order() {
+    let a = claim("a000000000000001", NOW - MIN, "dev", "sa");
+    let b = claim("b000000000000001", NOW - MIN, "dev", "sb");
+    for events in [vec![a.clone(), b.clone()], vec![b, a]] {
+        let lease = &fold(events, NOW).leases["dev"];
+        assert_eq!(lease.session, "sa");
+    }
+}
+
+#[test]
+fn stale_after_and_priority_are_bounded() {
+    let args = |stale_after, priority| role::DefineArgs {
+        role: "dev".into(),
+        stale_after,
+        priority,
+        ..Default::default()
+    };
+    for ok in [1, 30, 1440] {
+        assert!(role::validate_define(&args(Some(ok), None)).is_ok(), "{ok}");
+    }
+    for bad in [0, 1441, u32::MAX] {
+        let error = role::validate_define(&args(Some(bad), None)).unwrap_err();
+        assert!(error.starts_with("role_stale_after_invalid"), "{error}");
+    }
+    for ok in [0, 100, 1_000_000] {
+        assert!(role::validate_define(&args(None, Some(ok))).is_ok(), "{ok}");
+    }
+    let error = role::validate_define(&args(None, Some(1_000_001))).unwrap_err();
+    assert!(error.starts_with("role_priority_invalid"), "{error}");
+}
+
+#[test]
+fn an_undefined_role_sorts_after_a_defined_one_of_any_priority() {
+    // `zzz` is defined with the largest priority and an unreadable instant; `aaa` has no card.
+    // A sentinel (u32::MAX / i128::MAX) would tie them and let the name pick `aaa`.
+    let mut worst = define("a000000000000001", 1, "zzz");
+    worst.priority = Some(u32::MAX);
+    worst.recorded_at = "not-a-number".into();
+    let cast = fold(
+        vec![
+            worst,
+            assign("a000000000000002", 2, "aaa", "nuc"),
+            assign("a000000000000003", 3, "zzz", "nuc"),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "zzz".into() }
+    );
+}
+
+#[test]
+fn a_held_but_stale_role_is_not_resolved_as_held() {
+    // s9's own web lease went stale; the free assigned dev wins instead of Held.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "dev", "nuc"),
+            claim("a000000000000002", NOW - 60 * MIN, "web", "s9"),
+        ],
+        NOW,
+    );
+    assert_eq!(cast.leases["web"].state, LeaseState::Stale);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "dev".into() }
+    );
+    let cast = fold(
+        vec![claim("a000000000000002", NOW - 60 * MIN, "web", "s9")],
+        NOW,
+    );
+    assert!(matches!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Unknown { .. }
+    ));
+}

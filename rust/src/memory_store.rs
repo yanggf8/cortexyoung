@@ -168,6 +168,9 @@ pub enum LedgerError {
     CommittedUnverified {
         id: String,
         kind: ErrorKind,
+        /// The re-read's own message when it carried more than the kind (a role re-read's
+        /// invalid row, say); `None` when the kind says it all.
+        detail: Option<String>,
     },
     OutcomeUnknown {
         id: String,
@@ -826,6 +829,7 @@ impl Ledger {
                 return Err(LedgerError::CommittedUnverified {
                     id: entry.id.clone(),
                     kind,
+                    detail: None,
                 })
             }
             Err(LedgerError::Message(message)) => {

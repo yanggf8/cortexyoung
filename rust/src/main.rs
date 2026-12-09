@@ -3851,10 +3851,10 @@ fn role_error(error: cort::memory_store::LedgerError) -> CortError {
             json!({"id":id,"kind":kind.as_str(),
                 "message":format!("outcome unknown: {}; role event {id} may or may not have been written; run `cort role who` before re-running",kind.as_str())}),
         ),
-        LedgerError::CommittedUnverified { id, kind } => CortError::new(
+        LedgerError::CommittedUnverified { id, kind, detail } => CortError::new(
             "role_committed_unverified",
             json!({"id":id,"kind":kind.as_str(),
-                "message":format!("committed_unverified: {}; {id} was written but the re-read failed; run `cort role who` when the database is readable",kind.as_str())}),
+                "message":format!("committed_unverified: {}{}; {id} was written but the re-read failed; run `cort role who` when the database is readable",kind.as_str(),detail.map(|d| format!(" ({d})")).unwrap_or_default())}),
         ),
         other => memory_ledger_error(other),
     }
@@ -4293,7 +4293,7 @@ fn memory_ledger_error(error: cort::memory_store::LedgerError) -> CortError {
             json!({"kind":kind.as_str(),
                 "message":format!("not recorded: {}; nothing was saved locally; re-run the same command when the database is reachable",kind.as_str())}),
         ),
-        LedgerError::CommittedUnverified { id, kind } => CortError::new(
+        LedgerError::CommittedUnverified { id, kind, .. } => CortError::new(
             "memory_committed_unverified",
             json!({"id":id,"kind":kind.as_str(),
                 "message":format!("committed_unverified: {}; {id} was written but could not be read back; run `cort memory check` when the database is readable",kind.as_str())}),
@@ -5007,7 +5007,9 @@ fn main() {
                 Some(&err.code),
                 if background_quiet { 0 } else { rendered.len() },
             );
-            std::process::exit(1);
+            // A kicked `role renew --background` is a hook's: clap and format errors included,
+            // it exits 0 and says nothing.
+            std::process::exit(if background_role { 0 } else { 1 });
         }
     }
 }

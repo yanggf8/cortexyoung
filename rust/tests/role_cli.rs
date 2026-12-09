@@ -267,6 +267,15 @@ fn usage_row_records_the_verb_only() {
         ],
         vec![
             "role",
+            "unassign",
+            "dev",
+            "--host",
+            "zebra-host",
+            "--session",
+            "zebra-session",
+        ],
+        vec![
+            "role",
             "release",
             "dev",
             "--session",
@@ -284,7 +293,7 @@ fn usage_row_records_the_verb_only() {
     let db = fs::read(f.cache.join("usage.db")).unwrap();
     let bytes = String::from_utf8_lossy(&db);
     for verb in [
-        "define", "claim", "assign", "release", "renew", "show", "who",
+        "define", "claim", "assign", "unassign", "release", "renew", "show", "who",
     ] {
         assert!(
             bytes.contains(&format!("\"verb\":\"{verb}\"")),
@@ -341,4 +350,37 @@ fn renew_background_prints_nothing_and_exits_zero_on_every_path() {
     let (output, value) = f.run(&["role", "renew"]);
     assert!(!output.status.success());
     assert_eq!(value["error"], "memory_error", "{value}");
+}
+
+#[test]
+fn renew_background_with_a_bad_flag_or_format_exits_zero_and_prints_nothing() {
+    let f = Fixture::new();
+    for args in [
+        vec!["role", "renew", "--background", "--no-such-flag"],
+        vec!["role", "renew", "--background", "-f", "xml"],
+        vec!["role", "renew", "--background", "--harness", "nobody"],
+        vec!["role", "renew", "--background=true", "--session"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cort"))
+            .current_dir(&f.repo)
+            .env("CORT_MEMORY_DIR", &f.memory)
+            .env("CORT_CACHE_DIR", &f.cache)
+            .env("HOME", &f.home)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", output.status);
+        assert!(output.stdout.is_empty(), "{args:?}: stdout not empty");
+        assert!(output.stderr.is_empty(), "{args:?}: stderr not empty");
+    }
+    // Without --background a bad flag is still an error with a nonzero exit.
+    let output = Command::new(env!("CARGO_BIN_EXE_cort"))
+        .current_dir(&f.repo)
+        .env("CORT_MEMORY_DIR", &f.memory)
+        .env("CORT_CACHE_DIR", &f.cache)
+        .env("HOME", &f.home)
+        .args(["role", "renew", "--no-such-flag"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }

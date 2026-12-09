@@ -469,9 +469,16 @@ cort role who                          # role, session, host, model, account, li
   stale after, released by a `release` (or a sleep, which the handoff verbs write). A claim on a
   live lease held by another session is refused (`role_held` with the holder, its host and last
   seen); a claim on a stale one succeeds and is reported as a takeover. Concurrency: a claim
-  writes, re-reads and folds — the earliest live claim wins, and a loser writes its own release
-  and reports `role_held`. A session holding a **live** lease on another role may not claim a
-  second one (`role_not_permitted`); its own stale leftover does not block a claim. A renew is
+  writes, re-reads and folds the role's events in `(recorded_at, id)` order as one state machine:
+  a claim takes the lease when there is no holder, the claimant already holds it, or the holder
+  is stale at the claim's instant (a takeover ends the previous tenure); a claim against a live
+  holder is rejected, and its writer releases it and reports `role_held`. A renew or release by a
+  session that is not the holder is ignored. Order is each writer's own wall clock, so a lagging
+  machine's events sort earlier. A session never holds two roles: a **live** lease on another role
+  refuses a claim (`role_not_permitted`), a stale one is released first (`superseded_by_claim`).
+  If a loser's release cannot be written the error says its claim IS written and names
+  `cort role release <role> --session <s>`. `--stale-after` is 1..=1440 minutes and `--priority`
+  0..=1000000. A renew is
   written for every role this session still holds — live, or stale because it sat idle past
   `stale-after` with nobody taking over; a lease another session took over is never renewed.
 - **Drift.** A live lease whose model or account differs from the role's profile, when the

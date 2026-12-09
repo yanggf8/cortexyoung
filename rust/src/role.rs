@@ -13,6 +13,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Minutes a lease stays live without a claim or a renew: `--stale-after`'s default.
 pub const DEFAULT_STALE_AFTER_MINUTES: u32 = 30;
 
+/// `--stale-after` bounds, in minutes: a lease that is stale at once, or never, is not a lease.
+pub const MIN_STALE_AFTER_MINUTES: u32 = 1;
+pub const MAX_STALE_AFTER_MINUTES: u32 = 1440;
+
+/// `--priority` upper bound; the lower bound is 0.
+pub const MAX_PRIORITY: u32 = 1_000_000;
+
 /// A define's `--priority` when omitted: lower priorities resolve first.
 pub const DEFAULT_PRIORITY: u32 = 100;
 
@@ -210,6 +217,20 @@ pub struct DefineArgs {
 /// `--quote` at 600 characters, `--model`/`--account` at 200, control characters refused.
 pub fn validate_define(args: &DefineArgs) -> Result<(), String> {
     check_role_name(&args.role)?;
+    if let Some(minutes) = args.stale_after {
+        if !(MIN_STALE_AFTER_MINUTES..=MAX_STALE_AFTER_MINUTES).contains(&minutes) {
+            return Err(format!(
+                "role_stale_after_invalid: {minutes} (accepted: {MIN_STALE_AFTER_MINUTES}..={MAX_STALE_AFTER_MINUTES} minutes)"
+            ));
+        }
+    }
+    if let Some(priority) = args.priority {
+        if priority > MAX_PRIORITY {
+            return Err(format!(
+                "role_priority_invalid: {priority} (accepted: 0..={MAX_PRIORITY})"
+            ));
+        }
+    }
     if let Some(role) = &args.answers_to {
         check_role_name(role)?;
     }
@@ -431,30 +452,27 @@ fn definition_from(event: &RoleEvent) -> Definition {
     }
 }
 
-/// One session's standing in one role's events: the claim that started its current tenure, and
-/// the newest claim or renew inside it (`last_seen`).
-struct Tenure<'a> {
+/// The lease standing in one role's events: the claim that began the tenure and the newest claim
+/// or renew inside it (`last_seen`, which also supplies host, model and account).
+struct Holder<'a> {
     session: &'a str,
     claim: &'a RoleEvent,
     last_seen: &'a RoleEvent,
 }
 
-/// A release that ended a tenure, with what it ended.
-struct Ended<'a> {
+/// The tenure that ended most recently, and the release (or takeover) that ended it.
+struct LastEnd<'a> {
     session: &'a str,
-    claim: Option<&'a RoleEvent>,
-    last_seen: Option<&'a RoleEvent>,
-    release: &'a RoleEvent,
+    claim: &'a RoleEvent,
+    last_seen: &'a RoleEvent,
+    why: Option<&'a str>,
 }
 
 /// Fold every role event of a project into its cast.
 ///
 /// * Definitions: the latest `define` per role wins wholesale (recorded_at, then id).
 /// * Placements: every (role, host) whose latest event is an `assign`.
-/// * Leases: among the claims a release by that same session has not followed, the earliest claim
-///   whose session is live at `now` wins (the concurrency rule); with no live claimant the newest
-///   claim is the stale lease awaiting takeover; with no claim in play at all the lease is
-///   `released`, and `ended_with_sleep` says whether the release that ended it was a sleep.
+/// * Leases: a chronological state machine per role, see [`fold_lease`].
 pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
     let mut events = events;
     events.sort_by(order);
@@ -500,129 +518,128 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
     cast
 }
 
+/// One role's lease, folded as a state machine over its claim, renew and release events in
+/// `(recorded_at, id)` order (`events` must already be sorted that way; ties are impossible
+/// because the id is part of the order). State: the current holder, and the tenure that ended last.
+///
+/// * `live(h, t)` is `t - h.last_seen < stale_after`.
+/// * claim by S: with no holder, S already holding, or a holder that is not live at the claim's
+///   instant, S becomes the holder (a takeover ends the previous tenure, recorded as `taken_over`).
+///   A claim against another live holder is rejected: it changes nothing here, and the rejected
+///   claimant writes its own release.
+/// * renew by S: refreshes `last_seen` only when S is the holder, a stale own lease included;
+///   anyone else's renew is ignored.
+/// * release by S: ends the tenure only when S is the holder; anyone else's is ignored.
+///
+/// The result: a holder is `Live` or `Stale` by `live(holder, now)`; with none, the last ended
+/// tenure is `Released` (`ended_with_sleep` when its why was `sleep`); with neither, no lease.
+///
+/// Clock skew: the order is each writer's own wall clock, not a shared one. A machine whose clock
+/// lags writes events that sort before events it actually followed, so its claim can land before
+/// the holder it raced and its renew before a takeover; the fold does not try to repair that.
 fn fold_lease(
     events: &[RoleEvent],
     role: &str,
     definition: Option<&Definition>,
     now_ns: i128,
 ) -> Option<Lease> {
-    let mut sessions: BTreeSet<&str> = BTreeSet::new();
-    for event in events {
-        if event.kind == RoleEventKind::Claim && event.role.as_deref() == Some(role) {
-            if let Some(session) = event.session.as_deref() {
-                sessions.insert(session);
-            }
-        }
-    }
-    if sessions.is_empty() {
-        return None;
-    }
-    let mut held: Vec<Tenure> = Vec::new();
-    let mut ended: Vec<Ended> = Vec::new();
-    for session in &sessions {
-        // Walk this session's claim, renew and release events for the role in order: a claim
-        // starts a tenure, a renew refreshes `last_seen` inside one, a release ends it.
-        let mut tenure: Option<&RoleEvent> = None;
-        let mut last_seen: Option<&RoleEvent> = None;
-        for event in events {
-            if event.role.as_deref() != Some(role) || event.session.as_deref() != Some(session) {
-                continue;
-            }
-            match event.kind {
-                RoleEventKind::Claim => {
-                    tenure = Some(event);
-                    last_seen = Some(event);
-                }
-                RoleEventKind::Renew => {
-                    if tenure.is_some() {
-                        last_seen = Some(event);
-                    }
-                }
-                RoleEventKind::Release => {
-                    ended.push(Ended {
-                        session,
-                        claim: tenure,
-                        last_seen,
-                        release: event,
-                    });
-                    tenure = None;
-                    last_seen = None;
-                }
-                RoleEventKind::Define
-                | RoleEventKind::Assign
-                | RoleEventKind::Unassign
-                | RoleEventKind::Unknown => {}
-            }
-        }
-        if let (Some(claim), Some(seen)) = (tenure, last_seen) {
-            held.push(Tenure {
-                session,
-                claim,
-                last_seen: seen,
-            });
-        }
-    }
     let stale_after_ns =
         i128::from(definition.map_or(DEFAULT_STALE_AFTER_MINUTES, |d| d.stale_after))
             * NS_PER_MINUTE;
-    // The concurrency rule: the earliest live claim wins; a stale lease belongs to the newest
-    // claimant (whoever took it over last); no claim in play means the lease was released.
-    let winner = held
-        .iter()
-        .filter(|t| now_ns.saturating_sub(ns(t.last_seen)) < stale_after_ns)
-        .min_by_key(|t| ns(t.claim))
-        .or_else(|| held.iter().max_by_key(|t| ns(t.claim)))
-        .map(|t| (t, now_ns.saturating_sub(ns(t.last_seen)) < stale_after_ns));
-    let (tenure, state, drift) = match winner {
-        Some((tenure, live)) => {
-            let drift = if live {
-                profile_drift(tenure.last_seen, definition)
+    let live = |h: &Holder, t: i128| t.saturating_sub(ns(h.last_seen)) < stale_after_ns;
+    let mut holder: Option<Holder> = None;
+    let mut last_end: Option<LastEnd> = None;
+    for event in events {
+        if event.role.as_deref() != Some(role) {
+            continue;
+        }
+        let Some(session) = event.session.as_deref() else {
+            continue;
+        };
+        let t = ns(event);
+        match event.kind {
+            RoleEventKind::Claim => {
+                let takes = match &holder {
+                    None => true,
+                    Some(h) => h.session == session || !live(h, t),
+                };
+                if takes {
+                    if let Some(h) = &holder {
+                        if h.session != session {
+                            last_end = Some(LastEnd {
+                                session: h.session,
+                                claim: h.claim,
+                                last_seen: h.last_seen,
+                                why: Some("taken_over"),
+                            });
+                        }
+                    }
+                    holder = Some(Holder {
+                        session,
+                        claim: event,
+                        last_seen: event,
+                    });
+                }
+            }
+            RoleEventKind::Renew => {
+                if let Some(h) = holder.as_mut().filter(|h| h.session == session) {
+                    h.last_seen = event;
+                }
+            }
+            RoleEventKind::Release => {
+                if holder.as_ref().is_some_and(|h| h.session == session) {
+                    if let Some(h) = holder.take() {
+                        last_end = Some(LastEnd {
+                            session: h.session,
+                            claim: h.claim,
+                            last_seen: h.last_seen,
+                            why: event.why.as_deref(),
+                        });
+                    }
+                }
+            }
+            RoleEventKind::Define
+            | RoleEventKind::Assign
+            | RoleEventKind::Unassign
+            | RoleEventKind::Unknown => {}
+        }
+    }
+    if let Some(h) = holder {
+        let is_live = live(&h, now_ns);
+        let seen = h.last_seen;
+        return Some(Lease {
+            role: role.to_string(),
+            session: h.session.to_string(),
+            host: seen.host.clone(),
+            model: seen.model.clone(),
+            account: seen.account.clone(),
+            claimed_at: ns(h.claim).to_string(),
+            last_seen: ns(seen).to_string(),
+            state: if is_live {
+                LeaseState::Live
+            } else {
+                LeaseState::Stale
+            },
+            ended_with_sleep: false,
+            drift: if is_live {
+                profile_drift(seen, definition)
             } else {
                 Vec::new()
-            };
-            (
-                tenure,
-                if live {
-                    LeaseState::Live
-                } else {
-                    LeaseState::Stale
-                },
-                drift,
-            )
-        }
-        None => {
-            let ended = ended
-                .iter()
-                .max_by_key(|e| ns(e.release))
-                .map(|e| (e, e.claim, e.last_seen))?;
-            let state = LeaseState::Released;
-            let ended_with_sleep = ended.0.release.why.as_deref() == Some("sleep");
-            return Some(Lease {
-                role: role.to_string(),
-                session: ended.0.session.to_string(),
-                host: ended.2.or(ended.1).and_then(|e| e.host.clone()),
-                model: ended.2.or(ended.1).and_then(|e| e.model.clone()),
-                account: ended.2.or(ended.1).and_then(|e| e.account.clone()),
-                claimed_at: ended.1.map(ns).unwrap_or(0).to_string(),
-                last_seen: ended.2.map(ns).unwrap_or(0).to_string(),
-                state,
-                ended_with_sleep,
-                drift: Vec::new(),
-            });
-        }
-    };
-    let seen = tenure.last_seen;
+            },
+        });
+    }
+    let ended = last_end?;
     Some(Lease {
         role: role.to_string(),
-        session: tenure.session.to_string(),
-        host: seen.host.clone(),
-        model: seen.model.clone(),
-        account: seen.account.clone(),
-        claimed_at: ns(tenure.claim).to_string(),
-        last_seen: ns(seen).to_string(),
-        state,
-        ended_with_sleep: false,
-        drift,
+        session: ended.session.to_string(),
+        host: ended.last_seen.host.clone(),
+        model: ended.last_seen.model.clone(),
+        account: ended.last_seen.account.clone(),
+        claimed_at: ns(ended.claim).to_string(),
+        last_seen: ns(ended.last_seen).to_string(),
+        state: LeaseState::Released,
+        ended_with_sleep: ended.why == Some("sleep"),
+        drift: Vec::new(),
     })
 }
 
@@ -698,15 +715,17 @@ pub fn resolve_role(cast: &Cast, host: &str, session: &str, explicit: Option<&st
         .collect();
     // Priority from the winning define (a placement with no definition sorts as the worst), then
     // the first define ever recorded for the role, then the name — never database order.
+    // `None` sorts after every `Some`, so an undefined role cannot collide with any priority.
     let rank = |p: &&Placement| {
         (
             cast.definitions
                 .get(&p.role)
-                .map_or(u32::MAX, |d| d.priority),
+                .map(|d| d.priority)
+                .map_or((1u8, 0u32), |priority| (0u8, priority)),
             cast.first_defined_at
                 .get(&p.role)
                 .and_then(|t| t.parse::<i128>().ok())
-                .unwrap_or(i128::MAX),
+                .map_or((1u8, 0i128), |t| (0u8, t)),
             p.role.clone(),
         )
     };
