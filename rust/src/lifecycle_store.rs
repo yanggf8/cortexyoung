@@ -184,7 +184,7 @@ fn write_event(ledger: &Ledger, project: &str, event: &LifecycleEvent) -> Result
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),
-        Err(error) if outcome_unknown(error.kind) => match ledger.db().execute(
+        Err(error) if outcome_unknown(&error) => match ledger.db().execute(
             FIND,
             vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
         ) {

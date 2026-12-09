@@ -18,6 +18,8 @@ enum Action {
     ForwardThenTimeout,
     /// Lose the answer without forwarding: the write never lands.
     TimeoutOnly,
+    /// A connect failure: the request never left.
+    NeverSent,
     /// Forward the post (so it commits), then land one more role event straight through the
     /// shared connection before returning: another session's write arriving between this
     /// command's read and its re-read, which is the claim race.
@@ -70,6 +72,11 @@ impl Transport for Wrapped {
                 self.inner.post(url, body, headers)?;
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
                 Err(transport.post(url, body, headers).unwrap_err())
             }
             Some(Action::TimeoutOnly) => {
@@ -1657,4 +1664,32 @@ fn define_hints_only_for_a_name_that_contains_but_is_not_coordinator() {
             assert!(text.contains("exactly `coordinator`"), "{text}");
         }
     }
+}
+
+#[test]
+fn a_claim_whose_request_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    let before = f.posts();
+    // Post 2 is the insert (post 1 the read); a read-back would be post 3.
+    f.arm(2, Action::NeverSent);
+    let error = f.claim("dev", "session-a").unwrap_err();
+    assert!(
+        matches!(error, LedgerError::NotRecorded { .. }),
+        "{error:?}"
+    );
+    assert_eq!(f.posts(), before + 2);
+    assert!(f.kinds().is_empty());
+}
+
+#[test]
+fn a_claim_that_may_have_been_sent_still_reads_back() {
+    let f = Fixture::new();
+    let before = f.posts();
+    f.arm(2, Action::TimeoutOnly);
+    let error = f.claim("dev", "session-a").unwrap_err();
+    assert!(
+        matches!(error, LedgerError::NotRecorded { .. }),
+        "{error:?}"
+    );
+    assert_eq!(f.posts(), before + 3);
 }

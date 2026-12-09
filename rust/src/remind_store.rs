@@ -253,7 +253,7 @@ fn write_event(ledger: &Ledger, project: &str, event: &ReminderEvent) -> Result<
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),
-        Err(error) if outcome_unknown(error.kind) => match ledger.db().execute(
+        Err(error) if outcome_unknown(&error) => match ledger.db().execute(
             FIND,
             vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
         ) {
@@ -354,10 +354,20 @@ fn write_pair_events(
             // An insert that affected no row is an id collision: refuse by naming
             // the event, exactly as `write_event` does, rather than settling to
             // `Written` on the strength of the pre-existing row.
+            // Each statement ran on its own, so the other one may have landed: say so.
             for (event, result) in std::iter::zip([add, close], &results) {
                 if result.affected_row_count == 0 {
+                    let written: Vec<&str> = std::iter::zip([add, close], &results)
+                        .filter(|(_, r)| r.affected_row_count == 1)
+                        .map(|(e, _)| e.id.as_str())
+                        .collect();
+                    let tail = if written.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; reminder event {} was written", written.join(", "))
+                    };
                     return Err(LedgerError::Message(format!(
-                        "reminder event {} already exists",
+                        "reminder event {} already exists{tail}",
                         event.id
                     )));
                 }
@@ -369,6 +379,8 @@ fn write_pair_events(
             }
             settle(ledger, crate::remote::ErrorKind::Sql)
         }
+        // A request that never left wrote neither statement: nothing to read back.
+        Err(error) if error.never_sent() => Err(LedgerError::NotRecorded { kind: error.kind }),
         Err(error) => settle(ledger, error.kind),
     }
 }

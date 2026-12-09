@@ -73,6 +73,8 @@ pub struct RemoteError {
     pub step: Option<usize>,
     detail: String,
     server_message: Option<String>,
+    /// True only where the request provably never left this process (see `never_sent`).
+    never_sent: bool,
 }
 impl RemoteError {
     /// Diagnostic detail for trusted logs only; never include it in user-facing output.
@@ -91,7 +93,25 @@ impl RemoteError {
             step: None,
             detail: detail.into(),
             server_message: None,
+            never_sent: false,
         }
+    }
+    /// Whether the request certainly never reached the server: the failure is a DNS, connect, URL or
+    /// TLS-setup one, or the budget ran out before sending. `false` means it may have been sent (a
+    /// status error, a response-read failure, `Io`), so a write must settle by reading back.
+    pub fn never_sent(&self) -> bool {
+        self.never_sent
+    }
+    /// Mark an error built before the transport sent anything. Only for certain cases.
+    pub(crate) fn unsent(mut self) -> Self {
+        self.never_sent = true;
+        self
+    }
+    /// An earlier attempt of the same statement may have reached the server, so this later error
+    /// no longer proves nothing was sent.
+    pub(crate) fn may_have_been_sent(mut self) -> Self {
+        self.never_sent = false;
+        self
     }
     fn sql(detail: impl Into<String>) -> Self {
         Self::new(ErrorKind::Sql, detail)
@@ -114,6 +134,7 @@ impl fmt::Debug for RemoteError {
         f.debug_struct("RemoteError")
             .field("kind", &self.kind)
             .field("step", &self.step)
+            .field("never_sent", &self.never_sent)
             .field("detail", &"<log only>")
             .finish()
     }
@@ -337,6 +358,10 @@ impl NetworkRecorder {
 
 static NETWORK: NetworkRecorder = NetworkRecorder::new();
 
+/// Serialises the lib tests that reset, advance or read the process-global `NETWORK` recorder.
+#[cfg(test)]
+pub(crate) static NETWORK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Last HTTP request's completed phases and elapsed time in its current (or final) phase.
 /// Before DNS begins this is absent. Normal returns freeze it; a stuck request stays readable.
 pub fn network_snapshot() -> Option<Value> {
@@ -372,10 +397,7 @@ impl Transport for RecallTransport {
         let remaining = RECALL_DEADLINE.saturating_sub(self.started.elapsed());
         if remaining < Duration::from_millis(200) {
             network_budget_exhausted();
-            return Err(RemoteError::new(
-                ErrorKind::Timeout,
-                "recall budget exhausted",
-            ));
+            return Err(RemoteError::new(ErrorKind::Timeout, "recall budget exhausted").unsent());
         }
         let timeout = self
             .max_timeout
@@ -434,7 +456,7 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, RemoteError> {
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|_| RemoteError::new(ErrorKind::Unreachable, "TLS configuration failed"))?;
+    .map_err(|_| RemoteError::new(ErrorKind::Unreachable, "TLS configuration failed").unsent())?;
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -603,11 +625,17 @@ impl UreqTransport {
         // agent's `timeout_connect` (30 s by default), which a blackholed address reaches in
         // full (strace on 2026-10-28: `poll(..., 29999)` under a 1 s request timeout).
         let agent = ureq::AgentBuilder::new()
+            // ureq follows up to 5 redirects by default and re-sends a 301/302/303 POST as a GET
+            // to `Location`. A DNS/connect/URL failure on that second request would come AFTER
+            // the POST reached a server, yet read as never sent. With none followed, a 3xx is an
+            // ordinary response: it fails as `invalid JSON response` (may have been sent) and the
+            // write settles by reading back.
+            .redirects(0)
             .tls_connector(Arc::new(tls))
             .resolver(move |netloc: &str| {
                 began.store(NetworkRecorder::tick(), Ordering::Release);
-                // A redirect may open another connection within this POST. Do not let the
-                // preceding connection's TLS/response boundary hide a stall in its DNS.
+                // Each connection starts its own phase clock; reset the boundary a previous
+                // connection left so it cannot hide a stall in this lookup.
                 NETWORK.reset();
                 NETWORK.enter(0);
                 let result = match setup {
@@ -636,18 +664,7 @@ impl UreqTransport {
                 response
                     .into_reader()
                     .read_to_end(&mut bytes)
-                    .map_err(|error| {
-                        let cause = if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        ) {
-                            ErrorKind::Timeout
-                        } else {
-                            ErrorKind::Unreachable
-                        };
-                        let kind = classify(None, None, None, Some(cause));
-                        RemoteError::new(kind, "response read failed")
-                    })?;
+                    .map_err(|error| read_failure(error.kind()))?;
                 Ok(bytes)
             }
             Err(ureq::Error::Status(status, response)) => {
@@ -658,36 +675,61 @@ impl UreqTransport {
                     .read_to_end(&mut bytes);
                 Err(status_error(status, &bytes))
             }
-            Err(ureq::Error::Transport(error)) => {
-                let cause = match error.kind() {
-                    ureq::ErrorKind::InvalidUrl
-                    | ureq::ErrorKind::UnknownScheme
-                    | ureq::ErrorKind::InvalidProxyUrl => ErrorKind::Sql,
-                    ureq::ErrorKind::Dns
-                    | ureq::ErrorKind::ConnectionFailed
-                    | ureq::ErrorKind::Io => {
-                        if std::error::Error::source(&error)
-                            .and_then(|source| source.downcast_ref::<std::io::Error>())
-                            .is_some_and(|io| {
-                                matches!(
-                                    io.kind(),
-                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                                )
-                            })
-                        {
-                            ErrorKind::Timeout
-                        } else {
-                            ErrorKind::Unreachable
-                        }
-                    }
-                    _ => ErrorKind::Unreachable,
-                };
-                Err(RemoteError::new(
-                    classify(None, None, None, Some(cause)),
-                    "HTTP transport failed",
-                ))
-            }
+            Err(ureq::Error::Transport(error)) => Err(transport_failure(
+                error.kind(),
+                std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<std::io::Error>())
+                    .map(std::io::Error::kind),
+            )),
         }
+    }
+}
+
+/// A response body that could not be read: the request was sent.
+fn read_failure(io: std::io::ErrorKind) -> RemoteError {
+    let cause = if matches!(
+        io,
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Unreachable
+    };
+    RemoteError::new(
+        classify(None, None, None, Some(cause)),
+        "response read failed",
+    )
+}
+
+/// A ureq transport failure. It is `never_sent` only for the kinds that end before a request byte
+/// is written (name resolution, connect, URL, scheme, proxy URL); `Io` also covers failures after
+/// connect, so it stays "may have been sent".
+fn transport_failure(kind: ureq::ErrorKind, io: Option<std::io::ErrorKind>) -> RemoteError {
+    let timed_out = matches!(
+        io,
+        Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+    );
+    let network = if timed_out {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Unreachable
+    };
+    let (cause, unsent) = match kind {
+        ureq::ErrorKind::InvalidUrl
+        | ureq::ErrorKind::UnknownScheme
+        | ureq::ErrorKind::InvalidProxyUrl => (ErrorKind::Sql, true),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => (network, true),
+        ureq::ErrorKind::Io => (network, false),
+        _ => (ErrorKind::Unreachable, false),
+    };
+    let error = RemoteError::new(
+        classify(None, None, None, Some(cause)),
+        "HTTP transport failed",
+    );
+    if unsent {
+        error.unsent()
+    } else {
+        error
     }
 }
 
@@ -808,7 +850,7 @@ impl RemoteDb {
     }
     fn post(&self, requests: Vec<Value>) -> Result<Value, RemoteError> {
         let body = serde_json::to_vec(&json!({"requests":requests}))
-            .map_err(|_| RemoteError::sql("request encode failed"))?;
+            .map_err(|_| RemoteError::sql("request encode failed").unsent())?;
         let auth = format!("Bearer {}", self.token);
         let raw = self.transport.post(
             &self.url,
@@ -883,7 +925,8 @@ impl RemoteDb {
         json!({"steps":steps})
     }
     /// Only Busy is retried automatically by `transaction`. After Timeout or Unreachable the
-    /// outcome is unknown and may have committed, so every statement set must be re-runnable.
+    /// outcome is unknown and may have committed (except a never-sent error, `never_sent()`), so
+    /// every statement set must be re-runnable.
     pub fn transaction_steps(&self, stmts: &[Stmt]) -> Result<Vec<StepOutcome>, RemoteError> {
         let payload = self.post(vec![
             json!({"type":"batch","batch":Self::batch_body(stmts)}),
@@ -947,7 +990,7 @@ impl RemoteDb {
         Ok(outcomes)
     }
     /// Retries only Busy. After Timeout or Unreachable the outcome is unknown and may have
-    /// committed; every statement set passed here must be re-runnable.
+    /// committed (except a never-sent error, `never_sent()`); every statement set passed here must be re-runnable.
     pub fn transaction(&self, stmts: &[Stmt]) -> Result<Vec<StmtResult>, RemoteError> {
         for attempt in 0..=3 {
             let result = self.transaction_once(stmts);
@@ -955,6 +998,9 @@ impl RemoteDb {
                 Err(e) if e.kind == ErrorKind::Busy && attempt < 3 => {
                     (self.sleeper)(Duration::from_millis([100, 300, 900][attempt]))
                 }
+                // An earlier attempt reached the server (it answered Busy), so a later connect
+                // failure does not prove the statements never left.
+                Err(e) if attempt > 0 => return Err(e.may_have_been_sent()),
                 other => return other,
             }
         }
@@ -1004,6 +1050,8 @@ enum InjectedFailure {
     Step(usize, String),
     Cell(Value),
     Close(String),
+    /// A refused connection: the request never left.
+    NeverSent,
 }
 impl SqliteTransport {
     pub fn new() -> Result<Self, RemoteError> {
@@ -1025,6 +1073,12 @@ impl SqliteTransport {
             ),
             failures: std::sync::Mutex::new(Vec::new()),
         })
+    }
+    /// The next post fails as a refused connection would: `never_sent()` is true.
+    pub fn fail_next_never_sent(&self) {
+        if let Ok(mut q) = self.failures.lock() {
+            q.push(InjectedFailure::NeverSent);
+        }
     }
     pub fn fail_next_status(&self, status: u16) {
         if let Ok(mut q) = self.failures.lock() {
@@ -1177,6 +1231,9 @@ impl Transport for SqliteTransport {
             .conn
             .lock()
             .map_err(|_| RemoteError::sql("SQLite lock poisoned"))?;
+        if let Some(InjectedFailure::NeverSent) = injected.as_ref() {
+            return Err(RemoteError::new(ErrorKind::Unreachable, "connection refused").unsent());
+        }
         if let Some(InjectedFailure::Status(status)) = injected.as_ref() {
             return Err(RemoteError::new(
                 classify(None, None, Some(*status), None),
@@ -1391,6 +1448,7 @@ mod tests {
             }
         }
 
+        let _network = NETWORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let connector = AwsLcTls {
             config: tls_config().unwrap(),
             setup: None,
@@ -1588,5 +1646,138 @@ mod tests {
             status_error(403, br#"{"error":{"code":"BLOCKED","message":"secret"}}"#).kind,
             ErrorKind::Blocked
         );
+    }
+
+    /// A transport that answers from a script, one entry per post, and counts the posts.
+    struct Scripted {
+        answers: std::sync::Mutex<Vec<Result<Vec<u8>, RemoteError>>>,
+        posts: std::sync::atomic::AtomicUsize,
+    }
+    impl Scripted {
+        fn new(answers: Vec<Result<Vec<u8>, RemoteError>>) -> Self {
+            Self {
+                answers: std::sync::Mutex::new(answers),
+                posts: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+    impl Transport for std::sync::Arc<Scripted> {
+        fn post(&self, _: &str, _: &[u8], _: &[(&str, &str)]) -> Result<Vec<u8>, RemoteError> {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            self.answers.lock().unwrap().remove(0)
+        }
+    }
+
+    #[test]
+    fn never_sent_covers_exactly_the_failures_before_a_request_byte() {
+        use ureq::ErrorKind as U;
+        for kind in [
+            U::Dns,
+            U::ConnectionFailed,
+            U::InvalidUrl,
+            U::UnknownScheme,
+            U::InvalidProxyUrl,
+        ] {
+            for io in [None, Some(std::io::ErrorKind::TimedOut)] {
+                assert!(transport_failure(kind, io).never_sent(), "{kind:?} {io:?}");
+            }
+        }
+        // `Io` also covers failures after connect; every other kind is not provably unsent.
+        for kind in [U::Io, U::ProxyConnect, U::TooManyRedirects, U::BadStatus] {
+            assert!(!transport_failure(kind, None).never_sent(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn never_sent_leaves_the_error_kind_vocabulary_unchanged() {
+        use ureq::ErrorKind as U;
+        let kinds = |kind, io| transport_failure(kind, io).kind;
+        assert_eq!(kinds(U::Dns, None), ErrorKind::Unreachable);
+        assert_eq!(
+            kinds(U::ConnectionFailed, Some(std::io::ErrorKind::TimedOut)),
+            ErrorKind::Timeout
+        );
+        assert_eq!(kinds(U::InvalidUrl, None), ErrorKind::Sql);
+        assert_eq!(
+            kinds(U::Io, Some(std::io::ErrorKind::TimedOut)),
+            ErrorKind::Timeout
+        );
+        assert_eq!(kinds(U::Io, None), ErrorKind::Unreachable);
+    }
+
+    #[test]
+    fn status_and_read_failures_may_have_been_sent() {
+        for status in [401, 403, 408, 418, 429, 500, 503, 504] {
+            assert!(!status_error(status, b"{}").never_sent(), "{status}");
+        }
+        for io in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(!read_failure(io).never_sent(), "{io:?}");
+        }
+        assert!(!hrana_error(&json!({"code":"SQLITE_BUSY","message":"busy"})).never_sent());
+        assert!(!RemoteError::sql("invalid JSON response").never_sent());
+    }
+
+    #[test]
+    fn an_exhausted_recall_budget_is_never_sent_and_keeps_its_timeout_kind() {
+        let _network = NETWORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let transport = RecallTransport {
+            started: Instant::now()
+                .checked_sub(RECALL_DEADLINE + Duration::from_secs(1))
+                .unwrap(),
+            max_timeout: Duration::from_secs(1),
+        };
+        let error = transport
+            .post("https://example.invalid/v2/pipeline", b"{}", &[])
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(error.never_sent());
+    }
+
+    #[test]
+    fn a_connect_failure_through_remote_db_stays_never_sent() {
+        let script = std::sync::Arc::new(Scripted::new(vec![Err(RemoteError::new(
+            ErrorKind::Unreachable,
+            "x",
+        )
+        .unsent())]));
+        let db = RemoteDb::new("turso://h", "t", Box::new(script)).unwrap();
+        assert!(db.execute("SELECT 1", vec![]).unwrap_err().never_sent());
+    }
+
+    fn busy() -> Result<Vec<u8>, RemoteError> {
+        Err(RemoteError::new(ErrorKind::Busy, "busy"))
+    }
+    fn refused() -> Result<Vec<u8>, RemoteError> {
+        Err(RemoteError::new(ErrorKind::Unreachable, "refused").unsent())
+    }
+
+    #[test]
+    fn a_retry_that_fails_to_connect_after_a_busy_answer_may_have_been_sent() {
+        let script = std::sync::Arc::new(Scripted::new(vec![busy(), refused()]));
+        let db = RemoteDb::new("turso://h", "t", Box::new(script.clone()))
+            .unwrap()
+            .with_sleeper(|_| {});
+        let error = db
+            .transaction(&[Stmt::new("INSERT INTO t VALUES (1)", vec![])])
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unreachable);
+        assert!(!error.never_sent());
+        assert_eq!(script.posts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_first_attempt_that_fails_to_connect_is_never_sent_and_not_retried() {
+        let script = std::sync::Arc::new(Scripted::new(vec![refused()]));
+        let db = RemoteDb::new("turso://h", "t", Box::new(script.clone()))
+            .unwrap()
+            .with_sleeper(|_| {});
+        let error = db
+            .transaction(&[Stmt::new("INSERT INTO t VALUES (1)", vec![])])
+            .unwrap_err();
+        assert!(error.never_sent());
+        assert_eq!(script.posts.load(Ordering::SeqCst), 1);
     }
 }

@@ -346,6 +346,122 @@ fn timeout_while_reading_body() {
     worker.join().unwrap();
 }
 
+/// Sends every post to a plain-HTTP `base` through the real ureq transport (`RemoteDb` itself
+/// only speaks https).
+struct Plain {
+    base: String,
+}
+impl Transport for Plain {
+    fn post(
+        &self,
+        _url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        UreqTransport {
+            timeout: Duration::from_secs(5),
+        }
+        .post(&self.base, body, headers)
+    }
+}
+
+/// A loopback port nothing listens on, or `None` when the sandbox denies the bind (SKIP).
+fn closed_port() -> Option<u16> {
+    match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => Some(listener.local_addr().unwrap().port()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("SKIP: sandbox denies loopback bind");
+            None
+        }
+        Err(error) => panic!("loopback bind failed: {error}"),
+    }
+}
+
+#[test]
+fn a_post_to_a_closed_port_through_ureq_is_never_sent_and_unreachable() {
+    let Some(port) = closed_port() else {
+        return;
+    };
+    let db = RemoteDb::new(
+        "turso://h",
+        "t",
+        Box::new(Plain {
+            base: format!("http://127.0.0.1:{port}/v2/pipeline"),
+        }),
+    )
+    .unwrap();
+    let error = db.execute("SELECT 1", vec![]).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unreachable);
+    assert!(error.never_sent());
+}
+
+#[test]
+fn a_redirect_is_not_followed_so_it_never_reads_as_never_sent() {
+    use std::io::{Read, Write};
+    let Some(target) = closed_port() else {
+        return;
+    };
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("SKIP: sandbox denies loopback bind");
+            return;
+        }
+        Err(error) => panic!("loopback bind failed: {error}"),
+    };
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        // The request body must be read to its Content-Length before the answer: a stream
+        // dropped with bytes still unread makes the kernel RST, and the client then reads
+        // ECONNRESET instead of the 302 (21% of runs before this server learned to drain).
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk).unwrap() {
+                0 => panic!("client closed before the request headers ended"),
+                n => seen.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let split = seen.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut length = 0usize;
+        for line in std::str::from_utf8(&seen[..split - 4]).unwrap().lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        assert!(length > 0, "request carries no Content-Length: {seen:?}");
+        while seen.len() < split + length {
+            match stream.read(&mut chunk).unwrap() {
+                0 => panic!("client closed before the request body ended"),
+                n => seen.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(reply.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut drained = Vec::new();
+        stream.read_to_end(&mut drained).unwrap();
+    });
+    let db = RemoteDb::new(
+        "turso://h",
+        "t",
+        Box::new(Plain {
+            base: format!("http://127.0.0.1:{port}/v2/pipeline"),
+        }),
+    )
+    .unwrap();
+    let error = db.execute("SELECT 1", vec![]).unwrap_err();
+    server.join().unwrap();
+    // The 302 is an ordinary answer: it fails to decode (the exact detail that path produces),
+    // and may have been sent.
+    assert_eq!(error.kind, ErrorKind::Sql);
+    assert_eq!(error.detail(), "invalid JSON response");
+    assert!(!error.never_sent(), "{error:?}");
+}
+
 /// The turso client builds its TLS config with `ClientConfig::builder()`, which panics when more
 /// than one rustls provider is compiled in; that panic hung every replica test (C1, e7ea29d6).
 #[test]
