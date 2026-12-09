@@ -60,8 +60,14 @@ pub struct ReminderEvent {
     pub due_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The kept reminder of a `duplicate` close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
+    /// The newer reminder a `superseded` close points at (issue #12). A cort that does not know
+    /// the field ignores it: the struct carries no `deny_unknown_fields`, so an older binary
+    /// still parses the body as a close whose reason is the opaque word `superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub recorded_at: String,
@@ -111,9 +117,9 @@ fn check_due_at(event: &ReminderEvent) -> Result<(), String> {
 }
 
 /// One stored event body. A row of a kind this version does not know is read leniently, so a
-/// newer cort's fields cannot break an older one: whatever ids it carries (`reminder`, `of`)
-/// are kept where they are strings. A body that is not JSON, or a known kind whose fields do
-/// not parse, is still an error.
+/// newer cort's fields cannot break an older one: whatever ids it carries (`reminder`, `of`,
+/// `by`) are kept where they are strings. A body that is not JSON, or a known kind whose fields
+/// do not parse, is still an error.
 pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
     let error = match serde_json::from_str::<ReminderEvent>(body) {
         Ok(event) => return check_due_at(&event).map(|()| event),
@@ -139,6 +145,7 @@ pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
         due_at: None,
         reason: None,
         of: text("of"),
+        by: text("by"),
         note: None,
         recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
         recorded_machine: text("recorded_machine"),
@@ -440,6 +447,20 @@ fn ns(event: &ReminderEvent) -> i128 {
     event.recorded_at.parse().unwrap_or(0)
 }
 
+/// The label of a closed reminder: the reason, plus the other reminder's id when the close
+/// names one (`duplicate of <id8>`, `superseded by <id8>`), so a list row says which reminder
+/// won and not only that this one lost. The id is cut to the same eight characters the lean
+/// rows print.
+fn closed_label(close: &ReminderEvent) -> String {
+    let id8 = |id: &str| id.chars().take(8).collect::<String>();
+    match (close.reason.as_deref(), &close.of, &close.by) {
+        (Some("duplicate"), Some(of), _) => format!("duplicate of {}", id8(of)),
+        (Some("superseded"), _, Some(by)) => format!("superseded by {}", id8(by)),
+        (Some(reason), _, _) => reason.to_string(),
+        (None, _, _) => "closed".to_string(),
+    }
+}
+
 fn order(a: &ReminderEvent, b: &ReminderEvent) -> std::cmp::Ordering {
     ns(a).cmp(&ns(b)).then_with(|| a.id.cmp(&b.id))
 }
@@ -556,7 +577,7 @@ pub fn fold(events: Vec<ReminderEvent>, now_ns: i128) -> Folded {
                 State::Closed => (
                     close
                         .as_ref()
-                        .and_then(|c| c.reason.clone())
+                        .map(closed_label)
                         .unwrap_or_else(|| "closed".to_string()),
                     None,
                 ),

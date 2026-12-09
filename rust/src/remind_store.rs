@@ -43,6 +43,9 @@ pub enum CloseReason {
     Done,
     Moot,
     Duplicate,
+    /// Replaced by a newer reminder (`--by`), issue #12: "done" claims the task happened and
+    /// "moot" claims it stopped mattering, and a task re-filed as a newer reminder is neither.
+    Superseded,
 }
 
 impl CloseReason {
@@ -51,6 +54,7 @@ impl CloseReason {
             Self::Done => "done",
             Self::Moot => "moot",
             Self::Duplicate => "duplicate",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -184,6 +188,7 @@ fn new_event(
         due_at: None,
         reason: None,
         of: None,
+        by: None,
         note: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
@@ -501,17 +506,20 @@ pub fn close(
     id: &str,
     reason: CloseReason,
     of: Option<String>,
+    by: Option<String>,
     note: Option<String>,
     harness: Option<String>,
 ) -> Result<Value, LedgerError> {
-    close_with(root, id, reason, of, note, harness, &Ledger::open()?)
+    close_with(root, id, reason, of, by, note, harness, &Ledger::open()?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn close_with(
     root: &Path,
     id: &str,
     reason: CloseReason,
     of: Option<String>,
+    by: Option<String>,
     note: Option<String>,
     harness: Option<String>,
     ledger: &Ledger,
@@ -519,17 +527,28 @@ pub fn close_with(
     if let Some(note) = note.as_deref() {
         validate_note(note)?;
     }
-    // Refused before any read: the `--of` shape is answerable from the arguments alone.
-    // Only a duplicate's `--of` prefix needs the fold to resolve.
-    let of_prefix = match (reason, of) {
-        (CloseReason::Duplicate, None) => {
+    // Refused before any read: the `--of`/`--by` shape is answerable from the arguments alone.
+    // Only a duplicate's `--of` and a superseded close's `--by` prefixes need the fold to
+    // resolve.
+    let (of_prefix, by_prefix) = match (reason, of, by) {
+        (CloseReason::Duplicate, None, _) => {
             return Err("remind_of_required: --reason duplicate needs --of <id>".into());
         }
-        (CloseReason::Duplicate, Some(prefix)) => Some(prefix),
-        (_, Some(_)) => {
+        (CloseReason::Duplicate, Some(prefix), None) => (Some(prefix), None),
+        (CloseReason::Duplicate, Some(_), _) => {
+            return Err("remind_by_unexpected: --by is only for --reason superseded".into());
+        }
+        (_, Some(_), _) => {
             return Err("remind_of_unexpected: --of is only for --reason duplicate".into());
         }
-        (_, None) => None,
+        (CloseReason::Superseded, None, None) => {
+            return Err("remind_by_required: --reason superseded needs --by <newer id>".into());
+        }
+        (CloseReason::Superseded, None, Some(prefix)) => (None, Some(prefix)),
+        (_, None, Some(_)) => {
+            return Err("remind_by_unexpected: --by is only for --reason superseded".into());
+        }
+        (_, None, None) => (None, None),
     };
     let project = project(root)?;
     let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
@@ -556,10 +575,25 @@ pub fn close_with(
         }
         None => None,
     };
+    // `--by` resolves exactly as `--of` does, and a reminder cannot supersede itself either.
+    let by = match by_prefix {
+        Some(prefix) => {
+            let other = find(&folded, &prefix).inspect_err(|_| snap.save(None))?;
+            if other.add.id == rid {
+                snap.save(None);
+                return Err(LedgerError::Message(format!(
+                    "remind_by_unexpected: {rid} cannot be superseded by itself"
+                )));
+            }
+            Some(other.add.id.clone())
+        }
+        None => None,
+    };
     let mut event = new_event(EventKind::Close, &rid, harness)?;
     event.reminder = Some(rid);
     event.reason = Some(reason.as_str().to_string());
     event.of = of;
+    event.by = by;
     event.note = note;
     snap.write(ledger, &event)?;
     Ok(json!({
@@ -606,7 +640,9 @@ fn lean_on(r: &Value) -> String {
 /// `-f lean` for `cort remind <verb>`: `add` prints `added <id> <on> <utc_offset>` (plus
 /// ` similar=<id8>,...` when similar reminders exist) or `exists <id> <on> <state>`; `defer`
 /// prints `deferred <id> <on> <utc_offset>` (the offset is always shown so the agent can check
-/// it against the user's zone); `close` prints `closed <id> <reason>`; `list` one TSV row per
+/// it against the user's zone); `close` prints `closed <id> <label>`, where the label is the
+/// close reason plus the other reminder for a duplicate or superseded close
+/// (`superseded by <id8>`); `list` one TSV row per
 /// reminder (`<id8> <on> <state> <label> <text> <blocks|->`, labels with `_` for spaces). No
 /// field is ever empty. `<on>` is the date, or `YYYY-MM-DDTHH:MM±HH:MM` for a timed reminder.
 pub fn render_lean(verb: &str, payload: &Value) -> String {
@@ -643,13 +679,18 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
             out.push('\n');
         }
         "close" => {
-            let reason = payload["reminder"]["close"]["reason"]
+            // The label, not the bare reason: a duplicate and a superseded close name the
+            // other reminder (`duplicate of <id8>`, `superseded by <id8>`) and the one line a
+            // lean caller sees should say which. Falls back to the close reason when the
+            // payload carries no folded label.
+            let label = payload["reminder"]["label"]
                 .as_str()
+                .or_else(|| payload["reminder"]["close"]["reason"].as_str())
                 .unwrap_or("");
             out.push_str(&format!(
                 "closed {} {}\n",
                 lean_field(payload["reminder"]["id"].as_str().unwrap_or("")),
-                lean_field(reason)
+                lean_field(label)
             ));
         }
         "list" => {

@@ -193,10 +193,11 @@ impl Fixture {
         id: &str,
         reason: CloseReason,
         of: Option<String>,
+        by: Option<String>,
         note: Option<String>,
         harness: Option<String>,
     ) -> Result<Value, LedgerError> {
-        remind_store::close_with(self.root(), id, reason, of, note, harness, &self.ledger)
+        remind_store::close_with(self.root(), id, reason, of, by, note, harness, &self.ledger)
     }
     fn list(&self, filter: ListFilter) -> Value {
         remind_store::list_with(self.root(), filter, None, None, &self.ledger).unwrap()
@@ -351,7 +352,8 @@ fn defer_moves_date_and_reply_has_offset() {
 fn defer_closed_refused() {
     let f = Fixture::new();
     let id = added_id(&f.add_on("NUC boot auto-recovery", &on_in_days(3)));
-    f.close(&id, CloseReason::Done, None, None, None).unwrap();
+    f.close(&id, CloseReason::Done, None, None, None, None)
+        .unwrap();
     let before = f.rows();
     let err = message(f.defer(&id, &on_in_days(10), None, None).unwrap_err());
     assert!(err.starts_with("remind_closed"), "{err}");
@@ -368,6 +370,7 @@ fn close_done_then_close_again_refused() {
             CloseReason::Done,
             None,
             None,
+            None,
             Some("claude-code".into()),
         )
         .unwrap();
@@ -382,7 +385,7 @@ fn close_done_then_close_again_refused() {
     );
     let before = f.rows();
     let err = message(
-        f.close(&id, CloseReason::Moot, None, None, None)
+        f.close(&id, CloseReason::Moot, None, None, None, None)
             .unwrap_err(),
     );
     assert!(err.starts_with("remind_closed"), "{err}");
@@ -404,14 +407,14 @@ fn duplicate_requires_of() {
     let before = f.rows();
     let posts = f.posts();
     let err = message(
-        f.close(&id, CloseReason::Duplicate, None, None, None)
+        f.close(&id, CloseReason::Duplicate, None, None, None, None)
             .unwrap_err(),
     );
     assert!(err.starts_with("remind_of_required"), "{err}");
     // `--of` on done or moot is refused: it belongs to duplicate only.
     for reason in [CloseReason::Done, CloseReason::Moot] {
         let err = message(
-            f.close(&id, reason, Some(other.clone()), None, None)
+            f.close(&id, reason, Some(other.clone()), None, None, None)
                 .unwrap_err(),
         );
         assert!(err.starts_with("remind_of_unexpected"), "{err}");
@@ -426,11 +429,126 @@ fn duplicate_requires_of() {
             Some(other[..8].to_string()),
             None,
             None,
+            None,
         )
         .unwrap();
     assert_eq!(out["outcome"], "closed", "{out}");
     assert_eq!(out["reminder"]["close"]["of"], other.as_str());
     assert_eq!(out["reminder"]["close"]["reason"], "duplicate");
+    // The closed label names the kept reminder (issue #12 made this symmetric with
+    // superseded's `by`).
+    assert_eq!(
+        out["reminder"]["label"],
+        format!("duplicate of {}", &other[..8])
+    );
+}
+
+/// Issue #12: `superseded` needs `--by`, resolves it like `--of`, refuses self-reference, and
+/// the reply, the list and the lean line name the newer reminder.
+#[test]
+fn superseded_requires_by_resolves_it_and_names_the_newer_reminder() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    let newer = added_id(&f.add_on("Reboot the NUC after the move", &on_in_days(4)));
+    let before = f.rows();
+    let posts = f.posts();
+    // The shape refusals fire from the arguments alone, before any read.
+    let err = message(
+        f.close(&id, CloseReason::Superseded, None, None, None, None)
+            .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_by_required"), "{err}");
+    // `--by` on any other reason is refused, with or without the reason's own flag.
+    for (reason, of) in [
+        (CloseReason::Done, None),
+        (CloseReason::Moot, None),
+        (CloseReason::Duplicate, Some(newer.clone())),
+    ] {
+        let err = message(
+            f.close(&id, reason, of, Some(newer.clone()), None, None)
+                .unwrap_err(),
+        );
+        assert!(err.starts_with("remind_by_unexpected"), "{err}");
+    }
+    // `--of` on superseded stays refused, as before.
+    let err = message(
+        f.close(
+            &id,
+            CloseReason::Superseded,
+            Some(newer.clone()),
+            Some(newer.clone()),
+            None,
+            None,
+        )
+        .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_of_unexpected"), "{err}");
+    // Every shape refusal above came from the arguments alone, before any read.
+    assert_eq!((f.rows(), f.posts()), (before, posts));
+    // A reminder cannot be superseded by itself, by prefix or full id (this one reads the
+    // fold, to resolve the prefix).
+    for prefix in [&id[..8], id.as_str()] {
+        let err = message(
+            f.close(
+                &id,
+                CloseReason::Superseded,
+                None,
+                Some(prefix.to_string()),
+                None,
+                None,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            err.starts_with("remind_by_unexpected")
+                && err.contains("cannot be superseded by itself"),
+            "{err}"
+        );
+    }
+    // The happy path: the prefix resolves to the full id and the event stores it in `by`.
+    let out = f
+        .close(
+            &id,
+            CloseReason::Superseded,
+            None,
+            Some(newer[..8].to_string()),
+            Some("re-filed for after the move".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+    assert_eq!(out["reminder"]["close"]["reason"], "superseded");
+    assert_eq!(out["reminder"]["close"]["by"], newer.as_str());
+    assert_eq!(out["reminder"]["close"]["of"], Value::Null);
+    assert_eq!(
+        out["reminder"]["label"],
+        format!("superseded by {}", &newer[..8])
+    );
+    // The stored body carries `by`, and `list --closed` and `list <id>` read it back.
+    let body = stored(&f, out["reminder"]["close"]["id"].as_str().unwrap());
+    assert_eq!(body["by"], newer.as_str());
+    let closed = f.list(ListFilter::Closed);
+    assert_eq!(
+        closed["reminders"][0]["label"],
+        format!("superseded by {}", &newer[..8])
+    );
+    let one =
+        remind_store::list_with(f.root(), ListFilter::Open, Some(&id), None, &f.ledger).unwrap();
+    assert_eq!(one["reminders"][0]["close"]["by"], newer.as_str());
+    // The lean close line names the newer reminder too.
+    assert_eq!(
+        remind_store::render_lean("close", &out),
+        format!("closed {id} superseded by {}\n", &newer[..8])
+    );
+    // A plain close keeps the bare-word line.
+    let other = added_id(&f.add_on("Upgrade cort on the NUC", &on_in_days(5)));
+    let done = f
+        .close(&other, CloseReason::Done, None, None, None, None)
+        .unwrap();
+    assert_eq!(
+        remind_store::render_lean("close", &done),
+        format!("closed {other} done\n")
+    );
 }
 
 #[test]
@@ -549,7 +667,7 @@ fn list_match_searches_closed() {
     let f = Fixture::new();
     let nuc = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
     let upgrade = added_id(&f.add_on("Upgrade cort on the ThinkPad", &on_in_days(4)));
-    f.close(&upgrade, CloseReason::Done, None, None, None)
+    f.close(&upgrade, CloseReason::Done, None, None, None, None)
         .unwrap();
     // The default list drops the closed one; --match searches every state.
     assert_eq!(
@@ -801,7 +919,8 @@ fn remind_list_and_close_refresh_snapshot() {
     f.list(ListFilter::Closed);
     assert!(snapshot_ids(&f).contains(&c.to_string()));
     // A close drops the closed reminder with its events; a defer keeps add and defer.
-    f.close(&a, CloseReason::Done, None, None, None).unwrap();
+    f.close(&a, CloseReason::Done, None, None, None, None)
+        .unwrap();
     let ids = snapshot_ids(&f);
     assert!(!ids.contains(&a), "{ids:?}");
     assert!(ids.contains(&b) && ids.contains(&c.to_string()), "{ids:?}");

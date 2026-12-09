@@ -368,7 +368,7 @@ cort remind add --on 2026-11-24T21:27 --text "restart the NUC tonight"   # waits
 cort remind list                        # not closed, soonest first; <id> shows one history
 cort remind list --closed | --all | --match nuc
 cort remind defer <id> --on 2026-11-28 [--note "..."]
-cort remind close <id> --reason done|moot|duplicate [--of <id>] [--note "..."]
+cort remind close <id> --reason done|moot|duplicate|superseded [--of <id>] [--by <newer id>] [--note "..."]
 ```
 
 Events are append-only rows in `project_reminders`, scoped to the project id and its aliases,
@@ -403,7 +403,9 @@ written through the same checked-write path as questions (`outcome_unknown` on a
   and the same instant (`due_at`; the same day written with and without its offset is one instant);
   otherwise a reminder sharing half the terms is listed as `similar`. Closed ones
   never block an add. **defer** writes a new date (the newest wins) and is refused once closed;
-  **close** is refused on a closed reminder; `duplicate` needs `--of`.
+  **close** is refused on a closed reminder; `duplicate` needs `--of`, and `superseded` (a newer
+  reminder replaces this one) needs `--by <newer id>`; a closed reminder's label names the other
+  one (`duplicate of <id8>`, `superseded by <id8>`).
 
 **Session start.** The reminder events are one more statement in the same pipeline, read after the
 questions and rendered right after the ledger entries. Listed: overdue, due and upcoming, oldest

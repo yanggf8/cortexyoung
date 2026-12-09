@@ -49,16 +49,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> (Output, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_cort"))
-            .current_dir(&self.repo)
-            .env("CORT_MEMORY_DIR", &self.memory)
-            .env("CORT_CACHE_DIR", &self.cache)
-            .env("HOME", &self.home)
-            .env_remove("CORT_MEMORY_PROJECT")
-            .env_remove("CLAUDECAT_MEMORY_PROJECT")
-            .args(args)
-            .output()
-            .unwrap();
+        let output = self.run_raw(args);
         let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
             panic!(
                 "stdout: {} stderr: {}",
@@ -69,9 +60,47 @@ impl Fixture {
         (output, value)
     }
 
+    /// The same invocation without the JSON-on-stdout assumption: since issue #12 a
+    /// lean-requested failure is one `error:` line on stderr with stdout empty.
+    fn run_raw(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_cort"))
+            .current_dir(&self.repo)
+            .env("CORT_MEMORY_DIR", &self.memory)
+            .env("CORT_CACHE_DIR", &self.cache)
+            .env("HOME", &self.home)
+            .env_remove("CORT_MEMORY_PROJECT")
+            .env_remove("CLAUDECAT_MEMORY_PROJECT")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
     fn assert_unconfigured(&self, args: &[&str]) {
-        let (output, value) = self.run(args);
+        let output = self.run_raw(args);
         assert!(!output.status.success(), "{args:?}");
+        let lean = args
+            .windows(2)
+            .any(|w| w == ["-f", "lean"] || w == ["--format", "lean"])
+            || args
+                .iter()
+                .any(|a| *a == "-f=lean" || *a == "--format=lean");
+        if lean {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{args:?}");
+            assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+            assert!(
+                stderr.starts_with("error: memory_error ") && stderr.contains("not configured"),
+                "{args:?}: {stderr}"
+            );
+            return;
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?} stdout: {} stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         assert_eq!(value["error"], "memory_error", "{args:?}: {value}");
         let message = value["detail"]["message"].as_str().unwrap();
         assert!(message.contains("not configured"), "{args:?}: {message}");
@@ -193,13 +222,17 @@ fn unconfigured_add_reports_memory_config_error() {
     f.assert_unconfigured(&["question", "list", "--all", "-f", "lean"]);
     f.assert_unconfigured(&["question", "list", "--match", "which", "db"]);
     f.assert_unconfigured(&["question", "close", "deadbeef", "--reason", "moot"]);
-    // An unknown harness or close reason is a usage error, not a config error.
+    // An unknown harness or close reason is an argument error (issue #12), not a config error.
     let (_, value) = f.run(&["question", "add", "--text", "q", "--harness", "vim"]);
-    assert_eq!(value["error"], "unknown_command");
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["command"], "question add");
     let (_, value) = f.run(&["question", "close", "deadbeef", "--reason", "bored"]);
-    assert_eq!(value["error"], "unknown_command");
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["command"], "question close");
+    assert_eq!(value["detail"]["argument"], "--reason");
     let (_, value) = f.run(&["question", "list", "--open", "--closed"]);
-    assert_eq!(value["error"], "unknown_command");
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["command"], "question list");
 }
 
 #[test]
