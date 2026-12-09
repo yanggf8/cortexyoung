@@ -26,7 +26,9 @@ pub const DEFAULT_PRIORITY: u32 = 100;
 const NS_PER_MINUTE: i128 = 60_000_000_000;
 const MAX_TEXT: usize = 600;
 const MAX_NOTE: usize = 300;
-const MAX_HOST: usize = 64;
+/// A DNS name is at most 253 characters; macOS allows hostnames past Linux's 64 (a GitHub macOS
+/// runner's exceeded 64 in CI run 48281615654), and a host must be able to place its own role.
+const MAX_HOST: usize = 253;
 const MAX_IDENTITY: usize = 200;
 const MAX_SESSION: usize = 128;
 
@@ -260,7 +262,7 @@ pub fn validate_define(args: &DefineArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// A placement host: 1-64 characters, no control characters.
+/// A placement host: 1-253 characters, no control characters.
 pub fn validate_host(host: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("role_host_invalid: host is empty".into());

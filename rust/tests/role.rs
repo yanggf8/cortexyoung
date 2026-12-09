@@ -836,3 +836,11 @@ fn a_takeover_happens_at_exactly_stale_after_and_not_one_nanosecond_before() {
     );
     assert_eq!(early.leases["dev"].session, "s1");
 }
+
+#[test]
+fn a_host_name_past_64_characters_is_a_valid_placement_host() {
+    // A GitHub macOS runner's hostname exceeded 64 characters (CI run 48281615654).
+    assert!(cort::role::validate_host(&"m".repeat(100)).is_ok());
+    assert!(cort::role::validate_host(&"m".repeat(253)).is_ok());
+    assert!(cort::role::validate_host(&"m".repeat(254)).is_err());
+}
