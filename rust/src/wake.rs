@@ -51,6 +51,16 @@ pub const WAKE_PROBE_RESERVE: Duration = Duration::from_millis(700);
 ///
 /// Unlike recall's 12 s bound, these 4 s / 4.5 s bounds are derived from the 5 s harness limit,
 /// not measured from fleet latency yet; they will be measured on the fleet later.
+///
+/// What a cold database does to these bounds (readings, not new measurements; the figures are
+/// those of `RECALL_DEADLINE` in `remote.rs`, 1,324 `hook-recall` rows of 2026-11-06..11-24 from
+/// four fleet machines): successful cold reads took ~3.3 s (hitting the 3.5 s cap), timeouts that
+/// a later read bounded completed 4.0-4.8 s after the first read began, and after more than ten
+/// idle minutes about half of the reads were slow or timed out. The decision is that SessionEnd is
+/// the session's exit path and gets no longer limit, so on a cold database `hook-sleep` may end
+/// `remote_timeout`. The consequence: nothing was written, the lease stays live until its
+/// stale-after (30 min) and the session's snap items stay with the holder until an explicit
+/// takeover -- the same as before w4b, when no hook wrote at session end.
 pub const HOOK_END_DEADLINE: Duration = Duration::from_millis(4_000);
 /// Watchdog for `hook-snap` and `hook-sleep` inside their 5 s hook limit (see derivation above).
 pub const HOOK_END_WATCHDOG: Duration = Duration::from_millis(4_500);
@@ -882,14 +892,28 @@ pub fn run_sleep_with(
 
     // Do not write an empty sleep for a session that never snapped (or has no items in its
     // current epoch): the release's `why: sleep` already marks a clean end.
+    //
+    // An item another session already adopted or dropped (after an explicit takeover of this
+    // idle-but-alive session) is no longer this session's to hand over: it is left out, so the
+    // sleep cannot re-open it as `unhandled`. An expired item is still handed over.
+    let closed_elsewhere = |id: &str| {
+        handoffs.items.iter().any(|i| {
+            i.id == id
+                && matches!(
+                    i.state,
+                    handoff::ItemState::Adopted | handoff::ItemState::Dropped
+                )
+        })
+    };
     let sleep_event = if !already_slept {
-        if let Some(snap) = session_state
+        let snap = session_state
             .and_then(|s| s.last_snap.as_ref())
-            .filter(|s| !s.items.is_empty())
-        {
+            .filter(|s| s.items.iter().any(|i| !closed_elsewhere(&i.id)));
+        if let Some(snap) = snap {
             let items: Vec<HandoffItem> = snap
                 .items
                 .iter()
+                .filter(|item| !closed_elsewhere(&item.id))
                 .map(|item| HandoffItem {
                     text: item.text.clone(),
                     probe: item.probe.clone(),
@@ -1005,7 +1029,8 @@ impl LeaseStep {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct InFlightNotice {
+#[doc(hidden)]
+pub struct InFlightNotice {
     count: usize,
     holder: String,
     idle_since: String,
@@ -1025,7 +1050,14 @@ enum HandoffView {
     },
 }
 
-fn filtered_adoption(
+/// The open items a new session on `role` can take over, plus whether the most recent previous
+/// session on the role ended without a sleep: the one copy of the adoption rule (the pure fold
+/// has none). Other sessions' open items count, except in-flight snap items of `held_by_other`.
+/// The current session's own count only when a sleep of an earlier epoch handed them over (a
+/// resumed session gets back what it handed over); its own current-epoch snap items are its
+/// working set, not a handover. `pub` only so `rust/tests/handoff.rs` can drive the rule.
+#[doc(hidden)]
+pub fn filtered_adoption(
     handoffs: &handoff::Handoffs,
     role: &str,
     current_session: &str,
@@ -1361,6 +1393,8 @@ fn wake(
         checks: &applicable_checks,
         check_results: &check_results,
         trust_invalid,
+        read_only,
+        offer_takeover: no_claim.is_none() || no_claim == Some("read-only"),
     };
     let brief = render(&view);
     let json = build_json(&view, source, read_only, &brief);
@@ -1436,6 +1470,11 @@ struct View<'a> {
     checks: &'a [&'a Check],
     check_results: &'a [ProbeResult],
     trust_invalid: Option<&'a str>,
+    /// A hand-run `cort wake` (not a hook): the lease was not tried, only read.
+    read_only: bool,
+    /// Whether the brief may print the takeover command: not for a headless session or
+    /// `CORT_WAKE_CLAIM=0`, which never claim.
+    offer_takeover: bool,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -1604,6 +1643,15 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+/// The command that takes a role's lease over: `--role` alone only reads.
+fn takeover_command(role: &str, session: &str) -> String {
+    format!(
+        "cort wake --role {} --claim --session {}",
+        clean(role),
+        clean(session)
+    )
+}
+
 fn session8(session: &str) -> String {
     clean(&session.chars().take(8).collect::<String>())
 }
@@ -1757,12 +1805,25 @@ fn handoff_section(view: &View) -> Section {
                 degraded.push(warn);
             }
             if let Some(info) = in_flight {
+                let takeover = if view.offer_takeover {
+                    format!(
+                        "; take over with {} to adopt them",
+                        takeover_command(role, view.session)
+                    )
+                } else {
+                    String::new()
+                };
                 let line = format!(
-                    "handoff: {} in-flight items stay with holder {} (idle since {}); take over with --role {} to adopt them",
+                    "handoff: {} in-flight {} with holder {} (idle since {}){}",
                     info.count,
+                    if info.count == 1 {
+                        "item stays"
+                    } else {
+                        "items stay"
+                    },
                     session8(&info.holder),
                     local_time(&info.idle_since),
-                    clean(role),
+                    takeover,
                 );
                 full.push(line.clone());
                 degraded.push(line);
@@ -1995,7 +2056,12 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             host,
             last_seen,
         } => always.push(format!(
-            "lease: refused: {} held by {} on {}, last seen {}",
+            "lease: {}{} held by {} on {}, last seen {}",
+            if view.read_only {
+                "not claimed (read-only): "
+            } else {
+                "refused: "
+            },
             clean(role),
             session8(holder),
             clean(host.as_deref().unwrap_or("-")),
@@ -2012,12 +2078,16 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             host,
             last_seen,
         } => always.push(format!(
-            "lease: {} holder {} on {} idle since {}; take over with --role {}",
+            "lease: {} holder {} on {} idle since {}{}",
             clean(role),
             session8(holder),
             clean(host.as_deref().unwrap_or("-")),
             local_time(last_seen),
-            clean(role)
+            if view.offer_takeover {
+                format!("; take over with {}", takeover_command(role, view.session))
+            } else {
+                String::new()
+            }
         )),
         LeaseStep::Nothing if view.role.is_some() => {
             always.push("lease: none held by this session".to_string())

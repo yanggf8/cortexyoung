@@ -622,7 +622,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
 
 /// This session's last snap: what a `compact` or `resume` continues from. `None` when the
 /// session never wrote one, or when its last event is a sleep (it is gone; a resume starts a
-/// new epoch and takes its handover back through [`adoption`]).
+/// new epoch and takes its handover back through `wake::filtered_adoption`).
 pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
     let state = handoffs.sessions.iter().find(|s| s.session == session)?;
     if state.slept {
@@ -636,40 +636,6 @@ pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
         carried_from: snap.carried_from.clone(),
         items: snap.items.clone(),
     })
-}
-
-/// The open items a new session on `role` can take over, plus whether the most recent previous
-/// session on the role ended without a sleep. Other sessions' open items all count. The current
-/// session's own count only when a sleep of an earlier epoch handed them over (a resumed
-/// session gets back what it handed over); its own current-epoch snap items are its working
-/// set, not a handover.
-pub fn adoption(handoffs: &Handoffs, role: &str, current_session: &str) -> Adoption {
-    let items = handoffs
-        .items
-        .iter()
-        .filter(|item| {
-            item.role == role
-                && item.state == ItemState::Open
-                && (item.session != current_session || item.from_sleep)
-        })
-        .cloned()
-        .collect();
-    let ended_without_sleep = handoffs
-        .sessions
-        .iter()
-        .filter(|s| s.session != current_session)
-        .filter(|s| s.role.as_deref() == Some(role) && s.snapped)
-        .max_by(|a, b| {
-            ns(&a.last_activity)
-                .cmp(&ns(&b.last_activity))
-                .then_with(|| a.session.cmp(&b.session))
-        })
-        .filter(|s| !s.slept)
-        .and_then(|s| s.last_snap.as_ref().map(|snap| snap.recorded_at.clone()));
-    Adoption {
-        items,
-        ended_without_sleep,
-    }
 }
 
 fn days_in_month(y: i32, m: u32) -> Option<u32> {

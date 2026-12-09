@@ -2574,7 +2574,9 @@ fn cmd_hook_snap(
 }
 
 /// `SessionEnd` (`hook-sleep`): if the session's last handoff event is not already a sleep, write
-/// a sleep with its last snap's items marked `unhandled`, then release every lease the session holds.
+/// a sleep with its last snap's items marked `unhandled` (leaving out items another session already
+/// adopted or dropped), and release every lease the session holds, all in one pipeline. No empty
+/// sleep is written when the session never snapped or has nothing left to hand over.
 fn cmd_hook_sleep(
     args: &[String],
     usage: &mut UsageEvent,

@@ -1,6 +1,6 @@
 //! `cort hook-wake` and the lease renewal kick. The brief rules run against the in-memory Hrana
 //! remote every store test uses (`wake::run_with`); the hook's process-level rules (no config, the
-//! watchdog, the no-op snap/sleep hooks, the usage row) run the real binary.
+//! watchdog, the snap/sleep hooks, the usage row) run the real binary.
 
 use cort::memory_store::{self, Ledger};
 use cort::remote::{SqliteTransport, Transport};
@@ -382,7 +382,7 @@ fn a_stale_holder_is_reported_and_never_taken_automatically() {
         .expect(t);
     assert!(
         line.starts_with("lease: dev holder idle-ses on old-host idle since 20")
-            && line.ends_with("; take over with --role dev"),
+            && line.ends_with("; take over with cort wake --role dev --claim --session session-6"),
         "{line}"
     );
     assert!(
@@ -2146,8 +2146,8 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
         vec![handoff_item("slow item", Some(&slow_item), None)],
     );
     let trust = trust_cmds(&[&slow_check, &slow_item]);
-    // 3 round trips (read + renew + re-read) * 250 ms = 750 ms; with watchdog = 1200 ms and
-    // WAKE_PROBE_RESERVE = 700 ms, pre-network budget was 500 ms but post-network budget is 0 ms.
+    // 4 round trips (wake read + renew's own read + renew write + re-read) * 250 ms = 1000 ms; with
+    // watchdog = 1200 ms and WAKE_PROBE_RESERVE = 700 ms, the post-network budget is 0 ms.
     let slow_ledger = Ledger::with_transport(
         "https://example.test",
         "test",
@@ -2202,8 +2202,10 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
     )
     .unwrap();
     let started = Instant::now();
-    // 3 round trips * 150 ms = 450 ms; watchdog = 1350 ms; remaining - 700 ms = ~200 ms.
-    let watchdog = Duration::from_millis(1350);
+    // 4 round trips (wake read + renew's read + renew write + re-read) * 150 ms = 600 ms; watchdog =
+    // 1700 ms (slack for load, so it is not turned into `skipped`);
+    // remaining - 700 ms = ~400 ms.
+    let watchdog = Duration::from_millis(1700);
     let res = wake::run_with_watchdog(
         &slow_ledger2,
         f2.root(),
@@ -2281,7 +2283,9 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     );
     assert!(
         t.contains("2 in-flight items stay with holder stale-h1 (idle since ")
-            && t.contains("); take over with --role dev to adopt them"),
+            && t.contains(
+                "); take over with cort wake --role dev --claim --session observer-1 to adopt them"
+            ),
         "{t}"
     );
     assert!(!t.contains("in-flight alpha"), "{t}");
@@ -2309,8 +2313,7 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     let res_only = f_only.wake("observer-2", Source::Startup, None);
     let t_only = text(&res_only);
     assert!(
-        t_only.contains("1 in-flight items stay with holder stale-ol")
-            || t_only.contains("1 in-flight items stay with holder stale-on"),
+        t_only.contains("1 in-flight item stays with holder stale-on"),
         "{t_only}"
     );
     assert!(!t_only.contains("only in-flight"), "{t_only}");
@@ -2582,4 +2585,202 @@ fn docs_and_skill_reflect_wake_and_handoff_rules() {
     assert!(skill_doc.contains("--session <id>"));
     assert!(skill_doc.contains("--role <role>"));
     assert!(skill_doc.contains("--claim"));
+}
+
+/// The brief's takeover lines print the whole command (`--role` alone is read-only) and a
+/// session that never claims is not offered one. A hand-run read-only brief says it did not try
+/// the claim, and a single in-flight item reads as singular.
+#[test]
+fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
+    // In-flight line, claiming session: the full command with this session's id.
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "stale-only", "watch-host", 45);
+    f.snap(
+        "dev",
+        "stale-only",
+        vec![handoff_item("only in-flight", None, None)],
+    );
+    let t = text(&f.wake("observer-1", Source::Startup, None)).to_string();
+    assert!(
+        t.contains("1 in-flight item stays with holder stale-on")
+            && t.contains(
+                "; take over with cort wake --role dev --claim --session observer-1 to adopt them"
+            ),
+        "{t}"
+    );
+    assert!(!t.contains("in-flight items"), "{t}");
+    // Headless and CORT_WAKE_CLAIM=0 never claim, so the brief must not offer a takeover.
+    for why in ["headless", "CORT_WAKE_CLAIM=0"] {
+        let res = f.wake_no_claim("observer-2", Source::Startup, why);
+        let t = text(&res);
+        assert!(
+            t.contains("1 in-flight item stays with holder stale-on"),
+            "{why}: {t}"
+        );
+        assert!(!t.contains("take over"), "{why}: {t}");
+        assert!(!t.contains("--claim"), "{why}: {t}");
+    }
+    // A hand-run read-only brief (`cort wake`) is typed by a person: it offers the command.
+    let trust = cort::probe::Trust::empty();
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        None,
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let t = text(&cli.result);
+    assert!(
+        t.contains("lease: dev holder stale-on on watch-host idle since ")
+            && t.contains("; take over with cort wake --role dev --claim --session cli-s1"),
+        "{t}"
+    );
+    // A live holder in a read-only brief: nothing was tried, so it is not a refusal.
+    let g = Fixture::new();
+    g.assign_here("dev");
+    g.foreign_claim("dev", "holder-s", "holder-host", 7);
+    let cli = wake::run_cli_with(
+        &g.ledger,
+        g.root(),
+        "cli-s2",
+        Some("dev"),
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let t = text(&cli.result);
+    assert!(
+        t.contains("\nlease: not claimed (read-only): dev held by holder-s on holder-host, last seen 7 min ago\n"),
+        "{t}"
+    );
+    assert!(!t.contains("refused"), "{t}");
+    // The hook path (a real claim attempt) still says refused.
+    let t = text(&g.wake("hook-s", Source::Startup, Some("dev"))).to_string();
+    assert!(t.contains("\nlease: refused: dev held by holder-s"), "{t}");
+}
+
+/// S1 goes idle (stale lease) with two snap items, S2 takes the lease over explicitly and adopts
+/// one, then S1's session ends: the sleep carries only what is still S1's, so the adopted item
+/// is not re-opened as `unhandled`; with nothing left no sleep is written at all.
+#[test]
+fn hook_sleep_leaves_out_items_another_session_adopted_or_dropped() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "s1", &f.host, 45);
+    f.snap(
+        "dev",
+        "s1",
+        vec![
+            handoff_item("item alpha", None, None),
+            handoff_item("item beta", None, None),
+            handoff_item("item gamma", None, None),
+        ],
+    );
+    let project = memory_store::project(f.root()).unwrap();
+    let folded = || {
+        let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
+        cort::handoff::fold(events, now_ns())
+    };
+    let id_of = |text: &str| {
+        folded()
+            .items
+            .iter()
+            .find(|i| i.text == text)
+            .unwrap()
+            .id
+            .clone()
+    };
+    // S2 takes the idle S1's lease over explicitly, adopts alpha and drops beta.
+    let take = f.wake("s2", Source::Startup, Some("dev"));
+    assert_eq!(take.lease, Some("takeover"), "{take:?}");
+    cort::handoff_store::adopt_with(f.root(), &id_of("item alpha"), "s2", None, &f.ledger).unwrap();
+    cort::handoff_store::drop_with(
+        f.root(),
+        &id_of("item beta"),
+        Some("done elsewhere".into()),
+        Some("s2".into()),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    // S1 ends: only gamma is still its own to hand over.
+    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "slept");
+    let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
+    let sleep = events
+        .iter()
+        .find(|e| e.kind == cort::handoff::EventKind::Sleep)
+        .expect("a sleep was written");
+    let texts: Vec<&str> = sleep
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(texts, ["item gamma"]);
+    let open: Vec<String> = folded()
+        .items
+        .iter()
+        .filter(|i| i.state == cort::handoff::ItemState::Open)
+        .map(|i| i.text.clone())
+        .collect();
+    assert_eq!(open, ["item gamma"], "adopted/dropped items stay closed");
+    // The takeover left S2 holding the lease: S1's end must not release it.
+    let who = role_store::who_with(f.root(), &f.ledger).unwrap();
+    assert_eq!(who["holders"][0]["session"], "s2", "{who}");
+
+    // Everything adopted by the other session: no sleep at all (nothing to hand over).
+    let g = Fixture::new();
+    g.assign_here("dev");
+    g.foreign_claim("dev", "s1", &g.host, 45);
+    g.snap("dev", "s1", vec![handoff_item("only item", None, None)]);
+    let gp = memory_store::project(g.root()).unwrap();
+    g.wake("s2", Source::Startup, Some("dev"));
+    let events = cort::handoff_store::read_events_with(&g.ledger, &gp).unwrap();
+    let id = cort::handoff::fold(events, now_ns()).items[0].id.clone();
+    cort::handoff_store::adopt_with(g.root(), &id, "s2", None, &g.ledger).unwrap();
+    let before = cort::handoff_store::read_events_with(&g.ledger, &gp)
+        .unwrap()
+        .len();
+    let res = wake::run_sleep_with(&g.ledger, g.root(), "s1", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "noop");
+    let after = cort::handoff_store::read_events_with(&g.ledger, &gp)
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "no empty sleep");
+}
+
+#[test]
+fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    f.foreign_claim("rev", "s-other", "other-host", 1);
+    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "released");
+    let who = role_store::who_with(f.root(), &f.ledger).unwrap();
+    let holders = who["holders"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{who}");
+    assert_eq!(holders[0]["session"], "s-other", "{who}");
+    assert_eq!(holders[0]["role"], "rev", "{who}");
+    let releases: Vec<Value> = f
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "release")
+        .collect();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    assert_eq!(releases[0]["session"], "s1");
+    assert_eq!(releases[0]["role"], "dev");
 }

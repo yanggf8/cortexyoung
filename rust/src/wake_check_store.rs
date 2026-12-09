@@ -643,6 +643,18 @@ mod tests {
         assert_eq!(serde_json::from_str::<String>(field).unwrap(), probe);
     }
 
+    /// `cort wake -f lean` success: the brief text itself, ending in exactly one newline.
+    #[test]
+    fn lean_brief_prints_the_text_with_one_trailing_newline() {
+        let bare = serde_json::json!({"brief": "cort wake\nrole: dev"});
+        assert_eq!(super::render_lean("brief", &bare), "cort wake\nrole: dev\n");
+        let ended = serde_json::json!({"brief": "cort wake\nrole: dev\n"});
+        assert_eq!(
+            super::render_lean("brief", &ended),
+            "cort wake\nrole: dev\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn trust_lock_serializes_access_and_creates_directory() {

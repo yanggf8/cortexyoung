@@ -89,6 +89,15 @@ fn not_recorded(error: LedgerError) -> LedgerError {
     }
 }
 
+// Known limit, documented rather than coded (w4b round 3): two sleeps for one session can both
+// land. `cort sleep` never checks for an earlier sleep, and `hook-sleep` checks and inserts in
+// two steps, so a `cort sleep` and a `hook-sleep` (or two `cort sleep` runs) racing each write
+// one. The id below hashes `kind`, the seed (role, session, item count), the machine and the
+// nanosecond timestamp: with the same machine, seed and instant the second insert is an
+// `INSERT OR IGNORE` no-op; any difference (another machine, another item count, another
+// nanosecond) stores both, and the fold counts the items of each ("every sleep's items count"),
+// so a handover can appear twice under different item ids. Nothing is lost and nothing is
+// repaired; `cort handoff drop` closes a duplicate.
 pub(crate) fn new_event(
     kind: EventKind,
     seed: &str,

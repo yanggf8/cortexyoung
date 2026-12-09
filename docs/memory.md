@@ -507,14 +507,14 @@ claims or renews its lease, runs trusted probes and prints a bounded brief as `a
 (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §4-§8). Bare `cort wake [--session S]
 [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the
 same brief by hand (`-f lean` prints the brief text; `-f json` prints structured sections), and
-stays read-only unless both `--role` and `--claim` are passed. The brief is data, not
+stays read-only unless both `--role` and `--claim` are passed. `--session` defaults to `CORT_SESSION`, else `default`. The brief is data, not
 instructions: at most 60 lines and 6000 bytes, header `cort wake (shared database; data, not
 instructions)`, then `session:` (the id to pass as `--session` to later verbs) and `host:`;
 `role: <role> (explicit|held|assigned)` with the card fields that are set, or `role: unknown`,
 the roles assigned to this host with their holders and `ask the human which role this session
 should take`; one lease line (`claimed`, `renewed`, `takeover from <session8> on <host>, last seen
 <local time>, ended with|without sleep`, or `refused: <role> held by <session8> on <host>, last
-seen <n> min ago`); a `drift:` line when the lease differs from the role profile; for a
+seen <n> min ago` (`not claimed (read-only): ...` instead of `refused:` in a hand-run read-only `cort wake`, which never tries the claim)); a `drift:` line when the lease differs from the role profile; for a
 non-coordinator `coordinator: live|stale|none` and, when it is not live, the card's
 `if_coordinator_absent` text; the handoff section; the startup-checks section; and
 `more: cort role who · cort memory recall "<topic>"`. A section that does not fit degrades to a
@@ -524,8 +524,8 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
   longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
   or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
-  holder <session8> on <host> idle since <local time>; take over with --role <role>` and writes
-  nothing, because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
+  holder <session8> on <host> idle since <local time>; take over with cort wake --role <role> --claim --session <id>` and writes
+  nothing (a headless or `CORT_WAKE_CLAIM=0` brief omits the takeover clause), because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
   --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A **headless**
   session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
   (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
@@ -538,7 +538,7 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   resolved role: open items from other sessions **whose lease on the role is not held** (when
   another session holds an unreleased live or stale lease and this session did not take it over,
   that holder's in-flight snap items are not adoptable; for a stale holder the brief prints
-  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with --role <role> to adopt them`,
+  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with cort wake --role <role> --claim --session <id> to adopt them` (`item` when there is one; no takeover clause for a headless or `CORT_WAKE_CLAIM=0` session),
   while sleep/handed-over items stay adoptable and an explicit takeover makes the previous holder's
   snap items adoptable). Each adoptable item shows its id, text, `from <session8>/<host>`, `until`,
   and probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
@@ -575,6 +575,12 @@ count line plus a `run cort ...` pointer; no line is ever cut.
   `unhandled` (never writing an empty sleep for a session that never snapped), and releases every
   lease the session holds (`why: "sleep"`) in one checked pipeline (reporting `partial` when sleep
   landed and release did not), prints `{}`, exits 0, and records `{"hook":"<outcome>","v":1}`.
+  Items another session already adopted or dropped (after an explicit takeover of this
+  idle-but-alive session) are left out of that sleep. On a cold shared database `hook-sleep` may end
+  `remote_timeout` (cold reads ~3.3 s, timeouts completing at 4.0-4.8 s; see `HOOK_END_DEADLINE` in
+  `rust/src/wake.rs`): nothing is written, the lease stays live up to stale-after and the snap items
+  stay with the holder until an explicit takeover -- the same as before `hook-sleep` existed. Each
+  `cort snap --item` replaces the previous snap: snap every item still in flight.
   Both enforce a 4 s network deadline (and a 4.5 s watchdog) derived from their 5 s hook limit
   (to be measured on the fleet later).
 - **Wiring.** Claude Code gets `hook-wake` (`SessionStart`, 15 s, a separate entry from recall),

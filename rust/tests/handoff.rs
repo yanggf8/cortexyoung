@@ -3,6 +3,12 @@
 
 use cort::handoff::*;
 
+/// The adoption rule that ships lives in wake (it also filters a live or stale holder's in-flight
+/// items); with no holder it is the plain rule these tests pin.
+fn adoption(handoffs: &Handoffs, role: &str, current_session: &str) -> Adoption {
+    cort::wake::filtered_adoption(handoffs, role, current_session, None).0
+}
+
 /// Midnight of `YYYY-MM-DD` read as UTC, in ns since the epoch (Howard Hinnant's
 /// `days_from_civil`, a test-side copy of the core's private helper).
 fn naive_utc_ns(date: &str) -> i128 {
