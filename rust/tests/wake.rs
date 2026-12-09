@@ -2558,7 +2558,10 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
         ],
     );
     assert_eq!(out.status.code(), Some(0));
-    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    // The bound only proves the 5 s probe never ran; a watchdog exit would print nothing and
+    // fail the parse below. Not the watchdog's 1500 ms: the macOS runner read 1504.7 ms
+    // end to end (CI run 48354637645, process start and exit included).
+    assert!(took < Duration::from_millis(4000), "took {took:?}");
     let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
     let brief = printed["hookSpecificOutput"]["additionalContext"]
         .as_str()
