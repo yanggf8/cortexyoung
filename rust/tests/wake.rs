@@ -2565,11 +2565,16 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
         ],
     );
     assert_eq!(out.status.code(), Some(0));
-    // 3000 ms = the 1000 ms of network sleep + the 2 s per-probe limit (`probe::PER_PROBE`): a run
-    // that gave the `sleep 5` probe its slice cannot finish sooner, and a watchdog exit cannot
-    // either (it comes no earlier than 4000 ms). A skipped run has about 2000 ms for startup and
-    // local work.
-    assert!(took < Duration::from_millis(3000), "took {took:?}");
+    // This bound does not show that the probe was skipped. A probe can run only when E < 500 ms,
+    // and its slice is then the rest of that window (under 500 ms, not `probe::PER_PROBE`), so such
+    // a run would finish well under 3000 ms too. The skip is proven by the 1000 ms of network sleep
+    // ahead of the budget (E >= 1000 > 500) and by the content assertions below. The bound is here
+    // to fail readably on a watchdog exit (no earlier than 4000 ms, empty stdout) or an implausibly
+    // slow run, instead of on the EOF unwrap below.
+    assert!(
+        took < Duration::from_millis(3000),
+        "took {took:?}: implausibly slow, or the watchdog ended the run (4000 ms, no stdout)"
+    );
     let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
     let brief = printed["hookSpecificOutput"]["additionalContext"]
         .as_str()
