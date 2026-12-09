@@ -705,6 +705,11 @@ fn a_bad_close_reason_carries_the_note_hint() {
     // The hint is specific to `remind close --reason`, not every --reason.
     let (_, value) = f.run(&["question", "close", "0011223344556677", "--reason", "bogus"]);
     assert!(value["detail"].get("hint").is_none(), "{value}");
+    // A missing --reason is not a bad value: no hint rides on that refusal.
+    let (_, value) = f.run(&["remind", "close", "0011223344556677"]);
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["argument"], "--reason", "{value}");
+    assert!(value["detail"].get("hint").is_none(), "{value}");
 }
 
 /// Issue #14 (item 4): a too-long argument is the structured `remind_too_long`

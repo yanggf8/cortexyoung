@@ -1021,3 +1021,95 @@ fn edit_and_note_retract_bodies_round_trip_and_read_leniently() {
     );
     assert_eq!(folded.reminders[0].latest_note.as_deref(), Some("n"));
 }
+
+/// Round 2 item 5: a malformed `edit` (no text) or `note_retract` (no target) is
+/// refused the way a malformed add, defer or close is -- including when the field
+/// arrives with the wrong type -- while an unknown kind stays lenient.
+#[test]
+fn malformed_edit_and_note_retract_are_refused_unknown_kinds_stay_lenient() {
+    let err =
+        parse_event(r#"{"id":"e1","kind":"edit","reminder":"a1","recorded_at":"10"}"#).unwrap_err();
+    assert!(err.starts_with("remind_edit_invalid"), "{err}");
+    let err =
+        parse_event(r#"{"id":"e2","kind":"edit","reminder":"a1","text":42,"recorded_at":"10"}"#)
+            .unwrap_err();
+    assert!(!err.starts_with("remind_edit_invalid"), "{err}");
+    let err =
+        parse_event(r#"{"id":"r1","kind":"note_retract","reminder":"a1","recorded_at":"10"}"#)
+            .unwrap_err();
+    assert!(err.starts_with("remind_note_retract_invalid"), "{err}");
+    for body in [
+        r#"{"id":"r2","kind":"note_retract","reminder":"a1","retracts":42,"recorded_at":"10"}"#,
+        r#"{"id":"r3","kind":"note_retract","reminder":"a1","retract_note":"1","recorded_at":"10"}"#,
+    ] {
+        assert!(parse_event(body).is_err(), "{body}");
+    }
+    // A target by id alone, or by position alone, is a target.
+    assert_eq!(
+        parse_event(
+            r#"{"id":"r4","kind":"note_retract","reminder":"a1","retracts":"d1","recorded_at":"10"}"#
+        )
+        .unwrap()
+        .kind,
+        EventKind::NoteRetract
+    );
+    assert_eq!(
+        parse_event(
+            r#"{"id":"r5","kind":"note_retract","reminder":"a1","retract_note":1,"recorded_at":"10"}"#
+        )
+        .unwrap()
+        .kind,
+        EventKind::NoteRetract
+    );
+    // An unknown kind with neither text nor target is still just unknown.
+    let unknown =
+        parse_event(r#"{"id":"u9","kind":"snooze","reminder":"a1","recorded_at":"10"}"#).unwrap();
+    assert_eq!(unknown.kind, EventKind::Unknown);
+}
+
+/// Round 2 item 9: a `note_retract` matches by the event id it names, even when
+/// the position it carries is a different note's, and a retract belonging to one
+/// reminder never touches another reminder's notes.
+#[test]
+fn note_retract_matches_by_event_id_across_reminders_and_ignores_a_wrong_position() {
+    let folded = fold(
+        vec![
+            add("a1", "first task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "a1 first note", 10),
+            note_of("d2", "a1", "a1 second note", 20),
+            // Names d1 (note 1) but claims position 2: the id wins.
+            retract("r1", "a1", "d1", 2, 30),
+            add("a2", "second task", "2026-11-21+08:00", DUE, 2),
+            note_of("d3", "a2", "a2 only note", 10),
+            // Belongs to a2 but names a1's note: touches nothing.
+            retract("r2", "a2", "d2", 1, 40),
+        ],
+        DUE - 2 * DAY,
+    );
+    let get = |id: &str| {
+        folded
+            .reminders
+            .iter()
+            .find(|r| r.add.id == id)
+            .unwrap()
+            .clone()
+    };
+    let a1 = get("a1");
+    assert_eq!(
+        a1.notes
+            .iter()
+            .map(|v| (v.n, v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, false)]
+    );
+    assert_eq!(a1.latest_note.as_deref(), Some("a1 second note"));
+    let a2 = get("a2");
+    assert_eq!(
+        a2.notes
+            .iter()
+            .map(|v| (v.n, v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, false)]
+    );
+    assert_eq!(a2.latest_note.as_deref(), Some("a2 only note"));
+}

@@ -193,7 +193,7 @@ impl<'a> Snap<'a> {
         let result = write_pair_events(ledger, self.project, add, close);
         match &result {
             Ok(PairWrite::Written) => self.save_many(&[add.clone(), close.clone()]),
-            Ok(PairWrite::AddedOnly) => self.save(Some(add)),
+            Ok(PairWrite::AddedOnly | PairWrite::AddedOnlyCloseUnknown) => self.save(Some(add)),
             Err(LedgerError::OutcomeUnknown { .. }) => {}
             Err(_) => self.save(None),
         }
@@ -277,6 +277,10 @@ pub enum PairWrite {
     /// The add landed but its superseded close did not: the older reminder is still
     /// open and the caller is told the exact command that closes it.
     AddedOnly,
+    /// The add landed and the close could not be read back: the older reminder may
+    /// still be open (or may have been closed already), and the caller is told the
+    /// exact command that closes it either way.
+    AddedOnlyCloseUnknown,
 }
 
 fn insert_stmt(project: &str, event: &ReminderEvent) -> Result<Stmt, LedgerError> {
@@ -312,8 +316,12 @@ fn find_id(
     }
 }
 
-/// Insert the add and the superseded close as two statements of one pipeline request,
-/// so they land together or (on a lost answer) are settled by reading both ids back.
+/// Insert the add and the superseded close as two statements of one pipeline request.
+/// A pipeline is not a transaction -- each statement runs on its own -- so any error
+/// after the request was sent (an ordinary busy or constraint refusal of the second
+/// statement included) settles by reading the ids back: the first statement may
+/// already have landed. The add is read first, so a failed close read never loses a
+/// landed add. Only reads that prove both ids absent answer `NotRecorded`.
 fn write_pair_events(
     ledger: &Ledger,
     project: &str,
@@ -322,13 +330,19 @@ fn write_pair_events(
 ) -> Result<PairWrite, LedgerError> {
     let settle =
         |ledger: &Ledger, kind: crate::remote::ErrorKind| -> Result<PairWrite, LedgerError> {
-            match (
-                find_id(ledger, project, &add.id, kind)?,
-                find_id(ledger, project, &close.id, kind)?,
-            ) {
-                (true, true) => Ok(PairWrite::Written),
-                (true, false) => Ok(PairWrite::AddedOnly),
-                (false, _) => Err(LedgerError::NotRecorded { kind }),
+            if !find_id(ledger, project, &add.id, kind)? {
+                if find_id(ledger, project, &close.id, kind)? {
+                    return Err(LedgerError::Message(format!(
+                    "inconsistent pair write: add {} is missing but its superseded close {} landed",
+                    add.id, close.id
+                )));
+                }
+                return Err(LedgerError::NotRecorded { kind });
+            }
+            match find_id(ledger, project, &close.id, kind) {
+                Ok(true) => Ok(PairWrite::Written),
+                Ok(false) => Ok(PairWrite::AddedOnly),
+                Err(_) => Ok(PairWrite::AddedOnlyCloseUnknown),
             }
         };
     let stmts = [insert_stmt(project, add)?, insert_stmt(project, close)?];
@@ -336,12 +350,26 @@ fn write_pair_events(
         Ok(results) if results.len() == 2 && results.iter().all(|r| r.affected_row_count == 1) => {
             Ok(PairWrite::Written)
         }
-        // An affected count that is not one each (an id collision) settles by reads,
-        // like a lost answer; there is no remote kind to blame, so the read-back's own
-        // failure is reported for the add.
-        Ok(_) => settle(ledger, crate::remote::ErrorKind::Sql),
-        Err(error) if outcome_unknown(error.kind) => settle(ledger, error.kind),
-        Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+        Ok(results) => {
+            // An insert that affected no row is an id collision: refuse by naming
+            // the event, exactly as `write_event` does, rather than settling to
+            // `Written` on the strength of the pre-existing row.
+            for (event, result) in std::iter::zip([add, close], &results) {
+                if result.affected_row_count == 0 {
+                    return Err(LedgerError::Message(format!(
+                        "reminder event {} already exists",
+                        event.id
+                    )));
+                }
+            }
+            if results.iter().any(|r| r.affected_row_count != 1) {
+                return Err(LedgerError::Message(
+                    "insert affected more than one row".into(),
+                ));
+            }
+            settle(ledger, crate::remote::ErrorKind::Sql)
+        }
+        Err(error) => settle(ledger, error.kind),
     }
 }
 
@@ -402,17 +430,24 @@ fn reminder_json(r: &Reminder, with_events: bool) -> Value {
         value["close"] = event_json(close);
     }
     if with_events {
+        // `previous_text` follows only the add and the edits before the close: a
+        // text carried by any other event changes nothing, and neither does an
+        // edit that lands after the close (the fold ignores it the same way).
         let mut current = r.add.text.clone().unwrap_or_default();
+        let mut closed = false;
         let mut events = Vec::with_capacity(r.events.len());
         for e in &r.events {
             let mut shown = serde_json::to_value(e).unwrap_or(Value::Null);
-            if e.kind == EventKind::Edit {
+            if e.kind == EventKind::Close {
+                closed = true;
+            }
+            if e.kind == EventKind::Edit && !closed {
                 if let Some(map) = shown.as_object_mut() {
                     map.insert("previous_text".into(), json!(current));
                 }
-            }
-            if let Some(t) = &e.text {
-                current = t.clone();
+                if let Some(t) = &e.text {
+                    current = t.clone();
+                }
             }
             events.push(shown);
         }
@@ -576,6 +611,20 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
                 out["message"] = json!(format!(
                     "{} is still open; close it with: {command}",
                     target_id
+                ));
+            }
+            PairWrite::AddedOnlyCloseUnknown => {
+                let command = format!(
+                    "cort remind close {target_id} --reason superseded --by {}",
+                    event.id
+                );
+                out["superseded_close_failed"] = json!(true);
+                out["superseded_close_unknown"] = json!(true);
+                out["close_command"] = json!(command.clone());
+                out["message"] = json!(format!(
+                    "the new reminder {} was added, but whether {} was closed could not be read back; \
+                     it may still be open; close it with: {command}",
+                    event.id, target_id
                 ));
             }
         }

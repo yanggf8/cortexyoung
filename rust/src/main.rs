@@ -764,7 +764,10 @@ fn clap_fail(path: &str, args: &[String], command: &clap::Command, err: clap::Er
             // Issue #14: a bad `cort remind close --reason` is almost always free text
             // that belongs in --note; say so on the refusal itself (the lean line
             // carries the hint too, see render::error_line).
-            if reached == "remind close" && detail["argument"] == json!("--reason") {
+            if reached == "remind close"
+                && detail["argument"] == json!("--reason")
+                && detail.get("value").is_some()
+            {
                 detail["hint"] = json!("free text goes in --note");
             }
             CortError::new("invalid_argument", detail)

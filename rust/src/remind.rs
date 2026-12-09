@@ -140,19 +140,38 @@ fn check_due_at(event: &ReminderEvent) -> Result<(), String> {
     Ok(())
 }
 
+/// The fields a known kind cannot do without, beyond shapes serde already refuses: an
+/// `edit` carries its new text, and a `note_retract` names its target by event id or
+/// by position. Refused exactly like a malformed add, defer or close.
+fn check_kind_fields(event: &ReminderEvent) -> Result<(), String> {
+    check_due_at(event)?;
+    match event.kind {
+        EventKind::Edit if event.text.is_none() => {
+            Err(format!("remind_edit_invalid: edit {} needs text", event.id))
+        }
+        EventKind::NoteRetract if event.retracts.is_none() && event.retract_note.is_none() => {
+            Err(format!(
+                "remind_note_retract_invalid: note_retract {} needs a target",
+                event.id
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One stored event body. A row of a kind this version does not know is read leniently, so a
 /// newer cort's fields cannot break an older one: whatever ids it carries (`reminder`, `of`,
 /// `by`) are kept where they are strings. A body that is not JSON, or a known kind whose fields
 /// do not parse, is still an error.
 pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
     let error = match serde_json::from_str::<ReminderEvent>(body) {
-        Ok(event) => return check_due_at(&event).map(|()| event),
+        Ok(event) => return check_kind_fields(&event).map(|()| event),
         Err(error) => error.to_string(),
     };
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("add" | "defer" | "close") | None => return Err(error),
+        Some("add" | "defer" | "close" | "edit" | "note_retract") | None => return Err(error),
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
