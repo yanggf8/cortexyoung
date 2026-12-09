@@ -1,0 +1,938 @@
+//! Pure core of `cort snap`, `cort sleep` and `cort handoff`: the handoff event model, the
+//! fold that decides which items are open, and the write bounds. Nothing here touches the
+//! network or the disk; the one machine fact it reads is the time zone, through
+//! [`crate::remind::local_midnight`], the same FFI every other date in cort uses.
+
+use crate::question;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Item text bound, bytes.
+pub const MAX_ITEM_TEXT: usize = 300;
+/// Items per one snap or sleep.
+pub const MAX_ITEMS: usize = 20;
+/// `--why` bound, bytes.
+pub const MAX_WHY: usize = 200;
+/// `--probe` bound, bytes: a probe is one shell command, stored only (the wake tickets run it).
+pub const MAX_PROBE: usize = 300;
+/// `--until` bound, bytes: a date (`YYYY-MM-DD`) or short free text.
+pub const MAX_UNTIL: usize = 100;
+/// The final words a sleep can put on an item. `done` and `abandoned` close it;
+/// `handed_over` and `unhandled` leave it open for the next session.
+pub const SLEEP_STATUSES: [&str; 4] = ["done", "handed_over", "abandoned", "unhandled"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKind {
+    Snap,
+    Sleep,
+    Adopt,
+    Drop,
+    /// A kind written by a newer cort. It is kept (in [`Handoffs::unknown_events`]) and changes
+    /// nothing: not the sessions, the snaps, nor any item's state.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The kind as it is spelled in a stored body.
+pub fn kind_name(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Snap => "snap",
+        EventKind::Sleep => "sleep",
+        EventKind::Adopt => "adopt",
+        EventKind::Drop => "drop",
+        EventKind::Unknown => "unknown",
+    }
+}
+
+/// One item of a snap or a sleep. `status` is a sleep's final word on the item; on a snap it is
+/// absent (the write bounds refuse one, and the fold ignores any a hand-written row carries).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffItem {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// One stored event body. `snap`/`sleep` carry `role`, `session`, `host` and `items`;
+/// `adopt`/`drop` carry the `item` id they act on (`adopt` also the adopting `session`, `drop`
+/// its `--why`). A row of a kind this version does not know is read leniently, so a newer
+/// cort's fields cannot break an older one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffEvent {
+    pub id: String,
+    pub kind: EventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<HandoffItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_machine_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+/// A known kind carries the fields its fold needs. A row without them is an error like any
+/// known kind whose fields do not parse: letting it through would fold it under an empty
+/// session or role and silently lose the items.
+fn check_event(event: &HandoffEvent) -> Result<(), String> {
+    let nonempty = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let missing = |field: &str| {
+        Err(format!(
+            "handoff_missing_field: {} {} needs {field}",
+            kind_name(event.kind),
+            event.id
+        ))
+    };
+    match event.kind {
+        EventKind::Snap | EventKind::Sleep => {
+            if !nonempty(&event.role) {
+                return missing("role");
+            }
+            if !nonempty(&event.session) {
+                return missing("session");
+            }
+            Ok(())
+        }
+        EventKind::Adopt => {
+            if !nonempty(&event.session) {
+                return missing("session");
+            }
+            if !nonempty(&event.item) {
+                return missing("item");
+            }
+            Ok(())
+        }
+        EventKind::Drop => {
+            if !nonempty(&event.item) {
+                return missing("item");
+            }
+            Ok(())
+        }
+        EventKind::Unknown => Ok(()),
+    }
+}
+
+/// One stored event body. A body that is not JSON, or a known kind whose fields do not parse,
+/// is an error. A kind this version does not know is read leniently (the reminder rule):
+/// well-shaped fields parse as themselves, and only a body the typed parse cannot take falls
+/// back to its strings (items dropped). Either way the fold lets an unknown kind change
+/// nothing, so a newer cort cannot break an older one.
+pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
+    let error = match serde_json::from_str::<HandoffEvent>(body) {
+        Ok(event) => return check_event(&event).map(|()| event),
+        Err(error) => error.to_string(),
+    };
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    match value.get("kind").and_then(|v| v.as_str()) {
+        Some("snap" | "sleep" | "adopt" | "drop") | None => return Err(error),
+        Some(_) => {}
+    }
+    let id = text("id").ok_or_else(|| error.clone())?;
+    Ok(HandoffEvent {
+        id,
+        kind: EventKind::Unknown,
+        role: text("role"),
+        session: text("session"),
+        host: text("host"),
+        items: None,
+        item: text("item"),
+        why: text("why"),
+        recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
+        recorded_machine: text("recorded_machine"),
+        recorded_machine_source: text("recorded_machine_source"),
+        harness: text("harness"),
+    })
+}
+
+/// An item's id: the event that wrote it, and its index there.
+pub fn item_id(event_id: &str, index: usize) -> String {
+    format!("{event_id}:{index}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemState {
+    /// Waiting for the next session: from a sleep with `handed_over`/`unhandled`, or from the
+    /// last snap of a session that never slept (crash).
+    Open,
+    Adopted,
+    Dropped,
+    /// Its `--until` date (as `YYYY-MM-DD`) has ended in this machine's local zone.
+    Expired,
+    /// A sleep's `done`.
+    Done,
+    /// A sleep's `abandoned`.
+    Abandoned,
+}
+
+impl ItemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemState::Open => "open",
+            ItemState::Adopted => "adopted",
+            ItemState::Dropped => "dropped",
+            ItemState::Expired => "expired",
+            ItemState::Done => "done",
+            ItemState::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// A later adopt of the same item by another session: first wins, and the loser is reported
+/// here rather than silently forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AdoptConflict {
+    pub session: String,
+    pub event: String,
+}
+
+/// One item as the fold sees it. `id` is `<event id>:<n>` of the event that wrote it -- also
+/// when a zero-item snap carried it forward, so an adopt keeps addressing the same item.
+#[derive(Clone, Debug, Serialize)]
+pub struct FoldedItem {
+    pub id: String,
+    pub role: String,
+    pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// The sleep's status word when the item came from a sleep (`handed_over`, `unhandled`,
+    /// `done`, `abandoned`); absent on a crash item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The item's own `--why`, or the drop's `--why` when a drop closed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub recorded_at: String,
+    pub state: ItemState,
+    /// The item came from a sleep (its status word is that sleep's), not from a snap that
+    /// was never followed by one (the crash reading).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub from_sleep: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted_by: Option<String>,
+    /// The session a drop named, when it named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_by: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adopt_conflicts: Vec<AdoptConflict>,
+}
+
+/// One item of a snap as the wake brief shows it: the working set, not a claim about state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapItem {
+    pub id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// A session's last snap and its effective items: its own when it wrote any, else the previous
+/// snap's carried forward (`carried_from` names the snap that wrote those items). Only snaps
+/// after the session's last sleep count.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionSnap {
+    pub event: String,
+    pub role: String,
+    pub recorded_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    pub items: Vec<SnapItem>,
+}
+
+/// What the fold knows about one session.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionState {
+    pub session: String,
+    /// The role of the session's last snap or sleep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_snap: Option<SessionSnap>,
+    /// The session's last event is a sleep: it is gone (until a resume writes again), and its
+    /// sleeps' items are its handover. `last_snap` is then `None`: a snap before a sleep
+    /// belongs to an earlier epoch.
+    pub slept: bool,
+    /// The session wrote at least one snap (in any epoch).
+    pub snapped: bool,
+    /// The newest `recorded_at` among the session's events.
+    pub last_activity: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Handoffs {
+    /// Every item the fold holds, open and closed, in `(recorded_at, id)` order.
+    pub items: Vec<FoldedItem>,
+    pub sessions: Vec<SessionState>,
+    /// Adopt/drop events that changed nothing: an id the fold never held, or an item already
+    /// closed. Kept, never dropped.
+    pub orphan_events: Vec<HandoffEvent>,
+    /// Events of a kind this version does not know. They change nothing.
+    pub unknown_events: Vec<HandoffEvent>,
+}
+
+/// What a session continuing on the same role picks up: its own last snap.
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapBrief {
+    pub event: String,
+    pub role: String,
+    pub recorded_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    pub items: Vec<SnapItem>,
+}
+
+/// What a new session on a role can take over.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Adoption {
+    /// Open items from other sessions on this role, oldest first.
+    pub items: Vec<FoldedItem>,
+    /// The most recent previous session on this role that has a snap ended without a sleep:
+    /// its last snap's `recorded_at`. `None` when it slept, or there was no previous session.
+    pub ended_without_sleep: Option<String>,
+}
+
+fn ns(raw: &str) -> i128 {
+    raw.parse().unwrap_or(0)
+}
+
+fn order(a: &HandoffEvent, b: &HandoffEvent) -> std::cmp::Ordering {
+    ns(&a.recorded_at)
+        .cmp(&ns(&b.recorded_at))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// A sleep's word on an item: `done` and `abandoned` close it; `handed_over`, `unhandled`, a
+/// missing status, or a word a newer cort wrote leave it open (the safe reading -- nothing is
+/// lost by assuming nobody finished it).
+fn status_state(status: Option<&str>) -> ItemState {
+    match status {
+        Some("done") => ItemState::Done,
+        Some("abandoned") => ItemState::Abandoned,
+        _ => ItemState::Open,
+    }
+}
+
+/// One item a snap holds: where it was written (a zero-item snap carries the previous snap's
+/// items forward under their original ids) and what it says.
+struct SourceItem {
+    event: String,
+    at: String,
+    index: usize,
+    item: HandoffItem,
+}
+
+/// The effective snap of a session's current epoch: its last snap since the last sleep, with
+/// the items that snap means (its own, or the previous snap's carried forward).
+struct EffectiveSnap {
+    event: HandoffEvent,
+    items: Vec<SourceItem>,
+    carried_from: Option<String>,
+}
+
+/// The snap `snap` makes effective after `previous` (the same epoch's effective snap): its own
+/// items when it wrote any, else the previous snap's carried forward. `carried_from` names the
+/// snap that *wrote* the carried items, so it resolves as an item id's event even through a
+/// chain of zero-item snaps.
+fn next_effective(previous: Option<EffectiveSnap>, snap: &HandoffEvent) -> EffectiveSnap {
+    let own: Vec<SourceItem> = snap
+        .items
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, item)| SourceItem {
+            event: snap.id.clone(),
+            at: snap.recorded_at.clone(),
+            index,
+            item: item.clone(),
+        })
+        .collect();
+    if !own.is_empty() {
+        return EffectiveSnap {
+            event: snap.clone(),
+            items: own,
+            carried_from: None,
+        };
+    }
+    let items = previous.map(|p| p.items).unwrap_or_default();
+    EffectiveSnap {
+        event: snap.clone(),
+        carried_from: items.first().map(|source| source.event.clone()),
+        items,
+    }
+}
+
+/// Fold every handoff event of a project. A session's history is a sequence of *epochs*
+/// separated by sleeps (a resumed Claude Code session reuses its id, so one session can sleep
+/// and snap again): the effective snap is computed only from the snaps after the session's last
+/// sleep, and every sleep's `handed_over` / `unhandled` items stay open until adopted, dropped
+/// or expired whatever later snaps say. A session whose last event is a snap has not slept
+/// (crash reading): that snap's items are open too. Adopt and drop close an item (first adopt
+/// wins, a later one by another session is a conflict on the item); an open item whose `--until`
+/// parses as `YYYY-MM-DD` and whose local day has ended is expired. Everything else -- earlier
+/// snaps, a sleep's `done`/`abandoned` items, adopt/drop that changed nothing, unknown kinds --
+/// changes no item and is kept where the answer can show it.
+pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
+    let mut seen = std::collections::HashSet::new();
+    let mut events: Vec<_> = events
+        .into_iter()
+        .filter(|event| seen.insert(event.id.clone()))
+        .collect();
+    events.sort_by(order);
+
+    // Per session, in arrival order: its snaps and sleeps, and the last activity.
+    struct SessionAcc {
+        events: Vec<HandoffEvent>,
+        last_activity: String,
+    }
+    let mut acc: HashMap<String, SessionAcc> = HashMap::new();
+    let mut orphan_events = Vec::new();
+    let mut unknown_events = Vec::new();
+    for event in &events {
+        match event.kind {
+            EventKind::Unknown => unknown_events.push(event.clone()),
+            EventKind::Snap | EventKind::Sleep => {
+                if let Some(session) = event.session.clone().filter(|s| !s.trim().is_empty()) {
+                    let a = acc.entry(session).or_insert(SessionAcc {
+                        events: Vec::new(),
+                        last_activity: event.recorded_at.clone(),
+                    });
+                    if ns(&event.recorded_at) > ns(&a.last_activity) {
+                        a.last_activity = event.recorded_at.clone();
+                    }
+                    a.events.push(event.clone());
+                } else {
+                    // A snap or sleep without a session cannot be placed; parse_event refuses
+                    // these, so this holds a hand-written row.
+                    orphan_events.push(event.clone());
+                }
+            }
+            EventKind::Adopt | EventKind::Drop => {}
+        }
+    }
+
+    // Candidates: the items that may be open, from each session's sleeps and final snap.
+    struct Candidate {
+        id: String,
+        role: String,
+        session: String,
+        host: Option<String>,
+        at: String,
+        item: HandoffItem,
+        from_sleep: bool,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut sessions: Vec<SessionState> = Vec::new();
+    for (session, a) in &acc {
+        let mut effective: Option<EffectiveSnap> = None;
+        let mut slept = false;
+        let mut snapped = false;
+        let mut last_role: Option<String> = None;
+        for event in &a.events {
+            last_role = event.role.clone();
+            if event.kind == EventKind::Snap {
+                slept = false;
+                snapped = true;
+                effective = Some(next_effective(effective.take(), event));
+            } else {
+                slept = true;
+                effective = None;
+                // Every sleep's items count: the sleep is that epoch's final word.
+                for (index, item) in event.items.iter().flatten().enumerate() {
+                    candidates.push(Candidate {
+                        id: item_id(&event.id, index),
+                        role: event.role.clone().unwrap_or_default(),
+                        session: session.clone(),
+                        host: event.host.clone(),
+                        at: event.recorded_at.clone(),
+                        item: item.clone(),
+                        from_sleep: true,
+                    });
+                }
+            }
+        }
+        if let Some(snap) = effective.as_ref() {
+            // No sleep after the last snap: the crash reading, all items open. A snap item
+            // never carries a status; a hand-written one is ignored.
+            for source in &snap.items {
+                let mut item = source.item.clone();
+                item.status = None;
+                candidates.push(Candidate {
+                    id: item_id(&source.event, source.index),
+                    role: snap.event.role.clone().unwrap_or_default(),
+                    session: session.clone(),
+                    host: snap.event.host.clone(),
+                    at: source.at.clone(),
+                    item,
+                    from_sleep: false,
+                });
+            }
+        }
+        let snap_state = effective.as_ref().map(|snap| SessionSnap {
+            event: snap.event.id.clone(),
+            role: snap.event.role.clone().unwrap_or_default(),
+            recorded_at: snap.event.recorded_at.clone(),
+            carried_from: snap.carried_from.clone(),
+            items: snap
+                .items
+                .iter()
+                .map(|source| SnapItem {
+                    id: item_id(&source.event, source.index),
+                    text: source.item.text.clone(),
+                    probe: source.item.probe.clone(),
+                    until: source.item.until.clone(),
+                })
+                .collect(),
+        });
+        sessions.push(SessionState {
+            session: session.clone(),
+            role: last_role,
+            last_snap: snap_state,
+            slept,
+            snapped,
+            last_activity: a.last_activity.clone(),
+        });
+    }
+
+    let mut items: Vec<FoldedItem> = candidates
+        .into_iter()
+        .map(|c| {
+            let state = if c.from_sleep {
+                status_state(c.item.status.as_deref())
+            } else {
+                ItemState::Open
+            };
+            FoldedItem {
+                id: c.id,
+                role: c.role,
+                session: c.session,
+                host: c.host,
+                text: c.item.text,
+                probe: c.item.probe,
+                until: c.item.until,
+                status: c.item.status,
+                why: c.item.why,
+                recorded_at: c.at,
+                state,
+                from_sleep: c.from_sleep,
+                adopted_by: None,
+                dropped_by: None,
+                adopt_conflicts: Vec::new(),
+            }
+        })
+        .collect();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        at.insert(item.id.clone(), index);
+    }
+
+    // Adopt and drop, in arrival order, on the items as they stand.
+    for event in &events {
+        let target = match event.kind {
+            EventKind::Adopt | EventKind::Drop => event.item.clone(),
+            _ => continue,
+        };
+        let Some(&index) = target.as_ref().and_then(|id| at.get(id)) else {
+            orphan_events.push(event.clone());
+            continue;
+        };
+        match event.kind {
+            EventKind::Adopt => match items[index].state {
+                ItemState::Open => {
+                    items[index].state = ItemState::Adopted;
+                    items[index].adopted_by = event.session.clone();
+                }
+                ItemState::Adopted => match event.session.as_deref() {
+                    // The same session adopting again changes nothing.
+                    session if items[index].adopted_by.as_deref() == session => {}
+                    // A second adopt by another session: first wins, the loser is reported.
+                    session => items[index].adopt_conflicts.push(AdoptConflict {
+                        session: session.unwrap_or_default().to_string(),
+                        event: event.id.clone(),
+                    }),
+                },
+                _ => orphan_events.push(event.clone()),
+            },
+            _ => match items[index].state {
+                ItemState::Open => {
+                    items[index].state = ItemState::Dropped;
+                    items[index].dropped_by = event.session.clone();
+                    if event.why.is_some() {
+                        items[index].why = event.why.clone();
+                    }
+                }
+                _ => orphan_events.push(event.clone()),
+            },
+        }
+    }
+
+    // Expiry last: an item adopted or dropped before its day ended keeps that state.
+    for item in &mut items {
+        if item.state == ItemState::Open {
+            if let Some(expiry) = item.until.as_deref().and_then(until_expiry_ns) {
+                if now_ns >= expiry {
+                    item.state = ItemState::Expired;
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        ns(&a.recorded_at)
+            .cmp(&ns(&b.recorded_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    sessions.sort_by(|a, b| {
+        ns(&a.last_activity)
+            .cmp(&ns(&b.last_activity))
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    Handoffs {
+        items,
+        sessions,
+        orphan_events,
+        unknown_events,
+    }
+}
+
+/// This session's last snap: what a `compact` or `resume` continues from. `None` when the
+/// session never wrote one, or when its last event is a sleep (it is gone; a resume starts a
+/// new epoch and takes its handover back through [`adoption`]).
+pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
+    let state = handoffs.sessions.iter().find(|s| s.session == session)?;
+    if state.slept {
+        return None;
+    }
+    let snap = state.last_snap.as_ref()?;
+    Some(SnapBrief {
+        event: snap.event.clone(),
+        role: snap.role.clone(),
+        recorded_at: snap.recorded_at.clone(),
+        carried_from: snap.carried_from.clone(),
+        items: snap.items.clone(),
+    })
+}
+
+/// The open items a new session on `role` can take over, plus whether the most recent previous
+/// session on the role ended without a sleep. Other sessions' open items all count. The current
+/// session's own count only when a sleep of an earlier epoch handed them over (a resumed
+/// session gets back what it handed over); its own current-epoch snap items are its working
+/// set, not a handover.
+pub fn adoption(handoffs: &Handoffs, role: &str, current_session: &str) -> Adoption {
+    let items = handoffs
+        .items
+        .iter()
+        .filter(|item| {
+            item.role == role
+                && item.state == ItemState::Open
+                && (item.session != current_session || item.from_sleep)
+        })
+        .cloned()
+        .collect();
+    let ended_without_sleep = handoffs
+        .sessions
+        .iter()
+        .filter(|s| s.session != current_session)
+        .filter(|s| s.role.as_deref() == Some(role) && s.snapped)
+        .max_by(|a, b| {
+            ns(&a.last_activity)
+                .cmp(&ns(&b.last_activity))
+                .then_with(|| a.session.cmp(&b.session))
+        })
+        .filter(|s| !s.slept)
+        .and_then(|s| s.last_snap.as_ref().map(|snap| snap.recorded_at.clone()));
+    Adoption {
+        items,
+        ended_without_sleep,
+    }
+}
+
+fn days_in_month(y: i32, m: u32) -> Option<u32> {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
+/// `YYYY-MM-DD` as a real calendar date, or `None` for anything else.
+fn parse_date(raw: &str) -> Option<(i32, u32, u32)> {
+    let b = raw.as_bytes();
+    let two = |at: usize| match (b.get(at), b.get(at + 1)) {
+        (Some(a), Some(c)) if a.is_ascii_digit() && c.is_ascii_digit() => {
+            Some(u32::from((a - b'0') * 10 + (c - b'0')))
+        }
+        _ => None,
+    };
+    let (year, month, day) = match (b.len(), two(0), two(2), two(5), two(8), b.get(4), b.get(7)) {
+        (10, Some(hi), Some(lo), Some(m), Some(d), Some(b'-'), Some(b'-')) => {
+            ((hi * 100 + lo) as i32, m, d)
+        }
+        _ => return None,
+    };
+    let month_days = days_in_month(year, month)?;
+    (day > 0 && day <= month_days).then_some((year, month, day))
+}
+
+/// The end of `until`'s local day -- the next local midnight, as ns since the epoch -- when
+/// `until` is a `YYYY-MM-DD` date; free text (`"after the audit"`) never expires an item. The
+/// day after is found on the calendar and its midnight asked of `mktime`, not computed as 24 h
+/// on, so a day with a clock change ends at the right instant. The zone is the reading
+/// machine's, read through the same `mktime` every other local date in cort uses; a zone it
+/// cannot answer leaves the item open.
+pub fn until_expiry_ns(until: &str) -> Option<i128> {
+    let (y, m, d) = parse_date(until)?;
+    let (y, m, d) = if days_in_month(y, m).is_some_and(|days| d < days) {
+        (y, m, d + 1)
+    } else if m < 12 {
+        (y, m + 1, 1)
+    } else {
+        (y + 1, 1, 1)
+    };
+    crate::remind::local_midnight(y, m, d).ok()
+}
+
+/// Whether a `--until` value is meant as a date: four digits then a date separator
+/// (`2026-12-20`, `2026/12/20`, `2026.12.20`, `2026-12-20T09:00`), or only digits and
+/// separators with at least two of them (`12/20/2026`, `20-12-2026`). Such a value must be
+/// exactly `YYYY-MM-DD`; anything else is free text.
+fn looks_like_date(raw: &str) -> bool {
+    let text = raw.trim();
+    let sep = |c: char| matches!(c, '-' | '/' | '.');
+    let b = text.as_bytes();
+    let year_first = b.len() > 4 && b[..4].iter().all(u8::is_ascii_digit) && sep(b[4] as char);
+    let only_date_chars = !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_digit() || sep(c))
+        && text.chars().filter(|c| sep(*c)).count() >= 2;
+    year_first || only_date_chars
+}
+
+/// The `--until` rule at write time, no clock: a value that looks like a date but is not
+/// exactly a real `YYYY-MM-DD` (`2026/12/20`, a trailing space, `2026-02-30`) is refused rather
+/// than stored as free text that would silently never expire.
+pub fn validate_until_shape(item: usize, until: &str) -> Result<(), String> {
+    if looks_like_date(until) && parse_date(until).is_none() {
+        return Err(format!(
+            "handoff_until_invalid: item {item} until {until:?} looks like a date but is not exactly YYYY-MM-DD"
+        ));
+    }
+    Ok(())
+}
+
+/// A date `--until` that has already ended in this machine's local zone is refused
+/// (`handoff_until_past`): the item would expire the moment it was written. Free text and a zone
+/// `mktime` cannot answer pass; the shape is [`validate_until_shape`]'s.
+pub fn validate_until_not_past(items: &[HandoffItem], now_ns: i128) -> Result<(), String> {
+    for (index, item) in items.iter().enumerate() {
+        if let Some(expiry) = item.until.as_deref().and_then(until_expiry_ns) {
+            if now_ns >= expiry {
+                return Err(format!(
+                    "handoff_until_past: item {index} until {} has already ended",
+                    item.until.as_deref().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `<event id prefix>:<n>` to one item of the fold. The prefix is a unique lowercase
+/// hex prefix (at least 8 characters) of the event that wrote the item, reusing question's
+/// resolution and mapping its refusal words to handoff's.
+/// The shape of an item id (`<event id prefix>:<n>`), checked with no fold: a last colon, a
+/// lowercase hex prefix of at least 8 characters, a non-negative index. Ambiguity and
+/// existence are the read's to answer; these refusals need no network.
+pub fn check_item_id(raw: &str) -> Result<(), String> {
+    let (prefix, index) = raw.rsplit_once(':').ok_or_else(|| {
+        format!("handoff_id_invalid: {raw} needs <event id prefix>:<n> (like a1b2c3d4:0)")
+    })?;
+    if index.parse::<usize>().is_err() {
+        return Err(format!(
+            "handoff_id_invalid: {raw} needs <event id prefix>:<n> (like a1b2c3d4:0)"
+        ));
+    }
+    // The same two refusals `resolve_prefix` gives, checked without a fold to resolve against.
+    if prefix.len() < 8 {
+        return Err("handoff_id_too_short".to_string());
+    }
+    if !prefix
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return Err("handoff_not_found".to_string());
+    }
+    Ok(())
+}
+
+/// Resolve `<event id prefix>:<n>` to one item of the fold. The prefix is a unique lowercase
+/// hex prefix (at least 8 characters) of the event that wrote the item, reusing question's
+/// resolution and mapping its refusal words to handoff's.
+pub fn resolve_item<'a>(handoffs: &'a Handoffs, raw: &str) -> Result<&'a FoldedItem, String> {
+    let (prefix, index) = raw.rsplit_once(':').ok_or_else(|| {
+        format!("handoff_id_invalid: {raw} needs <event id prefix>:<n> (like a1b2c3d4:0)")
+    })?;
+    let mut events: Vec<&str> = handoffs
+        .items
+        .iter()
+        .map(|item| item.id.split(':').next().unwrap_or(""))
+        .collect();
+    events.sort_unstable();
+    events.dedup();
+    let event = question::resolve_prefix(events.into_iter(), prefix)
+        .map_err(|e| e.replacen("question_", "handoff_", 1))?;
+    let id = item_id(
+        &event,
+        index.parse::<usize>().map_err(|_| {
+            format!("handoff_id_invalid: {raw} needs <event id prefix>:<n> (like a1b2c3d4:0)")
+        })?,
+    );
+    handoffs
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| format!("handoff_not_found: {raw}"))
+}
+
+fn check_text(what: &str, value: &str, max: usize, code: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("handoff_control_chars: {what}"));
+    }
+    if value.len() > max {
+        return Err(format!("{code}: {what} exceeds {max} bytes"));
+    }
+    Ok(())
+}
+
+/// Role and session bound, bytes.
+pub const MAX_IDENTITY: usize = 128;
+
+/// A role or session name: trimmed, never empty, at most [`MAX_IDENTITY`] bytes, no control
+/// characters (a newline would split a lean row). Returns the trimmed value the write stores.
+pub fn normalize_identity(flag: &str, value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("handoff_control_chars: --{flag}"));
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("handoff_{flag}_empty: --{flag} is required"));
+    }
+    check_text(
+        &format!("--{flag}"),
+        value,
+        MAX_IDENTITY,
+        &format!("handoff_{flag}_too_long"),
+    )?;
+    Ok(value.to_string())
+}
+
+/// Role and session must be present and well-formed; the write refuses them otherwise and
+/// stores the trimmed values returned here.
+pub fn validate_role_session(role: &str, session: &str) -> Result<(String, String), String> {
+    Ok((
+        normalize_identity("role", role)?,
+        normalize_identity("session", session)?,
+    ))
+}
+
+/// Bounds for one event's items: text ≤ 300 bytes and never blank, at most 20 items, probe ≤
+/// 300 bytes, until ≤ 100 bytes and, when it looks like a date, exactly `YYYY-MM-DD`. `sleep`
+/// also demands one status word per item and bounds `--why` at 200 bytes; on a snap a status is
+/// refused outright. Control characters are refused everywhere (a newline would split a lean
+/// row). Every refusal names the item index it is about.
+pub fn validate_items(sleep: bool, items: &[HandoffItem]) -> Result<(), String> {
+    if items.len() > MAX_ITEMS {
+        return Err(format!(
+            "handoff_too_many_items: {} items exceeds {MAX_ITEMS}",
+            items.len()
+        ));
+    }
+    for (index, item) in items.iter().enumerate() {
+        if item.text.trim().is_empty() {
+            return Err(format!("handoff_item_empty: item {index} needs text"));
+        }
+        check_text(
+            &format!("item {index} text"),
+            &item.text,
+            MAX_ITEM_TEXT,
+            "handoff_item_too_long",
+        )?;
+        if let Some(probe) = &item.probe {
+            check_text(
+                &format!("item {index} probe"),
+                probe,
+                MAX_PROBE,
+                "handoff_probe_too_long",
+            )?;
+        }
+        if let Some(until) = &item.until {
+            check_text(
+                &format!("item {index} until"),
+                until,
+                MAX_UNTIL,
+                "handoff_until_too_long",
+            )?;
+            validate_until_shape(index, until)?;
+        }
+        if let Some(why) = &item.why {
+            check_text(
+                &format!("item {index} why"),
+                why,
+                MAX_WHY,
+                "handoff_why_too_long",
+            )?;
+        }
+        match (&item.status, sleep) {
+            (Some(status), true) if SLEEP_STATUSES.contains(&status.as_str()) => {}
+            (Some(_), true) => {
+                return Err(format!(
+                    "handoff_status_invalid: {} (accepted: {})",
+                    item.status.clone().unwrap_or_default(),
+                    SLEEP_STATUSES.join("|")
+                ))
+            }
+            (Some(_), false) => {
+                return Err("handoff_status_unexpected: status is only for sleep items".into())
+            }
+            (None, true) => {
+                return Err(format!(
+                    "handoff_status_required: item {index} needs one of {}",
+                    SLEEP_STATUSES.join("|")
+                ))
+            }
+            (None, false) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Bounds for a drop's `--why`: 200 bytes, control characters refused.
+pub fn validate_why(why: &str) -> Result<(), String> {
+    check_text("why", why, MAX_WHY, "handoff_why_too_long")
+}

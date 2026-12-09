@@ -23,18 +23,20 @@ pub(crate) const CREATE_ALIASES: &str = "CREATE TABLE IF NOT EXISTS project_alia
 pub(crate) const CREATE_QUESTIONS: &str = "CREATE TABLE IF NOT EXISTS project_questions (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_REMINDERS: &str = "CREATE TABLE IF NOT EXISTS project_reminders (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS project_roles (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
+pub(crate) const CREATE_HANDOFFS: &str = "CREATE TABLE IF NOT EXISTS project_handoffs (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 
-/// Every table the ledger, questions, reminders, roles, lifecycle and aliases commands read or
-/// write. Sent only when a statement meets a missing table (`pipeline_provisioned`): a `CREATE
-/// TABLE IF NOT EXISTS` is a write to the server, and a read that carries one waits behind any
-/// open writer.
-pub(crate) const SCHEMA: [&str; 6] = [
+/// Every table the ledger, questions, reminders, roles, handoffs, lifecycle and aliases commands
+/// read or write. Sent only when a statement meets a missing table (`pipeline_provisioned`): a
+/// `CREATE TABLE IF NOT EXISTS` is a write to the server, and a read that carries one waits
+/// behind any open writer.
+pub(crate) const SCHEMA: [&str; 7] = [
     CREATE_TABLE,
     CREATE_ALIASES,
     CREATE_QUESTIONS,
     CREATE_REMINDERS,
     CREATE_ROLES,
+    CREATE_HANDOFFS,
     CREATE_LIFECYCLE,
 ];
 
@@ -3099,6 +3101,7 @@ struct AliasSnapshot {
     bodies: Vec<(String, MemoryEntry)>,
     questions: Vec<(String, QuestionEvent)>,
     reminders: Vec<(String, ReminderEvent)>,
+    handoffs: Vec<(String, crate::handoff::HandoffEvent)>,
     /// Decodable lifecycle events with the project each is filed under; a row that does not
     /// decode is skipped here exactly as the folding read skips it.
     lifecycle: Vec<(String, crate::memory_lifecycle::LifecycleEvent)>,
@@ -3114,6 +3117,8 @@ impl Ledger {
             format!("SELECT project, body FROM project_questions WHERE project IN ({COMPONENT})");
         let reminders_sql =
             format!("SELECT project, body FROM project_reminders WHERE project IN ({COMPONENT})");
+        let handoffs_sql =
+            format!("SELECT project, body FROM project_handoffs WHERE project IN ({COMPONENT})");
         let lifecycle_sql = format!(
             "SELECT project, body FROM project_memory_lifecycle WHERE project IN ({COMPONENT})"
         );
@@ -3131,6 +3136,8 @@ impl Ledger {
         stmts.push(Stmt::new(questions_sql, arg()));
         let reminders_at = stmts.len();
         stmts.push(Stmt::new(reminders_sql, arg()));
+        let handoffs_at = stmts.len();
+        stmts.push(Stmt::new(handoffs_sql, arg()));
         let lifecycle_at = stmts.len();
         stmts.push(Stmt::new(lifecycle_sql, arg()));
         let results =
@@ -3197,6 +3204,17 @@ impl Ledger {
                 Ok((text(row, 0)?, event))
             })
             .collect::<Result<Vec<_>, LedgerError>>()?;
+        let handoffs = result(handoffs_at)?
+            .rows
+            .iter()
+            .map(|row| {
+                let body = text(row, 1)?;
+                let event = crate::handoff::parse_event(&body).map_err(|e| {
+                    LedgerError::Message(format!("invalid remote handoff row: {e}"))
+                })?;
+                Ok((text(row, 0)?, event))
+            })
+            .collect::<Result<Vec<_>, LedgerError>>()?;
         let mut lifecycle = Vec::new();
         for row in &result(lifecycle_at)?.rows {
             let project = text(row, 0)?;
@@ -3214,6 +3232,7 @@ impl Ledger {
             bodies,
             questions,
             reminders,
+            handoffs,
             lifecycle,
             ids,
         })
@@ -3281,7 +3300,7 @@ impl Ledger {
 }
 
 const ALIAS_INSERT: &str = "INSERT INTO project_aliases (old_project, new_project, created_at, machine) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM project_aliases WHERE (old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?))";
-const ALIAS_EMPTY: &str = "old project component has no memory, question or reminder rows; the URL may be wrong. Use --from-project with the id cort memory status printed before the rename";
+const ALIAS_EMPTY: &str = "old project component has no memory, question or reminder rows and no handoff events; the URL may be wrong. Use --from-project with the id cort memory status printed before the rename";
 const ALIAS_COMPATIBILITY: &str =
     "Old binaries see only their own project id; cross-id corrections wait for them to upgrade.";
 
@@ -3316,11 +3335,12 @@ pub fn alias_add_with(
             compatibility_note: None,
         });
     }
-    // An old id holding only reminder or lifecycle rows is accepted: both are as real a reason
+    // An old id holding only reminder, handoff or lifecycle rows is accepted: all are as real a reason
     // to link a renamed project as memory or question rows.
     if snapshot.bodies.is_empty()
         && snapshot.questions.is_empty()
         && snapshot.reminders.is_empty()
+        && snapshot.handoffs.is_empty()
         && snapshot.lifecycle.is_empty()
     {
         return Err(ALIAS_EMPTY.into());
@@ -3493,6 +3513,57 @@ pub fn alias_remove_with(
             {
                 crossing.insert(id.clone());
             }
+        }
+    }
+    // An adopt or drop names its item as `<event id>:<n>`, the event that wrote it: that event
+    // must stay in the adopt's component, as a reminder's add must. A session's snaps and
+    // sleeps are one history (its epochs, its last event, its handover), so they must all stay
+    // in one component too. An item event no component holds is an orphan and blocks nothing.
+    let mut handoff_locations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut session_components: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (project, event) in &snapshot.handoffs {
+        let component = components
+            .get(project)
+            .ok_or_else(|| LedgerError::Message("invalid alias component".into()))?;
+        handoff_locations
+            .entry(&event.id)
+            .or_default()
+            .insert(component);
+        if matches!(
+            event.kind,
+            crate::handoff::EventKind::Snap | crate::handoff::EventKind::Sleep
+        ) {
+            if let Some(session) = event.session.as_deref() {
+                session_components
+                    .entry(session)
+                    .or_default()
+                    .insert(component);
+            }
+        }
+    }
+    for (project, event) in &snapshot.handoffs {
+        if !matches!(
+            event.kind,
+            crate::handoff::EventKind::Adopt | crate::handoff::EventKind::Drop
+        ) {
+            continue;
+        }
+        let component = components
+            .get(project)
+            .ok_or_else(|| LedgerError::Message("invalid alias component".into()))?;
+        if let Some(item) = event.item.as_deref() {
+            let written_by = item.rsplit_once(':').map_or(item, |(event, _)| event);
+            if handoff_locations
+                .get(written_by)
+                .is_some_and(|places| !places.contains(component.as_str()))
+            {
+                crossing.insert(item.to_string());
+            }
+        }
+    }
+    for (session, places) in &session_components {
+        if places.len() > 1 {
+            crossing.insert(format!("session {session}"));
         }
     }
     // A lifecycle event names the ledger entry it acts on in `entry` and the entry covering it in

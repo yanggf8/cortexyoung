@@ -545,6 +545,63 @@ and startup-check sections are not in this version.
   and `hook-sleep` are silent no-ops that record `{"hook":"pending_wiring"}` and print `{}` until
   the handoff verbs land. Run `./install.sh` (or `cort hook-install --all`) to wire them; on Codex
   the new entry needs the usual one-time trust review.
+## Session handoffs: snap, sleep, handoff
+
+`cort snap`, `cort sleep` and `cort handoff` carry a role's open work from one agent session to
+the next (issue #13 §5). Events are append-only rows in `project_handoffs`, the same shape and
+checked-write rule as `project_reminders`. `--role` and `--session` are required on `snap` and
+`sleep` for now; the later wiring takes them from the hook and the lease. `--probe` on an item is
+stored only — cort does not run it here.
+
+Event order uses each writer's clock (`recorded_at`), so skew between machines can misorder a
+session's sleep and snap; `ended without sleep` selects the latest by that clock. Two concurrent
+adopts on skewed machines can both read `adopted` before the fold settles on one winner; the
+re-read narrows that window but does not close it.
+
+```sh
+cort snap --role integrator --session S \
+  --item "finish the gate" --item "re-read §5" \
+  --until 2026-12-31 --until "" --probe "" --probe 'cort status'
+cort sleep --role integrator --session S \
+  --item "finish the gate" --item "docs done" \
+  --status unhandled --status done --why "" --why "merged"
+cort handoff list [--role R] [--all]     # open items by default, oldest first
+cort handoff adopt <item-id> --session S # take an open item over
+cort handoff drop <item-id> [--why T]    # close it without taking it
+```
+
+- **Items.** `--item` repeats. `--probe`, `--until` and `--why` are parallel lists applied to the
+  items by index: entry *i* belongs to `--item` *i*. A list that is given at all needs exactly one
+  entry per `--item` (like `--status`), else `handoff_list_length` names the flag and both counts;
+  an empty entry (`--probe ""`) gives that item nothing, and a list not given gives every item
+  nothing. `snap` takes `--probe`/`--until`; `sleep` takes `--status` (one per item,
+  `done|handed_over|abandoned|unhandled`), `--probe`, `--until` and `--why`, so a handed-over
+  item keeps its probe and date. Bounds: item text ≤ 300 bytes, probe ≤ 300, until ≤ 100, ≤ 20
+  items per event, `--why` ≤ 200 bytes, no control characters; each refusal
+  (`handoff_item_too_long`, `handoff_probe_too_long`, …) names the item index. `--role` and
+  `--session` are trimmed, at most 128 bytes, no control characters.
+- **`--until`.** A value that looks like a date must be exactly `YYYY-MM-DD` (`2026/12/20`, a
+  trailing space or `2026-02-30` is refused, `handoff_until_invalid`), and a date that has
+  already ended is refused (`handoff_until_past`). The item expires at the next local midnight
+  after that date; anything else is free text and never expires.
+- **Ids.** An item's id is `<event id>:<n>`; adopt and drop accept the event id as a unique
+  lowercase hex prefix of at least 8 characters (`a1b2c3d4:0`).
+- **The fold.** A session's history is a sequence of *epochs* separated by sleeps (Claude Code
+  `--resume` reuses the session id, so a session can sleep and then snap again). Within an
+  epoch the latest snap is the working set: a later snap replaces it, and a snap with no
+  `--item` carries the previous snap's items forward (same ids; `carried_from` names the snap
+  that wrote them). A snap before a sleep belongs to an earlier epoch, so a zero-item snap right
+  after a sleep carries nothing. Every sleep's `handed_over`/`unhandled` items stay open until
+  adopted, dropped or expired, whatever the session snaps afterwards; `done` and `abandoned`
+  stay closed. The last snap of a session whose last event is a snap (no sleep: a crash) is open
+  too. Snap items never carry a status. `slept` is true when the session's last event is a
+  sleep. Adopt and drop close an open item. A second adopt by another session is reported as a
+  conflict on the item, first wins: `adopt` reads the events back after writing and answers
+  `handoff_adopt_lost` naming the winner when it was not first (its event stays). A refusal on
+  a closed item (`handoff_item_closed`) names who adopted or dropped it. Events of a kind this
+  cort does not know change nothing. `alias add` counts handoff events as rows of the old
+  project, and `alias remove` refuses (`alias_in_use`) when it would separate a session's
+  events or an adopt/drop from the event that wrote its item.
 
 ## Deployment evidence and the next gate
 
