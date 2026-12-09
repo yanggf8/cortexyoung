@@ -2312,6 +2312,9 @@ mod tests {
 
     #[test]
     fn an_exhausted_wake_budget_is_never_sent_and_keeps_its_timeout_kind() {
+        let _network = crate::remote::NETWORK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
         let error = post_within_deadline(
             started,

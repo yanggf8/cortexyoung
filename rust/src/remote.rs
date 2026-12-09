@@ -358,6 +358,10 @@ impl NetworkRecorder {
 
 static NETWORK: NetworkRecorder = NetworkRecorder::new();
 
+/// Serialises the lib tests that reset, advance or read the process-global `NETWORK` recorder.
+#[cfg(test)]
+pub(crate) static NETWORK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Last HTTP request's completed phases and elapsed time in its current (or final) phase.
 /// Before DNS begins this is absent. Normal returns freeze it; a stuck request stays readable.
 pub fn network_snapshot() -> Option<Value> {
@@ -1444,6 +1448,7 @@ mod tests {
             }
         }
 
+        let _network = NETWORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let connector = AwsLcTls {
             config: tls_config().unwrap(),
             setup: None,
@@ -1717,6 +1722,7 @@ mod tests {
 
     #[test]
     fn an_exhausted_recall_budget_is_never_sent_and_keeps_its_timeout_kind() {
+        let _network = NETWORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let transport = RecallTransport {
             started: Instant::now()
                 .checked_sub(RECALL_DEADLINE + Duration::from_secs(1))
