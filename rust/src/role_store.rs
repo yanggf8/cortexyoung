@@ -498,10 +498,53 @@ fn write_release(
 
 /// The claim `id` is in the table and nothing releases it: the error a failed loser release owes,
 /// naming the command that withdraws it. Never `NotRecorded`, which would say nothing was written.
-fn unreleased_claim(id: &str, role_name: &str, session: &str, cause: &LedgerError) -> LedgerError {
+/// How a failed release is spoken of: an `OutcomeUnknown` may have landed, so it is never "not written".
+fn release_outcome(cause: &LedgerError) -> String {
+    match cause {
+        LedgerError::OutcomeUnknown { id, kind, .. } => format!(
+            "may or may not have been written (outcome unknown, release event {id}, {kind:?})"
+        ),
+        other => format!("was not written ({other:?})"),
+    }
+}
+
+/// The claim `id` is in the table and its release failed. `release_works` says whether this session
+/// still holds the role (then `cort role release` withdraws it); otherwise, or when the release's
+/// outcome is unknown, the one true command is `cort role who`.
+fn unreleased_claim(
+    id: &str,
+    role_name: &str,
+    session: &str,
+    cause: &LedgerError,
+    release_works: bool,
+) -> LedgerError {
+    let next = if release_works && !matches!(cause, LedgerError::OutcomeUnknown { .. }) {
+        format!("run `cort role release {role_name} --session {session}` to withdraw it")
+    } else {
+        "run `cort role who` first to see whether it still stands".to_string()
+    };
     LedgerError::Message(format!(
-        "role event {id} (the claim of {role_name}) IS written and unreleased: its release could not be written ({cause:?}); run `cort role release {role_name} --session {session}` to withdraw it"
+        "role event {id} (the claim of {role_name}) IS written; its release {}; {next}",
+        release_outcome(cause)
     ))
+}
+
+/// A claim written and then withdrawn: the refusal keeps its code and says what was written.
+fn withdrawn(error: LedgerError, id: &str) -> LedgerError {
+    match error {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => LedgerError::Refused {
+            code,
+            message: format!(
+                "{message}; claim event {id} and its lost_claim release were written; this session holds nothing new"
+            ),
+            detail,
+        },
+        other => other,
+    }
 }
 
 /// The loser's claim `id` is in the table and its release failed. The role is held by another
@@ -606,7 +649,8 @@ pub fn claim_with(
         RoleEventKind::Claim,
         &format!("{role_name}\0{}", identity.session),
         harness,
-    )?;
+    )
+    .map_err(|e| after_releases(&released, &format!("the claim of {role_name}"), e))?;
     event.role = Some(role_name.to_string());
     event.session = Some(identity.session.clone());
     event.host = Some(identity.host.clone());
@@ -663,8 +707,13 @@ fn settle_claim(
                 .collect();
             if let Some((other, _)) = others.iter().find(|(_, s)| *s == LeaseState::Live) {
                 write_release(ledger, project, role_name, &identity.session, "lost_claim")
-                    .map_err(|e| unreleased_claim(event_id, role_name, &identity.session, &e))?;
-                return Err(second_role_refusal(identity, role_name, other));
+                    .map_err(|e| {
+                        unreleased_claim(event_id, role_name, &identity.session, &e, true)
+                    })?;
+                return Err(withdrawn(
+                    second_role_refusal(identity, role_name, other),
+                    event_id,
+                ));
             }
             let mut done: Vec<&str> = Vec::new();
             for (other, _) in &others {
@@ -685,8 +734,13 @@ fn settle_claim(
                         )
                     };
                     LedgerError::Message(format!(
-                        "the claim of {role_name} WAS written and holds; the release of stale {other} was not ({e:?}){earlier}; run `cort role release {other} --session {}`",
-                        identity.session
+                        "the claim of {role_name} WAS written and holds; the release of stale {other} {}{earlier}; {}",
+                        release_outcome(&e),
+                        if matches!(e, LedgerError::OutcomeUnknown { .. }) {
+                            "run `cort role who` first".to_string()
+                        } else {
+                            format!("run `cort role release {other} --session {}`", identity.session)
+                        }
                     ))
                 })?;
                 done.push(other);
@@ -705,11 +759,11 @@ fn settle_claim(
             write_release(ledger, project, role_name, &identity.session, "lost_claim").map_err(
                 |e| match winner {
                     Some(_) => lost_claim_unreleased(event_id, role_name, &e),
-                    None => unreleased_claim(event_id, role_name, &identity.session, &e),
+                    None => unreleased_claim(event_id, role_name, &identity.session, &e, false),
                 },
             )?;
             Err(match winner {
-                Some(lease) => role_held(role_name, lease),
+                Some(lease) => withdrawn(role_held(role_name, lease), event_id),
                 None => LedgerError::Message(format!(
                     "role event {} was written but the re-read shows no lease for {role_name}; run `cort role who` before re-running",
                     event_id

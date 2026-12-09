@@ -1232,3 +1232,136 @@ fn the_post_claim_loop_names_earlier_releases_the_pre_claim_ones_and_the_failed_
     assert!(text.contains("release of old"), "{text}");
     assert!(text.contains("claim of dev WAS written"), "{text}");
 }
+
+#[test]
+fn an_unknown_release_outcome_in_the_post_claim_loop_never_says_not_written() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 claim insert (a stale second role lands), 3 re-read, 4 the stale release
+    // insert and 5 its read-back both lost: it may have landed.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: stale_json("57ace00000000001", "ops", "session-a"),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("claim of dev WAS written"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("outcome unknown"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(!text.contains("was not"), "{text}");
+}
+
+#[test]
+fn an_unknown_lost_claim_release_outcome_says_who_not_release_and_not_unwritten() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // The session's own live claim of ops lands between read and re-read; the withdrawal of the
+    // new dev claim (post 4 insert, 5 read-back) is lost both ways.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57acf00000000001", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("IS written"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(!text.contains("was not written"), "{text}");
+}
+
+#[test]
+fn a_withdrawn_claim_keeps_its_refusal_code_and_names_the_claim_and_its_release() {
+    // role_held path
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ad000000000001", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-late").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_held");
+            let id = f.events()[0]["id"].as_str().unwrap().to_string();
+            assert!(
+                message.contains(&format!(
+                    "claim event {id} and its lost_claim release were written; this session holds nothing new"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected role_held, got {other:?}"),
+    }
+    // second_role_refusal path
+    let g = Fixture::with_origin("roles-withdrawn-second");
+    let project = memory_store::project(g.root()).unwrap();
+    g.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ad000000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    match g.claim("dev", "session-a").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_not_permitted");
+            let id = g.events()[0]["id"].as_str().unwrap().to_string();
+            assert!(
+                message.contains(&format!(
+                    "claim event {id} and its lost_claim release were written; this session holds nothing new"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected role_not_permitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn with_no_lease_after_the_re_read_a_failed_withdrawal_offers_who_not_release() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // The re-read shows the claim already released (a release for this session lands after it),
+    // so no one holds dev and `release` would answer role_not_held. The withdrawal (post 4) is lost.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ae000000000001", "kind": "release", "role": "dev",
+                "session": "session-a", "why": "elsewhere",
+                "recorded_at": (now_ns() + 60_000_000_000).to_string(),
+            }),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("IS written"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+}
