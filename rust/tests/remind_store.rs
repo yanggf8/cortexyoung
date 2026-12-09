@@ -973,7 +973,7 @@ fn a_new_database_answers_empty_and_later_reads_send_no_create() {
     assert_eq!(tables(&f), 0);
     let listed = f.list(ListFilter::All);
     assert_eq!(listed["reminders"], json!([]), "{listed}");
-    assert_eq!(tables(&f), 5);
+    assert_eq!(tables(&f), 6);
     f.control.lock().unwrap().bodies.clear();
     f.list(ListFilter::All);
     assert!(!f.control.lock().unwrap().bodies.is_empty());

@@ -437,6 +437,66 @@ command creates it, so after deploying run `cort remind list` once on any machin
 provisions the table for the fleet. Until then session start drops the reminders read. A
 machine on an older cort never shows reminders, so upgrade every machine that should see them.
 
+## Roles, placement and leases
+
+`cort role` records which session plays which role for this project: a cast of role cards,
+where each role should live, and one lease per role. Events are append-only rows in
+`project_roles` in the ledger database, scoped to the project id and its aliases and written
+through the same checked-write path as reminders (`outcome_unknown` on a lost response). A
+`define` replaces the previous card of that role wholesale — a field not given is absent, not
+inherited. Role names are `[a-z0-9][a-z0-9-]{0,39}`; `coordinator` is an ordinary role name the
+authority rules hang on. `--priority` is an integer that defaults to 100: when several placed
+roles could resolve for one host, lower priority sorts first, ties break by the role's first
+define time and then by name, and a placement with no definition sorts last.
+
+```sh
+cort role define dev --duties "ship the CLI" --model glm-5.3 --account yanggf [--stale-after 30]
+                      [--priority 100]
+cort role show [dev]                  # the cast list, or one role card
+cort role assign dev --host nuc       # needs the live coordinator lease or --as human
+cort role unassign dev --host nuc
+cort role claim dev [--session S] [--model M] [--account A]
+cort role release dev [--session S] [--why T] [--holder S]
+cort role renew [--session S] [--background]   # one renew per role this session still holds
+cort role who                          # role, session, host, model, account, live|stale, drift
+```
+
+- **Identity.** Session from `--session` (the hook payload's `session_id` once wired), `default`
+  when neither; host is the machine's hostname; model from `--model` (the payload's `model`);
+  account from `--account`, else `CORT_ACCOUNT`, else the `CLAUDE_CONFIG_DIR` basename, else
+  `default`. The usage row records the verb only — never role text, quotes, session ids, hosts
+  or accounts.
+- **Leases.** `last_seen` is the newest claim or renew of the holding session. A lease is live
+  while `now - last_seen < stale_after` minutes (`--stale-after` on the define, default 30),
+  stale after, released by a `release` (or a sleep, which the handoff verbs write). A claim on a
+  live lease held by another session is refused (`role_held` with the holder, its host and last
+  seen); a claim on a stale one succeeds and is reported as a takeover. Concurrency: a claim
+  writes, re-reads and folds the role's events in `(recorded_at, id)` order as one state machine:
+  a claim takes the lease when there is no holder, the claimant already holds it, or the holder
+  is stale at the claim's instant (a takeover ends the previous tenure); a claim against a live
+  holder is rejected, and its writer releases it and reports `role_held`. A renew or release by a
+  session that is not the holder is ignored. Order is each writer's own wall clock, so a lagging
+  machine's events sort earlier. A session never holds two roles: a **live** lease on another role
+  refuses a claim (`role_not_permitted`), a stale one is released first (`superseded_by_claim`).
+  If a loser's release cannot be written the error says its claim IS written and names
+  `cort role release <role> --session <s>`. `--stale-after` is 1..=1440 minutes and `--priority`
+  0..=1000000. A renew is
+  written for every role this session still holds — live, or stale because it sat idle past
+  `stale-after` with nobody taking over; a lease another session took over is never renewed.
+- **Drift.** A live lease whose model or account differs from the role's profile, when the
+  profile names the field. Shown in `who`, never enforced.
+- **Authority.** Assign, unassign and releasing another session's lease (via `--holder`) are
+  refused unless the acting session holds the live `coordinator` lease or `--as human` is given
+  (recorded on the event, not verified). Releasing one's own lease needs no authority; a lease
+  nobody holds refuses a release with `role_not_held`.
+- `renew --background` prints nothing and exits 0 on every path (a hook kicks it).
+  `cort role --help` lists every verb with its options, rendered from the parser.
+
+**Deploy.** The table rides the same provisioning as the others: a `cort role` command creates
+every missing table when the server reports one, so run `cort role who` once on any machine to
+provision the shared database for the fleet. The alias add check still counts only memory,
+question and reminder rows.
+
 ## Deployment evidence and the next gate
 
 On 2026-10-19, a temporary cort replica using the existing ClaudeCat Turso connection
