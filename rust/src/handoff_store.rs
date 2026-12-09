@@ -181,6 +181,31 @@ fn write_event(ledger: &Ledger, project: &str, event: &HandoffEvent) -> Result<(
     }
 }
 
+/// A release that failed after the sleep event landed: say the sleep WAS written, so a re-run is not
+/// advised (it would write a second sleep), and name the command that releases the lease. The
+/// error keeps its own kind, spelled out.
+fn after_sleep(sleep_id: &str, role: &str, error: LedgerError) -> LedgerError {
+    let note = format!("sleep event {sleep_id} WAS written");
+    let next = format!("run `cort role release {role}` to release the lease");
+    match error {
+        LedgerError::NotRecorded { kind } => LedgerError::Message(format!(
+            "{note}; the release of {role} was not recorded ({kind:?}); {next}"
+        )),
+        LedgerError::OutcomeUnknown { id, kind, .. } => LedgerError::Message(format!(
+            "{note}; the release of {role} may or may not have been written (outcome unknown, release event {id}, {kind:?}); run `cort role who` to see whether the lease still stands"
+        )),
+        LedgerError::Refused { code, message, detail } => LedgerError::Refused {
+            code,
+            message: format!("{message}; {note}; {next}"),
+            detail,
+        },
+        LedgerError::Message(message) => LedgerError::Message(format!("{message}; {note}; {next}")),
+        other => LedgerError::Message(format!(
+            "{note}; the release of {role} failed ({other:?}); {next}"
+        )),
+    }
+}
+
 fn item_json(item: &crate::handoff::FoldedItem) -> Value {
     serde_json::to_value(item).unwrap_or_else(|_| json!({ "id": item.id }))
 }
@@ -424,7 +449,7 @@ pub fn sleep_for_with(
                     code: "role_not_held",
                     ..
                 }) => {}
-                Err(err) => return Err(err),
+                Err(err) => return Err(after_sleep(&event.id, &held_role, err)),
             }
         }
     }

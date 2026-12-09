@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 enum Action {
     /// Forward the post (so it commits), then lose both answers.
     ForwardThenTimeout,
+    /// A connect failure: the request never left.
+    NeverSent,
     /// Lose the answer without forwarding: the write never lands.
     TimeoutOnly,
 }
@@ -59,6 +61,11 @@ impl Transport for Wrapped {
             Some(Action::TimeoutOnly) => {
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
                 Err(transport.post(url, body, headers).unwrap_err())
             }
             None => self.inner.post(url, body, headers),
@@ -807,4 +814,17 @@ fn alias_add_counts_wake_checks_and_remove_refuses_to_split_a_check() {
     f.add_ok("db-up", "echo db");
     alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
     alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+}
+
+#[test]
+fn a_wake_check_write_that_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    f.list();
+    let before = f.control.lock().unwrap().posts;
+    // Post 1 reads the events, post 2 is the insert; a read-back would be post 3.
+    f.arm(2, Action::NeverSent);
+    let err = f.add(args("nuc-online", "ping -c1 nuc")).unwrap_err();
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.control.lock().unwrap().posts, before + 2);
+    assert_eq!(f.rows(), 0);
 }

@@ -134,6 +134,7 @@ impl fmt::Debug for RemoteError {
         f.debug_struct("RemoteError")
             .field("kind", &self.kind)
             .field("step", &self.step)
+            .field("never_sent", &self.never_sent)
             .field("detail", &"<log only>")
             .finish()
     }
@@ -620,11 +621,17 @@ impl UreqTransport {
         // agent's `timeout_connect` (30 s by default), which a blackholed address reaches in
         // full (strace on 2026-10-28: `poll(..., 29999)` under a 1 s request timeout).
         let agent = ureq::AgentBuilder::new()
+            // ureq follows up to 5 redirects by default and re-sends a 301/302/303 POST as a GET
+            // to `Location`. A DNS/connect/URL failure on that second request would come AFTER
+            // the POST reached a server, yet read as never sent. With none followed, a 3xx is an
+            // ordinary response: it fails as `invalid JSON response` (may have been sent) and the
+            // write settles by reading back.
+            .redirects(0)
             .tls_connector(Arc::new(tls))
             .resolver(move |netloc: &str| {
                 began.store(NetworkRecorder::tick(), Ordering::Release);
-                // A redirect may open another connection within this POST. Do not let the
-                // preceding connection's TLS/response boundary hide a stall in its DNS.
+                // Each connection starts its own phase clock; reset the boundary a previous
+                // connection left so it cannot hide a stall in this lookup.
                 NETWORK.reset();
                 NETWORK.enter(0);
                 let result = match setup {
@@ -914,7 +921,8 @@ impl RemoteDb {
         json!({"steps":steps})
     }
     /// Only Busy is retried automatically by `transaction`. After Timeout or Unreachable the
-    /// outcome is unknown and may have committed, so every statement set must be re-runnable.
+    /// outcome is unknown and may have committed (except a never-sent error, `never_sent()`), so
+    /// every statement set must be re-runnable.
     pub fn transaction_steps(&self, stmts: &[Stmt]) -> Result<Vec<StepOutcome>, RemoteError> {
         let payload = self.post(vec![
             json!({"type":"batch","batch":Self::batch_body(stmts)}),
@@ -978,7 +986,7 @@ impl RemoteDb {
         Ok(outcomes)
     }
     /// Retries only Busy. After Timeout or Unreachable the outcome is unknown and may have
-    /// committed; every statement set passed here must be re-runnable.
+    /// committed (except a never-sent error, `never_sent()`); every statement set passed here must be re-runnable.
     pub fn transaction(&self, stmts: &[Stmt]) -> Result<Vec<StmtResult>, RemoteError> {
         for attempt in 0..=3 {
             let result = self.transaction_once(stmts);
@@ -1731,6 +1739,83 @@ mod tests {
         .unsent())]));
         let db = RemoteDb::new("turso://h", "t", Box::new(script)).unwrap();
         assert!(db.execute("SELECT 1", vec![]).unwrap_err().never_sent());
+    }
+
+    /// Sends every post to a plain-HTTP `base` through the real ureq transport (`RemoteDb` itself
+    /// only speaks https).
+    struct Plain {
+        base: String,
+    }
+    impl Transport for Plain {
+        fn post(
+            &self,
+            _url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, RemoteError> {
+            UreqTransport {
+                timeout: Duration::from_secs(5),
+            }
+            .post(&self.base, body, headers)
+        }
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_post_to_a_closed_port_through_ureq_is_never_sent_and_unreachable() {
+        let db = RemoteDb::new(
+            "turso://h",
+            "t",
+            Box::new(Plain {
+                base: format!("http://127.0.0.1:{}/v2/pipeline", closed_port()),
+            }),
+        )
+        .unwrap();
+        let error = db.execute("SELECT 1", vec![]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unreachable);
+        assert!(error.never_sent());
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_so_it_never_reads_as_never_sent() {
+        use std::io::{Read, Write};
+        let target = closed_port();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&chunk[..n]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let db = RemoteDb::new(
+            "turso://h",
+            "t",
+            Box::new(Plain {
+                base: format!("http://127.0.0.1:{port}/v2/pipeline"),
+            }),
+        )
+        .unwrap();
+        let error = db.execute("SELECT 1", vec![]).unwrap_err();
+        server.join().unwrap();
+        // The 302 is an ordinary answer: it fails to decode, and may have been sent.
+        assert_eq!(error.kind, ErrorKind::Sql);
+        assert!(!error.never_sent(), "{error:?}");
     }
 
     fn busy() -> Result<Vec<u8>, RemoteError> {

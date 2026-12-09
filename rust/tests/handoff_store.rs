@@ -20,6 +20,8 @@ enum Action {
     /// Run this SQL on the database first (another session's write landing in the gap between
     /// this command's read and its write), then forward the post untouched.
     InjectThenForward(String),
+    /// A connect failure: the request never left.
+    NeverSent,
 }
 
 #[derive(Default)]
@@ -61,6 +63,11 @@ impl Transport for Wrapped {
                     .to_string();
                 self.inner.post(url, injected.as_bytes(), &[])?;
                 self.inner.post(url, body, headers)
+            }
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
+                Err(transport.post(url, body, headers).unwrap_err())
             }
             Some(Action::TimeoutOnly) => {
                 let transport = SqliteTransport::new().unwrap();
@@ -962,4 +969,50 @@ fn alias_remove_refuses_to_separate_a_sessions_events_or_an_adopt_from_its_item(
     alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
     alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
     assert_eq!(ids_of(&f.list(None, false)).len(), 0);
+}
+
+#[test]
+fn a_sleep_whose_lease_release_never_left_says_the_sleep_was_written() {
+    use cort::role_store::{self, Identity};
+    let f = Fixture::new();
+    let identity = Identity::new(Some("s1"), None, None).unwrap();
+    role_store::claim_with(f.root(), "integrator", &identity, None, &f.ledger).unwrap();
+    let before = f.control.lock().unwrap().posts;
+    // Posts: 1 read, 2 the sleep insert, 3 the release's read, 4 the release insert (refused).
+    f.arm(4, Action::NeverSent);
+    let error = handoff_store::sleep_with(f.root(), sleep_args(vec![]), &f.ledger).unwrap_err();
+    let text = message(error);
+    assert!(text.contains("sleep event"), "{text}");
+    assert!(text.contains("WAS written"), "{text}");
+    assert!(text.contains("Unreachable"), "{text}");
+    assert!(text.contains("cort role release integrator"), "{text}");
+    assert!(!text.contains("nothing was written"), "{text}");
+    assert_eq!(f.control.lock().unwrap().posts, before + 4, "no read-back");
+    assert_eq!(f.rows(), 1, "the sleep event landed once");
+}
+
+#[test]
+fn a_handoff_write_that_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    f.snap("integrator", "s0", &["seed"]);
+    let before = f.control.lock().unwrap().posts;
+    // Post 1 reads, post 2 inserts; a read-back would be post 3.
+    f.arm(2, Action::NeverSent);
+    let error = handoff_store::snap_with(
+        f.root(),
+        SnapArgs {
+            role: "integrator".into(),
+            session: "s2".into(),
+            items: vec![item("x")],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, LedgerError::NotRecorded { .. }),
+        "{error:?}"
+    );
+    assert_eq!(f.control.lock().unwrap().posts, before + 2);
+    assert_eq!(f.rows(), 1);
 }

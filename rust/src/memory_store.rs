@@ -774,10 +774,11 @@ fn not_recorded_read(error: LedgerError) -> LedgerError {
     }
 }
 
-/// Whether a failed write may still have committed. A request that never left (`RemoteError::never_sent`) cannot have committed, whatever its kind. Timeout and Unreachable can arrive after the
-/// server applied the statement; so can `Sql`, which also names an undecodable or mis-shaped
-/// response and a 5xx whose body carries an `SQLITE_*` code. The other kinds are refusals the
-/// server reports before or instead of applying it.
+/// Whether a failed write may still have committed. A request that never left
+/// (`RemoteError::never_sent`) cannot have committed, whatever its kind. Timeout and Unreachable
+/// can arrive after the server applied the statement; so can `Sql`, which also names an
+/// undecodable or mis-shaped response and a 5xx whose body carries an `SQLITE_*` code. The other
+/// kinds are refusals the server reports before or instead of applying it.
 pub(crate) fn outcome_unknown(error: &RemoteError) -> bool {
     !error.never_sent()
         && matches!(

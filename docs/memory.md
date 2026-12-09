@@ -334,7 +334,11 @@ accepted. JSON is the default and its keys print alphabetically; `-f lean` is on
 - `--harness` (on add, answer and close) is stored in the event only when given; nothing infers it.
 - An event kind written by a newer cort is kept in its question's history and changes nothing.
 - Refusals come back as `memory_error` with the code word at the start of the message. A write
-  whose response is lost reports `outcome_unknown` with the id; check `list <id>` before retrying. A request that never left (name resolution, connect, URL or TLS setup failed, or no time was left to send) reports not recorded instead: nothing was written, and no read-back is tried.
+  whose response is lost reports `outcome_unknown` with the id; check `list <id>` before retrying.
+  A request that never left (name resolution, connect, URL or TLS configuration failed, or no
+  time was left to send) reports not recorded instead: nothing was written, and no read-back is
+  tried. A TLS handshake or certificate failure still reads back (it surfaces as ureq `Io`), and
+  so does a redirect answer, which is never followed.
 
 **Session start.** Claude Code and Codex `SessionStart` recall (Kimi's first prompt) adds the open
 questions as one more statement in the same pipeline, after the ledger and notes. The block

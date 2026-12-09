@@ -19,6 +19,8 @@ const DAY: i128 = 86_400 * NS;
 enum Action {
     /// Forward the post (so it commits), then lose both answers.
     ForwardThenTimeout,
+    /// A connect failure: the request never left.
+    NeverSent,
     /// Lose the answer without forwarding: the write never lands.
     TimeoutOnly,
 }
@@ -64,6 +66,11 @@ impl Transport for Wrapped {
             Some(Action::TimeoutOnly) => {
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
                 Err(transport.post(url, body, headers).unwrap_err())
             }
             None => self.inner.post(url, body, headers),
@@ -1153,4 +1160,18 @@ fn review_lean_has_no_empty_field() {
         "{line}"
     );
     assert_eq!(line.lines().count(), 1);
+}
+
+#[test]
+fn a_lifecycle_write_that_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    let before = f.control.lock().unwrap().posts;
+    // Post 1 reads, post 2 is the insert; a read-back would be post 3.
+    f.arm(2, Action::NeverSent);
+    match switch_with(f.root(), &f.ledger, true, None) {
+        Err(LedgerError::NotRecorded { .. }) => {}
+        other => panic!("expected NotRecorded, got {other:?}"),
+    }
+    assert_eq!(f.control.lock().unwrap().posts, before + 2);
+    assert_eq!(f.count(), 0);
 }

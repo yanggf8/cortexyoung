@@ -2856,3 +2856,117 @@ fn takeover_command_joins_a_dash_id_and_never_prints_an_altered_one() {
         assert!(t.contains(expected), "{session:?}: {t}");
     }
 }
+
+/// Forwards to SQLite, counts the posts, and refuses the `n`th as a connection that never opened.
+struct RefuseNth {
+    inner: SqliteTransport,
+    n: std::sync::atomic::AtomicUsize,
+    posts: Arc<AtomicU64>,
+}
+
+impl Transport for RefuseNth {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+        let post = self.posts.fetch_add(1, Ordering::SeqCst) + 1;
+        if post as usize == self.n.load(Ordering::SeqCst) {
+            self.inner.fail_next_never_sent();
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// A session holding `integrator` with one open snap item, over a transport that refuses a post
+/// of the test's choosing. Returns the ledger, root, post counter and the refusal switch.
+fn snapped_session() -> (
+    tempfile::TempDir,
+    Ledger,
+    Arc<AtomicU64>,
+    Arc<RefuseNthHandle>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    git_origin(temp.path(), "wake-end-never-sent");
+    let posts = Arc::new(AtomicU64::new(0));
+    let handle = Arc::new(RefuseNthHandle::default());
+    struct Shared(Arc<RefuseNth>);
+    impl Transport for Shared {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            self.0.post(url, body, headers)
+        }
+    }
+    let refuse = Arc::new(RefuseNth {
+        inner: SqliteTransport::new().unwrap(),
+        n: std::sync::atomic::AtomicUsize::new(0),
+        posts: posts.clone(),
+    });
+    *handle.0.lock().unwrap() = Some(refuse.clone());
+    let ledger =
+        Ledger::with_transport("https://example.test", "t", Box::new(Shared(refuse))).unwrap();
+    let identity = Identity::new(Some("s1"), None, None).unwrap();
+    role_store::claim_with(temp.path(), "integrator", &identity, None, &ledger).unwrap();
+    cort::handoff_store::snap_with(
+        temp.path(),
+        cort::handoff_store::SnapArgs {
+            role: "integrator".into(),
+            session: "s1".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "finish".into(),
+                probe: None,
+                until: None,
+                status: None,
+                why: None,
+            }],
+            harness: None,
+        },
+        &ledger,
+    )
+    .unwrap();
+    (temp, ledger, posts, handle)
+}
+
+#[derive(Default)]
+struct RefuseNthHandle(std::sync::Mutex<Option<Arc<RefuseNth>>>);
+
+impl RefuseNthHandle {
+    fn refuse(&self, post: u64) {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .n
+            .store(post as usize, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_end_pipeline_that_never_left_reports_the_error_with_no_read_back() {
+    for sleeping in [false, true] {
+        let (temp, ledger, posts, refuse) = snapped_session();
+        let before = posts.load(Ordering::SeqCst);
+        // Post 1 is the hook's read, post 2 the whole end pipeline; a read-back would be post 3.
+        refuse.refuse(before + 2);
+        let result = if sleeping {
+            wake::run_sleep_with(&ledger, temp.path(), "s1", None, "claude")
+        } else {
+            wake::run_snap_with(&ledger, temp.path(), "s1", "claude")
+        };
+        match result {
+            Err(cort::memory_store::LedgerError::Remote(cort::remote::ErrorKind::Unreachable)) => {}
+            other => panic!("sleeping={sleeping}: unexpected {other:?}"),
+        }
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            before + 2,
+            "sleeping={sleeping}"
+        );
+    }
+}
