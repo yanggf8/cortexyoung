@@ -13,6 +13,8 @@ enum Action {
     ForwardThenFail(u16),
     Sql(String),
     SqlThenFail(String, u16),
+    /// A connect failure: the request never left.
+    NeverSent,
 }
 
 #[derive(Default)]
@@ -70,6 +72,11 @@ impl Transport for Wrapped {
                 .map(|index| control.next.remove(index).1)
         };
         match action {
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
             Some(Action::Fail(status)) => Err(self.timeout(status, url, body, headers)),
             Some(Action::ForwardThenTimeout) => {
                 self.inner.post(url, body, headers)?;
@@ -2154,4 +2161,59 @@ fn handoff_insert_survives_its_table_dropped_after_the_read() {
     .unwrap();
     let listed = cort::handoff_store::list_with(f.root(), None, false, &f.ledger).unwrap();
     assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[test]
+fn a_write_that_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    f.ledger.read(&f.project()).unwrap();
+    let before = f.control.lock().unwrap().posts;
+    f.arm(2, Action::NeverSent);
+    assert!(matches!(
+        f.record("one", "A", None),
+        Err(LedgerError::NotRecorded {
+            kind: cort::remote::ErrorKind::Unreachable
+        })
+    ));
+    // The read before the write and the failed insert: nothing read the id back.
+    assert_eq!(f.control.lock().unwrap().posts, before + 2);
+}
+
+#[test]
+fn a_write_that_may_have_been_sent_still_reads_back() {
+    let f = Fixture::new();
+    f.ledger.read(&f.project()).unwrap();
+    let before = f.control.lock().unwrap().posts;
+    f.arm(2, Action::Fail(503));
+    assert!(matches!(
+        f.record("one", "A", None),
+        Err(LedgerError::NotRecorded { .. })
+    ));
+    // Read, failed insert, read-back.
+    assert_eq!(f.control.lock().unwrap().posts, before + 3);
+    // And when the read-back is lost too, the answer is unknown.
+    f.arm(2, Action::Fail(503));
+    f.arm(3, Action::Fail(503));
+    assert!(matches!(
+        f.record("two", "B", None),
+        Err(LedgerError::OutcomeUnknown { .. })
+    ));
+}
+
+#[test]
+fn an_alias_write_that_never_left_is_not_recorded_with_no_read_back() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let row = f.record("one", "A", None).unwrap();
+    f.insert("old", &row);
+    // Same offset as `alias_writes_report_unknown_and_uncommitted_remove`: post 2 is the write.
+    f.arm(2, Action::NeverSent);
+    let before = f.control.lock().unwrap().posts;
+    assert!(matches!(
+        memory_store::alias_add_with(f.root(), AliasFrom::Project("old".into()), &f.ledger),
+        Err(LedgerError::NotRecorded {
+            kind: cort::remote::ErrorKind::Unreachable
+        })
+    ));
+    assert_eq!(f.control.lock().unwrap().posts, before + 2);
 }

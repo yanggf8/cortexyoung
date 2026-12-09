@@ -173,10 +173,7 @@ fn post_within_deadline(
     let remaining = deadline.saturating_sub(started.elapsed());
     if remaining < Duration::from_millis(200) {
         crate::remote::network_budget_exhausted();
-        return Err(RemoteError::new(
-            ErrorKind::Timeout,
-            "wake budget exhausted",
-        ));
+        return Err(RemoteError::new(ErrorKind::Timeout, "wake budget exhausted").unsent());
     }
     let timeout = remaining.saturating_sub(Duration::from_millis(100));
     let connect = WAKE_CONNECT_TIMEOUT.min(timeout);
@@ -643,7 +640,7 @@ fn write_end_pipeline(
                 match res {
                     Ok(r) if r.affected_row_count == 1 => landed[i] = Some(true),
                     Ok(_) => landed[i] = Some(false),
-                    Err(err) if outcome_unknown(err.kind) => {
+                    Err(err) if outcome_unknown(&err) => {
                         if first_err.is_none() {
                             first_err = Some(err.kind);
                         }
@@ -661,7 +658,7 @@ fn write_end_pipeline(
         Ok(_) => {
             unknown.extend(0..ops.len());
         }
-        Err(err) if outcome_unknown(err.kind) => {
+        Err(err) if outcome_unknown(&err) => {
             first_err = Some(err.kind);
             unknown.extend(0..ops.len());
         }
@@ -2311,5 +2308,20 @@ mod tests {
         let out = assemble(vec![HEADER.into()], sections, vec![POINTER.into()]);
         assert_eq!(out.lines().count(), 4);
         assert!(out.contains("count") && out.contains("kept"));
+    }
+
+    #[test]
+    fn an_exhausted_wake_budget_is_never_sent_and_keeps_its_timeout_kind() {
+        let started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        let error = post_within_deadline(
+            started,
+            Duration::from_secs(8),
+            "https://example.invalid/v2/pipeline",
+            b"{}",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(error.never_sent());
     }
 }

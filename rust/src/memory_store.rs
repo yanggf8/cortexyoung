@@ -63,8 +63,10 @@ fn provisioned<T>(
 ) -> Result<T, RemoteError> {
     match send() {
         Err(e) if missing_table(&e) => {
-            db.pipeline(&schema_stmts())?;
-            send()
+            // The first send reached the server, so nothing after it may claim "never sent".
+            db.pipeline(&schema_stmts())
+                .map_err(RemoteError::may_have_been_sent)?;
+            send().map_err(RemoteError::may_have_been_sent)
         }
         other => other,
     }
@@ -772,15 +774,16 @@ fn not_recorded_read(error: LedgerError) -> LedgerError {
     }
 }
 
-/// Whether a failed write may still have committed. Timeout and Unreachable can arrive after the
+/// Whether a failed write may still have committed. A request that never left (`RemoteError::never_sent`) cannot have committed, whatever its kind. Timeout and Unreachable can arrive after the
 /// server applied the statement; so can `Sql`, which also names an undecodable or mis-shaped
 /// response and a 5xx whose body carries an `SQLITE_*` code. The other kinds are refusals the
 /// server reports before or instead of applying it.
-pub(crate) fn outcome_unknown(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Sql
-    )
+pub(crate) fn outcome_unknown(error: &RemoteError) -> bool {
+    !error.never_sent()
+        && matches!(
+            error.kind,
+            ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Sql
+        )
 }
 
 fn entry_args(project: &str, entry: &MemoryEntry) -> Result<Vec<Cell>, LedgerError> {
@@ -836,7 +839,7 @@ impl Ledger {
             }
             // Ask for the row itself, not the merged ledger: through an alias the same id may
             // already be visible under another project while nothing was written under this one.
-            Err(error) if outcome_unknown(error.kind) => match self.db.execute(
+            Err(error) if outcome_unknown(&error) => match self.db.execute(
                 "SELECT 1 FROM project_memory WHERE project = ? AND id = ?",
                 vec![Cell::Text(project.into()), Cell::Text(entry.id.clone())],
             ) {
@@ -3343,17 +3346,15 @@ impl Ledger {
             Ok(_) => Err(LedgerError::Message(
                 "alias is not linked or changed concurrently".into(),
             )),
-            Err(error) if outcome_unknown(error.kind) => {
-                match self.db.execute(pair_sql, pair_args()) {
-                    Ok(result) if result.rows.is_empty() != present_after => Ok(true),
-                    Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
-                    Err(_) => Err(LedgerError::OutcomeUnknown {
-                        id: old.into(),
-                        key: None,
-                        kind: error.kind,
-                    }),
-                }
-            }
+            Err(error) if outcome_unknown(&error) => match self.db.execute(pair_sql, pair_args()) {
+                Ok(result) if result.rows.is_empty() != present_after => Ok(true),
+                Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                Err(_) => Err(LedgerError::OutcomeUnknown {
+                    id: old.into(),
+                    key: None,
+                    kind: error.kind,
+                }),
+            },
             Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
         }
     }
@@ -4584,6 +4585,84 @@ mod tests {
         let error = pipeline_provisioned(&db, &stmts).unwrap_err();
         assert!(missing_table(&error));
         assert_eq!(bodies.lock().unwrap().len(), 3);
+    }
+
+    /// Forwards to SQLite but fails the `n`th post as a refused connection (`never_sent`).
+    struct RefuseNth {
+        inner: crate::remote::SqliteTransport,
+        n: usize,
+        posts: std::sync::atomic::AtomicUsize,
+    }
+    impl Transport for std::sync::Arc<RefuseNth> {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, RemoteError> {
+            let post = self.posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if post == self.n {
+                return Err(RemoteError::new(ErrorKind::Unreachable, "refused").unsent());
+            }
+            self.inner.post(url, body, headers)
+        }
+    }
+    fn refusing(n: usize) -> (RemoteDb, std::sync::Arc<RefuseNth>) {
+        let transport = std::sync::Arc::new(RefuseNth {
+            inner: crate::remote::SqliteTransport::new().unwrap(),
+            n,
+            posts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let db =
+            RemoteDb::new("https://example.test", "test", Box::new(transport.clone())).unwrap();
+        (db, transport)
+    }
+    const REMINDER_INSERT: &str =
+        "INSERT INTO project_reminders (project, id, body) VALUES (?, ?, ?)";
+    fn reminder_args() -> Vec<Cell> {
+        vec![
+            Cell::Text("p".into()),
+            Cell::Text("e1".into()),
+            Cell::Text("{}".into()),
+        ]
+    }
+
+    #[test]
+    fn a_first_send_that_never_left_stays_never_sent_and_provisions_nothing() {
+        let (db, transport) = refusing(1);
+        let error = execute_provisioned(&db, REMINDER_INSERT, reminder_args()).unwrap_err();
+        assert!(error.never_sent());
+        assert_eq!(transport.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_resend_after_provisioning_that_never_left_may_still_have_been_sent() {
+        // Post 1 reached the server (it answered: no such table), post 2 created the tables, and
+        // post 3, the insert's second attempt, was refused at connect: the first attempt of the
+        // same insert was sent, so the final error must not claim "never sent".
+        let (db, transport) = refusing(3);
+        let error = execute_provisioned(&db, REMINDER_INSERT, reminder_args()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unreachable);
+        assert!(!error.never_sent());
+        assert_eq!(transport.posts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_provisioning_pipeline_that_never_left_after_a_sent_insert_may_still_have_been_sent() {
+        let (db, _transport) = refusing(2);
+        let error = execute_provisioned(&db, REMINDER_INSERT, reminder_args()).unwrap_err();
+        assert!(!error.never_sent());
+    }
+
+    #[test]
+    fn outcome_unknown_excludes_a_request_that_never_left() {
+        let unsent = RemoteError::new(ErrorKind::Unreachable, "x").unsent();
+        for kind in [ErrorKind::Timeout, ErrorKind::Unreachable, ErrorKind::Sql] {
+            assert!(outcome_unknown(&RemoteError::new(kind, "x")), "{kind:?}");
+            assert!(!outcome_unknown(&RemoteError::new(kind, "x").unsent()));
+        }
+        assert!(!outcome_unknown(&unsent));
+        assert!(!outcome_unknown(&RemoteError::new(ErrorKind::Busy, "x")));
     }
 
     #[test]

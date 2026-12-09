@@ -18,6 +18,8 @@ enum Action {
     ForwardThenTimeout,
     /// Lose the answer without forwarding: the write never lands.
     TimeoutOnly,
+    /// A connect failure: the request never left.
+    NeverSent,
     /// Forward only the first statement of a pipeline (plus its close), then lose the
     /// answer: the add of an `add --supersedes` pair lands, its close does not.
     ForwardFirstThenTimeout,
@@ -31,6 +33,9 @@ enum Action {
     /// Land the first statement's row first (so the forwarded insert collides with it),
     /// then forward the whole post unchanged.
     CollideFirst,
+    /// Land the second statement's row first (so the forwarded close collides with it), then
+    /// forward the whole post unchanged: the add lands and the close is refused.
+    CollideSecond,
 }
 
 #[derive(Default)]
@@ -69,6 +74,11 @@ impl Transport for Wrapped {
                 self.inner.post(url, body, headers)?;
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
                 Err(transport.post(url, body, headers).unwrap_err())
             }
             Some(Action::TimeoutOnly) => {
@@ -119,6 +129,15 @@ impl Transport for Wrapped {
                 let requests = value["requests"].as_array().unwrap().clone();
                 value["requests"] =
                     json!([requests[0].clone(), requests[requests.len() - 1].clone()]);
+                self.inner
+                    .post(url, value.to_string().as_bytes(), headers)?;
+                self.inner.post(url, body, headers)
+            }
+            Some(Action::CollideSecond) => {
+                let mut value: Value = serde_json::from_slice(body).unwrap();
+                let requests = value["requests"].as_array().unwrap().clone();
+                value["requests"] =
+                    json!([requests[1].clone(), requests[requests.len() - 1].clone()]);
                 self.inner
                     .post(url, value.to_string().as_bytes(), headers)?;
                 self.inner.post(url, body, headers)
@@ -1974,4 +1993,65 @@ fn dry_runs_leave_the_local_snapshot_untouched() {
     let before = unchanged(&f, "dry-run note rm unknown");
     assert!(f.note_rm("ffffffffffffffff", 1, true).is_err());
     assert_unchanged(&f, &before);
+}
+
+#[test]
+fn a_reminder_whose_request_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    f.list(ListFilter::All);
+    let before = f.posts();
+    // Post 1 reads, post 2 is the insert; a read-back would be post 3.
+    f.arm(2, Action::NeverSent);
+    let err = f
+        .add_args(args("NUC boot auto-recovery", &on_in_days(3)))
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.posts(), before + 2);
+    assert_eq!(f.rows(), 0);
+}
+
+#[test]
+fn a_reminder_that_may_have_been_sent_still_reads_back() {
+    let f = Fixture::new();
+    f.list(ListFilter::All);
+    let before = f.posts();
+    f.arm(2, Action::TimeoutOnly);
+    let err = f
+        .add_args(args("NUC boot auto-recovery", &on_in_days(3)))
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.posts(), before + 3);
+}
+
+#[test]
+fn a_pair_write_whose_request_never_left_is_not_recorded_with_no_read_back() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    f.list(ListFilter::All);
+    let before = f.posts();
+    // Post 1 reads, post 2 is the paired write; the settle would read ids back as posts 3, 4.
+    f.arm(2, Action::NeverSent);
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old);
+    let err = f.add_args(a).unwrap_err();
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.posts(), before + 2);
+    assert_eq!(f.rows(), 1);
+}
+
+/// The review's low item: the add landed and the close collided, so the refusal says the first
+/// event was written rather than reading like a write that wrote nothing.
+#[test]
+fn add_supersedes_second_statement_collision_says_the_add_was_written() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    f.list(ListFilter::All);
+    f.arm(2, Action::CollideSecond);
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old.clone());
+    let text = message(f.add_args(a).unwrap_err());
+    assert!(text.contains("already exists"), "{text}");
+    assert!(text.contains("was written"), "{text}");
+    // Old add, the colliding close's pre-landed row, and the add that landed.
+    assert_eq!(f.rows(), 3, "{text}");
 }
