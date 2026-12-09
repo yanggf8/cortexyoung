@@ -2146,14 +2146,16 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
         vec![handoff_item("slow item", Some(&slow_item), None)],
     );
     let trust = trust_cmds(&[&slow_check, &slow_item]);
-    // 4 round trips (wake read + renew's own read + renew write + re-read) * 250 ms = 1000 ms; with
-    // watchdog = 1200 ms and WAKE_PROBE_RESERVE = 700 ms, the post-network budget is 0 ms.
+    // 4 round trips (wake read + renew's own read + renew write + re-read) * 150 ms = 600 ms; with
+    // watchdog = 1200 ms and WAKE_PROBE_RESERVE = 700 ms, the post-network budget is 0 ms. 150 ms,
+    // not 250: a macOS runner spent 310 ms past the 1000 ms of network on local git and SQLite
+    // (elapsed 1.31 s against the 1.2 s watchdog, CI run 48283897676).
     let slow_ledger = Ledger::with_transport(
         "https://example.test",
         "test",
         Box::new(SlowTransport {
             inner: f.inner.clone(),
-            delay: Duration::from_millis(250),
+            delay: Duration::from_millis(150),
         }),
     )
     .unwrap();
@@ -2203,9 +2205,9 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
     .unwrap();
     let started = Instant::now();
     // 4 round trips (wake read + renew's read + renew write + re-read) * 150 ms = 600 ms; watchdog =
-    // 1700 ms (slack for load, so it is not turned into `skipped`);
-    // remaining - 700 ms = ~400 ms.
-    let watchdog = Duration::from_millis(1700);
+    // 2000 ms, so remaining - 700 ms = ~700 ms on Linux and ~390 ms after the ~310 ms of local
+    // work a macOS runner adds (CI run 48283897676): the slow probe still gets a slice to time out in.
+    let watchdog = Duration::from_millis(2000);
     let res = wake::run_with_watchdog(
         &slow_ledger2,
         f2.root(),
