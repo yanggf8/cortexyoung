@@ -365,11 +365,25 @@ verbs; it is never a claim and `cort memory recall` does not return it.
 ```sh
 cort remind add --on 2026-11-21 --text "NUC boot auto-recovery" [--lead 1] [--blocks nuc-boot]
 cort remind add --on 2026-11-24T21:27 --text "restart the NUC tonight"   # waits for a time of day
+cort remind add --on 2026-11-28 --text "re-filed" --supersedes <old id>  # files the new one, closes the old as superseded by it
 cort remind list                        # not closed, soonest first; <id> shows one history
+cort remind show <id>                   # an alias of list <id> (its usage row's verb is show)
 cort remind list --closed | --all | --match nuc
 cort remind defer <id> --on 2026-11-28 [--note "..."]
-cort remind close <id> --reason done|moot|duplicate [--of <id>] [--note "..."]
+cort remind edit <id> --text "corrected wording" [--note "why"]
+cort remind note rm <id> <n>            # retract note n (1-based, as list <id> numbers it)
+cort remind close <id> --reason done|moot|duplicate|superseded [--of <id>] [--by <newer id>] [--note "..."]
+cort remind <verb> ... --dry-run        # add, defer, close, edit and note rm: every check, nothing written
 ```
+
+Every subcommand honours `--format lean`, errors included (one `error:` line on stderr). Length
+limits are counted in characters: `--text` 600, `--blocks` 64, `--note` 300; a longer value is
+`remind_too_long` (`--text is <n> characters; the limit is 600 characters`), never a
+`memory_error`. A bad `close --reason` carries `hint: "free text goes in --note"`. `--dry-run`
+runs every check the real command runs (shape, bounds, the network read that finds the reminder
+and any `similar=`), prints `{"dry_run": true, "would_write": <the event>}` (lean:
+`dry-run: <one line>`), writes nothing -- no event and no local snapshot -- and still records a
+usage row tagged `dry_run: true`.
 
 Events are append-only rows in `project_reminders`, scoped to the project id and its aliases,
 written through the same checked-write path as questions (`outcome_unknown` on a lost response).
@@ -403,7 +417,32 @@ written through the same checked-write path as questions (`outcome_unknown` on a
   and the same instant (`due_at`; the same day written with and without its offset is one instant);
   otherwise a reminder sharing half the terms is listed as `similar`. Closed ones
   never block an add. **defer** writes a new date (the newest wins) and is refused once closed;
-  **close** is refused on a closed reminder; `duplicate` needs `--of`.
+  **close** is refused on a closed reminder; `duplicate` needs `--of`, and `superseded` (a newer
+  reminder replaces this one) needs `--by <newer id>`; a closed reminder's label names the other
+  one (`duplicate of <id8>`, `superseded by <id8>`).
+- **add --supersedes `<id>`** files the new reminder and closes `<id>` as `superseded --by` the
+  new one, both inserts in one pipeline request. Both sides are validated before anything is
+  written (an unknown or already closed target is refused); if the close does not land, the
+  reply still reports the new id, says `<id>` is still open, and carries the exact
+  `cort remind close <id> --reason superseded --by <new id>` command. `--dry-run` names both
+  events in `would_write` (an array of two) and writes neither.
+- **edit** corrects the text (`--text`, the same 600-character bound as `add`, plus an optional
+  `--note`). It is an audited `edit` event: `list <id>` shows it in the history with the
+  `previous_text` it replaced, and the current text everywhere (list JSON and lean, `--match`,
+  the add dedup, session-start recall) is the newest edit. Refused on a closed reminder. A cort
+  that does not know `edit` keeps showing the original text, so **the fleet upgrades together**
+  before corrections are relied on.
+- **note rm** (`cort remind note rm <id> <n>`) retracts one note by its 1-based position as
+  `list <id>` numbers notes (every note ever written counts, retracted ones included, so a
+  position never moves). It appends a `note_retract` event naming the note's event and position;
+  the fold then hides that note everywhere (the latest-note reader, `--match`, lean and
+  session-start recall). A missing note and an already retracted one are refused with nothing
+  written. An older cort that does not know `note_retract` still parses the row and simply
+  keeps showing the note.
+- **Latest note.** `list` (JSON `note`, lean's sixth field `-` when there is none) and the
+  session-start reminder line (`(note: ...)` under the text) show the latest unretracted note
+  when there is one. Inside recall's 800-byte budget the notes degrade first: a block whose
+  lines would have to be cut drops its notes before it cuts any reminder text.
 
 **Session start.** The reminder events are one more statement in the same pipeline, read after the
 questions and rendered right after the ledger entries. Listed: overdue, due and upcoming, oldest

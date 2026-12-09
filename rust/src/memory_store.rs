@@ -193,6 +193,31 @@ pub enum LedgerError {
         message: String,
         detail: Value,
     },
+    /// A `cort remind` length bound, counted in characters (issue #14): the CLI
+    /// answers `remind_too_long` with the argument, length and limit, never a
+    /// `memory_error` frame. Nothing was written.
+    TooLong {
+        argument: String,
+        length: usize,
+        limit: usize,
+    },
+}
+
+impl From<crate::remind::ValidationError> for LedgerError {
+    fn from(error: crate::remind::ValidationError) -> Self {
+        match error {
+            crate::remind::ValidationError::TooLong {
+                argument,
+                length,
+                limit,
+            } => LedgerError::TooLong {
+                argument,
+                length,
+                limit,
+            },
+            crate::remind::ValidationError::Message(m) => LedgerError::Message(m),
+        }
+    }
 }
 
 impl From<String> for LedgerError {

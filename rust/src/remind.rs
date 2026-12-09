@@ -10,6 +10,10 @@ const NS_PER_DAY: i128 = 86_400_000_000_000;
 const MAX_TEXT: usize = 600;
 const MAX_BLOCKS: usize = 64;
 const MAX_NOTE: usize = 300;
+/// The length limits, in characters, as `--help` states them.
+pub const TEXT_LIMIT_CHARS: usize = MAX_TEXT;
+pub const BLOCKS_LIMIT_CHARS: usize = MAX_BLOCKS;
+pub const NOTE_LIMIT_CHARS: usize = MAX_NOTE;
 const MAX_LEAD: u32 = 30;
 const NS_PER_HOUR: i128 = 3_600_000_000_000;
 const NS_PER_MINUTE: i128 = 60_000_000_000;
@@ -25,6 +29,15 @@ pub enum EventKind {
     Add,
     Defer,
     Close,
+    /// A correction of the reminder's text (`edit --text`), carrying the new text and an
+    /// optional `--note` saying why. An older cort that does not know `edit` keeps the
+    /// original text: its lenient parse reads the row as `Unknown` and changes nothing.
+    Edit,
+    /// Retracts one earlier note (`note rm <id> <n>`), naming the event and the note's
+    /// 1-based position. An older cort reads it as `Unknown` and simply keeps showing
+    /// the note.
+    #[serde(rename = "note_retract")]
+    NoteRetract,
     /// A kind written by a newer cort. The fold keeps it in its reminder's history (or the
     /// orphans) and lets it change nothing: not the state, the effective date, nor the last
     /// activity.
@@ -60,10 +73,25 @@ pub struct ReminderEvent {
     pub due_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The kept reminder of a `duplicate` close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
+    /// The newer reminder a `superseded` close points at (issue #12). A cort that does not know
+    /// the field ignores it: the struct carries no `deny_unknown_fields`, so an older binary
+    /// still parses the body as a close whose reason is the opaque word `superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// For a `note_retract`: the id of the event whose note it retracts. Matching is by
+    /// this id; [`fold`] falls back to `retract_note` only when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracts: Option<String>,
+    /// For a `note_retract`: the retracted note's 1-based position as `list <id>` shows
+    /// it (counting every note ever written, retracted ones included, so the number is
+    /// stable after a retract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_note: Option<u32>,
     pub recorded_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_machine: Option<String>,
@@ -88,6 +116,8 @@ pub fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Add => "add",
         EventKind::Defer => "defer",
         EventKind::Close => "close",
+        EventKind::Edit => "edit",
+        EventKind::NoteRetract => "note_retract",
         EventKind::Unknown => "unknown",
     }
 }
@@ -110,19 +140,38 @@ fn check_due_at(event: &ReminderEvent) -> Result<(), String> {
     Ok(())
 }
 
+/// The fields a known kind cannot do without, beyond shapes serde already refuses: an
+/// `edit` carries its new text, and a `note_retract` names its target by event id or
+/// by position. Refused exactly like a malformed add, defer or close.
+fn check_kind_fields(event: &ReminderEvent) -> Result<(), String> {
+    check_due_at(event)?;
+    match event.kind {
+        EventKind::Edit if event.text.is_none() => {
+            Err(format!("remind_edit_invalid: edit {} needs text", event.id))
+        }
+        EventKind::NoteRetract if event.retracts.is_none() && event.retract_note.is_none() => {
+            Err(format!(
+                "remind_note_retract_invalid: note_retract {} needs a target",
+                event.id
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One stored event body. A row of a kind this version does not know is read leniently, so a
-/// newer cort's fields cannot break an older one: whatever ids it carries (`reminder`, `of`)
-/// are kept where they are strings. A body that is not JSON, or a known kind whose fields do
-/// not parse, is still an error.
+/// newer cort's fields cannot break an older one: whatever ids it carries (`reminder`, `of`,
+/// `by`) are kept where they are strings. A body that is not JSON, or a known kind whose fields
+/// do not parse, is still an error.
 pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
     let error = match serde_json::from_str::<ReminderEvent>(body) {
-        Ok(event) => return check_due_at(&event).map(|()| event),
+        Ok(event) => return check_kind_fields(&event).map(|()| event),
         Err(error) => error.to_string(),
     };
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("add" | "defer" | "close") | None => return Err(error),
+        Some("add" | "defer" | "close" | "edit" | "note_retract") | None => return Err(error),
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
@@ -139,7 +188,13 @@ pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
         due_at: None,
         reason: None,
         of: text("of"),
+        by: text("by"),
         note: None,
+        retracts: text("retracts"),
+        retract_note: value
+            .get("retract_note")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
         recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
         recorded_machine: text("recorded_machine"),
         recorded_machine_source: text("recorded_machine_source"),
@@ -417,10 +472,27 @@ pub enum State {
     Closed,
 }
 
+/// One note of a reminder, as `list <id>` numbers them: `n` counts every note ever
+/// written on the reminder (defer, close and edit notes, in event order), retracted
+/// ones included, so a position never moves when a note is retracted.
+#[derive(Clone, Debug, Serialize)]
+pub struct NoteView {
+    pub n: u32,
+    pub event_id: String,
+    pub note: String,
+    pub retracted: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Reminder {
     pub add: ReminderEvent,
     pub events: Vec<ReminderEvent>,
+    /// The text as it stands: the add's, or the newest `edit` before the close.
+    pub text: String,
+    /// Every note of the reminder in event order, retracted ones flagged.
+    pub notes: Vec<NoteView>,
+    /// The newest note that no `note_retract` retracts.
+    pub latest_note: Option<String>,
     pub state: State,
     pub effective: Due,
     pub lead: u32,
@@ -438,6 +510,20 @@ pub struct Folded {
 
 fn ns(event: &ReminderEvent) -> i128 {
     event.recorded_at.parse().unwrap_or(0)
+}
+
+/// The label of a closed reminder: the reason, plus the other reminder's id when the close
+/// names one (`duplicate of <id8>`, `superseded by <id8>`), so a list row says which reminder
+/// won and not only that this one lost. The id is cut to the same eight characters the lean
+/// rows print.
+fn closed_label(close: &ReminderEvent) -> String {
+    let id8 = |id: &str| id.chars().take(8).collect::<String>();
+    match (close.reason.as_deref(), &close.of, &close.by) {
+        (Some("duplicate"), Some(of), _) => format!("duplicate of {}", id8(of)),
+        (Some("superseded"), _, Some(by)) => format!("superseded by {}", id8(by)),
+        (Some(reason), _, _) => reason.to_string(),
+        (None, _, _) => "closed".to_string(),
+    }
 }
 
 fn order(a: &ReminderEvent, b: &ReminderEvent) -> std::cmp::Ordering {
@@ -556,7 +642,7 @@ pub fn fold(events: Vec<ReminderEvent>, now_ns: i128) -> Folded {
                 State::Closed => (
                     close
                         .as_ref()
-                        .and_then(|c| c.reason.clone())
+                        .map(closed_label)
                         .unwrap_or_else(|| "closed".to_string()),
                     None,
                 ),
@@ -577,9 +663,50 @@ pub fn fold(events: Vec<ReminderEvent>, now_ns: i128) -> Folded {
                 .chain([ns(&add)])
                 .max()
                 .unwrap_or(0);
+            // The current text is the newest edit before the close (a close is final,
+            // exactly as with the effective date); an edit after it stays in the
+            // history and changes nothing.
+            let mut text = add.text.clone().unwrap_or_default();
+            for e in &events[..close_index.unwrap_or(events.len())] {
+                if e.kind == EventKind::Edit {
+                    if let Some(t) = &e.text {
+                        text = t.clone();
+                    }
+                }
+            }
+            // Notes are numbered over every note-bearing event in order, retracted
+            // ones included; a retract matches by the event id it names, falling back
+            // to the position only when it names none.
+            let retracts: Vec<&ReminderEvent> = events
+                .iter()
+                .filter(|e| e.kind == EventKind::NoteRetract)
+                .collect();
+            let mut notes: Vec<NoteView> = Vec::new();
+            for e in &events {
+                let Some(note) = &e.note else { continue };
+                let n = notes.len() as u32 + 1;
+                let retracted = retracts.iter().any(|r| match &r.retracts {
+                    Some(target) => target == &e.id,
+                    None => r.retract_note == Some(n),
+                });
+                notes.push(NoteView {
+                    n,
+                    event_id: e.id.clone(),
+                    note: note.clone(),
+                    retracted,
+                });
+            }
+            let latest_note = notes
+                .iter()
+                .rev()
+                .find(|v| !v.retracted)
+                .map(|v| v.note.clone());
             Reminder {
                 add,
                 events,
+                text,
+                notes,
+                latest_note,
                 state,
                 effective,
                 lead,
@@ -616,7 +743,7 @@ pub fn classify(text: &str, due_at: i128, reminders: &[Reminder]) -> Dedup {
         .filter(|r| r.state != State::Closed)
         .filter(|r| {
             r.effective.due_at == due_at && {
-                let have = question::terms(r.add.text.as_deref().unwrap_or(""));
+                let have = question::terms(&r.text);
                 have.len() == wanted.len() && wanted.iter().all(|t| have.contains(t))
             }
         })
@@ -629,7 +756,7 @@ pub fn classify(text: &str, due_at: i128, reminders: &[Reminder]) -> Dedup {
         .iter()
         .filter(|r| r.state != State::Closed)
         .filter(|r| {
-            let hay = r.add.text.clone().unwrap_or_default().to_lowercase();
+            let hay = r.text.to_lowercase();
             let hits = wanted.iter().filter(|t| question::occurs(&hay, t)).count();
             hits * 2 >= wanted.len()
         })
@@ -642,35 +769,98 @@ pub fn classify(text: &str, due_at: i128, reminders: &[Reminder]) -> Dedup {
     }
 }
 
-fn check(what: &str, value: &str, max: usize) -> Result<(), String> {
-    if value.chars().any(char::is_control) {
-        return Err(format!("remind_control_chars: {what}"));
+/// A bounds refusal. `TooLong` carries the numbers so the CLI can answer with the
+/// structured `remind_too_long` error (`--text is <n> characters; the limit is 600
+/// characters`) instead of a `memory_error` frame; every other refusal keeps its
+/// code-word message. Lengths are counted in characters (`chars().count()`), never
+/// bytes, so 700 CJK characters are 700, not 2,100.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidationError {
+    Message(String),
+    TooLong {
+        argument: String,
+        length: usize,
+        limit: usize,
+    },
+}
+
+impl ValidationError {
+    /// The message a too-long refusal carries: `--text is 700 characters; the limit is
+    /// 600 characters`. A plain refusal carries its own message.
+    pub fn message(&self) -> String {
+        match self {
+            ValidationError::Message(m) => m.clone(),
+            ValidationError::TooLong {
+                argument,
+                length,
+                limit,
+            } => format!("{argument} is {length} characters; the limit is {limit} characters"),
+        }
     }
-    if value.chars().count() > max {
-        return Err(format!("remind_too_long: {what} exceeds {max} characters"));
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl From<String> for ValidationError {
+    fn from(m: String) -> Self {
+        ValidationError::Message(m)
+    }
+}
+
+impl From<&str> for ValidationError {
+    fn from(m: &str) -> Self {
+        ValidationError::Message(m.to_string())
+    }
+}
+
+fn check(what: &str, argument: &str, value: &str, max: usize) -> Result<(), ValidationError> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("remind_control_chars: {what}").into());
+    }
+    let length = value.chars().count();
+    if length > max {
+        return Err(ValidationError::TooLong {
+            argument: argument.to_string(),
+            length,
+            limit: max,
+        });
     }
     Ok(())
+}
+
+/// Bounds for a reminder text: 600 characters, non-blank, no control characters.
+/// The same bounds `add` applies to `--text` and `edit` to its new text.
+pub fn validate_text(text: &str) -> Result<(), ValidationError> {
+    if text.trim().is_empty() {
+        return Err("remind_text_empty".into());
+    }
+    check("text", "--text", text, MAX_TEXT)
 }
 
 /// Bounds for `add`: text 600 characters, `blocks` 64, control characters refused, lead
-/// 0-30 when given.
-pub fn validate_add(text: &str, blocks: Option<&str>, lead: Option<u32>) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Err("remind_text_empty".to_string());
-    }
-    check("text", text, MAX_TEXT)?;
+/// 0-30 when given. All lengths are in characters.
+pub fn validate_add(
+    text: &str,
+    blocks: Option<&str>,
+    lead: Option<u32>,
+) -> Result<(), ValidationError> {
+    validate_text(text)?;
     if let Some(b) = blocks {
-        check("blocks", b, MAX_BLOCKS)?;
+        check("blocks", "--blocks", b, MAX_BLOCKS)?;
     }
     if let Some(lead) = lead.filter(|lead| *lead > MAX_LEAD) {
-        return Err(format!("remind_lead_invalid: {lead} exceeds {MAX_LEAD}"));
+        return Err(format!("remind_lead_invalid: {lead} exceeds {MAX_LEAD}").into());
     }
     Ok(())
 }
 
-/// Bounds for a defer or close note: 300 characters, control characters refused.
-pub fn validate_note(note: &str) -> Result<(), String> {
-    check("note", note, MAX_NOTE)
+/// Bounds for a defer, close or edit note: 300 characters, control characters refused.
+pub fn validate_note(note: &str) -> Result<(), ValidationError> {
+    check("note", "--note", note, MAX_NOTE)
 }
 
 /// Refuse the past by instant, not by date: a day whose day has not ended at its own

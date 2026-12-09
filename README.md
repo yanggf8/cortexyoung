@@ -76,6 +76,12 @@ no re-index is needed.
 `cort impact` takes `-f lean`: the same answer in a compact agent-oriented format, at about a fifth of
 the tokens of the default JSON. Agents should pass it; see [Token cost](#token-cost) below.
 
+The same flag governs failures, on every command that takes a format: requested lean, a refused
+call prints exactly one `error: <code> ...` line on **stderr**, nothing at all on stdout, and
+exits 1 — so a piped lean consumer (`| tail -1`, `grep`) never mistakes a failure for output. In
+the default json format errors stay a pretty JSON envelope on stdout with exit 1, as they always
+were.
+
 Rust (`.rs`) is indexed through the pinned `ast-grep` 0.45.3 rule pack. Top-level functions, `impl`
 methods and type declarations (`struct`, `enum`, `trait`) are stored as symbol-scoped chunks, so
 `cort impact --symbol <Type>` answers for a type the way it does for a function. A type alias and a

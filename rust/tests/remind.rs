@@ -324,29 +324,70 @@ fn defer_with_bad_due_at_is_an_error() {
 
 #[test]
 fn bounds() {
-    assert!(validate_add(&"x".repeat(601), None, Some(1))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
-    assert!(validate_add("ok", Some(&"b".repeat(65)), Some(1))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
-    assert!(validate_note(&"n".repeat(301))
-        .unwrap_err()
-        .starts_with("remind_too_long"));
+    assert_eq!(
+        validate_add(&"x".repeat(601), None, Some(1)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--text".into(),
+            length: 601,
+            limit: 600,
+        }
+    );
+    assert_eq!(
+        validate_add("ok", Some(&"b".repeat(65)), Some(1)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--blocks".into(),
+            length: 65,
+            limit: 64,
+        }
+    );
+    assert_eq!(
+        validate_note(&"n".repeat(301)).unwrap_err(),
+        ValidationError::TooLong {
+            argument: "--note".into(),
+            length: 301,
+            limit: 300,
+        }
+    );
     assert!(validate_add("has \u{7} beep", None, Some(1))
         .unwrap_err()
+        .message()
         .starts_with("remind_control_chars"));
     assert!(validate_note("note \u{7}")
         .unwrap_err()
+        .message()
         .starts_with("remind_control_chars"));
     assert!(validate_add("ok", None, Some(31))
         .unwrap_err()
+        .message()
         .starts_with("remind_lead_invalid"));
     assert!(validate_add("   ", None, Some(1))
         .unwrap_err()
+        .message()
         .starts_with("remind_text_empty"));
     assert_eq!(validate_add("ok", Some("nuc-boot"), Some(30)), Ok(()));
     assert_eq!(validate_note("fine"), Ok(()));
+    // The limit counts characters, not bytes: 700 CJK characters (2,100 bytes in
+    // UTF-8, 1,400 in UTF-16) are 700 against the 600 limit, and the message says so.
+    let err = validate_add(&"重".repeat(700), None, Some(1)).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::TooLong {
+            argument: "--text".into(),
+            length: 700,
+            limit: 600,
+        }
+    );
+    assert_eq!(
+        err.message(),
+        "--text is 700 characters; the limit is 600 characters"
+    );
+    // Exactly at the limit passes, CJK included.
+    assert_eq!(validate_add(&"重".repeat(600), None, Some(1)), Ok(()));
+    assert_eq!(validate_note(&"註".repeat(300)), Ok(()));
+    assert_eq!(
+        validate_text(&"x".repeat(601)).unwrap_err().message(),
+        "--text is 601 characters; the limit is 600 characters"
+    );
 }
 
 #[test]
@@ -710,4 +751,365 @@ fn a_malformed_remote_time_reads_as_a_date() {
 fn unknown_kind_with_an_odd_at_is_still_kept() {
     let e = parse_event(r#"{"id":"u1","kind":"snooze","at":5,"recorded_at":"1"}"#).unwrap();
     assert_eq!((e.kind, e.at), (EventKind::Unknown, None));
+}
+
+/// Issue #12: a `superseded` close carries the newer reminder in `by`, and the closed label
+/// names the other reminder exactly where a duplicate's close names its `of`.
+#[test]
+fn closed_labels_name_the_other_reminder() {
+    let superseded = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close_with_target("c1", "a1", "superseded", "a2ffffff00000001", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(superseded.state, State::Closed);
+    assert_eq!(superseded.label, "superseded by a2ffffff");
+    let duplicate = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close_with_target("c2", "a1", "duplicate", "a3ffffff00000002", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(duplicate.label, "duplicate of a3ffffff");
+    // A plain reason, with or without a target it does not read, stays the bare word.
+    let done = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close("c3", "a1", "done", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(done.label, "done");
+    // A close event with no reason at all keeps the historical fallback.
+    let bare = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            ev("c4", EventKind::Close, Some("a1"), 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(bare.label, "closed");
+    // A superseded close without its `by` (a row some other writer mangled) is still the word.
+    let targetless = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            close("c5", "a1", "superseded", 2),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(targetless.label, "superseded");
+}
+
+/// A close event with a target id (`of` for duplicate, `by` for superseded), as the store
+/// writes one.
+fn close_with_target(
+    id: &str,
+    reminder: &str,
+    reason: &str,
+    target: &str,
+    at: i128,
+) -> ReminderEvent {
+    let mut e = close(id, reminder, reason, at);
+    match reason {
+        "duplicate" => e.of = Some(target.to_string()),
+        "superseded" => e.by = Some(target.to_string()),
+        _ => {}
+    }
+    e
+}
+
+/// The stored body of a superseded close round-trips through `parse_event` with its `by`, and
+/// the serialized body keeps `by` beside `reason` and drops it when absent.
+#[test]
+fn a_superseded_close_body_round_trips_with_by() {
+    let mut event = close_with_target("c1", "a1", "superseded", "a2ffffff00000001", 2);
+    let body = serde_json::to_string(&event).unwrap();
+    assert_eq!(
+        body,
+        r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","by":"a2ffffff00000001","recorded_at":"2"}"#
+    );
+    let back = parse_event(&body).unwrap();
+    assert_eq!(
+        (back.kind, back.reason.as_deref(), back.by.as_deref()),
+        (
+            EventKind::Close,
+            Some("superseded"),
+            Some("a2ffffff00000001")
+        )
+    );
+    assert_eq!(back.of, None);
+    // A close without a target serializes exactly as before: no empty `"by":null`.
+    event.by = None;
+    assert_eq!(
+        serde_json::to_string(&event).unwrap(),
+        r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","recorded_at":"2"}"#
+    );
+    // A body straight from a hypothetical other writer, `by` before `reason` in key order,
+    // reads the same.
+    let shuffled = parse_event(
+        r#"{"recorded_at":"9","by":"a2ffffff00000001","reason":"superseded","kind":"close","reminder":"a1","id":"c2"}"#,
+    )
+    .unwrap();
+    assert_eq!(shuffled.by.as_deref(), Some("a2ffffff00000001"));
+    // A field this version does not know is ignored, not refused -- the same lenience an older
+    // binary extends to `by` itself.
+    let future = parse_event(
+        r#"{"id":"c3","kind":"close","reminder":"a1","reason":"done","future":"x","recorded_at":"3"}"#,
+    )
+    .unwrap();
+    assert_eq!(future.reason.as_deref(), Some("done"));
+}
+
+/// The stored shape a cort before `superseded` reads: every field it knew (`of`, no `by`) and
+/// no `deny_unknown_fields`, so serde's default ignores the new key. This is the in-tree proof
+/// an older binary parses the new body: it reads a close whose reason is the opaque word
+/// `superseded` and acts on nothing `by` names.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct OldCloseEvent {
+    id: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<String>,
+    recorded_at: String,
+}
+
+#[test]
+fn an_older_cort_parses_a_superseded_close_body() {
+    let body = r#"{"id":"c1","kind":"close","reminder":"a1","reason":"superseded","by":"a2ffffff00000001","recorded_at":"2"}"#;
+    let old: OldCloseEvent = serde_json::from_str(body).unwrap();
+    assert_eq!(old.kind, "close");
+    assert_eq!(old.reason.as_deref(), Some("superseded"));
+    assert_eq!(old.of, None);
+    // And the current `parse_event` path, given the body the old struct would write back.
+    let back = parse_event(&serde_json::to_string(&old).unwrap()).unwrap();
+    assert_eq!(back.kind, EventKind::Close);
+    assert_eq!(back.by, None);
+}
+
+fn edit(id: &str, reminder: &str, text: &str, note: Option<&str>, at: i128) -> ReminderEvent {
+    let mut e = ev(id, EventKind::Edit, Some(reminder), at);
+    e.text = Some(text.to_string());
+    e.note = note.map(str::to_string);
+    e
+}
+
+fn note_of(id: &str, reminder: &str, note: &str, at: i128) -> ReminderEvent {
+    let mut e = defer(id, reminder, "2026-12-01", DUE + 10 * DAY, at);
+    e.note = Some(note.to_string());
+    e
+}
+
+fn retract(id: &str, reminder: &str, target: &str, n: u32, at: i128) -> ReminderEvent {
+    let mut e = ev(id, EventKind::NoteRetract, Some(reminder), at);
+    e.retracts = Some(target.to_string());
+    e.retract_note = Some(n);
+    e
+}
+
+/// Issue #14 (item 3): the fold's current text is the newest `edit` before the close,
+/// and the latest unretracted note is the one readers show.
+#[test]
+fn edit_changes_the_current_text_and_a_close_still_wins() {
+    let r = one(
+        vec![
+            add("a1", "first wording", "2026-11-21+08:00", DUE, 1),
+            edit("e1", "a1", "second wording", Some("typo"), 10),
+            edit("e2", "a1", "third wording", None, 20),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.text, "third wording");
+    assert_eq!(r.latest_note.as_deref(), Some("typo"));
+    // An edit that lands after a close is history only, like a late defer.
+    let r = one(
+        vec![
+            add("a1", "first wording", "2026-11-21+08:00", DUE, 1),
+            edit("e1", "a1", "second wording", None, 10),
+            close("c1", "a1", "done", 15),
+            edit("e2", "a1", "third wording", None, 20),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.state, State::Closed);
+    assert_eq!(r.text, "second wording");
+    assert_eq!(r.events.len(), 3);
+}
+
+/// Issue #14 (item 1): a `note_retract` hides its note in the fold, the numbering
+/// counts retracted notes too (so positions never move), and the latest-note reader
+/// falls back to the newest unretracted one.
+#[test]
+fn note_retract_hides_its_note_and_keeps_numbering_stable() {
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            note_of("d2", "a1", "second note", 20),
+            retract("r1", "a1", "d2", 2, 30),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(
+        r.notes
+            .iter()
+            .map(|v| (v.n, v.note.as_str(), v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, "first note", false), (2, "second note", true),]
+    );
+    assert_eq!(r.latest_note.as_deref(), Some("first note"));
+    // Retracting the remaining note leaves none to show.
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            note_of("d2", "a1", "second note", 20),
+            retract("r1", "a1", "d2", 2, 30),
+            retract("r2", "a1", "d1", 1, 40),
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.latest_note, None);
+    assert!(r.notes.iter().all(|v| v.retracted));
+    // A retract naming only a position (no event id) still matches that position.
+    let mut bare = ev("r9", EventKind::NoteRetract, Some("a1"), 30);
+    bare.retract_note = Some(1);
+    let r = one(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "first note", 10),
+            bare,
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(r.latest_note, None);
+}
+
+/// The stored bodies of the new kinds round-trip, spell `note_retract` with the
+/// underscore, and stay parseable by the shape an older cort reads: an unknown kind
+/// whose `reminder`/`of`/`by` string fields survive, everything else ignored.
+#[test]
+fn edit_and_note_retract_bodies_round_trip_and_read_leniently() {
+    let e = edit("e1", "a1", "new wording", Some("why"), 10);
+    let body = serde_json::to_string(&e).unwrap();
+    assert!(body.contains(r#""kind":"edit""#), "{body}");
+    assert_eq!(parse_event(&body).unwrap(), e);
+    let r = retract("r1", "a1", "d1", 1, 30);
+    let body = serde_json::to_string(&r).unwrap();
+    assert!(body.contains(r#""kind":"note_retract""#), "{body}");
+    assert!(body.contains(r#""retracts":"d1""#), "{body}");
+    assert!(body.contains(r#""retract_note":1"#), "{body}");
+    assert_eq!(parse_event(&body).unwrap(), r);
+    // The lenient path an older binary takes for a kind it does not know: the row
+    // parses, keeps its reminder, and changes nothing in the fold.
+    let unknown = parse_event(&body.replace("note_retract", "future_kind")).unwrap();
+    assert_eq!(unknown.kind, EventKind::Unknown);
+    assert_eq!(unknown.reminder.as_deref(), Some("a1"));
+    let folded = fold(
+        vec![
+            add("a1", "task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "n", 10),
+            unknown,
+        ],
+        DUE - 2 * DAY,
+    );
+    assert_eq!(folded.reminders[0].latest_note.as_deref(), Some("n"));
+}
+
+/// Round 2 item 5: a malformed `edit` (no text) or `note_retract` (no target) is
+/// refused the way a malformed add, defer or close is -- including when the field
+/// arrives with the wrong type -- while an unknown kind stays lenient.
+#[test]
+fn malformed_edit_and_note_retract_are_refused_unknown_kinds_stay_lenient() {
+    let err =
+        parse_event(r#"{"id":"e1","kind":"edit","reminder":"a1","recorded_at":"10"}"#).unwrap_err();
+    assert!(err.starts_with("remind_edit_invalid"), "{err}");
+    let err =
+        parse_event(r#"{"id":"e2","kind":"edit","reminder":"a1","text":42,"recorded_at":"10"}"#)
+            .unwrap_err();
+    assert!(!err.starts_with("remind_edit_invalid"), "{err}");
+    let err =
+        parse_event(r#"{"id":"r1","kind":"note_retract","reminder":"a1","recorded_at":"10"}"#)
+            .unwrap_err();
+    assert!(err.starts_with("remind_note_retract_invalid"), "{err}");
+    for body in [
+        r#"{"id":"r2","kind":"note_retract","reminder":"a1","retracts":42,"recorded_at":"10"}"#,
+        r#"{"id":"r3","kind":"note_retract","reminder":"a1","retract_note":"1","recorded_at":"10"}"#,
+    ] {
+        assert!(parse_event(body).is_err(), "{body}");
+    }
+    // A target by id alone, or by position alone, is a target.
+    assert_eq!(
+        parse_event(
+            r#"{"id":"r4","kind":"note_retract","reminder":"a1","retracts":"d1","recorded_at":"10"}"#
+        )
+        .unwrap()
+        .kind,
+        EventKind::NoteRetract
+    );
+    assert_eq!(
+        parse_event(
+            r#"{"id":"r5","kind":"note_retract","reminder":"a1","retract_note":1,"recorded_at":"10"}"#
+        )
+        .unwrap()
+        .kind,
+        EventKind::NoteRetract
+    );
+    // An unknown kind with neither text nor target is still just unknown.
+    let unknown =
+        parse_event(r#"{"id":"u9","kind":"snooze","reminder":"a1","recorded_at":"10"}"#).unwrap();
+    assert_eq!(unknown.kind, EventKind::Unknown);
+}
+
+/// Round 2 item 9: a `note_retract` matches by the event id it names, even when
+/// the position it carries is a different note's, and a retract belonging to one
+/// reminder never touches another reminder's notes.
+#[test]
+fn note_retract_matches_by_event_id_across_reminders_and_ignores_a_wrong_position() {
+    let folded = fold(
+        vec![
+            add("a1", "first task", "2026-11-21+08:00", DUE, 1),
+            note_of("d1", "a1", "a1 first note", 10),
+            note_of("d2", "a1", "a1 second note", 20),
+            // Names d1 (note 1) but claims position 2: the id wins.
+            retract("r1", "a1", "d1", 2, 30),
+            add("a2", "second task", "2026-11-21+08:00", DUE, 2),
+            note_of("d3", "a2", "a2 only note", 10),
+            // Belongs to a2 but names a1's note: touches nothing.
+            retract("r2", "a2", "d2", 1, 40),
+        ],
+        DUE - 2 * DAY,
+    );
+    let get = |id: &str| {
+        folded
+            .reminders
+            .iter()
+            .find(|r| r.add.id == id)
+            .unwrap()
+            .clone()
+    };
+    let a1 = get("a1");
+    assert_eq!(
+        a1.notes
+            .iter()
+            .map(|v| (v.n, v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, false)]
+    );
+    assert_eq!(a1.latest_note.as_deref(), Some("a1 second note"));
+    let a2 = get("a2");
+    assert_eq!(
+        a2.notes
+            .iter()
+            .map(|v| (v.n, v.retracted))
+            .collect::<Vec<_>>(),
+        [(1, false)]
+    );
+    assert_eq!(a2.latest_note.as_deref(), Some("a2 only note"));
 }

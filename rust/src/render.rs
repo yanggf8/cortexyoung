@@ -310,8 +310,131 @@ pub fn render(command: Option<&str>, format: Format, payload: &Value) -> String 
     }
 }
 
-/// Errors render as JSON in every format. The one lean error shape (`validation_error`) belonged to
-/// the retired `read`/`recall` store, which was its only producer.
-pub fn render_error(_format: Format, err: &CortError) -> String {
-    pretty(&err.to_json())
+/// Where a rendered error goes. JSON errors print to stdout exactly as they always did; a lean
+/// error is exactly one `error: <code> ...` line for **stderr**, and nothing at all reaches
+/// stdout -- a `| tail -1` caller piping lean output saw only the last line of pretty JSON
+/// (`}`) and read every failure as success (issue #12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorOutput {
+    Stdout(String),
+    Stderr(String),
+}
+
+/// Errors render as pretty JSON on stdout in the JSON format, and as one `error:` line on
+/// stderr in the lean format. Exit code 1 either way.
+pub fn render_error(format: Format, err: &CortError) -> ErrorOutput {
+    match format {
+        Format::Json => ErrorOutput::Stdout(pretty(&err.to_json())),
+        Format::Lean => {
+            // The 300-character cap counts the whole line, `error: ` prefix included; capping
+            // only the part after it shipped 308-character lines.
+            let line: String = format!("error: {}", error_line(err))
+                .chars()
+                .take(300)
+                .collect();
+            ErrorOutput::Stderr(format!("{line}\n"))
+        }
+    }
+}
+
+/// The one line a lean error carries: the code, then the shortest useful message. An
+/// `invalid_argument` whose detail clap filled in names the argument and the values it wanted,
+/// `invalid_argument --reason: expected done|moot|duplicate|superseded (got 'bogus')`; every
+/// other error falls back to the first line of `detail.message`, or -- when there is no
+/// message at all -- to the scalar detail fields as `key=value`, so a lean caller still sees
+/// which command, candidate or bound a refusal names (`unknown_command command=nope
+/// known=a|b|c`). Strings, numbers and bools print as they are (a value with whitespace is
+/// quoted); `known`, a list of strings, joins with `|`; maps and other arrays are skipped, and
+/// so are the keys already spoken for (`message`, `argument`, `expected`, `value`,
+/// `suggest`). A clap did-you-mean ends the line as ` (did you mean '--reason'?)`. Whatever
+/// the message carried, the line is flattened (no newlines) and capped at 300 characters.
+fn error_line(err: &CortError) -> String {
+    let detail = &err.detail;
+    let message = || {
+        detail
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|m| {
+                m.lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches("error: ")
+                    .trim()
+            })
+            .filter(|m| !m.is_empty())
+    };
+    let argument = detail.get("argument").and_then(Value::as_str);
+    let expected = detail
+        .get("expected")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .filter(|joined| !joined.is_empty());
+    let value = detail.get("value").and_then(Value::as_str);
+    let mut line = match (argument, expected.as_deref(), value) {
+        (Some(argument), Some(expected), Some(value)) => {
+            format!(
+                "{} {argument}: expected {expected} (got '{value}')",
+                err.code
+            )
+        }
+        // A `remind_too_long` message already opens with its argument
+        // (`--text is 700 characters; ...`), so the generic `argument:` prefix
+        // would print it twice.
+        _ if err.code == "remind_too_long" && message().is_some() => {
+            format!("{} {}", err.code, message().unwrap())
+        }
+        (Some(argument), _, _) if message().is_some() => {
+            format!("{} {argument}: {}", err.code, message().unwrap())
+        }
+        (_, _, _) if message().is_some() => format!("{} {}", err.code, message().unwrap()),
+        _ => err.code.clone(),
+    };
+    if message().is_none() {
+        for (key, field) in detail.as_object().into_iter().flatten() {
+            if matches!(
+                key.as_str(),
+                "message" | "argument" | "expected" | "value" | "suggest"
+            ) {
+                continue;
+            }
+            let spoken = match field {
+                Value::String(s) => {
+                    if s.contains(char::is_whitespace) {
+                        format!("'{s}'")
+                    } else {
+                        s.clone()
+                    }
+                }
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Array(values) if key == "known" && values.iter().all(Value::is_string) => {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                }
+                _ => continue,
+            };
+            line.push_str(&format!(" {key}={spoken}"));
+        }
+    }
+    if let Some(suggest) = detail.get("suggest").and_then(Value::as_str) {
+        line.push_str(&format!(" (did you mean '{suggest}'?)"));
+    }
+    // A structured hint rides along in the same `hint='<text>'` shape the scalar
+    // fallback above prints for a message-less error, so a lean caller sees it on a
+    // message-carrying one too (issue #14: `hint='free text goes in --note'`).
+    if message().is_some() {
+        if let Some(hint) = detail.get("hint").and_then(Value::as_str) {
+            line.push_str(&format!(" hint='{hint}'"));
+        }
+    }
+    line.replace(['\n', '\r', '\t'], " ")
 }
