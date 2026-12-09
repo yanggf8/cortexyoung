@@ -349,6 +349,7 @@ dependencies = [
  "clap",
  "globset",
  "ignore",
+ "regex",
  "rusqlite",
  "rustls",
  "rustls-native-certs",

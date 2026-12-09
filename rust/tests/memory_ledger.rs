@@ -1919,12 +1919,13 @@ impl Recorded {
     }
 }
 
-const ALL_TABLES: [&str; 5] = [
+const ALL_TABLES: [&str; 6] = [
     "project_aliases",
     "project_memory",
     "project_memory_lifecycle",
     "project_questions",
     "project_reminders",
+    "project_wake_checks",
 ];
 
 /// Every read command that used to carry the `CREATE` prefix, by name.

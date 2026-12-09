@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 19] = [
+const KNOWN_COMMANDS: [&str; 20] = [
     "index",
     "status",
     "projects",
@@ -43,6 +43,7 @@ const KNOWN_COMMANDS: [&str; 19] = [
     "memory",
     "question",
     "remind",
+    "wake",
     "measure",
     "hook-suggest",
     "hook-refresh",
@@ -68,6 +69,7 @@ fn usage_value() -> Value {
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "remind": "cort remind <add|list|defer|close> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
+            "wake": "cort wake <check add|check remove|check list|trust|run-checks> [options]  (startup checks kept per repo in the memory database; a probe runs on this machine only after cort wake trust recorded its SHA-256 locally; cort wake --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
@@ -114,6 +116,15 @@ fn remind_usage_value() -> Value {
         RemindArgs::command(),
         "cort remind",
         "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset).",
+    )
+}
+
+/// `cort wake --help`, rendered from `WakeArgs` as the remind usage is from `RemindArgs`.
+fn wake_usage_value() -> Value {
+    verbs_usage_value(
+        WakeArgs::command(),
+        "cort wake",
+        "Commands read the project at --root (default: the cwd). A check name is [a-z0-9][a-z0-9-]{0,39}; a probe is a read-only shell command written to the shared memory database by any machine, and runs here only after `cort wake trust` recorded its SHA-256 in the local wake-trust.json; `cort wake trust all-listed` trusts every hash the current checks carry.",
     )
 }
 
@@ -230,13 +241,14 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question` or `remind`.
+/// `question`, `remind` or `wake`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
     before_separator(args).any(|a| a == "--help" || a == "-h")
         || at(0, "help")
-        || ((at(0, "memory") || at(0, "question") || at(0, "remind")) && at(1, "help"))
+        || ((at(0, "memory") || at(0, "question") || at(0, "remind") || at(0, "wake"))
+            && at(1, "help"))
 }
 
 /// `cort memory record --help` answers with `record` alone, and `cort memory notes --help` with
@@ -514,6 +526,12 @@ fn render_emit(emit: &Emit) -> String {
         .filter(|_| emit.format == Format::Lean)
     {
         cort::remind_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("wake-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::wake_check_store::render_lean(verb, &emit.payload)
     } else if emit.render_command == Some("hook-gate") && emit.format == Format::Lean {
         let p = &emit.payload;
         let field = |key: &str| match p.get(key) {
@@ -1115,6 +1133,92 @@ enum RemindAction {
     },
 }
 
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct WakeArgs {
+    #[command(subcommand)]
+    action: WakeAction,
+}
+
+/// Ticket w4 adds the wake brief here (`WakeAction::Brief`, the bare `cort wake` with no
+/// subcommand); w3 ships the checks, the local trust, and `run-checks` only.
+#[derive(Subcommand, Debug)]
+enum WakeAction {
+    /// Startup checks: add, remove, list.
+    Check {
+        #[command(subcommand)]
+        action: WakeCheckAction,
+    },
+    /// Trust a listed probe's SHA-256 locally (`all-listed` trusts every listed hash).
+    Trust {
+        /// A probe hash prefix of at least 8 hex characters, or `all-listed`.
+        #[arg(value_name = "PROBE-SHA8|ALL-LISTED")]
+        probe: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Run the trusted checks now and print the results.
+    RunChecks {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WakeCheckAction {
+    /// File a startup check; the probe runs at wake only once trusted on this machine.
+    Add {
+        /// `[a-z0-9][a-z0-9-]{0,39}`.
+        name: String,
+        #[arg(long)]
+        probe: String,
+        /// A regex the probe's stdout must match (besides exiting 0) for the check to be ok.
+        #[arg(long)]
+        expect: Option<String>,
+        /// Text shown when the check is not ok.
+        #[arg(long = "if-missing")]
+        if_missing: Option<String>,
+        /// Only checks carrying this role run/list when the filter is given.
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Remove a check by name.
+    Remove {
+        name: String,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The active checks, each with its probe's sha8 and trusted|untrusted on this machine.
+    List {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("from").required(true).multiple(false).args(["from_remote", "from_project"])))]
 struct AliasWriteArgs {
@@ -1297,6 +1401,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
+        Some("wake") => cmd_wake(&args[1..], usage),
         Some("measure") => cmd_measure(&args[1..], usage),
         Some("hook-suggest") => cmd_hook_suggest(&args[1..], usage),
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
@@ -3659,6 +3764,151 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
     })
 }
 
+/// Write failures keep the memory vocabulary but name `cort wake check list` as the way to
+/// settle an unknown outcome.
+fn wake_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "memory_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "memory_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; wake check event {id} may or may not have been written; run `cort wake check list` before re-running",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    use cort::wake_check_store;
+    let a = WakeArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    // The row names the verb and the declared harness only: probe commands, expect
+    // patterns, if-missing text and check names are the user's words and never enter
+    // usage.db.
+    let (verb, harness, root, format) = match &a.action {
+        WakeAction::Check {
+            action:
+                WakeCheckAction::Add {
+                    harness,
+                    root,
+                    format,
+                    ..
+                },
+        } => ("check-add", harness, root, format),
+        WakeAction::Check {
+            action:
+                WakeCheckAction::Remove {
+                    harness,
+                    root,
+                    format,
+                    ..
+                },
+        } => ("check-remove", harness, root, format),
+        WakeAction::Check {
+            action: WakeCheckAction::List { root, format, .. },
+        } => ("check-list", &None, root, format),
+        WakeAction::Trust { root, format, .. } => ("trust", &None, root, format),
+        WakeAction::RunChecks { root, format, .. } => ("run-checks", &None, root, format),
+    };
+    let mut row = json!({ "v": 1, "verb": verb });
+    if let Some(h) = harness {
+        row["harness_declared"] = json!(h);
+    }
+    usage.args_summary = row.to_string();
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        WakeAction::Check {
+            action:
+                WakeCheckAction::Add {
+                    name,
+                    probe,
+                    expect,
+                    if_missing,
+                    role,
+                    harness,
+                    root,
+                    format: _,
+                },
+        } => {
+            // Bounds and the expect regex need no network, so they are refused here, before
+            // the store opens the ledger: an unconfigured machine answers them as itself.
+            cort::wake_check::validate_add(
+                &name,
+                &probe,
+                expect.as_deref(),
+                if_missing.as_deref(),
+                role.as_deref(),
+            )
+            .map_err(memory_error)?;
+            let args = wake_check_store::AddArgs {
+                name,
+                probe,
+                expect,
+                if_missing,
+                role,
+                harness,
+            };
+            (
+                "wake-check-add",
+                wake_check_store::add(&root, args).map_err(wake_error)?,
+            )
+        }
+        WakeAction::Check {
+            action:
+                WakeCheckAction::Remove {
+                    name,
+                    harness,
+                    root,
+                    format: _,
+                },
+        } => (
+            "wake-check-remove",
+            wake_check_store::remove(&root, &name, harness).map_err(wake_error)?,
+        ),
+        WakeAction::Check {
+            action:
+                WakeCheckAction::List {
+                    role,
+                    root,
+                    format: _,
+                },
+        } => (
+            "wake-check-list",
+            wake_check_store::list(&root, role.as_deref()).map_err(memory_read_error)?,
+        ),
+        WakeAction::Trust {
+            probe,
+            root,
+            format: _,
+        } => {
+            let prefix = (probe != "all-listed").then_some(probe);
+            (
+                "wake-trust",
+                wake_check_store::trust(&root, prefix.as_deref()).map_err(wake_error)?,
+            )
+        }
+        WakeAction::RunChecks {
+            role,
+            root,
+            format: _,
+        } => (
+            "wake-run-checks",
+            wake_check_store::run_checks(&root, role.as_deref()).map_err(memory_read_error)?,
+        ),
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
 fn cmd_question(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     use cort::question_store::{self, AddArgs, CloseReason, ListFilter};
     let a = QuestionArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
@@ -4497,6 +4747,8 @@ fn main() {
             narrow_usage(question_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "remind") {
             narrow_usage(remind_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "wake") {
+            narrow_usage(wake_usage_value(), &args[1..])
         } else {
             narrow_usage(usage_value(), &args)
         };

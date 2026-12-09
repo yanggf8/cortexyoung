@@ -22,16 +22,19 @@ const CREATE_CHAIN_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS project_memo
 pub(crate) const CREATE_ALIASES: &str = "CREATE TABLE IF NOT EXISTS project_aliases (old_project TEXT NOT NULL, new_project TEXT NOT NULL, created_at TEXT NOT NULL, machine TEXT NOT NULL, PRIMARY KEY (old_project, new_project))";
 pub(crate) const CREATE_QUESTIONS: &str = "CREATE TABLE IF NOT EXISTS project_questions (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_REMINDERS: &str = "CREATE TABLE IF NOT EXISTS project_reminders (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
+pub(crate) const CREATE_WAKE_CHECKS: &str = "CREATE TABLE IF NOT EXISTS project_wake_checks (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 
-/// Every table the ledger, questions, reminders, lifecycle and aliases commands read or write.
-/// Sent only when a statement meets a missing table (`pipeline_provisioned`): a `CREATE TABLE IF
-/// NOT EXISTS` is a write to the server, and a read that carries one waits behind any open writer.
-pub(crate) const SCHEMA: [&str; 5] = [
+/// Every table the ledger, questions, reminders, wake checks, lifecycle and aliases commands
+/// read or write. Sent only when a statement meets a missing table (`pipeline_provisioned`): a
+/// `CREATE TABLE IF NOT EXISTS` is a write to the server, and a read that carries one waits
+/// behind any open writer.
+pub(crate) const SCHEMA: [&str; 6] = [
     CREATE_TABLE,
     CREATE_ALIASES,
     CREATE_QUESTIONS,
     CREATE_REMINDERS,
+    CREATE_WAKE_CHECKS,
     CREATE_LIFECYCLE,
 ];
 

@@ -30,6 +30,7 @@ pub mod notes;
 pub mod notes_kick;
 pub mod notes_upload;
 pub mod pack;
+pub mod probe;
 pub mod question;
 pub mod question_store;
 pub mod remind;
@@ -47,6 +48,8 @@ pub mod telemetry;
 pub mod transcript;
 pub mod upgrade;
 pub mod usage;
+pub mod wake_check;
+pub mod wake_check_store;
 
 /// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
 /// (see `build.rs`). `cort --version` prints its short form and `cort measure` uploads it whole.
