@@ -456,7 +456,9 @@ cort wake run-checks                 # run the trusted checks now and print the 
   recorded the SHA-256 of the command's bytes in `wake-trust.json` under the memory data
   directory. `list` shows each check's `sha8` and `trusted|untrusted` on this machine;
   `cort wake trust all-listed` trusts whatever the shared database holds at that moment: review
-  `cort wake check list` first and prefer a sha8 prefix for the specific probe. Trust covers
+  `cort wake check list` first. It re-reads the shared table, so a probe added after that list
+  is trusted too; the `added` lines record what was newly trusted. Prefer a sha8 prefix for
+  any probe that was not just listed. Trust covers
   only the probe text, not `--expect`, `--if-missing`, or role, and is per machine, not per
   project. Trusting never revokes: entries are kept until the file is edited by hand. An invalid
   file is reported (`trust_file_invalid`); trust refuses to overwrite it. The lean trust output

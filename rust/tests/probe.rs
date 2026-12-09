@@ -366,6 +366,26 @@ fn a_probe_started_late_dies_at_the_total_not_its_own_deadline() {
 }
 
 #[test]
+fn second_probe_is_clamped_to_remaining_total() {
+    let specs = [spec("a", "sleep 0.14"), spec("b", "sleep 1")];
+    let started = Instant::now();
+    let results = run_probes(
+        slash(),
+        &specs,
+        &trusting(&specs),
+        Duration::from_millis(280),
+        Duration::from_millis(260),
+    );
+    assert_eq!(results[0].outcome, ProbeOutcome::Ok, "{results:?}");
+    assert_eq!(results[1].outcome, ProbeOutcome::Timeout, "{results:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(340),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn no_process_outlives_an_ok_probe() {
     // The probe exits 0 and prints `ok`, leaving a background `sleep 30` behind in its
     // process group. The runner kills the group after the leader's normal exit too, so
@@ -401,12 +421,10 @@ fn no_process_outlives_an_ok_probe() {
 
 #[test]
 fn stdout_read_keeps_a_grace_floor_after_exit() {
-    // The probe exits ~100 ms before its 400 ms budget ends: the leftover budget alone
-    // could be shorter than the reader needs to hand its bytes over, so the read gets
-    // at least a 100 ms floor and the match grades on the real stdout.
+    // An escaped child delivers its bytes only after the leader has exited.
     let specs = [ProbeSpec {
         name: "grace".into(),
-        cmd: "echo ok; sleep 0.3".into(),
+        cmd: "setsid sh -c 'sleep 0.05; echo ok' & sleep 0.02".into(),
         expect: Some("ok".into()),
     }];
     let results = run_probes(
@@ -500,8 +518,8 @@ fn bytes_already_read_survive_a_pipe_holder_past_the_grace() {
     let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
     assert_eq!(results[0].outcome, ProbeOutcome::Ok, "{results:?}");
     assert!(
-        t0.elapsed() < Duration::from_millis(1400),
-        "took {:?}; budget 400 ms + grace 100 ms + kill-wait 500 ms",
+        t0.elapsed() < Duration::from_millis(300),
+        "took {:?}",
         t0.elapsed()
     );
 }

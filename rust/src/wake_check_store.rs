@@ -551,7 +551,7 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                     } else {
                         "untrusted"
                     },
-                    lean_field(c["probe"].as_str().unwrap_or("")),
+                    serde_json::to_string(c["probe"].as_str().unwrap_or("")).unwrap_or_default(),
                     lean_field(c["role"].as_str().unwrap_or("")),
                 ));
             }

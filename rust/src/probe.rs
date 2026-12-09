@@ -357,15 +357,10 @@ fn run_one(root: &Path, spec: &ProbeSpec, per_probe: Duration, shell: &str) -> P
             }
         }
     };
-    // Whatever budget is left bounds the wait for the reader's end-of-pipe, with a floor:
-    // a probe that exits just before its deadline still gets its stdout read. The wait can
-    // overshoot the deadline by at most READ_GRACE, and whatever has arrived by then -- in
-    // the shared buffer -- is what the answer grades on.
+    // Once the leader exits, allow only the grace for the reader to reach EOF, while
+    // retaining whatever bytes arrived even if an escaped child keeps the pipe open.
     let _ = got.recv_timeout(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .max(READ_GRACE)
-            .min((deadline + KILL_WAIT).saturating_duration_since(Instant::now())),
+        READ_GRACE.min((deadline + KILL_WAIT).saturating_duration_since(Instant::now())),
     );
     let stdout = kept.lock().map(|buf| buf.clone()).unwrap_or_default();
     // A child outside the group can keep the pipe open; do not wait for the reader.

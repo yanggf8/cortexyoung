@@ -3785,6 +3785,14 @@ fn wake_error(error: cort::memory_store::LedgerError) -> CortError {
 }
 
 fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    cmd_wake_with_ledger(args, usage, None)
+}
+
+fn cmd_wake_with_ledger(
+    args: &[String],
+    usage: &mut UsageEvent,
+    ledger: Option<&cort::memory_store::Ledger>,
+) -> Result<Emit, CortError> {
     use cort::wake_check_store;
     let a = WakeArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
     // The row names the verb and the declared harness only: probe commands, expect
@@ -3856,7 +3864,11 @@ fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             };
             (
                 "wake-check-add",
-                wake_check_store::add(&root, args).map_err(wake_error)?,
+                match ledger {
+                    Some(ledger) => wake_check_store::add_with(&root, args, ledger),
+                    None => wake_check_store::add(&root, args),
+                }
+                .map_err(wake_error)?,
             )
         }
         WakeAction::Check {
@@ -3880,7 +3892,11 @@ fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
                 },
         } => (
             "wake-check-list",
-            wake_check_store::list(&root, role.as_deref()).map_err(memory_read_error)?,
+            match ledger {
+                Some(ledger) => wake_check_store::list_with(&root, role.as_deref(), ledger),
+                None => wake_check_store::list(&root, role.as_deref()),
+            }
+            .map_err(memory_read_error)?,
         ),
         WakeAction::Trust {
             probe,
@@ -3890,7 +3906,11 @@ fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             let prefix = (probe != "all-listed").then_some(probe);
             (
                 "wake-trust",
-                wake_check_store::trust(&root, prefix.as_deref()).map_err(wake_error)?,
+                match ledger {
+                    Some(ledger) => wake_check_store::trust_with(&root, prefix.as_deref(), ledger),
+                    None => wake_check_store::trust(&root, prefix.as_deref()),
+                }
+                .map_err(wake_error)?,
             )
         }
         WakeAction::RunChecks {
@@ -3899,7 +3919,11 @@ fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             format: _,
         } => (
             "wake-run-checks",
-            wake_check_store::run_checks(&root, role.as_deref()).map_err(memory_read_error)?,
+            match ledger {
+                Some(ledger) => wake_check_store::run_checks_with(&root, role.as_deref(), ledger),
+                None => wake_check_store::run_checks(&root, role.as_deref()),
+            }
+            .map_err(memory_read_error)?,
         ),
     };
     Ok(Emit {
@@ -4843,6 +4867,141 @@ mod tests {
     use cort::memory_store::LedgerError;
     use cort::remote::ErrorKind;
     use serde_json::json;
+
+    #[test]
+    fn wake_success_usage_rows_exclude_user_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", root.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://example.test/wake-usage.git"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let previous_memory = std::env::var_os("CORT_MEMORY_DIR");
+        let previous_cache = std::env::var_os("CORT_CACHE_DIR");
+        std::env::set_var("CORT_MEMORY_DIR", temp.path().join("memory"));
+        std::env::set_var("CORT_CACHE_DIR", temp.path());
+        let ledger = cort::memory_store::Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(cort::remote::SqliteTransport::new().unwrap()),
+        )
+        .unwrap();
+        let root_arg = root.to_str().unwrap();
+        let probe = "echo secret-probe";
+        let hash = cort::probe::Trust::sha8(probe);
+        let operations = [
+            vec![
+                "wake",
+                "check",
+                "add",
+                "secret-name",
+                "--probe",
+                probe,
+                "--expect",
+                "secret-probe",
+                "--if-missing",
+                "secret-missing",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+            vec![
+                "wake",
+                "check",
+                "list",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+            vec!["wake", "trust", &hash, "--root", root_arg],
+            vec!["wake", "trust", "all-listed", "--root", root_arg],
+            vec![
+                "wake",
+                "run-checks",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+        ];
+        for (args, verb) in
+            operations
+                .iter()
+                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
+        {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut usage = super::usage_from_args(&args);
+            let result = super::cmd_wake_with_ledger(&args[1..], &mut usage, Some(&ledger));
+            assert!(
+                result.is_ok(),
+                "{verb}: {:?}",
+                result.err().map(|e| e.to_json())
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&usage.args_summary).unwrap(),
+                json!({"v": 1, "verb": verb})
+            );
+            super::finish_record(&usage, "ok", None, 0);
+            for secret in [
+                "secret-name",
+                "secret-probe",
+                "secret-missing",
+                "secret-role",
+                &hash,
+            ] {
+                assert!(
+                    !usage.args_summary.contains(secret),
+                    "{}",
+                    usage.args_summary
+                );
+            }
+        }
+        let db = rusqlite::Connection::open(temp.path().join("usage.db")).unwrap();
+        let mut query = db.prepare("SELECT args_summary, status FROM command_log WHERE command = 'wake' ORDER BY rowid").unwrap();
+        let rows: Vec<(String, String)> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 5);
+        for ((summary, status), verb) in
+            rows.iter()
+                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
+        {
+            assert_eq!(status, "ok");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(summary).unwrap(),
+                json!({"v": 1, "verb": verb})
+            );
+        }
+        for (key, value) in [
+            ("CORT_MEMORY_DIR", previous_memory),
+            ("CORT_CACHE_DIR", previous_cache),
+        ] {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
 
     /// A statement the server refused keeps recall's error code and adds the statement under
     /// `detail.detail`; every other remote failure is unchanged.

@@ -644,6 +644,85 @@ fn lean_renders_one_row_per_check_with_no_empty_field() {
 }
 
 #[test]
+fn lean_list_preserves_probe_control_characters_as_json() {
+    let payload = json!({"checks": [
+        {"name":"multi", "sha8":"12345678", "probe":"echo ok # note\nrm -rf ~"},
+        {"name":"controls", "sha8":"abcdef12", "probe":"echo\t\u{1b}[31m"}
+    ]});
+    let rendered = wake_check_store::render_lean("check-list", &payload);
+    let rows: Vec<_> = rendered.lines().collect();
+    assert_eq!(rows.len(), 2);
+    for (row, expected) in rows
+        .iter()
+        .zip(["echo ok # note\nrm -rf ~", "echo\t\u{1b}[31m"])
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(serde_json::from_str::<String>(fields[3]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn trust_documentation_explains_newly_added_probe_risk() {
+    let docs = include_str!("../../docs/memory.md");
+    for phrase in [
+        "It re-reads the shared table",
+        "a probe added after that list",
+        "the `added` lines record what was newly trusted",
+        "any probe that was not just listed",
+    ] {
+        assert!(docs.contains(phrase), "missing documentation: {phrase}");
+    }
+}
+
+#[test]
+fn trust_refuses_while_another_holder_owns_the_lock() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.add_ok("locked", "echo locked");
+    let lock = cort::upgrade::try_exclusive_lock(&memory_dir().join("wake-trust.lock")).unwrap();
+    let err = message(wake_check_store::trust_with(f.root(), None, &f.ledger).unwrap_err());
+    assert!(err.contains("wake_trust_lock_busy"), "{err}");
+    assert!(!Trust::path(memory_dir()).exists());
+    drop(lock);
+    assert_eq!(f.trust_all()["added"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_keeps_its_lock_while_loading_the_file() {
+    use std::io::Write;
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.add_ok("locked", "echo locked");
+    let path = Trust::path(memory_dir());
+    assert!(Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            // Opening the writer completes only after trust opens the FIFO for reading. Keep it
+            // open so that read_to_string cannot finish while the lock is examined.
+            let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let attempt = cort::upgrade::try_exclusive_lock(&memory_dir().join("wake-trust.lock"));
+            let held = matches!(attempt, Err(cort::upgrade::LockError::AdmissionBusy));
+            drop(attempt);
+            writer.write_all(b"[]").unwrap();
+            drop(writer);
+            held
+        });
+        let result = wake_check_store::trust_with(f.root(), None, &f.ledger);
+        let held = worker.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(held, "trust released its lock before finishing the read");
+    });
+}
+
+#[test]
 fn an_error_result_carries_no_if_missing_text() {
     let _guard = TRUST.lock().unwrap();
     reset_trust();
