@@ -321,7 +321,8 @@ fn adopt_and_drop_by_prefix_close_items() {
     // A unique 8-character prefix of the event id plus the index.
     let prefix = &event[..8];
     let adopted =
-        handoff_store::adopt_with(f.root(), &format!("{prefix}:1"), "s2", None, &f.ledger).unwrap();
+        handoff_store::adopt_with(f.root(), &format!("{prefix}:1"), "  s2  ", None, &f.ledger)
+            .unwrap();
     assert_eq!(adopted["outcome"], "adopted");
     assert_eq!(adopted["item"]["id"], format!("{event}:1"));
     assert_eq!(adopted["item"]["state"], "adopted");
@@ -331,12 +332,13 @@ fn adopt_and_drop_by_prefix_close_items() {
         f.root(),
         &format!("{event}:0"),
         Some("moot after the audit".into()),
-        None,
+        Some("  s-drop  ".into()),
         None,
         &f.ledger,
     )
     .unwrap();
     assert_eq!(dropped["outcome"], "dropped");
+    assert_eq!(dropped["item"]["dropped_by"], "s-drop");
     assert_eq!(dropped["item"]["why"], "moot after the audit");
     // Nothing open remains; adopting again is refused on a closed item.
     assert_eq!(ids_of(&f.list(None, false)).len(), 0);
@@ -789,6 +791,60 @@ fn a_failed_reread_after_an_adopt_is_reported_as_unverified() {
     assert!(text.starts_with("handoff_adopt_unverified: "), "{text}");
     assert!(text.contains("cort handoff list --all"), "{text}");
     assert_eq!(f.rows(), 2, "the adopt event is in the database");
+}
+
+#[test]
+fn a_failed_reread_after_a_drop_is_reported_as_unverified() {
+    let f = Fixture::new();
+    let snap = f.snap("integrator", "s1", &["finish"]);
+    let event = snap["event"].as_str().unwrap();
+    f.arm(3, Action::TimeoutOnly);
+    let err = handoff_store::drop_with(
+        f.root(),
+        &format!("{}:0", &event[..8]),
+        None,
+        Some("s2".into()),
+        None,
+        &f.ledger,
+    )
+    .unwrap_err();
+    let text = message(err);
+    assert!(text.starts_with("handoff_drop_unverified: "), "{text}");
+    assert!(text.contains("cort handoff list --all"), "{text}");
+    assert_eq!(f.rows(), 2);
+}
+
+#[test]
+fn alias_remove_refuses_to_separate_a_drop_from_its_item() {
+    use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
+    let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let f = Fixture::new();
+    let snap = f.snap("integrator", "s1", &["A"]);
+    let event = snap["event"].as_str().unwrap();
+    handoff_store::drop_with(
+        f.root(),
+        &format!("{}:0", &event[..8]),
+        None,
+        Some("s2".into()),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let rows = f.query("SELECT id FROM project_handoffs");
+    let drop_id = rows
+        .iter()
+        .map(|r| r[0]["value"].as_str().unwrap())
+        .find(|id| *id != event)
+        .unwrap();
+    f.query(&format!(
+        "UPDATE project_handoffs SET project = '{old}' WHERE id = '{drop_id}'"
+    ));
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    let text = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(text.starts_with("alias_in_use"), "{text}");
+    assert!(text.contains(&format!("{event}:0")), "{text}");
 }
 
 /// The insert's answer is lost and so is the read-back: the outcome is unknown and the error

@@ -1,6 +1,5 @@
 //! Tests for the pure handoff core (`cort::handoff`), against pinned `now`s. Every expiry
-//! verdict sits at least a day from a local-day boundary, so it does not depend on the host's
-//! time zone.
+//! boundary test derives its instant from the local zone.
 
 use cort::handoff::*;
 
@@ -87,6 +86,29 @@ fn open_count(events: Vec<HandoffEvent>) -> usize {
         .iter()
         .filter(|item| item.state == ItemState::Open)
         .count()
+}
+
+#[test]
+fn duplicate_events_are_folded_once_before_adoption() {
+    let s = sleep("aaaa000000000001", "r", "s1", 100, &[("work", "unhandled")]);
+    let a = adopt("bbbb000000000001", "s2", "aaaa000000000001:0", 200);
+    let folded = fold(vec![s.clone(), s, a.clone(), a], NOW);
+    assert_eq!(folded.items.len(), 1);
+    assert_eq!(folded.items[0].state, ItemState::Adopted);
+    assert!(folded.orphan_events.is_empty());
+}
+
+#[test]
+fn today_is_accepted_and_expires_at_next_local_midnight() {
+    let mut i = item("work");
+    i.until = Some("2026-12-09".into());
+    let expiry = until_expiry_ns("2026-12-09").unwrap();
+    let today = expiry - 1;
+    validate_until_not_past(&[i.clone()], today).unwrap();
+    assert!(validate_until_not_past(&[i.clone()], expiry).is_err());
+    let s = snap("aaaa000000000001", "r", "s", 1, &[i]);
+    assert_eq!(fold(vec![s.clone()], today).items[0].state, ItemState::Open);
+    assert_eq!(fold(vec![s], expiry).items[0].state, ItemState::Expired);
 }
 
 #[test]

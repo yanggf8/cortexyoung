@@ -443,6 +443,11 @@ checked-write rule as `project_reminders`. `--role` and `--session` are required
 `sleep` for now; the later wiring takes them from the hook and the lease. `--probe` on an item is
 stored only — cort does not run it here.
 
+Event order uses each writer's clock (`recorded_at`), so skew between machines can misorder a
+session's sleep and snap; `ended without sleep` selects the latest by that clock. Two concurrent
+adopts on skewed machines can both read `adopted` before the fold settles on one winner; the
+re-read narrows that window but does not close it.
+
 ```sh
 cort snap --role integrator --session S \
   --item "finish the gate" --item "re-read §5" \

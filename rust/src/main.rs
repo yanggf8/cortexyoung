@@ -4964,6 +4964,31 @@ mod tests {
     use cort::remote::ErrorKind;
     use serde_json::json;
 
+    #[test]
+    fn sleep_status_binds_to_each_item_by_index() {
+        let strings = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let items = super::sleep_items(
+            &strings(&["a", "b", "c", "d"]),
+            &strings(&["done", "handed_over", "abandoned", "unhandled"]),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.text.as_str(), i.status.as_deref().unwrap()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", "done"),
+                ("b", "handed_over"),
+                ("c", "abandoned"),
+                ("d", "unhandled")
+            ]
+        );
+    }
+
     /// A statement the server refused keeps recall's error code and adds the statement under
     /// `detail.detail`; every other remote failure is unchanged.
     #[test]

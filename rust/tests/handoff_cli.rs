@@ -403,6 +403,26 @@ fn until_must_be_a_real_future_date_or_free_text() {
 }
 
 #[test]
+fn sleep_refuses_a_past_until_before_config() {
+    Fixture::new().assert_refused(
+        &[
+            "sleep",
+            "--role",
+            "r",
+            "--session",
+            "s",
+            "--item",
+            "a",
+            "--status",
+            "unhandled",
+            "--until",
+            "2020-01-01",
+        ],
+        "handoff_until_past",
+    );
+}
+
+#[test]
 fn role_and_session_are_trimmed_bounded_and_clean() {
     let f = Fixture::new();
     let long = "r".repeat(129);

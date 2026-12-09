@@ -398,7 +398,11 @@ fn next_effective(previous: Option<EffectiveSnap>, snap: &HandoffEvent) -> Effec
 /// snaps, a sleep's `done`/`abandoned` items, adopt/drop that changed nothing, unknown kinds --
 /// changes no item and is kept where the answer can show it.
 pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
-    let mut events = events;
+    let mut seen = std::collections::HashSet::new();
+    let mut events: Vec<_> = events
+        .into_iter()
+        .filter(|event| seen.insert(event.id.clone()))
+        .collect();
     events.sort_by(order);
 
     // Per session, in arrival order: its snaps and sleeps, and the last activity.
