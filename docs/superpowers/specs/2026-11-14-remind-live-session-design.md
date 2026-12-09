@@ -34,7 +34,7 @@ compaction), not at the next prompt. Ledger key `remind-live-session-surfacing`.
   text.
 - No `PostToolUse` path: the acceptance only asks for the next prompt.
 - No refresh of the snapshot from the network by any hook other than `hook-recall`.
-- **Codex is stage 2.** No Codex `UserPromptSubmit` payload has been intercepted, and the 2026-10-29
+- **Codex was stage 2** (done 2026-12-09, see "Stage 2" below). No Codex `UserPromptSubmit` payload had been intercepted, and the 2026-10-29
   rule is that a harness is wired only after its payload is captured
   (`2026-10-29-session-recall-codex-kimi-design.md`). Stage 1 wires Claude Code (plus Kimi's existing
   entry); `events_for("codex")` keeps three events. Stage 2 intercepts Codex's payload (`session_id`
@@ -186,3 +186,32 @@ and add `reminders_shown`. The new outcomes join the known-outcome lists the cen
 - Live after deploy: on NUC in cortexyoung, reminder `a614d4e7` (511r3, due 2026-11-16, lead 1)
   enters `upcoming` at 2026-11-15 00:00 +08:00; a session started on 11/14 must show it once at the
   first prompt after midnight, and not on the prompt after that.
+
+## Stage 2: Codex (payload intercepted 2026-12-09 21:36 Taiwan, i514400RTX4060Ti, codex-cli 0.174.0)
+
+`~/.codex/config.toml` was backed up (SHA-256 `5f0bf4b3…`), two temporary entries without a matcher
+were appended (`UserPromptSubmit` and `SessionStart`, each a script saving stdin and its parent's
+command line; the `UserPromptSubmit` one printed
+`{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"cort probe: the code word is KIWI-<pid>"}}`),
+`codex exec --dangerously-bypass-hook-trust -s read-only … < /dev/null` ran in this repo, then
+`codex exec … resume <id> "<second prompt>"`, and the backup was copied back (hash equal to the one
+before). Both runs were the caller named in the saved parent command line.
+
+- **Fires with no matcher**, on the first prompt and again on the resumed prompt.
+- **Payload**: `{"session_id","turn_id","transcript_path","cwd","hook_event_name":"UserPromptSubmit","model","permission_mode","prompt"}`
+  -- Claude Code's field names; `prompt` is a plain string; `turn_id` is new per prompt.
+- **`session_id` equals `SessionStart`'s** (`startup`, and `resume` on the resumed run): the shown set
+  keyed by it works unchanged, and a resumed session keeps its shown set.
+- **`additionalContext` is accepted**: the rollout (`~/.codex/sessions/…/rollout-…jsonl`) records it
+  as a `developer` message right after the user's prompt. The model's reply was not read: the
+  account hit its usage limit at the turn (until 2026-12-10 16:50), so only the injection, not the
+  answer, is verified.
+- **Trust key**: unverified by a written state -- `--dangerously-bypass-hook-trust` writes none.
+  The binary's event vocabulary lists `user_prompt_submit` beside `session_start`/`pre_tool_use`, so
+  `trusted_at` keeps `user_prompt_submit`; `--check` turning `wired` after the user approves the
+  entry in Codex is the live confirmation.
+
+Wiring: `events_for("codex")` gains `Remind`; the TOML dialect writes `[[hooks.UserPromptSubmit]]`
+with no matcher and `timeout = 5`; the `Unsupported` refusal for Codex `Remind` goes; `hook-remind`
+itself is unchanged (it reads `session_id` and `cwd`, and Codex accepted its envelope). Each machine's
+user approves the new entry once in Codex.
