@@ -8,6 +8,8 @@ pub mod db;
 pub mod errors;
 pub mod gate;
 pub mod graph;
+pub mod handoff;
+pub mod handoff_store;
 pub mod heal;
 pub mod health;
 pub mod hook;

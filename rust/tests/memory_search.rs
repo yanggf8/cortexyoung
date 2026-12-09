@@ -1766,6 +1766,7 @@ mod search {
         let names: Vec<Cell> = tables.rows.into_iter().map(|mut r| r.remove(0)).collect();
         for t in [
             "project_aliases",
+            "project_handoffs",
             "project_memory",
             "project_memory_lifecycle",
             "project_questions",

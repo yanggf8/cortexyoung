@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 19] = [
+const KNOWN_COMMANDS: [&str; 22] = [
     "index",
     "status",
     "projects",
@@ -43,6 +43,9 @@ const KNOWN_COMMANDS: [&str; 19] = [
     "memory",
     "question",
     "remind",
+    "snap",
+    "sleep",
+    "handoff",
     "measure",
     "hook-suggest",
     "hook-refresh",
@@ -68,6 +71,9 @@ fn usage_value() -> Value {
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "remind": "cort remind <add|list|defer|close> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
+            "snap": "cort snap --role R --session S [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
+            "sleep": "cort sleep --role R --session S [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
+            "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
@@ -114,6 +120,15 @@ fn remind_usage_value() -> Value {
         RemindArgs::command(),
         "cort remind",
         "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset).",
+    )
+}
+
+/// `cort handoff --help`, rendered from `HandoffArgs`.
+fn handoff_usage_value() -> Value {
+    verbs_usage_value(
+        HandoffArgs::command(),
+        "cort handoff",
+        "Commands read the project at --root (default: the cwd). An item id is <event id>:<n> with the event id as a unique lowercase hex prefix of at least 8 characters, like a1b2c3d4:0.",
     )
 }
 
@@ -230,13 +245,14 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question` or `remind`.
+/// `question`, `remind` or `handoff`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
     before_separator(args).any(|a| a == "--help" || a == "-h")
         || at(0, "help")
-        || ((at(0, "memory") || at(0, "question") || at(0, "remind")) && at(1, "help"))
+        || ((at(0, "memory") || at(0, "question") || at(0, "remind") || at(0, "handoff"))
+            && at(1, "help"))
 }
 
 /// `cort memory record --help` answers with `record` alone, and `cort memory notes --help` with
@@ -514,6 +530,12 @@ fn render_emit(emit: &Emit) -> String {
         .filter(|_| emit.format == Format::Lean)
     {
         cort::remind_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("handoff-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::handoff_store::render_lean(verb, &emit.payload)
     } else if emit.render_command == Some("hook-gate") && emit.format == Format::Lean {
         let p = &emit.payload;
         let field = |key: &str| match p.get(key) {
@@ -1115,6 +1137,120 @@ enum RemindAction {
     },
 }
 
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct SnapArgs {
+    #[arg(long)]
+    role: String,
+    #[arg(long)]
+    session: String,
+    /// Repeats; `--probe` and `--until`, when given, need exactly one entry per `--item` (an
+    /// empty entry gives that item nothing). No `--item` carries the previous snap's items
+    /// forward.
+    #[arg(long = "item")]
+    item: Vec<String>,
+    #[arg(long = "probe")]
+    probe: Vec<String>,
+    /// A date (`YYYY-MM-DD`, the item expires after that local day) or short free text.
+    #[arg(long = "until")]
+    until: Vec<String>,
+    #[arg(long, value_parser = HARNESS_VALUES)]
+    harness: Option<String>,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct SleepArgs {
+    #[arg(long)]
+    role: String,
+    #[arg(long)]
+    session: String,
+    /// Repeats; `--status` needs exactly one entry per `--item`, and `--probe`, `--until` and
+    /// `--why`, when given, one entry each too (an empty entry gives that item nothing).
+    #[arg(long = "item")]
+    item: Vec<String>,
+    #[arg(long = "status", value_parser = ["done", "handed_over", "abandoned", "unhandled"])]
+    status: Vec<String>,
+    #[arg(long = "probe")]
+    probe: Vec<String>,
+    /// A date (`YYYY-MM-DD`, the item expires after that local day) or short free text.
+    #[arg(long = "until")]
+    until: Vec<String>,
+    #[arg(long = "why")]
+    why: Vec<String>,
+    #[arg(long, value_parser = HARNESS_VALUES)]
+    harness: Option<String>,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct HandoffArgs {
+    #[command(subcommand)]
+    action: HandoffAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum HandoffAction {
+    /// Open items of the roles' sessions, oldest first; `--role` picks one, `--all` shows the
+    /// closed ones too.
+    List {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Take an open item over for this session. `<item-id>` is `<event id prefix>:<n>`.
+    Adopt {
+        item_id: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Close an open item without taking it.
+    Drop {
+        item_id: String,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("from").required(true).multiple(false).args(["from_remote", "from_project"])))]
 struct AliasWriteArgs {
@@ -1297,6 +1433,9 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
+        Some("snap") => cmd_snap(&args[1..], usage),
+        Some("sleep") => cmd_sleep(&args[1..], usage),
+        Some("handoff") => cmd_handoff(&args[1..], usage),
         Some("measure") => cmd_measure(&args[1..], usage),
         Some("hook-suggest") => cmd_hook_suggest(&args[1..], usage),
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
@@ -3499,6 +3638,26 @@ fn question_error(error: cort::memory_store::LedgerError) -> CortError {
 }
 
 /// Write failures keep the memory vocabulary (`remote: <kind>`, the code word at the start of a
+/// refusal) but name `cort handoff list` as the way to settle an unknown outcome.
+fn handoff_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "memory_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "memory_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; handoff event {id} may or may not have been written; run `cort handoff list --all` before re-running",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+/// Write failures keep the memory vocabulary (`remote: <kind>`, the code word at the start of a
 /// refusal) but name `cort remind list` as the way to settle an unknown outcome.
 fn remind_error(error: cort::memory_store::LedgerError) -> CortError {
     use cort::memory_store::LedgerError;
@@ -3649,6 +3808,217 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             (
                 "remind-close",
                 remind_store::close(&root, &id, reason, of, note, harness).map_err(remind_error)?,
+            )
+        }
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
+/// `--item` plus one parallel list applied by index. A list given at all has exactly one entry
+/// per `--item` (like `--status`): an empty entry means that item gets nothing -- the way to
+/// skip an index without shifting the rest -- and a list not given gives every item nothing.
+fn zipped(name: &str, list: &[String], items: usize) -> Result<Vec<Option<String>>, String> {
+    if !list.is_empty() && list.len() != items {
+        return Err(format!(
+            "handoff_list_length: --{name} has {} entries for {items} --item values (a list needs one entry per --item; an empty entry skips an item)",
+            list.len()
+        ));
+    }
+    Ok((0..items)
+        .map(|index| {
+            list.get(index)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        })
+        .collect())
+}
+
+/// `cort snap`'s `--item` list with `--probe`/`--until` zipped on by index.
+fn snap_items(
+    items: &[String],
+    probe: &[String],
+    until: &[String],
+) -> Result<Vec<cort::handoff::HandoffItem>, String> {
+    let probe = zipped("probe", probe, items.len())?;
+    let until = zipped("until", until, items.len())?;
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(index, text)| cort::handoff::HandoffItem {
+            text: text.clone(),
+            probe: probe[index].clone(),
+            until: until[index].clone(),
+            status: None,
+            why: None,
+        })
+        .collect())
+}
+
+/// `cort sleep`'s `--item` list: one `--status` per item (a shape the parser alone cannot
+/// express), `--probe`, `--until` and `--why` zipped on by index.
+fn sleep_items(
+    items: &[String],
+    status: &[String],
+    probe: &[String],
+    until: &[String],
+    why: &[String],
+) -> Result<Vec<cort::handoff::HandoffItem>, String> {
+    if status.len() != items.len() {
+        return Err(format!(
+            "handoff_status_mismatch: --status needs one entry per --item ({} for {})",
+            status.len(),
+            items.len()
+        ));
+    }
+    let probe = zipped("probe", probe, items.len())?;
+    let until = zipped("until", until, items.len())?;
+    let why = zipped("why", why, items.len())?;
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(index, text)| cort::handoff::HandoffItem {
+            text: text.clone(),
+            probe: probe[index].clone(),
+            until: until[index].clone(),
+            status: Some(status[index].clone()),
+            why: why[index].clone(),
+        })
+        .collect())
+}
+
+/// The row both write verbs share: verb, item count and the declared harness only -- item
+/// text, probes, roles and sessions are the caller's words and never enter usage.db.
+fn handoff_row(verb: &str, items: usize, harness: Option<&str>) -> String {
+    let mut row = json!({"v": 1, "verb": verb, "items": items});
+    if let Some(harness) = harness {
+        row["harness_declared"] = json!(harness);
+    }
+    row.to_string()
+}
+
+fn cmd_snap(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = SnapArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    usage.args_summary = handoff_row("snap", a.item.len(), a.harness.as_deref());
+    usage.project_id = cort::memory_store::project(&a.root).ok();
+    let format = resolve_fmt(a.format.as_deref())?;
+    // Bounds need no network, so they are refused here, before the store opens the ledger.
+    cort::handoff::validate_role_session(&a.role, &a.session).map_err(memory_error)?;
+    let items = snap_items(&a.item, &a.probe, &a.until).map_err(memory_error)?;
+    cort::handoff::validate_items(false, &items).map_err(memory_error)?;
+    cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
+    let payload = cort::handoff_store::snap(
+        &a.root,
+        cort::handoff_store::SnapArgs {
+            role: a.role,
+            session: a.session,
+            items,
+            harness: a.harness,
+        },
+    )
+    .map_err(handoff_error)?;
+    Ok(Emit {
+        render_command: Some("handoff-snap"),
+        format,
+        payload,
+    })
+}
+
+fn cmd_sleep(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = SleepArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    usage.args_summary = handoff_row("sleep", a.item.len(), a.harness.as_deref());
+    usage.project_id = cort::memory_store::project(&a.root).ok();
+    let format = resolve_fmt(a.format.as_deref())?;
+    cort::handoff::validate_role_session(&a.role, &a.session).map_err(memory_error)?;
+    let items =
+        sleep_items(&a.item, &a.status, &a.probe, &a.until, &a.why).map_err(memory_error)?;
+    cort::handoff::validate_items(true, &items).map_err(memory_error)?;
+    cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
+    let payload = cort::handoff_store::sleep(
+        &a.root,
+        cort::handoff_store::SleepArgs {
+            role: a.role,
+            session: a.session,
+            items,
+            harness: a.harness,
+        },
+    )
+    .map_err(handoff_error)?;
+    Ok(Emit {
+        render_command: Some("handoff-sleep"),
+        format,
+        payload,
+    })
+}
+
+fn cmd_handoff(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = HandoffArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    // As with remind: the row names the verb (and, for the write verbs, the item count) and
+    // the declared harness only. Item ids are pointers into the shared database, not content,
+    // but `cort handoff list` answers the same question the row would, so only the verb goes in.
+    let (verb, harness, root, format) = match &a.action {
+        HandoffAction::List { root, format, .. } => ("list", &None, root, format),
+        HandoffAction::Adopt {
+            harness,
+            root,
+            format,
+            ..
+        } => ("adopt", harness, root, format),
+        HandoffAction::Drop {
+            harness,
+            root,
+            format,
+            ..
+        } => ("drop", harness, root, format),
+    };
+    usage.args_summary = handoff_row(verb, 0, harness.as_deref());
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        HandoffAction::List {
+            role, all, root, ..
+        } => (
+            "handoff-list",
+            cort::handoff_store::list(&root, role.as_deref(), all).map_err(memory_read_error)?,
+        ),
+        HandoffAction::Adopt {
+            item_id,
+            session,
+            harness,
+            root,
+            ..
+        } => {
+            cort::handoff::normalize_identity("session", &session).map_err(memory_error)?;
+            // The id's shape needs no network; ambiguity and existence are the read's.
+            cort::handoff::check_item_id(&item_id).map_err(memory_error)?;
+            (
+                "handoff-adopt",
+                cort::handoff_store::adopt(&root, &item_id, &session, harness)
+                    .map_err(handoff_error)?,
+            )
+        }
+        HandoffAction::Drop {
+            item_id,
+            why,
+            session,
+            harness,
+            root,
+            ..
+        } => {
+            if let Some(why) = why.as_deref() {
+                cort::handoff::validate_why(why).map_err(memory_error)?;
+            }
+            if let Some(session) = session.as_deref() {
+                cort::handoff::normalize_identity("session", session).map_err(memory_error)?;
+            }
+            cort::handoff::check_item_id(&item_id).map_err(memory_error)?;
+            (
+                "handoff-drop",
+                cort::handoff_store::drop_item(&root, &item_id, why, session, harness)
+                    .map_err(handoff_error)?,
             )
         }
     };
@@ -4497,6 +4867,8 @@ fn main() {
             narrow_usage(question_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "remind") {
             narrow_usage(remind_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "handoff") {
+            narrow_usage(handoff_usage_value(), &args[1..])
         } else {
             narrow_usage(usage_value(), &args)
         };

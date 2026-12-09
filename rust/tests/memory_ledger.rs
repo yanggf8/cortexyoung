@@ -1919,8 +1919,9 @@ impl Recorded {
     }
 }
 
-const ALL_TABLES: [&str; 5] = [
+const ALL_TABLES: [&str; 6] = [
     "project_aliases",
+    "project_handoffs",
     "project_memory",
     "project_memory_lifecycle",
     "project_questions",
@@ -1951,6 +1952,9 @@ fn read_commands() -> Vec<ReadCommand> {
         )
         .unwrap();
     }
+    fn handoff_list(f: &Recorded) {
+        cort::handoff_store::list_with(f.root(), None, true, &f.ledger).unwrap();
+    }
     vec![
         ("read", |f| {
             let project = memory_store::project(f.root()).unwrap();
@@ -1968,6 +1972,7 @@ fn read_commands() -> Vec<ReadCommand> {
         }),
         ("question list", question_list),
         ("remind list", remind_list),
+        ("handoff list", handoff_list),
     ]
 }
 
@@ -2116,4 +2121,29 @@ fn reminder_insert_survives_its_table_dropped_after_the_read() {
     )
     .unwrap();
     assert_eq!(listed["reminders"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[test]
+fn handoff_insert_survives_its_table_dropped_after_the_read() {
+    let f = provisioned_fixture();
+    f.arm(2, Action::Sql("DROP TABLE project_handoffs".into()));
+    cort::handoff_store::snap_with(
+        f.root(),
+        cort::handoff_store::SnapArgs {
+            role: "integrator".into(),
+            session: "s1".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "later".into(),
+                probe: None,
+                until: None,
+                status: None,
+                why: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
+    let listed = cort::handoff_store::list_with(f.root(), None, false, &f.ledger).unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
 }
