@@ -1,0 +1,597 @@
+//! Pure-core tests for `cort::role`: the event model, the fold (definitions, placements,
+//! leases, drift) and role resolution. No network, no disk; every instant is a chosen ns.
+
+use cort::role::{
+    self, fold, resolve_account, resolve_role, Cast, LeaseState, Resolution, RoleEvent,
+    RoleEventKind,
+};
+
+const MIN: i128 = 60_000_000_000;
+const NOW: i128 = 1_700_000_000_000_000_000;
+
+fn base(id: &str, kind: RoleEventKind, at: i128) -> RoleEvent {
+    RoleEvent {
+        id: id.to_string(),
+        kind,
+        role: None,
+        duties: None,
+        keeps: None,
+        may: None,
+        must_not: None,
+        answers_to: None,
+        if_coordinator_absent: None,
+        deputy: None,
+        model: None,
+        account: None,
+        host_kind: None,
+        stale_after: None,
+        priority: None,
+        quote: None,
+        host: None,
+        session: None,
+        why: None,
+        by: None,
+        as_human: None,
+        recorded_at: at.to_string(),
+        recorded_machine: None,
+        recorded_machine_source: None,
+        harness: None,
+    }
+}
+
+fn define(id: &str, at: i128, name: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Define, at);
+    event.role = Some(name.to_string());
+    event
+}
+
+fn assign(id: &str, at: i128, name: &str, host: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Assign, at);
+    event.role = Some(name.to_string());
+    event.host = Some(host.to_string());
+    event
+}
+
+fn unassign(id: &str, at: i128, name: &str, host: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Unassign, at);
+    event.role = Some(name.to_string());
+    event.host = Some(host.to_string());
+    event
+}
+
+fn claim(id: &str, at: i128, name: &str, session: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Claim, at);
+    event.role = Some(name.to_string());
+    event.session = Some(session.to_string());
+    event.host = Some("nuc".to_string());
+    event
+}
+
+fn renew(id: &str, at: i128, name: &str, session: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Renew, at);
+    event.role = Some(name.to_string());
+    event.session = Some(session.to_string());
+    event
+}
+
+fn release(id: &str, at: i128, name: &str, session: &str) -> RoleEvent {
+    let mut event = base(id, RoleEventKind::Release, at);
+    event.role = Some(name.to_string());
+    event.session = Some(session.to_string());
+    event
+}
+
+#[test]
+fn define_latest_wins_wholesale() {
+    let mut first = define("a000000000000001", 1, "coordinator");
+    first.duties = Some("run the fleet".into());
+    first.stale_after = Some(10);
+    first.deputy = Some(true);
+    // A second define that names nothing but the model: duties, stale_after and deputy are
+    // absent, not inherited.
+    let mut second = define("a000000000000002", 2, "coordinator");
+    second.model = Some("glm-5.3".into());
+    let cast = fold(vec![second.clone(), first], NOW);
+    let definition = &cast.definitions["coordinator"];
+    assert_eq!(definition.duties, None);
+    assert_eq!(definition.stale_after, role::DEFAULT_STALE_AFTER_MINUTES);
+    assert!(!definition.deputy);
+    assert_eq!(definition.model.as_deref(), Some("glm-5.3"));
+    assert_eq!(definition.definition_id, "a000000000000002");
+    // A same-instant tie breaks by id: the later id is the later define.
+    let tie = fold(
+        vec![second, define("b000000000000001", 2, "coordinator")],
+        NOW,
+    );
+    assert_eq!(
+        tie.definitions["coordinator"].definition_id,
+        "b000000000000001"
+    );
+    assert_eq!(cast.definitions.len(), 1);
+}
+
+#[test]
+fn placements_add_and_remove() {
+    let events = vec![
+        assign("a000000000000001", 1, "dev", "nuc"),
+        assign("a000000000000002", 2, "dev", "think"),
+        // A pair whose latest event is an unassign is gone.
+        unassign("a000000000000003", 3, "dev", "think"),
+        assign("a000000000000004", 4, "ops", "nuc"),
+        assign("a000000000000005", 5, "ops", "think"),
+        unassign("a000000000000006", 6, "ops", "think"),
+        // A later assign undoes the unassign; an unassign of a host never assigned is inert.
+        assign("a000000000000007", 7, "ops", "think"),
+        unassign("a000000000000008", 8, "ops", "mac"),
+    ];
+    let cast = fold(events, NOW);
+    let pairs: Vec<&cort::role::Placement> = cast.placements.iter().collect();
+    assert_eq!(pairs.len(), 3, "{pairs:?}");
+    assert!(cast.placements.contains(&cort::role::Placement {
+        role: "dev".into(),
+        host: "nuc".into()
+    }));
+    assert!(!cast.placements.contains(&cort::role::Placement {
+        role: "dev".into(),
+        host: "think".into()
+    }));
+    assert!(cast.placements.contains(&cort::role::Placement {
+        role: "ops".into(),
+        host: "nuc".into()
+    }));
+    assert!(cast.placements.contains(&cort::role::Placement {
+        role: "ops".into(),
+        host: "think".into()
+    }));
+    assert!(!cast.placements.contains(&cort::role::Placement {
+        role: "ops".into(),
+        host: "mac".into()
+    }));
+}
+
+#[test]
+fn lease_is_live_then_stale_at_stale_after() {
+    let claimed_at = NOW - 30 * MIN;
+    let events = vec![claim("a000000000000001", claimed_at, "dev", "s1")];
+    // Unsorted input proves the fold orders by recorded_at itself.
+    let cast = fold(events.clone(), claimed_at + 30 * MIN - 1);
+    assert_eq!(cast.leases["dev"].state, LeaseState::Live);
+    let cast = fold(events, claimed_at + 30 * MIN);
+    assert_eq!(cast.leases["dev"].state, LeaseState::Stale);
+    // The role's own --stale-after overrides the default.
+    let mut short = define("a000000000000002", 0, "dev");
+    short.stale_after = Some(5);
+    let events = vec![short, claim("a000000000000001", NOW - 5 * MIN, "dev", "s1")];
+    assert_eq!(
+        fold(events.clone(), NOW - 1).leases["dev"].state,
+        LeaseState::Live
+    );
+    assert_eq!(fold(events, NOW).leases["dev"].state, LeaseState::Stale);
+    // A re-define without --stale-after resets the lease window to the default.
+    let events = vec![
+        claim("a000000000000001", NOW - 10 * MIN, "dev", "s1"),
+        define("a000000000000003", NOW - 9 * MIN, "dev"),
+    ];
+    assert_eq!(fold(events, NOW).leases["dev"].state, LeaseState::Live);
+}
+
+#[test]
+fn release_ends_the_lease_and_reclaim_starts_a_new_one() {
+    let events = vec![
+        claim("a000000000000001", NOW - 30 * MIN, "dev", "s1"),
+        release("a000000000000002", NOW - 20 * MIN, "dev", "s1"),
+    ];
+    let cast = fold(events.clone(), NOW);
+    let lease = &cast.leases["dev"];
+    assert_eq!(lease.state, LeaseState::Released);
+    assert!(!lease.ended_with_sleep);
+    assert_eq!(lease.session, "s1");
+    // A sleep release is the one that ends with sleep (w2 writes those).
+    let sleep = {
+        let mut event = release("a000000000000003", NOW - 10 * MIN, "dev", "s2");
+        event.why = Some("sleep".into());
+        event
+    };
+    let events = vec![
+        claim("a000000000000004", NOW - 60 * MIN, "dev", "s2"),
+        sleep,
+    ];
+    assert!(fold(events, NOW).leases["dev"].ended_with_sleep);
+    // A release by the coordinator targets the holder's session and ends only that tenure.
+    let mut forced = release("a000000000000005", NOW - 5 * MIN, "dev", "s3");
+    forced.by = Some("coord".into());
+    let events = vec![
+        claim("a000000000000006", NOW - 25 * MIN, "dev", "s3"),
+        forced,
+        claim("a000000000000007", NOW - 4 * MIN, "dev", "s4"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s4");
+    assert_eq!(lease.state, LeaseState::Live);
+}
+
+#[test]
+fn takeover_of_a_stale_lease() {
+    let events = vec![
+        claim("a000000000000001", NOW - 60 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.claimed_at, (NOW - MIN).to_string());
+}
+
+#[test]
+fn concurrent_claims_the_earliest_live_claim_wins() {
+    let events = vec![
+        claim("a000000000000001", NOW - 10 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 9 * MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events.clone(), NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    // A renew cannot buy priority: with both sessions live, the earliest claim still wins and
+    // the holder's last_seen stays its own newest claim or renew.
+    let events = vec![
+        claim("a000000000000001", NOW - 10 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 9 * MIN, "dev", "s2"),
+        renew("a000000000000003", NOW - MIN, "dev", "s2"),
+    ];
+    let lease = &fold(events.clone(), NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.last_seen, (NOW - 10 * MIN).to_string());
+    // The loser's own release drops it; the earliest claim keeps the lease.
+    let events = vec![
+        claim("a000000000000001", NOW - 10 * MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 9 * MIN, "dev", "s2"),
+        renew("a000000000000003", NOW - MIN, "dev", "s2"),
+        release("a000000000000004", NOW - 30_000_000_000, "dev", "s2"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.state, LeaseState::Live);
+}
+
+#[test]
+fn renew_refreshes_last_seen_and_keeps_the_lease_live() {
+    // Forty minutes old is past the default window: without a renew the lease is stale.
+    let events = vec![claim("a000000000000001", NOW - 40 * MIN, "dev", "s1")];
+    assert_eq!(fold(events, NOW).leases["dev"].state, LeaseState::Stale);
+    let events = vec![
+        claim("a000000000000001", NOW - 40 * MIN, "dev", "s1"),
+        renew("a000000000000002", NOW - 2 * MIN, "dev", "s1"),
+    ];
+    let lease = &fold(events, NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.session, "s1");
+    assert_eq!(lease.claimed_at, (NOW - 40 * MIN).to_string());
+    assert_eq!(lease.last_seen, (NOW - 2 * MIN).to_string());
+}
+
+#[test]
+fn drift_only_on_fields_the_profile_names() {
+    let mut profile = define("a000000000000001", 1, "dev");
+    profile.model = Some("glm-5.3".into());
+    let mut off_model = claim("a000000000000002", NOW - MIN, "dev", "s1");
+    off_model.model = Some("sonnet-9".into());
+    off_model.account = Some("someone-else".into());
+    let lease = &fold(vec![profile.clone(), off_model.clone()], NOW).leases["dev"];
+    // The profile names no account, so a different account is not drift.
+    assert_eq!(lease.drift, vec!["model".to_string()]);
+
+    let mut both = define("a000000000000003", 2, "dev");
+    both.model = Some("glm-5.3".into());
+    both.account = Some("yanggf".into());
+    let lease = &fold(vec![both.clone(), off_model.clone()], NOW).leases["dev"];
+    assert_eq!(
+        lease.drift,
+        vec!["model".to_string(), "account".to_string()]
+    );
+
+    // A lease without a model is unknown, not drifted.
+    let mut bare = claim("a000000000000004", NOW - MIN, "dev", "s2");
+    bare.account = Some("yanggf".into());
+    let lease = &fold(vec![both, bare], NOW).leases["dev"];
+    assert!(lease.drift.is_empty());
+
+    // No profile at all, and no drift on a stale lease either.
+    assert!(fold(vec![off_model.clone()], NOW).leases["dev"]
+        .drift
+        .is_empty());
+    let old = {
+        let mut event = off_model;
+        event.recorded_at = (NOW - 60 * MIN).to_string();
+        event
+    };
+    assert!(fold(vec![profile, old], NOW).leases["dev"].drift.is_empty());
+}
+
+#[test]
+fn unknown_kinds_are_read_leniently_and_change_nothing() {
+    let body = r#"{"id":"a000000000000001","kind":"pause","role":"dev","session":"s1","recorded_at":"7","note":"written by a newer cort"}"#;
+    let event = role::parse_event(body).unwrap();
+    assert_eq!(event.kind, RoleEventKind::Unknown);
+    assert_eq!(event.role.as_deref(), Some("dev"));
+    assert_eq!(event.recorded_at, "7");
+    let cast = fold(vec![event], NOW);
+    assert!(cast.definitions.is_empty() && cast.placements.is_empty() && cast.leases.is_empty());
+    // A known kind whose fields do not parse is an error, and so is a body that is not JSON.
+    assert!(role::parse_event(
+        r#"{"id":"x","kind":"define","stale_after":"soon","recorded_at":"1"}"#
+    )
+    .is_err());
+    assert!(role::parse_event(r#"{"id":"x","kind":"claim"}"#).is_err());
+    assert!(role::parse_event("not json").is_err());
+    // A stored event round-trips through its own serialization.
+    let mut event = define("a000000000000002", 3, "coordinator");
+    event.deputy = Some(true);
+    event.stale_after = Some(12);
+    let back = role::parse_event(&serde_json::to_string(&event).unwrap()).unwrap();
+    assert_eq!(back, event);
+}
+
+#[test]
+fn role_names_must_fit_the_shape() {
+    for good in ["c", "coordinator", "dev-2", "0ops", &"x".repeat(40)] {
+        assert!(role::valid_role_name(good), "{good}");
+        assert!(role::check_role_name(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "",
+        "-lead",
+        "Upper",
+        "under_score",
+        "spaced name",
+        "中文",
+        &"x".repeat(41),
+        "dot.name",
+    ] {
+        assert!(!role::valid_role_name(bad), "{bad}");
+        let error = role::check_role_name(bad).unwrap_err();
+        assert!(error.starts_with("role_name_invalid"), "{error}");
+    }
+}
+
+#[test]
+fn held_by_lists_the_session_leases_that_stand() {
+    let events = vec![
+        claim("a000000000000001", NOW - MIN, "dev", "s1"),
+        claim("a000000000000002", NOW - 2 * MIN, "ops", "s1"),
+        claim("a000000000000003", NOW - 3 * MIN, "web", "s2"),
+        release("a000000000000004", NOW - MIN, "web", "s2"),
+    ];
+    let cast: Cast = fold(events, NOW);
+    let held: Vec<&str> = cast.held_by("s1").iter().map(|l| l.role.as_str()).collect();
+    assert_eq!(held, ["dev", "ops"]);
+    assert!(cast.held_by("s2").is_empty());
+}
+
+#[test]
+fn define_priority_defaults_to_100_and_replaces_wholesale() {
+    let mut low = define("a000000000000001", 1, "dev");
+    low.priority = Some(5);
+    let cast = fold(vec![low.clone()], NOW);
+    assert_eq!(cast.definitions["dev"].priority, 5);
+    assert_eq!(role::DEFAULT_PRIORITY, 100);
+    // Absent means the default, and a re-define without --priority resets it wholesale.
+    let cast = fold(vec![low, define("a000000000000002", 2, "dev")], NOW);
+    assert_eq!(cast.definitions["dev"].priority, role::DEFAULT_PRIORITY);
+    // The first-define time is the earliest define ever recorded, not the winning one's.
+    assert_eq!(cast.first_defined_at["dev"], "1");
+}
+
+#[test]
+fn a_held_role_beats_a_free_assigned_one() {
+    // The session holds web live while dev sits free on this host: the held role wins, because a
+    // resume or a compaction must keep its role rather than migrate to a free placement.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "dev", "nuc"),
+            claim("a000000000000002", NOW - MIN, "web", "s9"),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Held { role: "web".into() }
+    );
+}
+
+#[test]
+fn assigned_roles_order_by_priority_then_first_define_then_name() {
+    fn prio(id: &str, at: i128, name: &str, priority: u32) -> RoleEvent {
+        let mut event = define(id, at, name);
+        event.priority = Some(priority);
+        event
+    }
+    // Priority beats name: zz wins though its name sorts last and it was defined last.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "dev", "nuc"),
+            assign("a000000000000002", 2, "zz", "nuc"),
+            define("a000000000000003", 3, "dev"),
+            prio("a000000000000004", 4, "zz", 1),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "zz".into() }
+    );
+    // A priority tie breaks by the role's FIRST define time, not the winning define's: mm was
+    // first defined at 10, bb at 20, and bb's re-define at 30 does not move it ahead of mm.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "mm", "nuc"),
+            assign("a000000000000002", 2, "bb", "nuc"),
+            define("a000000000000003", 10, "mm"),
+            define("a000000000000004", 20, "bb"),
+            define("a000000000000005", 30, "bb"),
+        ],
+        NOW,
+    );
+    assert_eq!(cast.definitions["bb"].definition_id, "a000000000000005");
+    assert_eq!(cast.first_defined_at["bb"], "20");
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "mm".into() }
+    );
+    // But the priority itself comes from the winning define: bb re-defined with priority 1
+    // beats mm's earlier first define.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "mm", "nuc"),
+            assign("a000000000000002", 2, "bb", "nuc"),
+            define("a000000000000003", 10, "mm"),
+            define("a000000000000004", 20, "bb"),
+            prio("a000000000000005", 30, "bb", 1),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "bb".into() }
+    );
+    // Name breaks a tie of priority and first-define instant.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "nn", "nuc"),
+            assign("a000000000000002", 2, "mm", "nuc"),
+            define("a000000000000003", 10, "nn"),
+            define("a000000000000004", 10, "mm"),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "mm".into() }
+    );
+    // A placement with no definition sorts after every defined one, whatever its name.
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "aa", "nuc"),
+            assign("a000000000000002", 2, "zz", "nuc"),
+            prio("a000000000000003", 10, "zz", 9),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "zz".into() }
+    );
+    let cast = fold(
+        vec![
+            assign("a000000000000001", 1, "bb", "nuc"),
+            assign("a000000000000002", 2, "aa", "nuc"),
+        ],
+        NOW,
+    );
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "aa".into() }
+    );
+}
+
+#[test]
+fn resolve_role_follows_the_wake_order() {
+    fn cast_with(events: Vec<RoleEvent>) -> Cast {
+        fold(events, NOW)
+    }
+    // Explicit beats everything, including a role this session holds.
+    let cast = cast_with(vec![claim("a000000000000001", NOW - MIN, "dev", "s1")]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s1", Some("ops")),
+        Resolution::Explicit { role: "ops".into() }
+    );
+    // A role assigned to this host with a free lease resolves as assigned.
+    let cast = cast_with(vec![
+        assign("a000000000000001", 1, "ops", "nuc"),
+        assign("a000000000000002", 2, "dev", "nuc"),
+    ]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "dev".into() }
+    );
+    // A stale assigned lease is still resolvable (a takeover waiting to happen); a live lease
+    // held by another session is not, and the session's own live role wins over every free
+    // placement.
+    let cast = cast_with(vec![
+        assign("a000000000000001", 1, "ops", "nuc"),
+        assign("a000000000000002", 2, "dev", "nuc"),
+        claim("a000000000000003", NOW - 60 * MIN, "ops", "someone"),
+        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
+        claim("a000000000000005", NOW - MIN, "web", "s9"),
+    ]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Held { role: "web".into() }
+    );
+    // Without a role of its own, the stale assigned one is the takeover waiting to happen.
+    let cast = cast_with(vec![
+        assign("a000000000000001", 1, "ops", "nuc"),
+        assign("a000000000000002", 2, "dev", "nuc"),
+        claim("a000000000000003", NOW - 60 * MIN, "ops", "someone"),
+        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
+    ]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Assigned { role: "ops".into() }
+    );
+    let cast = cast_with(vec![
+        assign("a000000000000001", 1, "dev", "nuc"),
+        claim("a000000000000002", NOW - MIN, "dev", "elsewhere"),
+        claim("a000000000000003", NOW - MIN, "web", "s9"),
+    ]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Held { role: "web".into() }
+    );
+    // Nothing resolves: the answer names this host's assigned roles and their holders.
+    let cast = cast_with(vec![
+        assign("a000000000000001", 1, "ops", "nuc"),
+        assign("a000000000000002", 2, "dev", "mac"),
+        claim("a000000000000003", NOW - MIN, "ops", "elsewhere"),
+        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
+    ]);
+    match resolve_role(&cast, "nuc", "s9", None) {
+        Resolution::Unknown { assigned, holders } => {
+            assert_eq!(assigned, ["ops"]);
+            assert_eq!(holders.len(), 1);
+            assert_eq!(holders[0].session, "elsewhere");
+            assert_eq!(holders[0].state, LeaseState::Live);
+        }
+        other => panic!("expected Unknown, got {other:?}"),
+    }
+    // Roles on other hosts never resolve for this one.
+    let cast = cast_with(vec![assign("a000000000000001", 1, "dev", "mac")]);
+    assert_eq!(
+        resolve_role(&cast, "nuc", "s9", None),
+        Resolution::Unknown {
+            assigned: Vec::new(),
+            holders: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn account_resolution_follows_the_documented_order() {
+    assert_eq!(
+        resolve_account(Some(" explicit "), Some("env"), Some("/home/x/.claude")),
+        "explicit"
+    );
+    assert_eq!(
+        resolve_account(None, Some(" env-account "), Some("/home/x/.claude")),
+        "env-account"
+    );
+    assert_eq!(
+        resolve_account(None, Some("  "), Some("/home/me/.config/claude-here")),
+        "claude-here"
+    );
+    assert_eq!(resolve_account(None, None, Some("/")), "default");
+    assert_eq!(resolve_account(None, None, None), "default");
+    // A basename this build cannot use is skipped, not recorded.
+    assert_eq!(
+        resolve_account(None, None, Some("/home/me/\u{7}bad")),
+        "default"
+    );
+}

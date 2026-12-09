@@ -28,13 +28,16 @@ store module only reads and writes.
 ```
 cort role define <role> [--duties T] [--keeps T] [--may T] [--must-not T] [--answers-to <role>]
                         [--if-coordinator-absent T] [--deputy] [--model M] [--account A]
-                        [--host-kind T] [--stale-after <minutes>] [--quote "<human's words>"]
+                        [--host-kind T] [--stale-after <minutes>] [--priority <n>]
+                        [--quote "<human's words>"]
 cort role show [<role>]          # the cast list, or one role card
 ```
 
 A `define` replaces the previous definition of that role wholesale (latest `recorded_at` wins; a field
 not given is absent, not inherited). `--model`/`--account` form the **session profile** used by the
 drift check; `--host-kind` is advisory text for the coordinator. `--stale-after` defaults to 30.
+`--priority` is an integer, defaults to 100, and lower sorts first when several roles could resolve
+for one host (§7 orders by it, then by the role's first define time, then by name).
 `coordinator` is an ordinary role name; `--deputy` marks a role that may take over the coordinator
 lease when it is stale. Role names: `[a-z0-9][a-z0-9-]{0,39}`.
 
@@ -43,7 +46,8 @@ lease when it is stale. Role names: `[a-z0-9][a-z0-9-]{0,39}`.
 Records where a role should live, for this project. Several hosts may carry one role and one host may
 carry several roles. Assign/unassign/release of another session's lease are refused unless the acting
 session holds the live `coordinator` lease (session from `--session` or the hook), or `--as human` is
-given (recorded, not verified). A session holding a lease on another role is refused (`role_not_permitted`).
+given (recorded, not verified). A session holding a **live** lease on another role is refused
+(`role_not_permitted`); its own stale leftover does not block a claim.
 
 ## 4. The lease
 
@@ -67,7 +71,9 @@ cort role who                     # holders: role, session, host, model, account
   role's profile, when the profile names one. Shown in `who` and in the wake brief; never enforced.
 - Renewal: the `PreToolUse` hook (`hook-suggest`) kicks a background `cort role renew --background`
   at most once per 5 minutes per session (local marker under the memory data directory), never making
-  the hook wait. The renew writes one `renew` event per role this session holds live.
+  the hook wait. The renew writes one `renew` event per role this session still holds — live, or
+  stale because it sat idle past `stale-after` with nobody taking over (still the holder). A lease
+  another session took over is never renewed.
 
 ## 5. Handoffs: `cort snap` and `cort sleep`
 
@@ -113,9 +119,12 @@ cort wake trust <probe-sha8|all-listed>     # local, per machine
 `UserPromptSubmit` like recall), with its own budget, so `hook-recall`'s ledger/reminders/questions/notes
 (9.5 kB) are untouched. `cort wake [--role R]` prints the same brief by hand.
 
-Steps: read the three tables in one pipeline → resolve the role (`--role` > a role assigned to this
-host for this project whose lease is free or stale, first by name > the role this session already holds
-> `unknown`) → on `startup`/`clear`, claim it (a `resume`/`compact` re-reads its own lease and renews it)
+Steps: read the three tables in one pipeline → resolve the role (`--role` > the role this session
+already holds live, so a `resume`/`compact` keeps it > a role assigned to this host for this project
+whose lease is free or stale, ordered by the definition's priority (lower first), then the role's
+**first** define time (the earliest define event ever recorded for it, not the winning one), then
+name — a placement for a role with no definition sorts last, by name; never database order >
+`unknown`) → on `startup`/`clear`, claim it (a `resume`/`compact` re-reads its own lease and renews it)
 → run trusted probes → print.
 
 Brief, ≤ 60 lines and ≤ 6000 bytes, data not instructions, in this order; each section degrades to a

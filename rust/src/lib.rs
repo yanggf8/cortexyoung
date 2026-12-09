@@ -37,6 +37,8 @@ pub mod remind_snapshot;
 pub mod remind_store;
 pub mod remote;
 pub mod render;
+pub mod role;
+pub mod role_store;
 pub mod scan;
 pub mod settings;
 pub mod settings_kimi;

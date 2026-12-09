@@ -1,0 +1,902 @@
+//! Storage for `cort role`: append-only role events in the ledger's Turso database.
+//! Reads cover the project's alias component; writes go under the current project id and use
+//! the ledger's checked-write rule (insert by id, read the id back when the response is lost).
+
+use crate::memory_store::{
+    execute_provisioned, outcome_unknown, pipeline_provisioned, project, Ledger, LedgerError,
+    COMPONENT,
+};
+use crate::remote::{Cell, Stmt};
+use crate::role::{self, kind_name, Cast, Lease, LeaseState, RoleEvent, RoleEventKind};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const INSERT: &str = "INSERT OR IGNORE INTO project_roles (project, id, body) VALUES (?, ?, ?)";
+const FIND: &str = "SELECT 1 FROM project_roles WHERE project = ? AND id = ?";
+
+/// `coordinator` is an ordinary role name; §3 hangs the placement and release authority on it.
+pub const COORDINATOR: &str = "coordinator";
+
+/// Who is acting: the session (from `--session` or, later, the hook payload; `default` when
+/// neither), this machine's host, and the session profile §4's drift check reads (model from
+/// `--model` or the payload; account from `--account`, else `CORT_ACCOUNT`, else the
+/// `CLAUDE_CONFIG_DIR` basename, else `default`).
+pub struct Identity {
+    pub session: String,
+    pub host: String,
+    pub model: Option<String>,
+    pub account: String,
+}
+
+impl Identity {
+    pub fn new(
+        session: Option<&str>,
+        model: Option<&str>,
+        account: Option<&str>,
+    ) -> Result<Self, LedgerError> {
+        let session = session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        role::validate_session(&session)?;
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        if let Some(model) = &model {
+            role::validate_identity_field("model", model)?;
+        }
+        let account = role::resolve_account(
+            account,
+            std::env::var("CORT_ACCOUNT").ok().as_deref(),
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+        );
+        role::validate_identity_field("account", &account)?;
+        Ok(Identity {
+            session,
+            host: crate::measure::host_name(),
+            model,
+            account,
+        })
+    }
+}
+
+/// Every role event of the component. The read carries no `CREATE`: when the server reports a
+/// table missing the tables are created and the read repeated, so a fresh database answers with
+/// no events rather than an error.
+pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>, LedgerError> {
+    let sql = format!("SELECT project, body FROM project_roles WHERE project IN ({COMPONENT})");
+    let results = pipeline_provisioned(
+        ledger.db(),
+        &[Stmt::new(sql, vec![Cell::Text(project.into())])],
+    )
+    .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
+        .rows;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(Cell::Text(body)) = row.get(1) else {
+            return Err(LedgerError::Message("invalid remote role row".into()));
+        };
+        let event = role::parse_event(body)
+            .map_err(|e| LedgerError::Message(format!("invalid remote role row: {e}")))?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// The folded component and the fold's `now`.
+fn load(ledger: &Ledger, project: &str) -> Result<(Cast, i128), LedgerError> {
+    let events = read_events_with(ledger, project)?;
+    let now = crate::remind_store::now_ns()?;
+    Ok((role::fold(events, now), now))
+}
+
+fn new_event(
+    kind: RoleEventKind,
+    seed: &str,
+    harness: Option<String>,
+) -> Result<RoleEvent, LedgerError> {
+    let timestamp = crate::remind_store::now_ns()?;
+    let machine = crate::usage::machine_id();
+    let digest = crate::memory::hash(
+        format!("{}\0{seed}\0{machine}\0{timestamp}", kind_name(kind)).as_bytes(),
+    );
+    Ok(RoleEvent {
+        id: digest[..16].to_string(),
+        kind,
+        role: None,
+        duties: None,
+        keeps: None,
+        may: None,
+        must_not: None,
+        answers_to: None,
+        if_coordinator_absent: None,
+        deputy: None,
+        model: None,
+        account: None,
+        host_kind: None,
+        stale_after: None,
+        priority: None,
+        quote: None,
+        host: None,
+        session: None,
+        why: None,
+        by: None,
+        as_human: None,
+        recorded_at: timestamp.to_string(),
+        recorded_machine: Some(machine.to_string()),
+        recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
+        harness,
+    })
+}
+
+/// Insert one event by id. A lost response is settled by reading the id back: found means it
+/// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
+fn write_event(ledger: &Ledger, project: &str, event: &RoleEvent) -> Result<(), LedgerError> {
+    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    let args = vec![
+        Cell::Text(project.into()),
+        Cell::Text(event.id.clone()),
+        Cell::Text(body),
+    ];
+    match execute_provisioned(ledger.db(), INSERT, args) {
+        Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 => Err(LedgerError::Message(format!(
+            "role event {} already exists; nothing was written",
+            event.id
+        ))),
+        Ok(_) => Err(LedgerError::Message(
+            "insert affected more than one row".into(),
+        )),
+        Err(error) if outcome_unknown(error.kind) => match ledger.db().execute(
+            FIND,
+            vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
+        ) {
+            Ok(found) if !found.rows.is_empty() => Ok(()),
+            Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            Err(_) => Err(LedgerError::OutcomeUnknown {
+                id: event.id.clone(),
+                key: event.role.clone(),
+                kind: error.kind,
+            }),
+        },
+        Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+    }
+}
+
+/// §3's authority: only a session holding the live `coordinator` lease, or `--as human`
+/// (recorded, not verified), may assign, unassign, or release another session's lease.
+fn authority(cast: &Cast, session: &str, as_human: Option<&str>) -> Result<(), LedgerError> {
+    if as_human.is_some() {
+        return Ok(());
+    }
+    let coordinator_live = cast
+        .leases
+        .get(COORDINATOR)
+        .is_some_and(|l| l.state == LeaseState::Live && l.session == session);
+    if coordinator_live {
+        return Ok(());
+    }
+    Err(LedgerError::Refused {
+        code: "role_not_permitted",
+        message: format!(
+            "only the live {COORDINATOR} lease or --as human may do this; session {session} holds neither"
+        ),
+        detail: json!({"session": session}),
+    })
+}
+
+fn lease_json(lease: &Lease) -> Value {
+    let mut value = json!({
+        "role": lease.role,
+        "session": lease.session,
+        "host": lease.host,
+        "model": lease.model,
+        "account": lease.account,
+        "claimed_at": lease.claimed_at,
+        "last_seen": lease.last_seen,
+        "state": lease.state,
+        "ended_with_sleep": lease.ended_with_sleep,
+    });
+    if !lease.drift.is_empty() {
+        value["drift"] = json!(lease.drift);
+    }
+    value
+}
+
+fn hosts_of(cast: &Cast, role: &str) -> Vec<String> {
+    cast.placements
+        .iter()
+        .filter(|p| p.role == role)
+        .map(|p| p.host.clone())
+        .collect()
+}
+
+/// One role as `cort role show <role>` prints it: the card (or `defined: false`), the hosts it is
+/// assigned to, and its lease when one stands.
+fn role_json(cast: &Cast, role: &str) -> Value {
+    let mut value = match cast.definitions.get(role) {
+        Some(definition) => serde_json::to_value(definition).unwrap_or(Value::Null),
+        None => json!({"role": role, "defined": false}),
+    };
+    value["assigned_hosts"] = json!(hosts_of(cast, role));
+    if let Some(lease) = cast.leases.get(role) {
+        value["lease"] = lease_json(lease);
+    }
+    value
+}
+
+pub fn define(
+    root: &Path,
+    args: role::DefineArgs,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    define_with(root, args, harness, &Ledger::open()?)
+}
+
+pub fn define_with(
+    root: &Path,
+    args: role::DefineArgs,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    role::validate_define(&args)?;
+    let project = project(root)?;
+    let mut event = new_event(RoleEventKind::Define, &args.role, harness)?;
+    event.role = Some(args.role.clone());
+    event.duties = args.duties;
+    event.keeps = args.keeps;
+    event.may = args.may;
+    event.must_not = args.must_not;
+    event.answers_to = args.answers_to;
+    event.if_coordinator_absent = args.if_coordinator_absent;
+    event.deputy = args.deputy.then_some(true);
+    event.model = args.model;
+    event.account = args.account;
+    event.host_kind = args.host_kind;
+    event.stale_after = args.stale_after;
+    event.priority = args.priority;
+    event.quote = args.quote;
+    write_event(ledger, &project, &event)?;
+    // A define has no refusal logic, so the event itself is the whole truth; folding it alone
+    // answers without a second network round trip.
+    let now = crate::remind_store::now_ns()?;
+    let cast = role::fold(vec![event.clone()], now);
+    let definition = cast
+        .definitions
+        .get(&args.role)
+        .map(|d| serde_json::to_value(d).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    Ok(json!({"outcome": "defined", "definition": definition}))
+}
+
+pub fn show(root: &Path, role_name: Option<&str>) -> Result<Value, LedgerError> {
+    show_with(root, role_name, &Ledger::open()?)
+}
+
+pub fn show_with(
+    root: &Path,
+    role_name: Option<&str>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    if let Some(name) = role_name {
+        // The name rule needs no network, so it is refused before the read.
+        role::check_role_name(name)?;
+    }
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project)?;
+    match role_name {
+        Some(name) => Ok(json!({"project_id": project, "role": role_json(&cast, name)})),
+        None => {
+            // The cast list covers every named role: defined, placed, or leased.
+            let mut names: std::collections::BTreeSet<&str> =
+                cast.definitions.keys().map(String::as_str).collect();
+            for placement in &cast.placements {
+                names.insert(placement.role.as_str());
+            }
+            for lease in cast.leases.values() {
+                names.insert(lease.role.as_str());
+            }
+            Ok(json!({
+                "project_id": project,
+                "roles": names.iter().map(|n| role_json(&cast, n)).collect::<Vec<_>>(),
+                "placements": cast.placements.iter().collect::<Vec<&crate::role::Placement>>(),
+            }))
+        }
+    }
+}
+
+/// `cort role who`: every standing lease (live or stale), never a released one.
+pub fn who(root: &Path) -> Result<Value, LedgerError> {
+    who_with(root, &Ledger::open()?)
+}
+
+pub fn who_with(root: &Path, ledger: &Ledger) -> Result<Value, LedgerError> {
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project)?;
+    let holders: Vec<Value> = cast
+        .leases
+        .values()
+        .filter(|l| l.state != LeaseState::Released)
+        .map(lease_json)
+        .collect();
+    Ok(json!({"project_id": project, "holders": holders}))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placement_write(
+    root: &Path,
+    kind: RoleEventKind,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    role::check_role_name(role_name)?;
+    role::validate_host(host)?;
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    authority(&cast, &identity.session, as_human)?;
+    let mut event = new_event(kind, &format!("{role_name}\0{host}"), harness)?;
+    event.role = Some(role_name.to_string());
+    event.host = Some(host.to_string());
+    event.session = Some(identity.session.clone());
+    if let Some(as_human) = as_human {
+        event.as_human = Some(as_human.to_string());
+    }
+    write_event(ledger, &project, &event)?;
+    let outcome = match kind {
+        RoleEventKind::Assign => "assigned",
+        _ => "unassigned",
+    };
+    Ok(json!({"outcome": outcome, "role": role_name, "host": host, "event": event.id}))
+}
+
+pub fn assign(
+    root: &Path,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    assign_with(
+        root,
+        role_name,
+        host,
+        identity,
+        as_human,
+        harness,
+        &Ledger::open()?,
+    )
+}
+
+pub fn assign_with(
+    root: &Path,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    placement_write(
+        root,
+        RoleEventKind::Assign,
+        role_name,
+        host,
+        identity,
+        as_human,
+        harness,
+        ledger,
+    )
+}
+
+pub fn unassign(
+    root: &Path,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    unassign_with(
+        root,
+        role_name,
+        host,
+        identity,
+        as_human,
+        harness,
+        &Ledger::open()?,
+    )
+}
+
+pub fn unassign_with(
+    root: &Path,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    placement_write(
+        root,
+        RoleEventKind::Unassign,
+        role_name,
+        host,
+        identity,
+        as_human,
+        harness,
+        ledger,
+    )
+}
+
+fn held<'a>(cast: &'a Cast, role: &str) -> Option<&'a Lease> {
+    cast.leases.get(role)
+}
+
+/// §3's `role_held` refusal: the holder, its host and its last seen, nothing written.
+fn role_held(role_name: &str, lease: &Lease) -> LedgerError {
+    let host = lease.host.as_deref().unwrap_or("-");
+    LedgerError::Refused {
+        code: "role_held",
+        message: format!(
+            "role {role_name} is held {} by {} on {host} (last seen {})",
+            lease.state.as_str(),
+            lease.session,
+            lease.last_seen
+        ),
+        detail: json!({
+            "role": role_name,
+            "holder": lease.session,
+            "holder_host": lease.host,
+            "last_seen": lease.last_seen,
+            "state": lease.state.as_str(),
+        }),
+    }
+}
+
+pub fn claim(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    claim_with(root, role_name, identity, harness, &Ledger::open()?)
+}
+
+pub fn claim_with(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    role::check_role_name(role_name)?;
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    // §3: a session holding a **live** lease on another role is refused; a stale leftover of its
+    // own must not block (it is a takeover candidate or about to be renewed, not a second post).
+    for other in cast
+        .leases
+        .values()
+        .filter(|l| l.session == identity.session && l.state == LeaseState::Live)
+    {
+        if other.role != role_name {
+            return Err(LedgerError::Refused {
+                code: "role_not_permitted",
+                message: format!(
+                    "session {} already holds role {}; release it before claiming {role_name}",
+                    identity.session, other.role
+                ),
+                detail: json!({"role": role_name, "held": other.role}),
+            });
+        }
+    }
+    // A live lease held by another session refuses the claim; a stale one is a takeover.
+    let takeover = match held(&cast, role_name) {
+        Some(lease) if lease.state == LeaseState::Live && lease.session != identity.session => {
+            return Err(role_held(role_name, lease));
+        }
+        Some(lease) if lease.state == LeaseState::Stale => Some(json!({
+            "previous_holder": lease.session,
+            "host": lease.host,
+            "last_seen": lease.last_seen,
+            "ended_with_sleep": lease.ended_with_sleep,
+        })),
+        _ => None,
+    };
+    let mut event = new_event(
+        RoleEventKind::Claim,
+        &format!("{role_name}\0{}", identity.session),
+        harness,
+    )?;
+    event.role = Some(role_name.to_string());
+    event.session = Some(identity.session.clone());
+    event.host = Some(identity.host.clone());
+    event.model = identity.model.clone();
+    event.account = Some(identity.account.clone());
+    write_event(ledger, &project, &event)?;
+    // Concurrency: claim writes, then re-reads and folds; the earliest live claim wins, and a
+    // loser writes a release for itself and reports `role_held`. The write is confirmed, so a
+    // re-read that fails is a committed-but-unverified claim, never "nothing was written".
+    let (after, _) = load(ledger, &project).map_err(|e| LedgerError::CommittedUnverified {
+        id: event.id.clone(),
+        kind: match e {
+            LedgerError::Remote(kind) | LedgerError::NotRecorded { kind } => kind,
+            _ => crate::remote::ErrorKind::Sql,
+        },
+    })?;
+    let winner = held(&after, role_name).filter(|l| l.state != LeaseState::Released);
+    match winner {
+        Some(lease) if lease.session == identity.session => {
+            let mut out = json!({
+                "outcome": "claimed",
+                "role": role_name,
+                "lease": lease_json(lease),
+            });
+            if let Some(takeover) = takeover {
+                out["takeover"] = takeover;
+            }
+            Ok(out)
+        }
+        winner => {
+            let mut release = new_event(
+                RoleEventKind::Release,
+                &format!("{role_name}\0{}", identity.session),
+                None,
+            )?;
+            release.role = Some(role_name.to_string());
+            release.session = Some(identity.session.clone());
+            release.why = Some("lost_claim".to_string());
+            write_event(ledger, &project, &release)?;
+            Err(match winner {
+                Some(lease) => role_held(role_name, lease),
+                None => LedgerError::Message(format!(
+                    "role event {} was written but the re-read shows no lease for {role_name}; run `cort role who` before re-running",
+                    event.id
+                )),
+            })
+        }
+    }
+}
+
+pub fn release(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    holder: Option<&str>,
+    why: Option<String>,
+    as_human: Option<&str>,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    release_with(
+        root,
+        role_name,
+        identity,
+        holder,
+        why,
+        as_human,
+        harness,
+        &Ledger::open()?,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn release_with(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    holder: Option<&str>,
+    why: Option<String>,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    role::check_role_name(role_name)?;
+    if let Some(why) = &why {
+        role::validate_why(why)?;
+    }
+    let target = holder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&identity.session)
+        .to_string();
+    role::validate_session(&target)?;
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    // Releasing another session's lease needs §3's authority; one's own does not.
+    if target != identity.session {
+        authority(&cast, &identity.session, as_human)?;
+    }
+    match held(&cast, role_name) {
+        Some(lease) if lease.session == target && lease.state != LeaseState::Released => {}
+        _ => {
+            return Err(LedgerError::Refused {
+                code: "role_not_held",
+                message: format!(
+                    "session {target} does not hold a lease on {role_name}; nothing was written"
+                ),
+                detail: json!({"role": role_name, "session": target}),
+            })
+        }
+    }
+    let mut event = new_event(
+        RoleEventKind::Release,
+        &format!("{role_name}\0{target}"),
+        harness,
+    )?;
+    event.role = Some(role_name.to_string());
+    event.session = Some(target.clone());
+    event.why = why;
+    if target != identity.session {
+        event.by = Some(identity.session.clone());
+    }
+    if let Some(as_human) = as_human {
+        event.as_human = Some(as_human.to_string());
+    }
+    write_event(ledger, &project, &event)?;
+    let mut out = json!({
+        "outcome": "released",
+        "role": role_name,
+        "session": target,
+        "event": event.id,
+    });
+    if let Some(why) = &event.why {
+        out["event_why"] = json!(why);
+    }
+    Ok(out)
+}
+
+pub fn renew(
+    root: &Path,
+    identity: &Identity,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    renew_with(root, identity, harness, &Ledger::open()?)
+}
+
+/// One renew event per role this session still holds — live, or stale because it sat idle past
+/// `stale-after` with nobody taking over (it is still the holder, so the renew revives the
+/// lease). A lease another session took over is never renewed. A session holding none is a
+/// no-op.
+pub fn renew_with(
+    root: &Path,
+    identity: &Identity,
+    harness: Option<String>,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    let project = project(root)?;
+    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let standing: Vec<&Lease> = cast
+        .leases
+        .values()
+        .filter(|l| l.session == identity.session && l.state != LeaseState::Released)
+        .collect();
+    let mut renewed = Vec::new();
+    for lease in standing {
+        let mut event = new_event(
+            RoleEventKind::Renew,
+            &format!("{}\0{}", lease.role, identity.session),
+            harness.clone(),
+        )?;
+        event.role = Some(lease.role.clone());
+        event.session = Some(identity.session.clone());
+        event.host = Some(identity.host.clone());
+        event.model = identity.model.clone();
+        event.account = Some(identity.account.clone());
+        write_event(ledger, &project, &event)?;
+        renewed.push(lease.role.clone());
+    }
+    if renewed.is_empty() {
+        Ok(json!({"outcome": "noop"}))
+    } else {
+        Ok(json!({"outcome": "renewed", "roles": renewed}))
+    }
+}
+
+/// One lean field, reminders' rule: control characters become spaces and an empty value prints
+/// as `-`, because `read` collapses runs of tabs.
+fn lean_field(s: &str) -> String {
+    crate::remind_store::lean_field(s)
+}
+
+fn lean_session8(session: &str) -> String {
+    lean_field(&session.chars().take(8).collect::<String>())
+}
+
+/// `-f lean` for `cort role <verb>`: one line per item, no field ever empty. `who` prints
+/// `role session8 host model account live|stale last_seen drift`; `show` prints one line per
+/// role (`role hosts session8 state`) or a `key value` card for one role.
+pub fn render_lean(verb: &str, payload: &Value) -> String {
+    let mut out = String::new();
+    match verb {
+        "define" => {
+            out.push_str(&format!(
+                "defined {}\n",
+                lean_field(payload["definition"]["role"].as_str().unwrap_or(""))
+            ));
+        }
+        "assign" | "unassign" => {
+            out.push_str(&format!(
+                "{} {} {}\n",
+                lean_field(payload["outcome"].as_str().unwrap_or("")),
+                lean_field(payload["role"].as_str().unwrap_or("")),
+                lean_field(payload["host"].as_str().unwrap_or(""))
+            ));
+        }
+        "claim" => {
+            let mut line = format!(
+                "claimed {}",
+                lean_field(payload["role"].as_str().unwrap_or(""))
+            );
+            if let Some(previous) = payload["takeover"]["previous_holder"].as_str() {
+                line.push_str(&format!(" takeover from {}", lean_session8(previous)));
+            }
+            line.push('\n');
+            out.push_str(&line);
+        }
+        "release" => {
+            out.push_str(&format!(
+                "released {} {} {}\n",
+                lean_field(payload["role"].as_str().unwrap_or("")),
+                lean_session8(payload["session"].as_str().unwrap_or("")),
+                lean_field(payload["event_why"].as_str().unwrap_or(""))
+            ));
+        }
+        "renew" => {
+            let roles: Vec<&str> = payload["roles"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if roles.is_empty() {
+                out.push_str("noop\n");
+            } else {
+                for role in roles {
+                    out.push_str(&format!("renewed {}\n", lean_field(role)));
+                }
+            }
+        }
+        "who" => {
+            for lease in payload["holders"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let drift = lease["drift"]
+                    .as_array()
+                    .map(|d| {
+                        d.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    lean_field(lease["role"].as_str().unwrap_or("")),
+                    lean_session8(lease["session"].as_str().unwrap_or("")),
+                    lean_field(lease["host"].as_str().unwrap_or("")),
+                    lean_field(lease["model"].as_str().unwrap_or("")),
+                    lean_field(lease["account"].as_str().unwrap_or("")),
+                    lean_field(lease["state"].as_str().unwrap_or("")),
+                    lean_field(lease["last_seen"].as_str().unwrap_or("")),
+                    lean_field(&drift),
+                ));
+            }
+        }
+        "show" => {
+            if let Some(roles) = payload["roles"].as_array() {
+                for role in roles {
+                    let lease = &role["lease"];
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\t{}\n",
+                        lean_field(role["role"].as_str().unwrap_or("")),
+                        lean_field(
+                            &role["assigned_hosts"]
+                                .as_array()
+                                .map(|hosts| {
+                                    hosts
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .unwrap_or_default()
+                        ),
+                        lean_session8(lease["session"].as_str().unwrap_or("")),
+                        lean_field(lease["state"].as_str().unwrap_or("")),
+                    ));
+                }
+            } else {
+                let role = &payload["role"];
+                let mut lines = vec![format!(
+                    "role\t{}",
+                    lean_field(role["role"].as_str().unwrap_or(""))
+                )];
+                if role.get("defined").is_some_and(Value::is_boolean) {
+                    lines.push("defined\tfalse".to_string());
+                } else {
+                    for (key, label) in [
+                        ("duties", "duties"),
+                        ("keeps", "keeps"),
+                        ("may", "may"),
+                        ("must_not", "must_not"),
+                        ("answers_to", "answers_to"),
+                        ("if_coordinator_absent", "if_coordinator_absent"),
+                        ("host_kind", "host_kind"),
+                        ("quote", "quote"),
+                        ("model", "model"),
+                        ("account", "account"),
+                    ] {
+                        lines.push(format!(
+                            "{label}\t{}",
+                            lean_field(role[key].as_str().unwrap_or(""))
+                        ));
+                    }
+                    lines.push(format!(
+                        "deputy\t{}",
+                        lean_field(if role["deputy"].as_bool().unwrap_or(false) {
+                            "true"
+                        } else {
+                            "false"
+                        })
+                    ));
+                    lines.push(format!(
+                        "stale_after\t{}",
+                        lean_field(&role["stale_after"].as_u64().unwrap_or(0).to_string())
+                    ));
+                    lines.push(format!(
+                        "priority\t{}",
+                        lean_field(&role["priority"].as_u64().unwrap_or(0).to_string())
+                    ));
+                }
+                lines.push(format!(
+                    "assigned\t{}",
+                    lean_field(
+                        &role["assigned_hosts"]
+                            .as_array()
+                            .map(|hosts| {
+                                hosts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default()
+                    )
+                ));
+                if let Some(lease) = role.get("lease") {
+                    lines.push(format!(
+                        "lease_session\t{}",
+                        lean_session8(lease["session"].as_str().unwrap_or(""))
+                    ));
+                    lines.push(format!(
+                        "lease_state\t{}",
+                        lean_field(lease["state"].as_str().unwrap_or(""))
+                    ));
+                    lines.push(format!(
+                        "lease_last_seen\t{}",
+                        lean_field(lease["last_seen"].as_str().unwrap_or(""))
+                    ));
+                }
+                out.push_str(&format!("{}\n", lines.join("\n")));
+            }
+        }
+        _ => out.push_str(&format!(
+            "{}\n",
+            lean_field(payload["outcome"].as_str().unwrap_or(""))
+        )),
+    }
+    out
+}

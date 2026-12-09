@@ -1919,12 +1919,13 @@ impl Recorded {
     }
 }
 
-const ALL_TABLES: [&str; 5] = [
+const ALL_TABLES: [&str; 6] = [
     "project_aliases",
     "project_memory",
     "project_memory_lifecycle",
     "project_questions",
     "project_reminders",
+    "project_roles",
 ];
 
 /// Every read command that used to carry the `CREATE` prefix, by name.
@@ -1951,6 +1952,9 @@ fn read_commands() -> Vec<ReadCommand> {
         )
         .unwrap();
     }
+    fn role_who(f: &Recorded) {
+        cort::role_store::who_with(f.root(), &f.ledger).unwrap();
+    }
     vec![
         ("read", |f| {
             let project = memory_store::project(f.root()).unwrap();
@@ -1968,6 +1972,7 @@ fn read_commands() -> Vec<ReadCommand> {
         }),
         ("question list", question_list),
         ("remind list", remind_list),
+        ("role who", role_who),
     ]
 }
 

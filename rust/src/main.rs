@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 19] = [
+const KNOWN_COMMANDS: [&str; 20] = [
     "index",
     "status",
     "projects",
@@ -43,6 +43,7 @@ const KNOWN_COMMANDS: [&str; 19] = [
     "memory",
     "question",
     "remind",
+    "role",
     "measure",
     "hook-suggest",
     "hook-refresh",
@@ -68,6 +69,7 @@ fn usage_value() -> Value {
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "remind": "cort remind <add|list|defer|close> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
+            "role": "cort role <define|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
@@ -114,6 +116,15 @@ fn remind_usage_value() -> Value {
         RemindArgs::command(),
         "cort remind",
         "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset).",
+    )
+}
+
+/// `cort role --help`, rendered from `RoleArgs` as the remind usage is from `RemindArgs`.
+fn role_usage_value() -> Value {
+    verbs_usage_value(
+        RoleArgs::command(),
+        "cort role",
+        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign and releasing another session's lease need the live coordinator lease or --as human.",
     )
 }
 
@@ -230,13 +241,14 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question` or `remind`.
+/// `question`, `remind` or `role`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
     before_separator(args).any(|a| a == "--help" || a == "-h")
         || at(0, "help")
-        || ((at(0, "memory") || at(0, "question") || at(0, "remind")) && at(1, "help"))
+        || ((at(0, "memory") || at(0, "question") || at(0, "remind") || at(0, "role"))
+            && at(1, "help"))
 }
 
 /// `cort memory record --help` answers with `record` alone, and `cort memory notes --help` with
@@ -514,6 +526,12 @@ fn render_emit(emit: &Emit) -> String {
         .filter(|_| emit.format == Format::Lean)
     {
         cort::remind_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("role-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::role_store::render_lean(verb, &emit.payload)
     } else if emit.render_command == Some("hook-gate") && emit.format == Format::Lean {
         let p = &emit.payload;
         let field = |key: &str| match p.get(key) {
@@ -1115,6 +1133,162 @@ enum RemindAction {
     },
 }
 
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct RoleArgs {
+    #[command(subcommand)]
+    action: RoleAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum RoleAction {
+    /// Define (or replace wholesale) a role's card; a field not given is absent, not inherited.
+    Define {
+        role: String,
+        #[arg(long)]
+        duties: Option<String>,
+        #[arg(long)]
+        keeps: Option<String>,
+        #[arg(long)]
+        may: Option<String>,
+        #[arg(long = "must-not")]
+        must_not: Option<String>,
+        #[arg(long = "answers-to")]
+        answers_to: Option<String>,
+        #[arg(long = "if-coordinator-absent")]
+        if_coordinator_absent: Option<String>,
+        /// Marks a role that may take over the coordinator lease when it is stale.
+        #[arg(long)]
+        deputy: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long = "host-kind")]
+        host_kind: Option<String>,
+        /// Minutes a lease stays live without a claim or renew; 30 when omitted.
+        #[arg(long = "stale-after")]
+        stale_after: Option<u32>,
+        /// Placement priority; lower resolves first. 100 when omitted.
+        #[arg(long)]
+        priority: Option<u32>,
+        #[arg(long)]
+        quote: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The cast list, or one role's card.
+    Show {
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Record where a role should live; needs the live coordinator lease or --as human.
+    Assign {
+        role: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Remove a host's placement of a role; needs the live coordinator lease or --as human.
+    Unassign {
+        role: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Take a role's lease; refused (`role_held`) while another session holds it live, a
+    /// takeover when the previous lease is stale.
+    Claim {
+        role: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Release a lease (--holder for another session's, which needs the coordinator lease or
+    /// --as human).
+    Release {
+        role: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        holder: Option<String>,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Renew every lease this session holds live; no-op otherwise. --background prints nothing
+    /// and exits 0 on every path (a hook kicks it).
+    Renew {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        background: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Every standing lease: role, session, host, model, account, claimed, last seen,
+    /// live|stale, drift.
+    Who {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("from").required(true).multiple(false).args(["from_remote", "from_project"])))]
 struct AliasWriteArgs {
@@ -1297,6 +1471,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
+        Some("role") => cmd_role(&args[1..], usage),
         Some("measure") => cmd_measure(&args[1..], usage),
         Some("hook-suggest") => cmd_hook_suggest(&args[1..], usage),
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
@@ -3659,6 +3834,257 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
     })
 }
 
+/// Write and read failures keep the memory vocabulary but name `cort role who` as the way to
+/// settle an outcome. A `Refused` (role_held, role_not_permitted, role_not_held) keeps its own
+/// code and detail.
+fn role_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "role_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "role_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; role event {id} may or may not have been written; run `cort role who` before re-running",kind.as_str())}),
+        ),
+        LedgerError::CommittedUnverified { id, kind } => CortError::new(
+            "role_committed_unverified",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("committed_unverified: {}; {id} was written but the re-read failed; run `cort role who` when the database is readable",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    use cort::role_store::{self, Identity};
+    let a = RoleArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
+    // The row names the verb and the declared harness only: role text, quotes, session ids,
+    // hosts and accounts are the caller's words and never enter usage.db.
+    let (verb, harness, root, format) = match &a.action {
+        RoleAction::Define {
+            harness,
+            root,
+            format,
+            ..
+        } => ("define", harness, root, format),
+        RoleAction::Show { root, format, .. } => ("show", &None, root, format),
+        RoleAction::Assign {
+            harness,
+            root,
+            format,
+            ..
+        } => ("assign", harness, root, format),
+        RoleAction::Unassign {
+            harness,
+            root,
+            format,
+            ..
+        } => ("unassign", harness, root, format),
+        RoleAction::Claim {
+            harness,
+            root,
+            format,
+            ..
+        } => ("claim", harness, root, format),
+        RoleAction::Release {
+            harness,
+            root,
+            format,
+            ..
+        } => ("release", harness, root, format),
+        RoleAction::Renew {
+            harness,
+            root,
+            format,
+            ..
+        } => ("renew", harness, root, format),
+        RoleAction::Who { root, format } => ("who", &None, root, format),
+    };
+    let mut row = json!({"v": 1, "verb": verb});
+    if let Some(h) = harness {
+        row["harness_declared"] = json!(h);
+    }
+    usage.args_summary = row.to_string();
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        RoleAction::Define {
+            role,
+            duties,
+            keeps,
+            may,
+            must_not,
+            answers_to,
+            if_coordinator_absent,
+            deputy,
+            model,
+            account,
+            host_kind,
+            stale_after,
+            priority,
+            quote,
+            harness,
+            root,
+            format: _,
+        } => {
+            // Bounds and the role-name rule need no network, so they are refused here, before
+            // the store opens the ledger: an unconfigured machine answers them as itself.
+            let args = cort::role::DefineArgs {
+                role,
+                duties,
+                keeps,
+                may,
+                must_not,
+                answers_to,
+                if_coordinator_absent,
+                deputy,
+                model,
+                account,
+                host_kind,
+                stale_after,
+                priority,
+                quote,
+            };
+            cort::role::validate_define(&args).map_err(memory_error)?;
+            (
+                "role-define",
+                role_store::define(&root, args, harness).map_err(role_error)?,
+            )
+        }
+        RoleAction::Show {
+            role,
+            root,
+            format: _,
+        } => {
+            if let Some(name) = &role {
+                cort::role::check_role_name(name).map_err(memory_error)?;
+            }
+            (
+                "role-show",
+                role_store::show(&root, role.as_deref()).map_err(memory_read_error)?,
+            )
+        }
+        RoleAction::Assign {
+            role,
+            host,
+            session,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            cort::role::validate_host(&host).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-assign",
+                role_store::assign(&root, &role, &host, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
+            )
+        }
+        RoleAction::Unassign {
+            role,
+            host,
+            session,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            cort::role::validate_host(&host).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-unassign",
+                role_store::unassign(&root, &role, &host, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
+            )
+        }
+        RoleAction::Claim {
+            role,
+            session,
+            model,
+            account,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
+                .map_err(role_error)?;
+            (
+                "role-claim",
+                role_store::claim(&root, &role, &identity, harness).map_err(role_error)?,
+            )
+        }
+        RoleAction::Release {
+            role,
+            session,
+            holder,
+            why,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            if let Some(why) = &why {
+                cort::role::validate_why(why).map_err(memory_error)?;
+            }
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-release",
+                role_store::release(
+                    &root,
+                    &role,
+                    &identity,
+                    holder.as_deref(),
+                    why,
+                    as_human.as_deref(),
+                    harness,
+                )
+                .map_err(role_error)?,
+            )
+        }
+        RoleAction::Renew {
+            session,
+            model,
+            account,
+            background,
+            harness,
+            root,
+            format: _,
+        } => {
+            let result = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
+                .and_then(|identity| role_store::renew(&root, &identity, harness));
+            if background {
+                // `--background` is kicked from a hook: it prints nothing and exits 0 on every
+                // path, so a failure becomes a payload, never an error exit.
+                let payload = result
+                    .map_err(role_error)
+                    .unwrap_or_else(|e| json!({"outcome": "error", "error": e.code}));
+                ("role-renew", payload)
+            } else {
+                ("role-renew", result.map_err(role_error)?)
+            }
+        }
+        RoleAction::Who { root, format: _ } => (
+            "role-who",
+            role_store::who(&root).map_err(memory_read_error)?,
+        ),
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
 fn cmd_question(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     use cort::question_store::{self, AddArgs, CloseReason, ListFilter};
     let a = QuestionArgs::try_parse_from(args.iter()).map_err(clap_fail)?;
@@ -4489,7 +4915,14 @@ fn main() {
         && args.get(1).is_some_and(|a| a == "notes")
         && args.get(2).is_some_and(|a| a == "upload")
         && args.iter().any(|a| a == "--background");
-    let background_measure = background_measure || background_notes;
+    // A kicked `cort role renew --background` child is a hook's: it prints nothing and exits 0
+    // on every path, the `--help` early return included.
+    let background_role = args.first().is_some_and(|a| a == "role")
+        && args.get(1).is_some_and(|a| a == "renew")
+        && args
+            .iter()
+            .any(|a| a == "--background" || a.starts_with("--background="));
+    let background_quiet = background_measure || background_notes || background_role;
     if wants_help(&args) {
         let usage = if args.first().is_some_and(|a| a == "memory") {
             narrow_usage(memory_usage_value(), &args[1..])
@@ -4497,10 +4930,12 @@ fn main() {
             narrow_usage(question_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "remind") {
             narrow_usage(remind_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "role") {
+            narrow_usage(role_usage_value(), &args[1..])
         } else {
             narrow_usage(usage_value(), &args)
         };
-        if !background_measure {
+        if !background_quiet {
             print!("{}", render(None, Format::Json, &usage));
         }
         return;
@@ -4508,7 +4943,7 @@ fn main() {
     // Before `usage_from_args`, for the reason `--help` is: asking a binary its version must not
     // create a cache directory, a project database or a usage row.
     if wants_version(&args) {
-        if !background_measure {
+        if !background_quiet {
             println!(
                 "cort {} (rust, {})",
                 env!("CARGO_PKG_VERSION"),
@@ -4530,7 +4965,7 @@ fn main() {
                     std::thread::park();
                 }
             }
-            if !background_measure {
+            if !background_quiet {
                 if recall_hook {
                     let mut stdout = std::io::stdout().lock();
                     let _ = stdout.write_all(rendered.as_bytes());
@@ -4543,11 +4978,7 @@ fn main() {
                 &usage_ev,
                 "ok",
                 None,
-                if background_measure {
-                    0
-                } else {
-                    rendered.len()
-                },
+                if background_quiet { 0 } else { rendered.len() },
             );
             // Only here: never after an error, and never when the watchdog won the claim
             // (that case parked above).
@@ -4567,18 +4998,14 @@ fn main() {
             }
             let format = peek_format(&args);
             let rendered = render_error(format, &err);
-            if !background_measure {
+            if !background_quiet {
                 print!("{rendered}");
             }
             finish_record(
                 &usage_ev,
                 "error",
                 Some(&err.code),
-                if background_measure {
-                    0
-                } else {
-                    rendered.len()
-                },
+                if background_quiet { 0 } else { rendered.len() },
             );
             std::process::exit(1);
         }
