@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 20] = [
+const KNOWN_COMMANDS: [&str; 23] = [
     "index",
     "status",
     "projects",
@@ -49,6 +49,9 @@ const KNOWN_COMMANDS: [&str; 20] = [
     "hook-refresh",
     "hook-recall",
     "hook-remind",
+    "hook-wake",
+    "hook-snap",
+    "hook-sleep",
     "hook-gate",
     "hook-install",
     "internal-shim",
@@ -75,8 +78,11 @@ fn usage_value() -> Value {
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
+            "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
+            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: silent no-op until the handoff ticket lands; not a verb to type)",
+            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: silent no-op until the handoff ticket lands; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
-            "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
+            "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
             "internal-shim": "cort internal-shim --cort-home <dir>  (installer-invoked: renders the $BIN_DIR/cort shim for a CORT_HOME; not a verb to type)",
             "internal-ast-grep": "cort internal-ast-grep  (installer-invoked: prints the pinned ast-grep release and its checksums as lean TSV; not a verb to type)",
             "internal-manifest-keys": "cort internal-manifest-keys  (installer-invoked: prints known and legacy manifest keys as lean TSV; not a verb to type)",
@@ -512,7 +518,10 @@ fn render_emit(emit: &Emit) -> String {
             .to_string()
     } else if emit.render_command == Some("memory-recall-lean") {
         cort::memory_store::render_keys_lean(&emit.payload)
-    } else if matches!(emit.render_command, Some("hook-recall" | "hook-remind")) {
+    } else if matches!(
+        emit.render_command,
+        Some("hook-recall" | "hook-remind" | "hook-wake")
+    ) {
         emit.payload.as_str().unwrap_or_default().to_string()
     } else if let Some(verb) = emit
         .render_command
@@ -1687,6 +1696,9 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
         Some("hook-recall") => cmd_hook_recall(&args[1..], usage, started),
         Some("hook-remind") => cmd_hook_remind(&args[1..], usage),
+        Some("hook-wake") => cmd_hook_wake(&args[1..], usage, started),
+        Some("hook-snap") => cmd_hook_pending("hook-snap", &args[1..], usage),
+        Some("hook-sleep") => cmd_hook_pending("hook-sleep", &args[1..], usage),
         Some("hook-gate") => cmd_hook_gate(&args[1..]),
         Some("hook-install") => cmd_hook_install(&args[1..], usage),
         Some("internal-shim") => cmd_internal_shim(&args[1..], usage),
@@ -2119,7 +2131,26 @@ fn cmd_hook_suggest(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         row = hook_args_tag(&row, "gate_ms", &ms.to_string());
     }
     let row = hook_args_tag(&row, "collect", cort::collect::kick(&harness));
-    usage.args_summary = hook_args_tag(&row, "notes", cort::notes_kick::kick(None));
+    let row = hook_args_tag(&row, "notes", cort::notes_kick::kick(None));
+    // A fire that names its session also keeps that session's role lease alive: at most one
+    // detached `cort role renew` per session per 5 minutes, never waited on (docs/memory.md).
+    let renew = v
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            let root = v
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(cwd);
+            cort::wake::renew_kick(id, &root, model)
+        });
+    usage.args_summary = match renew {
+        Some(tag) => hook_args_tag(&row, "renew", tag),
+        None => row,
+    };
     if let Some(reason) = hand_off.deny_reason {
         Ok(Emit {
             payload: json!({"hookSpecificOutput": {
@@ -2134,6 +2165,118 @@ fn cmd_hook_suggest(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         quiet()
     }
 }
+
+/// `SessionStart`: claim or renew this session's role lease and print the wake brief.
+///
+/// The usage row names the outcome, the resolution kind and the lease step, plus the harness and
+/// model every hook row carries -- never role text, session ids or card text. It is its own row
+/// schema (`v: 1`), not `hook_row`'s `v: 6`. Every outcome is `Ok` with exit 0: a session start
+/// must never be blocked, and the watchdog in `main` ends a run that outlasts its budget.
+fn cmd_hook_wake(
+    args: &[String],
+    usage: &mut UsageEvent,
+    started: Instant,
+) -> Result<Emit, CortError> {
+    let declared = HookSuggestArgs::try_parse_from(args.iter())
+        .ok()
+        .and_then(|a| a.harness)
+        .unwrap_or_else(|| "unspecified".to_string());
+    let mut input = String::new();
+    let parsed = std::io::stdin()
+        .read_to_string(&mut input)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&input).ok());
+    let (harness, differs) = parsed
+        .as_ref()
+        .map(|v| harness_of(v, &declared))
+        .unwrap_or((declared, None));
+    let model = parsed.as_ref().and_then(model_of_payload);
+    // Published before anything can stall, so the watchdog's row names the harness and model.
+    let mut watchdog_row = hook_row("watchdog", &harness, differs.as_deref(), model);
+    watchdog_row["v"] = json!(1);
+    let _ = WAKE_WATCHDOG_ROW.set(watchdog_row);
+    let text_of = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let session_id = text_of("session_id");
+    let source = cort::wake::Source::parse(text_of("source").as_deref());
+    let root = text_of("cwd").map(PathBuf::from).unwrap_or_else(cwd);
+    usage.project_id = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|p| p.to_str().map(project_id_for));
+    if let Some(project) = &usage.project_id {
+        let _ = WAKE_WATCHDOG_PROJECT.set(project.clone());
+    }
+    let result = if parsed.is_none() {
+        cort::wake::WakeResult {
+            outcome: "failed",
+            text: Some("wake: unavailable (failed); run cort role who".to_string()),
+            resolution: None,
+            lease: None,
+        }
+    } else {
+        cort::wake::run(&root, session_id.as_deref(), source, model, started)
+    };
+    let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
+    row["v"] = json!(1);
+    if let Some(fields) = cort::wake::row_fields(&result).as_object() {
+        for (key, value) in fields {
+            row[key] = value.clone();
+        }
+    }
+    usage.args_summary = row.to_string();
+    let payload = result
+        .text
+        .map(|text| {
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+                .to_string()
+        })
+        .unwrap_or_default();
+    Ok(Emit {
+        payload: Value::String(payload),
+        format: Format::Lean,
+        render_command: Some("hook-wake"),
+    })
+}
+
+/// `PreCompact` (`hook-snap`) and `SessionEnd` (`hook-sleep`): silent no-ops until the handoff
+/// ticket fills them. They read stdin, record one row and print `{}`, so the wiring can ship and
+/// be measured before there is anything to write.
+fn cmd_hook_pending(
+    name: &'static str,
+    args: &[String],
+    usage: &mut UsageEvent,
+) -> Result<Emit, CortError> {
+    let declared = HookSuggestArgs::try_parse_from(args.iter())
+        .ok()
+        .and_then(|a| a.harness)
+        .unwrap_or_else(|| "unspecified".to_string());
+    let mut input = String::new();
+    let parsed = std::io::stdin()
+        .read_to_string(&mut input)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&input).ok());
+    let (harness, differs) = parsed
+        .as_ref()
+        .map(|v| harness_of(v, &declared))
+        .unwrap_or((declared, None));
+    let model = parsed.as_ref().and_then(model_of_payload);
+    usage.args_summary = hook_args("pending_wiring", &harness, differs.as_deref(), model);
+    Ok(Emit {
+        payload: json!({}),
+        format: Format::Lean,
+        render_command: Some(name),
+    })
+}
+
+// The wake hook's own pair, published the same way and for the same reason.
+static WAKE_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
+static WAKE_WATCHDOG_PROJECT: OnceLock<String> = OnceLock::new();
 
 // Published separately so a stall resolving the project cannot hide already parsed fields.
 static RECALL_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
@@ -2964,7 +3107,7 @@ fn cmd_hook_install(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, Co
         Some(s) => cort::settings::HookEvent::parse(s).ok_or_else(|| {
             CortError::new(
                 "bad_flag",
-                json!({ "message": format!("--event must be pre, post, session or prompt, not `{s}`") }),
+                json!({ "message": format!("--event must be pre, post, session, prompt, wake, snap or sleep, not `{s}`") }),
             )
         })?,
     };
@@ -5043,6 +5186,7 @@ fn main() {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let recall_hook = args.first().is_some_and(|a| a == "hook-recall");
+    let wake_hook = args.first().is_some_and(|a| a == "hook-wake");
     // Tests reach the end of the recall budget without waiting for it: the run counts as already
     // this old, so the deadline and the watchdog move together. Release builds never read it.
     #[cfg(debug_assertions)]
@@ -5128,6 +5272,64 @@ fn main() {
             return;
         }
     }
+    if wake_hook {
+        // The wake brief has its own, shorter budget than recall's: a watchdog that ends the run
+        // at `WAKE_WATCHDOG` without printing anything, inside the 15 s hook limit. Winning the
+        // claim means the main path has not started writing, so no stdout is written, but the
+        // run still leaves one `watchdog` usage row (the way recall's watchdog does, on a thread
+        // of its own so a stuck database cannot hold the exit) within `WAKE_WRITE_GRACE`; losing
+        // means the main path is writing, and it gets the same grace before the process ends.
+        // The network deadline (`WAKE_DEADLINE`) normally ends the run first; this covers what it
+        // cannot bound -- a stalled stdin, a resolver, the local clock. Debug builds read a
+        // shorter delay for tests.
+        let watchdog_claim = Arc::clone(&claim);
+        let watchdog_args = args.clone();
+        let delay = cort::wake::WAKE_WATCHDOG;
+        #[cfg(debug_assertions)]
+        let delay = std::env::var("CORT_TEST_WAKE_WATCHDOG_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(|ms| Duration::from_millis(ms).min(delay))
+            .unwrap_or(delay);
+        let _ = std::thread::Builder::new()
+            .name("hook-wake-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                let exit_at = Instant::now() + cort::wake::WAKE_WRITE_GRACE;
+                if watchdog_claim
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("hook-wake-watchdog-row".into())
+                        .spawn(move || {
+                            // Never wait on stdin's parser: with no published attribution the
+                            // row says the harness is unknown.
+                            let row = WAKE_WATCHDOG_ROW.get().cloned().unwrap_or_else(|| {
+                                let declared =
+                                    HookSuggestArgs::try_parse_from(watchdog_args.iter().skip(1))
+                                        .ok()
+                                        .and_then(|a| a.harness);
+                                let mut row =
+                                    hook_row("watchdog", "unknown", declared.as_deref(), None);
+                                row["v"] = json!(1);
+                                row
+                            });
+                            let mut usage_ev = usage_from_args(&watchdog_args);
+                            usage_ev.project_id = WAKE_WATCHDOG_PROJECT.get().cloned();
+                            usage_ev.args_summary = row.to_string();
+                            finish_record(&usage_ev, "ok", None, 0);
+                            let _ = done_tx.send(());
+                        });
+                    let _ = done_rx.recv_timeout(exit_at.saturating_duration_since(Instant::now()));
+                } else {
+                    std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
+                }
+                std::process::exit(0);
+            });
+    }
     // A kicked `measure {health,collect} --background` child prints nothing on any path, the early
     // `--help`/`--version` returns included: its stdio is null and `measure.log` is its only output.
     let background_measure = args.first().is_some_and(|a| a == "measure")
@@ -5180,7 +5382,7 @@ fn main() {
     match dispatch(&args, &mut usage_ev, started) {
         Ok(emitted) => {
             let rendered = render_emit(&emitted);
-            if recall_hook
+            if (recall_hook || wake_hook)
                 && claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
@@ -5190,7 +5392,7 @@ fn main() {
                 }
             }
             if !background_quiet {
-                if recall_hook {
+                if recall_hook || wake_hook {
                     let mut stdout = std::io::stdout().lock();
                     let _ = stdout.write_all(rendered.as_bytes());
                     let _ = stdout.flush();
@@ -5211,7 +5413,7 @@ fn main() {
         Err(err) => {
             // `cmd_hook_recall` answers every outcome with Ok today, but an error here must still
             // yield to a watchdog that already claimed the exit and wrote its row.
-            if recall_hook
+            if (recall_hook || wake_hook)
                 && claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
