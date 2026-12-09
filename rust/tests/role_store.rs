@@ -938,9 +938,15 @@ fn a_loser_whose_release_cannot_be_written_is_told_its_claim_is_written() {
     let text = message(error);
     let claim_id = f.events()[0]["id"].as_str().unwrap().to_string();
     assert!(text.contains(&claim_id), "{text}");
-    assert!(text.contains("IS written and unreleased"), "{text}");
     assert!(
-        text.contains("cort role release dev --session session-late"),
+        text.contains("IS written, lost, and its release could not be written"),
+        "{text}"
+    );
+    // `release` would refuse (the winner holds the role), so no command is offered.
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(text.contains("harmless"), "{text}");
+    assert!(
+        text.contains("never gives a claim against a live holder"),
         "{text}"
     );
     assert_eq!(f.kinds(), ["claim", "claim"], "{:?}", f.events());
@@ -1036,4 +1042,60 @@ fn takeover_then_the_new_holder_releases_leaves_the_role_free_in_the_store() {
     let renewed =
         role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
     assert_eq!(renewed["outcome"], "noop", "{renewed}");
+}
+
+#[test]
+fn a_claim_that_fails_after_the_stale_releases_says_what_was_written() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a5e00000000001", "dev", "session-a");
+    // Post 1 read, 2 the release of dev (lands), 3 the claim of ops: lost, never landing.
+    f.arm(3, Action::TimeoutOnly);
+    let text = message(f.claim("ops", "session-a").unwrap_err());
+    assert!(text.contains("release of dev"), "{text}");
+    assert!(text.contains("WAS written"), "{text}");
+    assert!(text.contains("claim of ops"), "{text}");
+    assert!(!text.contains("nothing was written"), "{text}");
+    assert_eq!(f.kinds(), ["claim", "release"], "{:?}", f.events());
+}
+
+#[test]
+fn a_stale_second_role_that_lands_during_a_claim_is_released_not_refreshed() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a6e00000000001", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "old-host",
+                "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+            }),
+        },
+    );
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["role"], "ops");
+    assert_eq!(release["session"], "session-a");
+    assert_eq!(release["why"], "superseded_by_claim");
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["roles"], json!(["dev"]), "{renewed}");
+}
+
+#[test]
+fn a_self_reclaim_reports_no_takeover() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let again = f.claim("dev", "session-a").unwrap();
+    assert_eq!(again["outcome"], "claimed", "{again}");
+    assert!(again.get("takeover").is_none(), "{again}");
+    // Nor is re-claiming one's own stale lease.
+    let g = Fixture::with_origin("roles-self-stale");
+    stale_claim(&g, "57a7e00000000001", "dev", "session-a");
+    let again = g.claim("dev", "session-a").unwrap();
+    assert_eq!(again["outcome"], "claimed", "{again}");
+    assert!(again.get("takeover").is_none(), "{again}");
 }

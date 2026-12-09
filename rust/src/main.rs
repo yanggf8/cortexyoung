@@ -4916,12 +4916,11 @@ fn main() {
         && args.get(2).is_some_and(|a| a == "upload")
         && args.iter().any(|a| a == "--background");
     // A kicked `cort role renew --background` child is a hook's: it prints nothing and exits 0
-    // on every path, the `--help` early return included.
+    // on every path, the `--help` early return included. Only the bare flag counts: clap's
+    // `--background` takes no value, so `--background=false` is an ordinary argument error.
     let background_role = args.first().is_some_and(|a| a == "role")
         && args.get(1).is_some_and(|a| a == "renew")
-        && args
-            .iter()
-            .any(|a| a == "--background" || a.starts_with("--background="));
+        && args.iter().any(|a| a == "--background");
     let background_quiet = background_measure || background_notes || background_role;
     if wants_help(&args) {
         let usage = if args.first().is_some_and(|a| a == "memory") {

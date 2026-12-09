@@ -504,6 +504,28 @@ fn unreleased_claim(id: &str, role_name: &str, session: &str, cause: &LedgerErro
     ))
 }
 
+/// The loser's claim `id` is in the table and its release failed. The role is held by another
+/// session, so `release` would refuse (`role_not_held`); no command is offered. The fold never
+/// gives a claim against a live holder the lease, so the dead claim changes nothing.
+fn lost_claim_unreleased(id: &str, role_name: &str, cause: &LedgerError) -> LedgerError {
+    LedgerError::Message(format!(
+        "role event {id} (the claim of {role_name}) IS written, lost, and its release could not be written ({cause:?}); it is harmless: the fold never gives a claim against a live holder the lease, so no release is needed"
+    ))
+}
+
+/// A write after `released` stale roles were already released: say what was written.
+fn after_releases(released: &[String], what: &str, error: LedgerError) -> LedgerError {
+    match error {
+        LedgerError::NotRecorded { kind } if !released.is_empty() => {
+            LedgerError::Message(format!(
+                "the release of {} (superseded_by_claim) WAS written; {what} was not ({kind:?}); run `cort role who` before re-running",
+                released.join(", ")
+            ))
+        }
+        other => other,
+    }
+}
+
 fn second_role_refusal(identity: &Identity, role_name: &str, held: &str) -> LedgerError {
     LedgerError::Refused {
         code: "role_not_permitted",
@@ -550,6 +572,7 @@ pub fn claim_with(
         }
         _ => None,
     };
+    let mut released: Vec<String> = Vec::new();
     for stale in &others {
         write_release(
             ledger,
@@ -557,7 +580,9 @@ pub fn claim_with(
             &stale.role,
             &identity.session,
             "superseded_by_claim",
-        )?;
+        )
+        .map_err(|e| after_releases(&released, &format!("the release of {}", stale.role), e))?;
+        released.push(stale.role.clone());
     }
     let mut event = new_event(
         RoleEventKind::Claim,
@@ -569,7 +594,8 @@ pub fn claim_with(
     event.host = Some(identity.host.clone());
     event.model = identity.model.clone();
     event.account = Some(identity.account.clone());
-    write_event(ledger, &project, &event)?;
+    write_event(ledger, &project, &event)
+        .map_err(|e| after_releases(&released, &format!("the claim of {role_name}"), e))?;
     // Concurrency: claim writes, then re-reads and folds in event order; a claim that arrived
     // while another session's lease was live is rejected by the fold, and its writer withdraws
     // it with a release and reports `role_held`. The write is confirmed, so a re-read that fails
@@ -596,14 +622,32 @@ pub fn claim_with(
         Some(lease) if lease.session == identity.session => {
             // A concurrent claim of this session's own on another role may have landed between
             // the read and the write: the new claim goes back and the refusal names the role.
-            if let Some(other) = after
+            // A stale one is ended like the pre-claim check ends it, so renew never refreshes two.
+            let others: Vec<(String, LeaseState)> = after
                 .held_by(&identity.session)
                 .into_iter()
-                .find(|l| l.role != role_name && l.state == LeaseState::Live)
-            {
+                .filter(|l| l.role != role_name)
+                .map(|l| (l.role.clone(), l.state))
+                .collect();
+            if let Some((other, _)) = others.iter().find(|(_, s)| *s == LeaseState::Live) {
                 write_release(ledger, &project, role_name, &identity.session, "lost_claim")
                     .map_err(|e| unreleased_claim(&event.id, role_name, &identity.session, &e))?;
-                return Err(second_role_refusal(identity, role_name, &other.role));
+                return Err(second_role_refusal(identity, role_name, other));
+            }
+            for (other, _) in &others {
+                write_release(
+                    ledger,
+                    &project,
+                    other,
+                    &identity.session,
+                    "superseded_by_claim",
+                )
+                .map_err(|e| {
+                    LedgerError::Message(format!(
+                        "the claim of {role_name} WAS written and holds; the release of stale {other} was not ({e:?}); run `cort role release {other} --session {}`",
+                        identity.session
+                    ))
+                })?;
             }
             let mut out = json!({
                 "outcome": "claimed",
@@ -616,8 +660,12 @@ pub fn claim_with(
             Ok(out)
         }
         winner => {
-            write_release(ledger, &project, role_name, &identity.session, "lost_claim")
-                .map_err(|e| unreleased_claim(&event.id, role_name, &identity.session, &e))?;
+            write_release(ledger, &project, role_name, &identity.session, "lost_claim").map_err(
+                |e| match winner {
+                    Some(_) => lost_claim_unreleased(&event.id, role_name, &e),
+                    None => unreleased_claim(&event.id, role_name, &identity.session, &e),
+                },
+            )?;
             Err(match winner {
                 Some(lease) => role_held(role_name, lease),
                 None => LedgerError::Message(format!(
