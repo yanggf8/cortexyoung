@@ -62,6 +62,9 @@ impl Fixture {
             .output()
             .unwrap();
         let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            if output.stdout.is_empty() {
+                return Value::Null;
+            }
             panic!(
                 "stdout: {} stderr: {}",
                 String::from_utf8_lossy(&output.stdout),
@@ -83,6 +86,16 @@ impl Fixture {
     fn assert_unconfigured(&self, args: &[&str]) {
         let (output, value) = self.run(args);
         assert!(!output.status.success(), "{args:?}");
+        if value.is_null() {
+            // A `--format lean` error is one stderr line and nothing on stdout (issue #12).
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+            assert!(
+                stderr.starts_with("error: memory_error ") && stderr.contains("not configured"),
+                "{args:?}: {stderr}"
+            );
+            return;
+        }
         let message = value["detail"]["message"].as_str().unwrap();
         assert!(message.contains("not configured"), "{args:?}: {message}");
     }
@@ -165,7 +178,7 @@ fn snap_argument_shapes_are_refused_before_the_network() {
         vec!["sleep", "--role", "integrator"],
     ] {
         let (_, value) = f.run(&args);
-        assert_eq!(value["error"], "unknown_command", "{args:?}: {value}");
+        assert_eq!(value["error"], "invalid_argument", "{args:?}: {value}");
     }
     // A blank role or session is a bounds refusal, not a clap one.
     f.assert_refused(
@@ -487,7 +500,7 @@ fn sleep_needs_one_status_per_item() {
         "--status",
         "finished",
     ]);
-    assert_eq!(value["error"], "unknown_command", "{value}");
+    assert_eq!(value["error"], "invalid_argument", "{value}");
     // The right shape parses and stops at the config, like every other verb.
     f.assert_unconfigured(&[
         "sleep",

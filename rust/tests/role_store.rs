@@ -765,7 +765,7 @@ fn a_role_read_provisions_every_table_and_answers_empty() {
         .query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'project_%'")
         .unwrap()
         .len();
-    assert_eq!(tables, 6);
+    assert_eq!(tables, 8);
     assert_eq!(f.who()["holders"], json!([]));
     let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
     assert_eq!(show["roles"], json!([]), "{show}");

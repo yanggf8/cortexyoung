@@ -62,6 +62,9 @@ impl Fixture {
             .output()
             .unwrap();
         let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            if output.stdout.is_empty() {
+                return Value::Null;
+            }
             panic!(
                 "stdout: {} stderr: {}",
                 String::from_utf8_lossy(&output.stdout),
@@ -74,6 +77,16 @@ impl Fixture {
     fn assert_unconfigured(&self, args: &[&str]) {
         let (output, value) = self.run(args);
         assert!(!output.status.success(), "{args:?}");
+        if value.is_null() {
+            // A `--format lean` error is one stderr line and nothing on stdout (issue #12).
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+            assert!(
+                stderr.starts_with("error: memory_error ") && stderr.contains("not configured"),
+                "{args:?}: {stderr}"
+            );
+            return;
+        }
         assert_eq!(value["error"], "memory_error", "{args:?}: {value}");
         let message = value["detail"]["message"].as_str().unwrap();
         assert!(message.contains("not configured"), "{args:?}: {message}");
