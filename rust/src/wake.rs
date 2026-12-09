@@ -1665,10 +1665,23 @@ fn clean(text: &str) -> String {
 /// The command that takes a role's lease over: `--role` alone only reads.
 fn takeover_command(role: &str, session: &str) -> String {
     format!(
-        "cort wake --role {} --claim --session {}",
-        shell_arg(&clean(role)),
-        shell_arg(&clean(session))
+        "cort wake {} --claim {}",
+        flag_arg("--role", role, "<role>"),
+        flag_arg("--session", session, "<this session's id>")
     )
+}
+
+/// `--flag value` for display. A value `clean` would alter (a control or line-separator character)
+/// cannot be printed as itself, so the placeholder stands in; a value starting with `-` is joined
+/// as `--flag=value` so clap does not read it as an option.
+fn flag_arg(flag: &str, value: &str, placeholder: &str) -> String {
+    if clean(value) != value {
+        format!("{flag} {placeholder}")
+    } else if value.starts_with('-') {
+        format!("{flag}={}", shell_arg(value))
+    } else {
+        format!("{flag} {}", shell_arg(value))
+    }
 }
 
 /// One shell argument for display: plain `[A-Za-z0-9._:@/+=-]+` as is, anything else in POSIX

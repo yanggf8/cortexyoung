@@ -2835,3 +2835,22 @@ fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
     assert_eq!(releases[0]["session"], "s1");
     assert_eq!(releases[0]["role"], "dev");
 }
+
+#[test]
+fn takeover_command_joins_a_dash_id_and_never_prints_an_altered_one() {
+    for (session, expected) in [
+        ("-abc", "--claim --session=-abc "),
+        ("a\u{2028}b", "--claim --session <this session's id> "),
+    ] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.foreign_claim("dev", "stale-only", "watch-host", 45);
+        f.snap(
+            "dev",
+            "stale-only",
+            vec![handoff_item("in flight", None, None)],
+        );
+        let t = text(&f.wake(session, Source::Startup, None)).to_string();
+        assert!(t.contains(expected), "{session:?}: {t}");
+    }
+}
