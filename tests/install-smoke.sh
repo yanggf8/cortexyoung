@@ -42,7 +42,7 @@ assert_frontmatter_keys_only() {
   fence="$(awk 'NR==1{next} $0=="---"{exit} {print}' "$1" 2>/dev/null)"
   if [ -z "$fence" ]; then
     fail "$2 (no frontmatter block in $1)"
-  elif printf '%s\n' "$fence" | grep -qE '^[[:space:]]*(#|$)'; then
+  elif grep -qE '^[[:space:]]*(#|$)' <<< "$fence"; then
     fail "$2 (frontmatter holds a comment or blank line: $1)"
   else
     pass "$2"
@@ -52,7 +52,7 @@ assert_frontmatter_keys_only() {
 assert_frontmatter_keys_only_rejects() {
   local fence
   fence="$(awk 'NR==1{next} $0=="---"{exit} {print}' "$1" 2>/dev/null)"
-  if printf '%s\n' "$fence" | grep -qE '^[[:space:]]*(#|$)'; then pass "$2"
+  if grep -qE '^[[:space:]]*(#|$)' <<< "$fence"; then pass "$2"
   else fail "$2 (the key-only gate accepted a comment inside the fence)"; fi
 }
 # assert_pristine_skill: what landed in the agent home is the repo file, byte for byte.
@@ -323,7 +323,7 @@ GEN="$(bash "$INSTALL_SH" --stage-only 2>/tmp/smoke_stage.log)" || {
   fail "stage-only exits 0"; sed 's/^/    /' /tmp/smoke_stage.log | tail -5
 }
 GEN_OK=0
-if printf '%s' "$GEN" | grep -q '^cort-[0-9a-f]\{12\}$'; then
+if grep -q '^cort-[0-9a-f]\{12\}$' <<< "$GEN"; then
   pass "stage-only prints a generation id ($GEN)"
   GEN_OK=1
 else
@@ -430,7 +430,7 @@ else
   fail "no cort_upgrade verdict lines in the hand-off output"
 fi
 # stdout is cort_upgrade's alone: the build's progress line goes to stderr on this path.
-if ! grep -q 'building cort' /tmp/smoke_defer.log && head -n 1 /tmp/smoke_defer.log | grep -q '^[a-z_]*: '; then
+if ! grep -q 'building cort' /tmp/smoke_defer.log && grep -q '^[a-z_]*: ' < <(head -n 1 /tmp/smoke_defer.log); then
   pass "hand-off stdout starts with cort_upgrade's own output (no build line)"
 else
   fail "hand-off stdout is not purely cort_upgrade's (first line: $(head -n 1 /tmp/smoke_defer.log))"
@@ -1219,7 +1219,7 @@ else
   fail "fixture did not reproduce a body-only edit"
 fi
 LAST_LINE="$(tail -n 1 "$DEPLOY_LOG_FILE")"
-if printf "%s" "$LAST_LINE" | grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:+-]+	[0-9a-f]{64}	/"; then
+if grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:+-]+	[0-9a-f]{64}	/" <<< "$LAST_LINE"; then
   pass "each line is <iso8601> <sha256> <dest>, tab separated"
 else
   fail "deploy log line shape: $LAST_LINE"

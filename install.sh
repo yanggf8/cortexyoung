@@ -548,7 +548,7 @@ check_all_hooks() {
   local managed_cort="$1"
   local harness ev outcome settings detail label out
   if ! out="$("$managed_cort" hook-install --all --status --lean 2>&1)"; then
-    if printf '%s' "$out" | grep -q '"unknown_command"'; then
+    if grep -q '"unknown_command"' <<< "$out"; then
       echo "hook: installed cort predates hook-install --all — re-run ./install.sh to redeploy the binary"
     else
       echo "hook: could not query hook state — $out"
@@ -769,7 +769,7 @@ install_ast_grep() {
     # reader that wants the machine's ast-grep resolves it the way the product does — PATH.
     return 0
   fi
-  if command -v sg >/dev/null 2>&1 && ! sg --version 2>/dev/null | grep -q '^ast-grep '; then
+  if command -v sg >/dev/null 2>&1 && ! grep -q '^ast-grep ' < <(sg --version 2>/dev/null); then
     info "ignoring unrelated 'sg' on PATH (not ast-grep)"
   fi
   local asset="app-${TARGET}.zip"
@@ -929,7 +929,7 @@ do_check() {
     local ver
     ver="$(cort --version 2>&1 | head -1 || true)"
     echo "cort: $ver ($(command -v cort))"
-    if echo "$ver" | grep -qF "$CORT_VERSION"; then
+    if grep -qF "$CORT_VERSION" <<< "$ver"; then
       echo "  pinned version $CORT_VERSION: OK"
     else
       echo "  pinned version $CORT_VERSION: MISMATCH (expected $CORT_VERSION)"
@@ -951,7 +951,7 @@ do_check() {
     if pin_out="$("$managed_cort" internal-ast-grep 2>/dev/null)" \
       && pin="$(printf '%s\n' "$pin_out" | awk -F'\t' '$1=="version" {print $2}')" \
       && [ -n "$pin" ]; then
-      if echo "$ver" | grep -qF "$pin"; then
+      if grep -qF "$pin" <<< "$ver"; then
         echo "  pinned version $pin: OK"
       else
         echo "  pinned version $pin: MISMATCH (expected $pin)"
