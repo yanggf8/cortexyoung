@@ -8,6 +8,8 @@ pub mod db;
 pub mod errors;
 pub mod gate;
 pub mod graph;
+pub mod handoff;
+pub mod handoff_store;
 pub mod heal;
 pub mod health;
 pub mod hook;
@@ -30,6 +32,7 @@ pub mod notes;
 pub mod notes_kick;
 pub mod notes_upload;
 pub mod pack;
+pub mod probe;
 pub mod question;
 pub mod question_store;
 pub mod remind;
@@ -37,6 +40,8 @@ pub mod remind_snapshot;
 pub mod remind_store;
 pub mod remote;
 pub mod render;
+pub mod role;
+pub mod role_store;
 pub mod scan;
 pub mod settings;
 pub mod settings_kimi;
@@ -47,6 +52,9 @@ pub mod telemetry;
 pub mod transcript;
 pub mod upgrade;
 pub mod usage;
+pub mod wake;
+pub mod wake_check;
+pub mod wake_check_store;
 
 /// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
 /// (see `build.rs`). `cort --version` prints its short form and `cort measure` uploads it whole.

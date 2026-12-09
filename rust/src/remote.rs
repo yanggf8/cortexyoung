@@ -85,7 +85,7 @@ impl RemoteError {
     pub fn server_message(&self) -> Option<&str> {
         self.server_message.as_deref()
     }
-    fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
             kind,
             step: None,
@@ -578,7 +578,7 @@ impl UreqTransport {
     /// One POST. `setup` bounds each connection's name resolution, connect and TLS together, apart
     /// from `timeout`, which bounds the whole request. Without it connect and TLS share `timeout`
     /// and nothing bounds the resolution.
-    fn post_within(
+    pub(crate) fn post_within(
         &self,
         url: &str,
         body: &[u8],
@@ -1010,6 +1010,17 @@ impl SqliteTransport {
         Ok(Self {
             conn: std::sync::Mutex::new(
                 rusqlite::Connection::open_in_memory()
+                    .map_err(|_| RemoteError::sql("SQLite open failed"))?,
+            ),
+            failures: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+    /// File-backed Hrana test double, so subprocess tests can share a ledger with the harness.
+    #[doc(hidden)]
+    pub fn open(path: &std::path::Path) -> Result<Self, RemoteError> {
+        Ok(Self {
+            conn: std::sync::Mutex::new(
+                rusqlite::Connection::open(path)
                     .map_err(|_| RemoteError::sql("SQLite open failed"))?,
             ),
             failures: std::sync::Mutex::new(Vec::new()),

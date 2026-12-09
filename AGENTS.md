@@ -247,6 +247,24 @@ reads no config and makes no network call) that entered their window since they 
 later prompts do the same through `hook-recall`, and Codex waits for an intercepted payload
 (`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`).
 
+**Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
+(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it claims
+or renews this session's role lease and prints a brief of at most 60 lines and 6000 bytes under its
+own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
+probe group before exit). It claims only a post nobody holds: a stale holder is reported, never taken
+(and its in-flight snap items stay with it until an explicit takeover), and headless sessions or
+`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. `Snap` (`PreCompact`, `hook-snap`, 5 s)
+carries forward active snap items for each held role (writing nothing when none are held or there is
+nothing to carry forward), and `Sleep` (`SessionEnd`, `hook-sleep`, 5 s) writes an `unhandled` sleep
+for unslept snapped items and releases the session's leases in one pipeline (writing no empty sleep
+when a session never snapped); both run under a 4 s network deadline and 4.5 s watchdog (derived from
+the 5 s limit; to be measured on the fleet later), print `{}`, exit 0, and record a `v: 1` usage row.
+Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
+wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
+`SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a
+detached `cort role renew --background` at most once per 5 minutes per session. Details: `docs/memory.md`
+"Session wake".
+
 **Both staleness checks are one-sided, and they lean opposite ways.** The head comparison
 (`main.rs`, what `hook-suggest` read while it still judged) missed an edited-but-uncommitted tree;
 the content comparison (`staleness.rs`, the `index_is_stale` printed beside every `impact` row)

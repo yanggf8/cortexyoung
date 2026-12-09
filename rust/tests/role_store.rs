@@ -1,0 +1,1463 @@
+//! Store tests for `cort role` (`cort::role_store`): the `project_roles` table, the checked
+//! insert, claim/takeover/concurrency, and §3's placement and release authority. The remote is
+//! the in-memory Hrana server every other store test uses; identities pass an explicit
+//! `--account` so the machine's environment cannot change an answer.
+
+use cort::memory_store::{self, Ledger, LedgerError};
+use cort::remote::{RemoteError, SqliteTransport, Transport};
+use cort::role_store::{self, Identity};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+enum Action {
+    /// Forward the post (so it commits), then lose both answers.
+    ForwardThenTimeout,
+    /// Lose the answer without forwarding: the write never lands.
+    TimeoutOnly,
+    /// Forward the post (so it commits), then land one more role event straight through the
+    /// shared connection before returning: another session's write arriving between this
+    /// command's read and its re-read, which is the claim race.
+    ForwardThenInject { project: String, event: Value },
+    /// As `ForwardThenInject`, several rows.
+    ForwardThenInjectMany { project: String, events: Vec<Value> },
+}
+
+#[derive(Default)]
+struct Control {
+    posts: usize,
+    bodies: Vec<String>,
+    next: Vec<(usize, Action)>,
+}
+
+struct Wrapped {
+    inner: Arc<SqliteTransport>,
+    control: Arc<Mutex<Control>>,
+}
+
+fn raw_insert(project: &str, event: &Value) -> String {
+    format!(
+        "INSERT INTO project_roles VALUES ('{project}', '{}', '{}')",
+        event["id"].as_str().unwrap(),
+        event.to_string().replace('\'', "''")
+    )
+}
+
+impl Transport for Wrapped {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        let action = {
+            let mut control = self.control.lock().unwrap();
+            control.posts += 1;
+            control
+                .bodies
+                .push(String::from_utf8_lossy(body).into_owned());
+            control
+                .next
+                .iter()
+                .position(|(n, _)| *n == control.posts)
+                .map(|index| control.next.remove(index).1)
+        };
+        match action {
+            Some(Action::ForwardThenTimeout) => {
+                self.inner.post(url, body, headers)?;
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::TimeoutOnly) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_status(504);
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::ForwardThenInject { project, event }) => {
+                let answer = self.inner.post(url, body, headers)?;
+                let insert = json!({
+                    "requests": [
+                        {"type":"execute","stmt":{"sql": raw_insert(&project, &event), "args":[]}},
+                        {"type":"close"}
+                    ]
+                })
+                .to_string();
+                self.inner.post(url, insert.as_bytes(), headers)?;
+                Ok(answer)
+            }
+            Some(Action::ForwardThenInjectMany { project, events }) => {
+                let answer = self.inner.post(url, body, headers)?;
+                for event in events {
+                    let insert = json!({
+                        "requests": [
+                            {"type":"execute","stmt":{"sql": raw_insert(&project, &event), "args":[]}},
+                            {"type":"close"}
+                        ]
+                    })
+                    .to_string();
+                    self.inner.post(url, insert.as_bytes(), headers)?;
+                }
+                Ok(answer)
+            }
+            None => self.inner.post(url, body, headers),
+        }
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    ledger: Ledger,
+    control: Arc<Mutex<Control>>,
+    inner: Arc<SqliteTransport>,
+}
+
+fn now_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i128
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_origin("roles")
+    }
+
+    fn with_origin(name: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let origin = format!("https://example.test/{name}.git");
+        for args in [
+            vec!["init"],
+            vec!["remote", "add", "origin", origin.as_str()],
+        ] {
+            assert!(Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let inner = Arc::new(SqliteTransport::new().unwrap());
+        let control = Arc::new(Mutex::new(Control::default()));
+        let ledger = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(Wrapped {
+                inner: inner.clone(),
+                control: control.clone(),
+            }),
+        )
+        .unwrap();
+        let fixture = Self {
+            _temp: temp,
+            ledger,
+            control,
+            inner,
+        };
+        // Provision every table once, so the post offsets the race test arms are stable.
+        role_store::who_with(fixture.root(), &fixture.ledger).unwrap();
+        fixture
+    }
+
+    fn root(&self) -> &Path {
+        self._temp.path()
+    }
+
+    fn arm(&self, offset: usize, action: Action) {
+        let mut control = self.control.lock().unwrap();
+        let post = control.posts + offset;
+        control.next.push((post, action));
+    }
+
+    fn posts(&self) -> usize {
+        self.control.lock().unwrap().posts
+    }
+
+    fn query(&self, sql: &str) -> Result<Vec<Value>, String> {
+        let body =
+            json!({"requests":[{"type":"execute","stmt":{"sql":sql,"args":[]}},{"type":"close"}]})
+                .to_string();
+        let response = self
+            .inner
+            .post("https://example.test", body.as_bytes(), &[])
+            .unwrap();
+        let value: Value = serde_json::from_slice(&response).unwrap();
+        if value["results"][0]["type"] != "ok" {
+            return Err(value.to_string());
+        }
+        Ok(value["results"][0]["response"]["result"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn events(&self) -> Vec<Value> {
+        self.query("SELECT body FROM project_roles")
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(row[0]["value"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    fn kinds(&self) -> Vec<String> {
+        self.events()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Writes one event straight through the fixture's transport, as other tests seed rows.
+    fn insert_event(&self, event: &Value) {
+        let project = memory_store::project(self.root()).unwrap();
+        self.query(&raw_insert(&project, event)).unwrap();
+    }
+
+    fn identity(&self, session: &str) -> Identity {
+        Identity::new(Some(session), Some("glm-5.3"), Some("test-account")).unwrap()
+    }
+
+    fn claim(&self, role: &str, session: &str) -> Result<Value, LedgerError> {
+        role_store::claim_with(
+            self.root(),
+            role,
+            &self.identity(session),
+            None,
+            &self.ledger,
+        )
+    }
+
+    fn assign(
+        &self,
+        role: &str,
+        host: &str,
+        session: &str,
+        as_human: Option<&str>,
+    ) -> Result<Value, LedgerError> {
+        role_store::assign_with(
+            self.root(),
+            role,
+            host,
+            &self.identity(session),
+            as_human,
+            None,
+            &self.ledger,
+        )
+    }
+
+    fn who(&self) -> Value {
+        role_store::who_with(self.root(), &self.ledger).unwrap()
+    }
+}
+
+fn refused(error: LedgerError) -> (String, Value) {
+    match error {
+        LedgerError::Refused { code, detail, .. } => (code.to_string(), detail),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn message(error: LedgerError) -> String {
+    match error {
+        LedgerError::Message(m) => m,
+        other => panic!("expected a message, got {other:?}"),
+    }
+}
+
+#[test]
+fn claim_then_who_then_refusal_for_the_second_claimant() {
+    let f = Fixture::new();
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    let lease = &out["lease"];
+    assert_eq!(lease["role"], "dev");
+    assert_eq!(lease["session"], "session-a");
+    assert_eq!(lease["state"], "live");
+    assert_eq!(lease["host"], cort::measure::host_name());
+    assert_eq!(lease["model"], "glm-5.3");
+    assert_eq!(lease["account"], "test-account");
+    assert!(lease["claimed_at"]
+        .as_str()
+        .unwrap()
+        .parse::<i128>()
+        .is_ok());
+
+    let who = f.who();
+    assert_eq!(who["holders"].as_array().unwrap().len(), 1, "{who}");
+    assert_eq!(who["holders"][0]["session"], "session-a");
+
+    // A second session is refused with the holder, its host and its last seen, and nothing is
+    // written for it.
+    let before = f.events().len();
+    let (code, detail) = refused(f.claim("dev", "session-b").unwrap_err());
+    assert_eq!(code, "role_held");
+    assert_eq!(detail["holder"], "session-a", "{detail}");
+    assert_eq!(detail["holder_host"], cort::measure::host_name());
+    assert_eq!(detail["state"], "live");
+    assert!(detail["last_seen"]
+        .as_str()
+        .unwrap()
+        .parse::<i128>()
+        .is_ok());
+    assert_eq!(f.events().len(), before);
+
+    // The same session re-claiming its own role is not a refusal.
+    let again = f.claim("dev", "session-a").unwrap();
+    assert_eq!(again["outcome"], "claimed", "{again}");
+
+    // A session that already holds a role may not claim a second one.
+    let (code, detail) = refused(f.claim("ops", "session-a").unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(detail["held"], "dev", "{detail}");
+}
+
+#[test]
+fn claim_on_a_stale_lease_is_reported_as_a_takeover() {
+    let f = Fixture::new();
+    let stale_at = now_ns() - 45 * 60_000_000_000;
+    f.insert_event(&json!({
+        "id": "57a1e00000000001", "kind": "claim", "role": "dev",
+        "session": "gone-session", "host": "old-host",
+        "model": "older-model", "account": "old-account",
+        "recorded_at": stale_at.to_string(),
+    }));
+    let out = f.claim("dev", "session-b").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    let takeover = &out["takeover"];
+    assert_eq!(takeover["previous_holder"], "gone-session", "{out}");
+    assert_eq!(takeover["host"], "old-host");
+    assert_eq!(takeover["last_seen"], stale_at.to_string());
+    assert_eq!(takeover["ended_with_sleep"], false);
+    assert_eq!(out["lease"]["session"], "session-b");
+    let who = f.who();
+    assert_eq!(who["holders"][0]["session"], "session-b", "{who}");
+    // The lean who line carries the ticket's eight fields, none empty.
+    let lean = role_store::render_lean("who", &who);
+    let lines: Vec<&str> = lean.lines().collect();
+    assert_eq!(lines.len(), 1, "{lean}");
+    let fields: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(fields.len(), 8, "{lean}");
+    assert!(fields.iter().all(|field| !field.is_empty()), "{lean}");
+    assert_eq!(fields[0], "dev");
+    assert!(fields[1].starts_with("session-"), "{lean}");
+    let claim_lean = role_store::render_lean("claim", &out);
+    assert_eq!(
+        claim_lean,
+        format!("claimed dev takeover from {}\n", "gone-ses"),
+        "{claim_lean}"
+    );
+}
+
+#[test]
+fn a_racing_claim_loses_writes_its_release_and_reports_role_held() {
+    let f = Fixture::new();
+    // The racing session's claim: written two seconds before this one claims, so it is the
+    // earlier live claim and wins the fold.
+    let earlier = now_ns() - 2_000_000_000;
+    let race = json!({
+        "id": "race0000000000001", "kind": "claim", "role": "dev",
+        "session": "earlier-session", "host": "other-host",
+        "recorded_at": earlier.to_string(),
+    });
+    let project = memory_store::project(f.root()).unwrap();
+    // This session's claim is post 1 (the read), post 2 (the insert): the rival's claim lands
+    // right after ours commits, before the re-read at post 3.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: race,
+        },
+    );
+    let (code, detail) = refused(f.claim("dev", "session-late").unwrap_err());
+    assert_eq!(code, "role_held");
+    assert_eq!(detail["holder"], "earlier-session", "{detail}");
+    // The loser's own claim and its release both landed; the fold now answers the earlier
+    // session, and `who` lists exactly that holder.
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["session"], "session-late");
+    assert_eq!(release["why"], "lost_claim");
+    let who = f.who();
+    assert_eq!(who["holders"].as_array().unwrap().len(), 1, "{who}");
+    assert_eq!(who["holders"][0]["session"], "earlier-session");
+}
+
+#[test]
+fn placement_authority_is_the_live_coordinator_lease_or_a_human() {
+    let f = Fixture::new();
+    // A session with no coordinator lease is refused.
+    let (code, _) = refused(f.assign("dev", "nuc", "plain", None).unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert!(f.events().is_empty());
+
+    // The live coordinator lease holder may assign and unassign.
+    f.claim("coordinator", "boss").unwrap();
+    let out = f.assign("dev", "nuc", "boss", None).unwrap();
+    assert_eq!(out["outcome"], "assigned", "{out}");
+    let after = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    let dev = after["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == "dev")
+        .unwrap();
+    assert_eq!(dev["assigned_hosts"], json!(["nuc"]), "{after}");
+    let out = role_store::unassign_with(
+        f.root(),
+        "dev",
+        "nuc",
+        &f.identity("boss"),
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "unassigned", "{out}");
+
+    // `--as human` is recorded on the event, not verified.
+    let out = f.assign("dev", "think", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "assigned", "{out}");
+    let event = &f.events()[3];
+    assert_eq!(event["kind"], "assign");
+    assert_eq!(event["as"], "human");
+    assert_eq!(event["session"], "plain");
+
+    // A stale coordinator lease carries no authority: on a fresh component the only coordinator
+    // claim is stale, and its session is still refused.
+    let stale = Fixture::with_origin("roles-stale-coordinator");
+    let stale_at = now_ns() - 45 * 60_000_000_000;
+    stale.insert_event(&json!({
+        "id": "c0a1000000000001", "kind": "claim", "role": "coordinator",
+        "session": "sleepy-boss", "host": "nuc",
+        "recorded_at": stale_at.to_string(),
+    }));
+    let (code, _) = refused(stale.assign("ops", "mac", "sleepy-boss", None).unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+}
+
+#[test]
+fn release_rules_for_own_and_foreign_leases() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    // Releasing a lease nobody holds is refused.
+    let (code, _) = refused(
+        role_store::release_with(
+            f.root(),
+            "ops",
+            &f.identity("session-a"),
+            None,
+            None,
+            None,
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_held");
+    // A session without authority cannot release another session's lease.
+    f.claim("web", "session-b").unwrap();
+    let (code, _) = refused(
+        role_store::release_with(
+            f.root(),
+            "dev",
+            &f.identity("session-b"),
+            Some("session-a"),
+            None,
+            None,
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    // The coordinator can, and the event names both the holder and the actor.
+    f.claim("coordinator", "boss").unwrap();
+    let out = role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("boss"),
+        Some("session-a"),
+        Some("superseded".into()),
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "released", "{out}");
+    let release = f
+        .events()
+        .iter()
+        .find(|e| e["kind"] == "release")
+        .unwrap()
+        .clone();
+    assert_eq!(release["session"], "session-a");
+    assert_eq!(release["by"], "boss");
+    assert_eq!(release["why"], "superseded");
+    // A released lease holds nobody.
+    let who = f.who();
+    let sessions: Vec<&str> = who["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(sessions, ["boss", "session-b"], "{who}");
+    // The holder releases its own lease without any authority.
+    let out = role_store::release_with(
+        f.root(),
+        "web",
+        &f.identity("session-b"),
+        None,
+        Some("sleep".into()),
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "released", "{out}");
+    assert_eq!(out["event_why"], "sleep");
+}
+
+#[test]
+fn define_show_and_drift_roundtrip() {
+    let f = Fixture::new();
+    let args = cort::role::DefineArgs {
+        role: "coordinator".into(),
+        duties: Some("run the fleet".into()),
+        may: Some("reassign roles".into()),
+        answers_to: Some("human".into()),
+        model: Some("glm-5.3".into()),
+        account: Some("test-account".into()),
+        stale_after: Some(15),
+        priority: Some(7),
+        ..Default::default()
+    };
+    let out =
+        role_store::define_with(f.root(), args, Some("claude-code".into()), &f.ledger).unwrap();
+    assert_eq!(out["outcome"], "defined", "{out}");
+    assert_eq!(out["definition"]["duties"], "run the fleet");
+    assert_eq!(out["definition"]["stale_after"], 15);
+    assert_eq!(out["definition"]["priority"], 7);
+    let lean = role_store::render_lean("define", &out);
+    assert_eq!(lean, "defined coordinator\n", "{lean}");
+
+    let show = role_store::show_with(f.root(), Some("coordinator"), &f.ledger).unwrap();
+    let card = &show["role"];
+    assert_eq!(card["duties"], "run the fleet", "{show}");
+    assert_eq!(card["answers_to"], "human");
+    assert_eq!(card["stale_after"], 15);
+    assert_eq!(card["priority"], 7);
+    assert_eq!(card["assigned_hosts"], json!([]));
+    assert!(card.get("lease").is_none(), "{show}");
+    // The lean card is key/value lines with no empty field.
+    let lean = role_store::render_lean("show", &show);
+    for line in lean.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 2, "{lean}");
+        assert!(fields.iter().all(|field| !field.is_empty()), "{lean}");
+    }
+    assert!(lean.contains("stale_after\t15\n"), "{lean}");
+    assert!(lean.contains("priority\t7\n"), "{lean}");
+    assert!(lean.contains("duties\trun the fleet\n"), "{lean}");
+    assert!(lean.contains("model\tglm-5.3\n"), "{lean}");
+
+    // A claim and a placement join the cast list.
+    f.claim("coordinator", "boss").unwrap();
+    f.assign("dev", "nuc", "boss", None).unwrap();
+    let list = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert_eq!(list["roles"].as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(list["roles"][0]["lease"]["session"], "boss");
+    assert_eq!(
+        list["placements"],
+        json!([{"role": "dev", "host": "nuc"}]),
+        "{list}"
+    );
+
+    // A lease drifts against the role's profile only where the profile names a field: dev has
+    // no card, so a differing model there is not drift.
+    let drifted = Identity {
+        model: Some("sonnet-9".into()),
+        ..f.identity("session-z")
+    };
+    role_store::claim_with(f.root(), "dev", &drifted, None, &f.ledger).unwrap();
+    let who = f.who();
+    let dev = who["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["role"] == "dev")
+        .unwrap();
+    assert!(dev.get("drift").is_none(), "dev has no profile: {who}");
+    // The coordinator lease matches its profile exactly: no drift there either.
+    let coordinator = who["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["role"] == "coordinator")
+        .unwrap();
+    assert!(coordinator.get("drift").is_none(), "{who}");
+}
+
+#[test]
+fn drift_is_reported_where_the_profile_names_a_field() {
+    let f = Fixture::new();
+    role_store::define_with(
+        f.root(),
+        cort::role::DefineArgs {
+            role: "dev".into(),
+            model: Some("glm-5.3".into()),
+            ..Default::default()
+        },
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let drifted = Identity {
+        model: Some("sonnet-9".into()),
+        ..f.identity("session-z")
+    };
+    let out = role_store::claim_with(f.root(), "dev", &drifted, None, &f.ledger).unwrap();
+    assert_eq!(out["lease"]["drift"], json!(["model"]), "{out}");
+    let who = f.who();
+    assert_eq!(who["holders"][0]["drift"], json!(["model"]), "{who}");
+    let lean = role_store::render_lean("who", &who);
+    assert!(lean.contains("\tsonnet-9\ttest-account\tlive\t"), "{lean}");
+    assert!(lean.trim_end().ends_with("\tmodel"), "{lean}");
+}
+
+#[test]
+fn renew_writes_one_event_per_live_role_and_noops_without_one() {
+    let f = Fixture::new();
+    let identity = f.identity("session-a");
+    let out = role_store::renew_with(f.root(), &identity, None, &f.ledger).unwrap();
+    assert_eq!(out["outcome"], "noop", "{out}");
+    assert_eq!(f.events().len(), 0);
+
+    f.claim("dev", "session-a").unwrap();
+    let out = role_store::renew_with(f.root(), &identity, None, &f.ledger).unwrap();
+    assert_eq!(out["outcome"], "renewed", "{out}");
+    assert_eq!(out["roles"], json!(["dev"]));
+    assert_eq!(f.kinds(), ["claim", "renew"]);
+    let renew = &f.events()[1];
+    assert_eq!(renew["session"], "session-a");
+    assert_eq!(renew["account"], "test-account");
+    // The fold reads the renew back as last_seen.
+    let lease = &f.who()["holders"][0];
+    assert_eq!(lease["last_seen"], renew["recorded_at"], "{lease}");
+    assert_eq!(role_store::render_lean("renew", &out), "renewed dev\n");
+    assert_eq!(
+        role_store::render_lean("renew", &json!({"outcome": "noop"})),
+        "noop\n"
+    );
+
+    // Another session's renew is a no-op for it.
+    let out = role_store::renew_with(f.root(), &f.identity("session-b"), None, &f.ledger).unwrap();
+    assert_eq!(out["outcome"], "noop", "{out}");
+}
+
+#[test]
+fn renew_covers_this_sessions_own_stale_lease_but_never_a_taken_over_one() {
+    let f = Fixture::new();
+    let stale_at = now_ns() - 45 * 60_000_000_000;
+    f.insert_event(&json!({
+        "id": "57a2e00000000001", "kind": "claim", "role": "dev",
+        "session": "session-a", "host": "old-host",
+        "recorded_at": stale_at.to_string(),
+    }));
+    // Idle past stale-after with nobody taking over: still the holder, so the renew is written
+    // and the lease is live again.
+    let out = role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(out["outcome"], "renewed", "{out}");
+    assert_eq!(out["roles"], json!(["dev"]), "{out}");
+    let renew = f
+        .events()
+        .iter()
+        .find(|e| e["kind"] == "renew")
+        .unwrap()
+        .clone();
+    assert_eq!(renew["session"], "session-a");
+    let lease = &f.who()["holders"][0];
+    assert_eq!(lease["state"], "live", "{lease}");
+    assert_eq!(lease["session"], "session-a");
+    assert_eq!(lease["last_seen"], renew["recorded_at"], "{lease}");
+
+    // A lease another session took over is never renewed by the old holder: web went stale,
+    // session-b took it over, and session-a's renew touches only its own dev.
+    f.insert_event(&json!({
+        "id": "57a2e00000000002", "kind": "claim", "role": "web",
+        "session": "session-a", "host": "old-host",
+        "recorded_at": stale_at.to_string(),
+    }));
+    let takeover = f.claim("web", "session-b").unwrap();
+    assert_eq!(takeover["outcome"], "claimed", "{takeover}");
+    let out = role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(out["roles"], json!(["dev"]), "{out}");
+    let out = role_store::renew_with(f.root(), &f.identity("session-b"), None, &f.ledger).unwrap();
+    assert_eq!(out["roles"], json!(["web"]), "{out}");
+}
+
+#[test]
+fn a_stale_leftover_does_not_block_a_second_claim() {
+    let f = Fixture::new();
+    let stale_at = now_ns() - 45 * 60_000_000_000;
+    f.insert_event(&json!({
+        "id": "57a2e00000000003", "kind": "claim", "role": "dev",
+        "session": "session-a", "host": "old-host",
+        "recorded_at": stale_at.to_string(),
+    }));
+    // The stale dev leftover does not block session-a from claiming ops.
+    let out = f.claim("ops", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(out["lease"]["role"], "ops");
+    // A live lease on another role still does.
+    let (code, detail) = refused(f.claim("web", "session-a").unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(detail["held"], "ops", "{detail}");
+}
+
+#[test]
+fn a_lost_insert_response_is_settled_by_reading_the_id_back() {
+    let f = Fixture::new();
+    // Post 1 reads the events, post 2 is the insert: forwarded (so it commits) and then the
+    // answer is lost; the read-back finds the id and the claim reports success.
+    f.arm(2, Action::ForwardThenTimeout);
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(f.kinds(), ["claim"]);
+    // Losing it without landing reports nothing was recorded.
+    f.arm(2, Action::TimeoutOnly);
+    let error = f.claim("ops", "session-b").unwrap_err();
+    assert!(
+        matches!(error, LedgerError::NotRecorded { .. }),
+        "{error:?}"
+    );
+    assert_eq!(f.kinds(), ["claim"]);
+}
+
+#[test]
+fn an_invalid_role_name_is_refused_before_any_network_round_trip() {
+    let f = Fixture::new();
+    let identity = f.identity("session-a");
+    let posts = f.posts();
+    for name in ["Bad_Name", "-lead", &"x".repeat(41)] {
+        let error = role_store::define_with(
+            f.root(),
+            cort::role::DefineArgs {
+                role: name.to_string(),
+                ..Default::default()
+            },
+            None,
+            &f.ledger,
+        )
+        .unwrap_err();
+        assert!(message(error).starts_with("role_name_invalid"), "{name}");
+        for result in [
+            role_store::claim_with(f.root(), name, &identity, None, &f.ledger).map(drop),
+            role_store::assign_with(f.root(), name, "nuc", &identity, None, None, &f.ledger)
+                .map(drop),
+            role_store::release_with(f.root(), name, &identity, None, None, None, None, &f.ledger)
+                .map(drop),
+            role_store::show_with(f.root(), Some(name), &f.ledger).map(drop),
+        ] {
+            assert!(result.is_err(), "{name}");
+        }
+    }
+    assert_eq!(f.posts(), posts);
+    assert!(f.events().is_empty());
+}
+
+#[test]
+fn a_role_read_provisions_every_table_and_answers_empty() {
+    let f = Fixture::with_origin("roles-fresh");
+    // The fixture's constructor ran one `who` against a brand-new database: the whole schema
+    // stands, and the answer was empty.
+    let tables = f
+        .query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'project_%'")
+        .unwrap()
+        .len();
+    assert_eq!(tables, 8);
+    assert_eq!(f.who()["holders"], json!([]));
+    let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert_eq!(show["roles"], json!([]), "{show}");
+}
+
+fn stale_claim(f: &Fixture, id: &str, role: &str, session: &str) {
+    f.insert_event(&json!({
+        "id": id, "kind": "claim", "role": role,
+        "session": session, "host": "old-host",
+        "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+    }));
+}
+
+#[test]
+fn claiming_b_while_holding_stale_a_releases_a_first_and_a_renew_never_revives_it() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a3e00000000001", "dev", "session-a");
+    let out = f.claim("ops", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(f.kinds(), ["claim", "release", "claim"], "{:?}", f.events());
+    let release = f.events()[1].clone();
+    assert_eq!(release["role"], "dev");
+    assert_eq!(release["session"], "session-a");
+    assert_eq!(release["why"], "superseded_by_claim");
+    // The renew covers ops only: dev is released, not a second post.
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["roles"], json!(["ops"]), "{renewed}");
+    let who = f.who();
+    let holders = who["holders"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{who}");
+    assert_eq!(holders[0]["role"], "ops");
+}
+
+#[test]
+fn a_live_second_role_is_refused_and_nothing_is_released_or_written() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let before = f.events().len();
+    let (code, _) = refused(f.claim("ops", "session-a").unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(f.events().len(), before);
+}
+
+#[test]
+fn a_concurrent_claim_of_the_same_sessions_other_role_sends_the_new_claim_back() {
+    let f = Fixture::new();
+    // The session's own claim of ops lands between this claim's read and its re-read.
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a4e00000000001", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    let (code, detail) = refused(f.claim("dev", "session-a").unwrap_err());
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(detail["held"], "ops", "{detail}");
+    let kinds = f.kinds();
+    assert_eq!(kinds, ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["role"], "dev");
+    assert_eq!(release["why"], "lost_claim");
+    let who = f.who();
+    assert_eq!(who["holders"].as_array().unwrap().len(), 1, "{who}");
+    assert_eq!(who["holders"][0]["role"], "ops");
+}
+
+#[test]
+fn unassign_needs_authority_and_leaves_the_placement_alone() {
+    let f = Fixture::new();
+    f.assign("dev", "nuc", "plain", Some("human")).unwrap();
+    let before = f.events().len();
+    let (code, _) = refused(
+        role_store::unassign_with(
+            f.root(),
+            "dev",
+            "nuc",
+            &f.identity("plain"),
+            None,
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(f.events().len(), before);
+    // Anything but the literal `human` is not authority either.
+    let (code, _) = refused(
+        role_store::unassign_with(
+            f.root(),
+            "dev",
+            "nuc",
+            &f.identity("plain"),
+            Some("root"),
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    assert_eq!(f.events().len(), before);
+}
+
+#[test]
+fn a_human_may_release_another_sessions_lease_and_it_is_recorded() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let (code, _) = refused(
+        role_store::release_with(
+            f.root(),
+            "dev",
+            &f.identity("plain"),
+            Some("session-a"),
+            None,
+            Some("root"),
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    let out = role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("plain"),
+        Some("session-a"),
+        Some("operator decision".into()),
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "released", "{out}");
+    let release = f.events().last().unwrap().clone();
+    assert_eq!(release["session"], "session-a");
+    assert_eq!(release["by"], "plain");
+    assert_eq!(release["as"], "human");
+    assert!(f.who()["holders"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_loser_whose_release_cannot_be_written_is_told_its_claim_is_written() {
+    let f = Fixture::new();
+    let earlier = now_ns() - 2_000_000_000;
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "race0000000000002", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": earlier.to_string(),
+            }),
+        },
+    );
+    // Post 1 read, 2 insert (rival lands), 3 re-read, 4 the loser's release: lost, never landing.
+    f.arm(4, Action::TimeoutOnly);
+    let error = f.claim("dev", "session-late").unwrap_err();
+    assert!(
+        !matches!(error, LedgerError::NotRecorded { .. }),
+        "the claim is in the table: {error:?}"
+    );
+    let text = message(error);
+    let claim_id = f.events()[0]["id"].as_str().unwrap().to_string();
+    assert!(text.contains(&claim_id), "{text}");
+    assert!(
+        text.contains("IS written, lost, and its release could not be written"),
+        "{text}"
+    );
+    // `release` would refuse (the winner holds the role), so no command is offered.
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(text.contains("harmless"), "{text}");
+    assert!(
+        text.contains("never gives a claim against a live holder"),
+        "{text}"
+    );
+    assert_eq!(f.kinds(), ["claim", "claim"], "{:?}", f.events());
+}
+
+#[test]
+fn an_unreadable_answer_to_the_insert_is_outcome_unknown_and_the_claim_may_exist() {
+    let f = Fixture::new();
+    // Post 2 is the insert and post 3 the read-back: both lost, so nothing can be said.
+    f.arm(2, Action::TimeoutOnly);
+    f.arm(3, Action::TimeoutOnly);
+    let error = f.claim("dev", "session-a").unwrap_err();
+    assert!(
+        matches!(error, LedgerError::OutcomeUnknown { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_failed_re_read_after_the_write_is_committed_unverified_and_keeps_its_message() {
+    let f = Fixture::new();
+    // A row this version cannot parse lands right after our insert: the re-read fails with that
+    // row's own message, which must survive inside CommittedUnverified.
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({"id": "bad0000000000001", "kind": "claim", "role": "dev"}),
+        },
+    );
+    match f.claim("dev", "session-a").unwrap_err() {
+        LedgerError::CommittedUnverified { id, detail, .. } => {
+            assert_eq!(id, f.events()[0]["id"].as_str().unwrap());
+            let detail = detail.expect("the re-read's own message");
+            assert!(detail.contains("invalid remote role row"), "{detail}");
+            assert!(detail.contains("recorded_at"), "{detail}");
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    // A transport failure on the re-read carries its kind and no extra message.
+    let g = Fixture::with_origin("roles-reread-timeout");
+    g.arm(3, Action::TimeoutOnly);
+    match g.claim("dev", "session-a").unwrap_err() {
+        LedgerError::CommittedUnverified { detail, .. } => assert!(detail.is_none()),
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+}
+
+#[test]
+fn show_omits_a_released_lease_and_who_keeps_omitting_it() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let live = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(live["role"]["lease"]["state"], "live", "{live}");
+    role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("session-a"),
+        None,
+        Some("sleep".into()),
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let one = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert!(one["role"].get("lease").is_none(), "{one}");
+    let all = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert!(all["roles"][0].get("lease").is_none(), "{all}");
+    assert!(f.who()["holders"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn takeover_then_the_new_holder_releases_leaves_the_role_free_in_the_store() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a5e00000000001", "dev", "session-a");
+    let out = f.claim("dev", "session-b").unwrap();
+    assert_eq!(out["takeover"]["previous_holder"], "session-a", "{out}");
+    role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("session-b"),
+        None,
+        None,
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    // The old holder is not resurrected: nobody holds dev, and its renew writes nothing.
+    assert!(f.who()["holders"].as_array().unwrap().is_empty());
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["outcome"], "noop", "{renewed}");
+}
+
+#[test]
+fn alias_add_counts_role_rows_and_remove_refuses_to_split_a_role_or_session() {
+    use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
+    use cort::role::DefineArgs;
+    let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let define = |f: &Fixture, role: &str, duties: &str| {
+        role_store::define_with(
+            f.root(),
+            DefineArgs {
+                role: role.into(),
+                duties: Some(duties.into()),
+                ..Default::default()
+            },
+            None,
+            &f.ledger,
+        )
+        .unwrap();
+    };
+
+    // An old project holding only role rows is accepted by `alias add`.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    let added = alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    assert_eq!(added.outcome, "linked");
+    assert_eq!(
+        role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap()["role"]["duties"],
+        "build"
+    );
+    // All events of `dev` live on `old`, nothing on current: `alias remove` succeeds.
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+
+    // Splitting one role (`define` on old, `claim` on current) is refused with `alias_in_use`.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    f.claim("dev", "session-a").unwrap();
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    let err = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(err.starts_with("alias_in_use"), "{err}");
+    assert!(err.contains("role dev"), "{err}");
+
+    // Splitting one session across two roles (`claim dev` on old, `release` or `claim ops` on
+    // current) is also refused with `alias_in_use`.
+    let f = Fixture::new();
+    stale_claim(&f, "57a5e00000000002", "dev", "session-s");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    f.claim("ops", "session-s").unwrap();
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    let err = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(err.starts_with("alias_in_use"), "{err}");
+    assert!(err.contains("role session session-s"), "{err}");
+
+    // Disjoint roles and disjoint sessions separate cleanly.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    define(&f, "ops", "operate");
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+}
+
+#[test]
+fn a_claim_that_fails_after_the_stale_releases_says_what_was_written() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a5e00000000001", "dev", "session-a");
+    // Post 1 read, 2 the release of dev (lands), 3 the claim of ops: lost, never landing.
+    f.arm(3, Action::TimeoutOnly);
+    let text = message(f.claim("ops", "session-a").unwrap_err());
+    assert!(text.contains("release of dev"), "{text}");
+    assert!(text.contains("WAS written"), "{text}");
+    assert!(text.contains("claim of ops"), "{text}");
+    assert!(!text.contains("nothing was written"), "{text}");
+    assert_eq!(f.kinds(), ["claim", "release"], "{:?}", f.events());
+}
+
+#[test]
+fn a_stale_second_role_that_lands_during_a_claim_is_released_not_refreshed() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a6e00000000001", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "old-host",
+                "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+            }),
+        },
+    );
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["role"], "ops");
+    assert_eq!(release["session"], "session-a");
+    assert_eq!(release["why"], "superseded_by_claim");
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["roles"], json!(["dev"]), "{renewed}");
+}
+
+#[test]
+fn a_self_reclaim_reports_no_takeover() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let again = f.claim("dev", "session-a").unwrap();
+    assert_eq!(again["outcome"], "claimed", "{again}");
+    assert!(again.get("takeover").is_none(), "{again}");
+    // Nor is re-claiming one's own stale lease.
+    let g = Fixture::with_origin("roles-self-stale");
+    stale_claim(&g, "57a7e00000000001", "dev", "session-a");
+    let again = g.claim("dev", "session-a").unwrap();
+    assert_eq!(again["outcome"], "claimed", "{again}");
+    assert!(again.get("takeover").is_none(), "{again}");
+}
+
+fn stale_json(id: &str, role: &str, session: &str) -> Value {
+    json!({
+        "id": id, "kind": "claim", "role": role,
+        "session": session, "host": "old-host",
+        "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+    })
+}
+
+#[test]
+fn a_claim_whose_write_fails_with_any_error_kind_still_names_the_pre_claim_release() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a8e00000000001", "dev", "session-a");
+    // Post 1 read, 2 the release of dev (lands), 3 the claim insert and 4 its read-back both
+    // lost: OutcomeUnknown, not NotRecorded.
+    f.arm(3, Action::TimeoutOnly);
+    f.arm(4, Action::TimeoutOnly);
+    let text = message(f.claim("ops", "session-a").unwrap_err());
+    assert!(text.contains("release of dev"), "{text}");
+    assert!(text.contains("WAS written"), "{text}");
+    assert!(text.contains("claim of ops"), "{text}");
+    assert!(text.contains("OutcomeUnknown"), "{text}");
+}
+
+#[test]
+fn role_held_after_a_pre_claim_release_names_the_release_and_keeps_its_code() {
+    let f = Fixture::new();
+    stale_claim(&f, "57a9e00000000001", "old", "session-late");
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 the release of old, 3 the claim insert (an earlier rival lands), 4 re-read.
+    f.arm(
+        3,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a9e00000000002", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-late").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_held");
+            assert!(message.contains("release of old"), "{message}");
+            assert!(message.contains("WAS written"), "{message}");
+        }
+        other => panic!("expected role_held, got {other:?}"),
+    }
+}
+
+#[test]
+fn second_role_refusal_after_a_pre_claim_release_names_the_release() {
+    let f = Fixture::new();
+    stale_claim(&f, "57aae00000000001", "old", "session-a");
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        3,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57aae00000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-a").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_not_permitted");
+            assert!(message.contains("release of old"), "{message}");
+        }
+        other => panic!("expected role_not_permitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_post_claim_loop_names_earlier_releases_the_pre_claim_ones_and_the_failed_one() {
+    let f = Fixture::new();
+    stale_claim(&f, "57abe00000000001", "old", "session-a");
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 release of old, 3 claim insert (two stale second roles land), 4 re-read,
+    // 5 the first stale release (lands), 6 the second: lost.
+    f.arm(
+        3,
+        Action::ForwardThenInjectMany {
+            project,
+            events: vec![
+                stale_json("57abe00000000002", "ops", "session-a"),
+                stale_json("57abe00000000003", "web", "session-a"),
+            ],
+        },
+    );
+    f.arm(6, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    let released: Vec<String> = f
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "release" && e["why"] == "superseded_by_claim")
+        .map(|e| e["role"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(released.len(), 2, "old plus one loop release: {released:?}");
+    let first = released.iter().find(|r| *r != "old").unwrap();
+    let failed = if first == "ops" { "web" } else { "ops" };
+    assert!(
+        text.contains(&format!("release of stale {failed} was not")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "release of stale {first} (superseded_by_claim) WAS written"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("release of old"), "{text}");
+    assert!(text.contains("claim of dev WAS written"), "{text}");
+}
+
+#[test]
+fn an_unknown_release_outcome_in_the_post_claim_loop_never_says_not_written() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // Post 1 read, 2 claim insert (a stale second role lands), 3 re-read, 4 the stale release
+    // insert and 5 its read-back both lost: it may have landed.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: stale_json("57ace00000000001", "ops", "session-a"),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("claim of dev WAS written"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("outcome unknown"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(!text.contains("was not"), "{text}");
+}
+
+#[test]
+fn an_unknown_lost_claim_release_outcome_says_who_not_release_and_not_unwritten() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // The session's own live claim of ops lands between read and re-read; the withdrawal of the
+    // new dev claim (post 4 insert, 5 read-back) is lost both ways.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57acf00000000001", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("IS written"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+    assert!(!text.contains("was not written"), "{text}");
+}
+
+#[test]
+fn a_withdrawn_claim_keeps_its_refusal_code_and_names_the_claim_and_its_release() {
+    // role_held path
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ad000000000001", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    match f.claim("dev", "session-late").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_held");
+            let id = f.events()[0]["id"].as_str().unwrap().to_string();
+            assert!(
+                message.contains(&format!(
+                    "claim event {id} and its lost_claim release were written; this session holds nothing new"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected role_held, got {other:?}"),
+    }
+    // second_role_refusal path
+    let g = Fixture::with_origin("roles-withdrawn-second");
+    let project = memory_store::project(g.root()).unwrap();
+    g.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ad000000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal",
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    match g.claim("dev", "session-a").unwrap_err() {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_not_permitted");
+            let id = g.events()[0]["id"].as_str().unwrap().to_string();
+            assert!(
+                message.contains(&format!(
+                    "claim event {id} and its lost_claim release were written; this session holds nothing new"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected role_not_permitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn with_no_lease_after_the_re_read_a_failed_withdrawal_offers_who_not_release() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    // The re-read shows the claim already released (a release for this session lands after it),
+    // so no one holds dev and `release` would answer role_not_held. The withdrawal (post 4) is lost.
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57ae000000000001", "kind": "release", "role": "dev",
+                "session": "session-a", "why": "elsewhere",
+                "recorded_at": (now_ns() + 60_000_000_000).to_string(),
+            }),
+        },
+    );
+    f.arm(4, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-a").unwrap_err());
+    assert!(text.contains("IS written"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+}
+
+#[test]
+fn a_loser_whose_release_outcome_is_unknown_is_never_told_it_was_not_written() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "race0000000000003", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    // Post 4 the loser's release insert, 5 its read-back: both lost, so the outcome is unknown.
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-late").unwrap_err());
+    assert!(text.contains("IS written, lost"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("harmless either way"), "{text}");
+    assert!(!text.contains("could not be written"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+}

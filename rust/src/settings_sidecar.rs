@@ -137,14 +137,23 @@ impl SidecarReport {
     }
 }
 
-/// Which of our two events a sidecar event key maps to. Our hooks only ever live under these two
-/// names; anything else in the file is somebody else's and can only ever leave as a verified copy.
-fn event_of(key: &str) -> Option<HookEvent> {
+/// Which of our events a sidecar event key can hold. `SessionStart` holds two (recall and wake,
+/// told apart by their subcommand, never by position); anything under another key is somebody
+/// else's and can only ever leave as a verified copy.
+fn events_of(key: &str) -> &'static [HookEvent] {
     match key {
-        "PreToolUse" => Some(HookEvent::Suggest),
-        "PostToolUse" => Some(HookEvent::Refresh),
-        _ => None,
+        "PreToolUse" => &[HookEvent::Suggest],
+        "PostToolUse" => &[HookEvent::Refresh],
+        "SessionStart" => &[HookEvent::Recall, HookEvent::Wake],
+        "PreCompact" => &[HookEvent::Snap],
+        "SessionEnd" => &[HookEvent::Sleep],
+        _ => &[],
     }
+}
+
+/// Is `command` one of ours for any event this key can hold?
+fn is_ours_under(events: &[HookEvent], command: &str) -> bool {
+    events.iter().any(|&e| is_ours_for(command, e))
 }
 
 /// Does some group in the live Claude Code hooks under event `ev`, carrying the same `matcher`,
@@ -213,7 +222,7 @@ fn sweep_json_hooks(
     let mut foreign_total = 0usize;
     let mut copies_total = 0usize;
     for (ev, list) in hooks.iter() {
-        let event = event_of(ev);
+        let events = events_of(ev);
         let Some(groups) = list.as_array() else {
             continue;
         };
@@ -223,14 +232,12 @@ fn sweep_json_hooks(
                 continue;
             };
             for h in entries {
-                if let Some(e) = event {
-                    if h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| is_ours_for(c, e))
-                    {
-                        ours_total += 1;
-                        continue;
-                    }
+                if h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| is_ours_under(events, c))
+                {
+                    ours_total += 1;
+                    continue;
                 }
                 foreign_total += 1;
                 if live_contains(live, ev, matcher, h) {
@@ -249,7 +256,7 @@ fn sweep_json_hooks(
     let mut foreign_gone = 0usize;
     let mut emptied_events: Vec<String> = Vec::new();
     for (ev, list) in hooks.iter_mut() {
-        let event = event_of(ev);
+        let events = events_of(ev);
         let Some(groups) = list.as_array_mut() else {
             continue;
         };
@@ -261,29 +268,24 @@ fn sweep_json_hooks(
             if take_foreign {
                 // The verdict covers the whole file, so the group goes whole: ours out of it are
                 // counted as ours, the rest as the verified copies they were proven to be.
-                let ours_in_group = match event {
-                    Some(e) => entries
-                        .iter()
-                        .filter(|h| {
-                            h.get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(|c| is_ours_for(c, e))
-                        })
-                        .count(),
-                    None => 0,
-                };
+                let ours_in_group = entries
+                    .iter()
+                    .filter(|h| {
+                        h.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| is_ours_under(events, c))
+                    })
+                    .count();
                 ours_gone += ours_in_group;
                 foreign_gone += entries.len() - ours_in_group;
                 return false;
             }
             let b = entries.len();
-            if let Some(e) = event {
-                entries.retain(|h| {
-                    !h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| is_ours_for(c, e))
-                });
-            }
+            entries.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| is_ours_under(events, c))
+            });
             let gone = b - entries.len();
             ours_gone += gone;
             if gone > 0 {

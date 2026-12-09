@@ -1,0 +1,320 @@
+//! `cort wake` at the command line, with no network: the memory database is never
+//! configured, so every verb that gets past its own argument checks stops at the config --
+//! and the checks that need no network (a bad name, a bad `--expect` regex) refuse before
+//! the config is read at all.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+    memory: PathBuf,
+    cache: PathBuf,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("demo");
+        let memory = root.join("memory-data");
+        let cache = root.join("cache");
+        let home = root.join("home");
+        for path in [&repo, &home] {
+            fs::create_dir_all(path).unwrap();
+        }
+        assert!(Command::new("git")
+            .arg("init")
+            .arg(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["remote", "add", "origin", "https://example.com/demo.git"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        Self {
+            _temp: temp,
+            repo,
+            memory,
+            cache,
+            home,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (Output, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_cort"))
+            .current_dir(&self.repo)
+            .env("CORT_MEMORY_DIR", &self.memory)
+            .env("CORT_CACHE_DIR", &self.cache)
+            .env("HOME", &self.home)
+            .env_remove("CORT_MEMORY_PROJECT")
+            .env_remove("CLAUDECAT_MEMORY_PROJECT")
+            .args(args)
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            if output.stdout.is_empty() {
+                return Value::Null;
+            }
+            panic!(
+                "stdout: {} stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output, value)
+    }
+
+    fn assert_unconfigured(&self, args: &[&str]) {
+        let (output, value) = self.run(args);
+        assert!(!output.status.success(), "{args:?}");
+        if value.is_null() {
+            // A `--format lean` error is one stderr line and nothing on stdout (issue #12).
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+            assert!(
+                stderr.starts_with("error: memory_error ") && stderr.contains("not configured"),
+                "{args:?}: {stderr}"
+            );
+            return;
+        }
+        assert_eq!(value["error"], "memory_error", "{args:?}: {value}");
+        let message = value["detail"]["message"].as_str().unwrap();
+        assert!(message.contains("not configured"), "{args:?}: {message}");
+    }
+}
+
+#[test]
+fn wake_help_lists_the_verbs() {
+    let f = Fixture::new();
+    for args in [
+        vec!["wake", "--help"],
+        vec!["wake", "-h"],
+        vec!["wake", "help"],
+    ] {
+        let (output, value) = f.run(&args);
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(value["usage"], "cort wake <command> [options]");
+        let mut verbs: Vec<&str> = value["commands"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        verbs.sort();
+        assert_eq!(
+            verbs,
+            [
+                "check",
+                "check add",
+                "check list",
+                "check remove",
+                "run-checks",
+                "trust"
+            ],
+            "{args:?}"
+        );
+        let add = value["commands"]["check add"].as_str().unwrap();
+        for flag in [
+            "--probe",
+            "--expect",
+            "--if-missing",
+            "--role",
+            "--harness",
+            "--root",
+            "--format",
+        ] {
+            assert!(add.contains(flag), "{add} lacks {flag}");
+        }
+        let list = value["commands"]["check list"].as_str().unwrap();
+        assert!(list.contains("--role"), "{list}");
+        let remove = value["commands"]["check remove"].as_str().unwrap();
+        assert!(remove.contains("<NAME>"), "{remove}");
+        let trust = value["commands"]["trust"].as_str().unwrap();
+        assert!(
+            trust.contains("ALL-LISTED") || trust.contains("all-listed"),
+            "{trust}"
+        );
+    }
+    let (_, value) = f.run(&["wake", "check", "--help"]);
+    let keys: Vec<&String> = value["commands"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["check", "check add", "check list", "check remove"]);
+    assert!(!f.cache.exists(), "--help must not touch the cache");
+}
+
+#[test]
+fn top_level_usage_lists_wake() {
+    let f = Fixture::new();
+    let (output, value) = f.run(&["--help"]);
+    assert!(output.status.success());
+    let line = value["commands"]["wake"].as_str().unwrap();
+    for verb in ["check", "trust", "run-checks"] {
+        assert!(line.contains(verb), "{line}");
+    }
+    assert!(line.contains("cort wake --help"), "{line}");
+    let (_, value) = f.run(&["nonsense"]);
+    assert!(value["detail"]["known"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("wake")));
+}
+
+#[test]
+fn bare_wake_validates_args_before_config_and_records_safe_usage_row() {
+    let f = Fixture::new();
+    // Invalid --role is refused before config.
+    let (output, value) = f.run(&["wake", "--role", "Bad Role"]);
+    assert!(!output.status.success());
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("role_name_invalid"), "{value}");
+
+    // Valid bare `cort wake` variants reach config (both json and lean).
+    f.assert_unconfigured(&["wake"]);
+    f.assert_unconfigured(&["wake", "-f", "lean"]);
+    f.assert_unconfigured(&[
+        "wake",
+        "--session",
+        "SECRET-CLI-SESSION",
+        "--role",
+        "secret-role",
+        "--source",
+        "compact",
+    ]);
+    f.assert_unconfigured(&[
+        "wake",
+        "--session",
+        "SECRET-CLI-SESSION",
+        "--role",
+        "secret-role",
+        "--claim",
+    ]);
+    let db = String::from_utf8_lossy(&fs::read(f.cache.join("usage.db")).unwrap()).into_owned();
+    assert!(db.contains("\"verb\":\"brief\""), "{db}");
+    for secret in ["SECRET-CLI-SESSION", "secret-role"] {
+        assert!(!db.contains(secret), "{secret} leaked into usage.db");
+    }
+}
+
+#[test]
+fn bad_name_and_bad_regex_refused_before_the_config() {
+    let f = Fixture::new();
+    let (_, value) = f.run(&["wake", "check", "add", "Bad Name", "--probe", "true"]);
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("wake_check_name_invalid"), "{value}");
+    let (_, value) = f.run(&[
+        "wake", "check", "add", "ok-name", "--probe", "x", "--expect", "([",
+    ]);
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("wake_check_expect_invalid"), "{value}");
+    let (_, value) = f.run(&["wake", "check", "add", "ok-name", "--probe", ""]);
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("wake_check_probe_empty"), "{value}");
+}
+
+#[test]
+fn verbs_without_a_config_report_memory_config_error() {
+    let f = Fixture::new();
+    f.assert_unconfigured(&[
+        "wake",
+        "check",
+        "add",
+        "nuc-online",
+        "--probe",
+        "ping -c1 nuc",
+    ]);
+    f.assert_unconfigured(&[
+        "wake",
+        "check",
+        "add",
+        "nuc-online",
+        "--probe",
+        "ping -c1 nuc",
+        "--expect",
+        "bytes from",
+        "--if-missing",
+        "start the NUC",
+        "--role",
+        "coordinator",
+        "--harness",
+        "codex",
+    ]);
+    f.assert_unconfigured(&["wake", "check", "remove", "nuc-online"]);
+    f.assert_unconfigured(&["wake", "check", "list"]);
+    f.assert_unconfigured(&[
+        "wake",
+        "check",
+        "list",
+        "--role",
+        "coordinator",
+        "-f",
+        "lean",
+    ]);
+    f.assert_unconfigured(&["wake", "trust", "all-listed"]);
+    f.assert_unconfigured(&["wake", "trust", "b5bea41b6c62"]);
+    f.assert_unconfigured(&["wake", "run-checks"]);
+    f.assert_unconfigured(&["wake", "run-checks", "--role", "coordinator", "-f", "lean"]);
+    // A bad role shape is refused from the arguments alone, like a bad name.
+    let (_, value) = f.run(&[
+        "wake", "check", "add", "ok-name", "--probe", "true", "--role", "Bad Role",
+    ]);
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("wake_check_role_invalid"), "{value}");
+}
+
+#[test]
+fn usage_row_names_the_verb_and_never_the_probe_text() {
+    let f = Fixture::new();
+    let secret = "zebra-quokka private probe words";
+    for args in [
+        vec![
+            "wake",
+            "check",
+            "add",
+            "sensitive-check-name",
+            "--probe",
+            secret,
+            "--expect",
+            "sensitive-expect-pattern",
+            "--if-missing",
+            "zebra-if-missing",
+        ],
+        vec!["wake", "run-checks"],
+        vec!["wake", "trust", "all-listed"],
+        vec!["wake", "check", "list"],
+        vec!["wake", "check", "remove", "nuc-online"],
+    ] {
+        let (output, _) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+    }
+    let db = String::from_utf8_lossy(&fs::read(f.cache.join("usage.db")).unwrap()).into_owned();
+    assert!(db.contains("wake"), "wake rows must be recorded");
+    for verb in [
+        "check-add",
+        "check-remove",
+        "check-list",
+        "trust",
+        "run-checks",
+    ] {
+        assert!(
+            db.contains(&format!("\"verb\":\"{verb}\"")),
+            "{verb} not recorded"
+        );
+    }
+    for word in [
+        "zebra",
+        "quokka",
+        "sensitive-check-name",
+        "sensitive-expect-pattern",
+    ] {
+        assert!(!db.contains(word), "{word} leaked into usage.db");
+    }
+}

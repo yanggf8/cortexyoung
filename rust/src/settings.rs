@@ -115,20 +115,42 @@ pub enum HookEvent {
     /// Show reminders that entered their window since they were last shown in this session, from
     /// a local snapshot (Claude Code's `UserPromptSubmit`; Codex waits for an intercepted payload).
     Remind,
+    /// The session wake brief (roles, leases) at session start: a second `SessionStart` entry
+    /// beside `Recall`, never merged into it (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).
+    Wake,
+    /// `PreCompact` (`cort hook-snap`): carry forward active snap items for each held role
+    /// (silent `{}` and exit 0 on every path).
+    Snap,
+    /// `SessionEnd` (`cort hook-sleep`): write an `unhandled` sleep for unslept snap items and
+    /// release the session's leases in one pipeline (silent `{}` and exit 0 on every path).
+    Sleep,
 }
 
 /// Every event we know, which is what JSON remove/prune and `ours_subcommand` recognise.
-pub const EVENTS: [HookEvent; 4] = [
+pub const EVENTS: [HookEvent; 7] = [
     HookEvent::Suggest,
     HookEvent::Refresh,
     HookEvent::Recall,
     HookEvent::Remind,
+    HookEvent::Wake,
+    HookEvent::Snap,
+    HookEvent::Sleep,
 ];
 
-/// Codex and Kimi keep three events: Kimi's `UserPromptSubmit` entry is already `hook-recall`, and
-/// Codex's `UserPromptSubmit` payload has not been intercepted yet (stage 2).
-const EVENTS_WITHOUT_REMIND: [HookEvent; 3] =
-    [HookEvent::Suggest, HookEvent::Refresh, HookEvent::Recall];
+/// Codex keeps four: no `Remind` (its `UserPromptSubmit` payload has not been intercepted yet,
+/// stage 2), and `Wake` only of the three wake events -- its `SessionStart` payload was
+/// intercepted on 2026-10-29, its `PreCompact` and `SessionEnd` payloads never were, and the
+/// repo's rule is to wire only what an intercepted payload has shown.
+const EVENTS_CODEX: [HookEvent; 4] = [
+    HookEvent::Suggest,
+    HookEvent::Refresh,
+    HookEvent::Recall,
+    HookEvent::Wake,
+];
+
+/// Kimi keeps three: its `UserPromptSubmit` entry is already `hook-recall`, and it gets no wake
+/// event (it discards `SessionStart` output; its first-prompt variant is not built yet).
+const EVENTS_KIMI: [HookEvent; 3] = [HookEvent::Suggest, HookEvent::Refresh, HookEvent::Recall];
 
 /// Every harness we wire, in `HOOK_TARGETS` order. This is the one home for the list: main.rs
 /// builds its format mapping from these indices, and `entry_shape_ok` dispatches on these
@@ -139,7 +161,8 @@ pub const HOOK_HARNESSES: [&str; 3] = ["claude-code", "codex", "kimi-code"];
 pub fn events_for(harness: &str) -> &'static [HookEvent] {
     match harness {
         "claude-code" => &EVENTS,
-        "codex" | "kimi-code" => &EVENTS_WITHOUT_REMIND,
+        "codex" => &EVENTS_CODEX,
+        "kimi-code" => &EVENTS_KIMI,
         _ => &[],
     }
 }
@@ -151,6 +174,9 @@ impl HookEvent {
             HookEvent::Refresh => "PostToolUse",
             HookEvent::Recall => "SessionStart",
             HookEvent::Remind => "UserPromptSubmit",
+            HookEvent::Wake => "SessionStart",
+            HookEvent::Snap => "PreCompact",
+            HookEvent::Sleep => "SessionEnd",
         }
     }
     pub fn subcommand(self) -> &'static str {
@@ -159,6 +185,9 @@ impl HookEvent {
             HookEvent::Refresh => "hook-refresh",
             HookEvent::Recall => "hook-recall",
             HookEvent::Remind => "hook-remind",
+            HookEvent::Wake => "hook-wake",
+            HookEvent::Snap => "hook-snap",
+            HookEvent::Sleep => "hook-sleep",
         }
     }
     /// Seconds the harness allows this hook before killing it: the one table all three dialects
@@ -171,8 +200,12 @@ impl HookEvent {
     /// keeps them in order.
     pub fn timeout_secs(self) -> u32 {
         match self {
-            HookEvent::Recall => 15,
-            HookEvent::Suggest | HookEvent::Refresh | HookEvent::Remind => 5,
+            HookEvent::Recall | HookEvent::Wake => 15,
+            HookEvent::Suggest
+            | HookEvent::Refresh
+            | HookEvent::Remind
+            | HookEvent::Snap
+            | HookEvent::Sleep => 5,
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -181,6 +214,9 @@ impl HookEvent {
             "post" | "refresh" | "PostToolUse" => Some(HookEvent::Refresh),
             "session" | "recall" | "SessionStart" => Some(HookEvent::Recall),
             "prompt" | "remind" => Some(HookEvent::Remind),
+            "wake" => Some(HookEvent::Wake),
+            "snap" => Some(HookEvent::Snap),
+            "sleep" => Some(HookEvent::Sleep),
             _ => None,
         }
     }
@@ -192,6 +228,9 @@ impl HookEvent {
             HookEvent::Refresh => "post",
             HookEvent::Recall => "session",
             HookEvent::Remind => "prompt",
+            HookEvent::Wake => "wake",
+            HookEvent::Snap => "snap",
+            HookEvent::Sleep => "sleep",
         }
     }
 }
@@ -260,7 +299,11 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
     match event {
         HookEvent::Suggest => Some(MATCHER),
         HookEvent::Refresh => Some(EDIT_MATCHER),
-        HookEvent::Recall | HookEvent::Remind => None,
+        HookEvent::Recall
+        | HookEvent::Remind
+        | HookEvent::Wake
+        | HookEvent::Snap
+        | HookEvent::Sleep => None,
     }
 }
 
@@ -440,7 +483,7 @@ pub fn install_hook(
         if ours_here == 1
             && remaining == 1
             && (group.get("matcher").and_then(Value::as_str) != matcher_for(event)
-                || (event == HookEvent::Recall && group.get("matcher").is_some()))
+                || (matcher_for(event).is_none() && group.get("matcher").is_some()))
         {
             if let Some(matcher) = matcher_for(event) {
                 group["matcher"] = json!(matcher);
@@ -608,7 +651,7 @@ fn entry_shape_ok_json(path: &Path, event: HookEvent, expected_command: &str) ->
         for h in hooks {
             if h.get("command").and_then(Value::as_str) == Some(expected_command) {
                 return group.get("matcher").and_then(Value::as_str) == matcher_for(event)
-                    && (event != HookEvent::Recall || group.get("matcher").is_none())
+                    && (matcher_for(event).is_some() || group.get("matcher").is_none())
                     && h.get("type").and_then(Value::as_str) == Some("command")
                     && h.get("timeout").and_then(Value::as_u64)
                         == Some(u64::from(event.timeout_secs()));

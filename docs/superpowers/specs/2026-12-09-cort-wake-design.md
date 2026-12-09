@@ -159,3 +159,24 @@ landing.
 | w2 handoff | `handoff.rs`, `handoff_store.rs`, `handoff_cli.rs` | w1 types for "role held by session" via a small trait/fn the ticket names |
 | w3 checks | `wake_check.rs`, `wake_check_store.rs`, `probe.rs` (runner + trust) | — |
 | w4 wake | `wake.rs`, main.rs hook-wake/snap/sleep, settings.rs events, hook-suggest renew kick, docs, skill | w1-w3 |
+
+## 11. As landed (integrator, 2026-12-09)
+
+Where the landed code differs from or sharpens the sections above (reviews of w1-w4b; NUC #8019):
+
+- **Auto-claim (§7).** Headless sessions (`CLAUDE_CODE_ENTRYPOINT` not `cli`) and `CORT_WAKE_CLAIM=0` print the brief and
+  never claim; an interactive session auto-claims an assigned role only when it has no holder at all. A stale holder is reported
+  (`holder idle; take over with cort wake --role R --claim --session S`) and never taken automatically. By hand, `cort wake` is
+  read-only unless both `--role` and `--claim` are given. Briefs that never claim offer no takeover command.
+- **One role per session (§4).** A new claim releases this session's stale other role (`superseded_by_claim`), before the claim
+  and again if one lands concurrently; a live other role refuses (`role_not_permitted`). Every failure after a write says what was
+  written; a release whose outcome is unknown is never reported as not written.
+- **Adoption (§5, §7.4).** An unreleased holder (live or stale) keeps its snap items: they are listed as in flight and offered for
+  adoption only after an explicit takeover. Sleep items stay adoptable. "Ended without sleep" counts only a session whose last snap
+  still has an item no one adopted or dropped.
+- **End hooks (§5, §8).** `hook-snap` writes no snap when nothing carries forward. `hook-sleep` writes the sleep and releases its
+  own leases in one pipeline, leaves out items already adopted or dropped elsewhere, and writes no empty sleep. Both run under a
+  4 s deadline and 4.5 s watchdog inside the 5 s hook limit, derived from that limit, not measured; on a cold database
+  `hook-sleep` may end `remote_timeout` with the write's outcome unknown (readings in `rust/src/wake.rs`).
+- **Probe budget (§7).** The 5 s probe total is recomputed after the network reads as
+  `min(5 s, watchdog - elapsed - 700 ms)`, and the hook-wake watchdog kills the running probe's process group before exiting.

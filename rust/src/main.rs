@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 19] = [
+const KNOWN_COMMANDS: [&str; 27] = [
     "index",
     "status",
     "projects",
@@ -43,11 +43,19 @@ const KNOWN_COMMANDS: [&str; 19] = [
     "memory",
     "question",
     "remind",
+    "role",
+    "snap",
+    "sleep",
+    "handoff",
+    "wake",
     "measure",
     "hook-suggest",
     "hook-refresh",
     "hook-recall",
     "hook-remind",
+    "hook-wake",
+    "hook-snap",
+    "hook-sleep",
     "hook-gate",
     "hook-install",
     "internal-shim",
@@ -67,14 +75,22 @@ fn usage_value() -> Value {
             "usage": "cort usage [days] [-f json|lean]",
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
+            "role": "cort role <define|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
+            "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
+            "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
+            "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
+            "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
+            "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
+            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: writes a zero-item snap for each role this session holds and outputs {}; not a verb to type)",
+            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items if not already slept, releases held leases, and outputs {}; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
-            "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
+            "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
             "internal-shim": "cort internal-shim --cort-home <dir>  (installer-invoked: renders the $BIN_DIR/cort shim for a CORT_HOME; not a verb to type)",
             "internal-ast-grep": "cort internal-ast-grep  (installer-invoked: prints the pinned ast-grep release and its checksums as lean TSV; not a verb to type)",
             "internal-manifest-keys": "cort internal-manifest-keys  (installer-invoked: prints known and legacy manifest keys as lean TSV; not a verb to type)",
@@ -119,6 +135,33 @@ fn remind_usage_value() -> Value {
             cort::remind::BLOCKS_LIMIT_CHARS,
             cort::remind::NOTE_LIMIT_CHARS,
         ),
+    )
+}
+
+/// `cort role --help`, rendered from `RoleArgs` as the remind usage is from `RemindArgs`.
+fn role_usage_value() -> Value {
+    verbs_usage_value(
+        RoleArgs::command(),
+        "cort role",
+        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign and releasing another session's lease need the live coordinator lease or --as human.",
+    )
+}
+
+/// `cort handoff --help`, rendered from `HandoffArgs`.
+fn handoff_usage_value() -> Value {
+    verbs_usage_value(
+        HandoffArgs::command(),
+        "cort handoff",
+        "Commands read the project at --root (default: the cwd). An item id is <event id>:<n> with the event id as a unique lowercase hex prefix of at least 8 characters, like a1b2c3d4:0.",
+    )
+}
+
+/// `cort wake --help`, rendered from `WakeArgs` as the remind usage is from `RemindArgs`.
+fn wake_usage_value() -> Value {
+    verbs_usage_value(
+        WakeArgs::command(),
+        "cort wake",
+        "Bare `cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the wake brief (read-only unless --role and --claim are both passed; --session defaults to CORT_SESSION or `default`). Commands read the project at --root (default: the cwd). A check name is [a-z0-9][a-z0-9-]{0,39}; a probe is a read-only shell command written to the shared memory database by any machine, and runs here only after `cort wake trust` recorded its SHA-256 in the local wake-trust.json; `cort wake trust all-listed` trusts every hash the current checks carry.",
     )
 }
 
@@ -235,13 +278,19 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question` or `remind`.
+/// `question`, `remind`, `role`, `handoff` or `wake`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
     before_separator(args).any(|a| a == "--help" || a == "-h")
         || at(0, "help")
-        || ((at(0, "memory") || at(0, "question") || at(0, "remind")) && at(1, "help"))
+        || ((at(0, "memory")
+            || at(0, "question")
+            || at(0, "remind")
+            || at(0, "role")
+            || at(0, "handoff")
+            || at(0, "wake"))
+            && at(1, "help"))
 }
 
 /// `cort memory record --help` answers with `record` alone, and `cort memory notes --help` with
@@ -505,7 +554,10 @@ fn render_emit(emit: &Emit) -> String {
             .to_string()
     } else if emit.render_command == Some("memory-recall-lean") {
         cort::memory_store::render_keys_lean(&emit.payload)
-    } else if matches!(emit.render_command, Some("hook-recall" | "hook-remind")) {
+    } else if matches!(
+        emit.render_command,
+        Some("hook-recall" | "hook-remind" | "hook-wake")
+    ) {
         emit.payload.as_str().unwrap_or_default().to_string()
     } else if let Some(verb) = emit
         .render_command
@@ -519,6 +571,24 @@ fn render_emit(emit: &Emit) -> String {
         .filter(|_| emit.format == Format::Lean)
     {
         cort::remind_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("role-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::role_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("handoff-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::handoff_store::render_lean(verb, &emit.payload)
+    } else if let Some(verb) = emit
+        .render_command
+        .and_then(|c| c.strip_prefix("wake-"))
+        .filter(|_| emit.format == Format::Lean)
+    {
+        cort::wake_check_store::render_lean(verb, &emit.payload)
     } else if emit.render_command == Some("hook-gate") && emit.format == Format::Lean {
         let p = &emit.payload;
         let field = |key: &str| match p.get(key) {
@@ -1403,6 +1473,377 @@ enum NoteAction {
     },
 }
 
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct RoleArgs {
+    #[command(subcommand)]
+    action: RoleAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum RoleAction {
+    /// Define (or replace wholesale) a role's card; a field not given is absent, not inherited.
+    Define {
+        role: String,
+        #[arg(long)]
+        duties: Option<String>,
+        #[arg(long)]
+        keeps: Option<String>,
+        #[arg(long)]
+        may: Option<String>,
+        #[arg(long = "must-not")]
+        must_not: Option<String>,
+        #[arg(long = "answers-to")]
+        answers_to: Option<String>,
+        #[arg(long = "if-coordinator-absent")]
+        if_coordinator_absent: Option<String>,
+        /// Marks a role that may take over the coordinator lease when it is stale.
+        #[arg(long)]
+        deputy: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long = "host-kind")]
+        host_kind: Option<String>,
+        /// Minutes a lease stays live without a claim or renew; 30 when omitted.
+        #[arg(long = "stale-after")]
+        stale_after: Option<u32>,
+        /// Placement priority; lower resolves first. 100 when omitted.
+        #[arg(long)]
+        priority: Option<u32>,
+        #[arg(long)]
+        quote: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The cast list, or one role's card.
+    Show {
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Record where a role should live; needs the live coordinator lease or --as human.
+    Assign {
+        role: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Remove a host's placement of a role; needs the live coordinator lease or --as human.
+    Unassign {
+        role: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Take a role's lease; refused (`role_held`) while another session holds it live, a
+    /// takeover when the previous lease is stale.
+    Claim {
+        role: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Release a lease (--holder for another session's, which needs the coordinator lease or
+    /// --as human).
+    Release {
+        role: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        holder: Option<String>,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long = "as", value_parser = ["human"])]
+        as_human: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Renew every lease this session holds live; no-op otherwise. --background prints nothing
+    /// and exits 0 on every path (a hook kicks it).
+    Renew {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        background: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Every standing lease: role, session, host, model, account, claimed, last seen,
+    /// live|stale, drift.
+    Who {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct SnapArgs {
+    /// Defaults to the role this session holds (live or stale); refused (`role_unknown`) when none.
+    #[arg(long)]
+    role: Option<String>,
+    /// Defaults to `CORT_SESSION` when set.
+    #[arg(long)]
+    session: Option<String>,
+    /// Repeats; `--probe` and `--until`, when given, need exactly one entry per `--item` (an
+    /// empty entry gives that item nothing). No `--item` carries the previous snap's items
+    /// forward.
+    #[arg(long = "item")]
+    item: Vec<String>,
+    #[arg(long = "probe")]
+    probe: Vec<String>,
+    /// A date (`YYYY-MM-DD`, the item expires after that local day) or short free text.
+    #[arg(long = "until")]
+    until: Vec<String>,
+    #[arg(long, value_parser = HARNESS_VALUES)]
+    harness: Option<String>,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct SleepArgs {
+    /// Defaults to the role this session holds (live or stale); refused (`role_unknown`) when none.
+    #[arg(long)]
+    role: Option<String>,
+    /// Defaults to `CORT_SESSION` when set.
+    #[arg(long)]
+    session: Option<String>,
+    /// Repeats; `--status` needs exactly one entry per `--item`, and `--probe`, `--until` and
+    /// `--why`, when given, one entry each too (an empty entry gives that item nothing).
+    #[arg(long = "item")]
+    item: Vec<String>,
+    #[arg(long = "status", value_parser = ["done", "handed_over", "abandoned", "unhandled"])]
+    status: Vec<String>,
+    #[arg(long = "probe")]
+    probe: Vec<String>,
+    /// A date (`YYYY-MM-DD`, the item expires after that local day) or short free text.
+    #[arg(long = "until")]
+    until: Vec<String>,
+    #[arg(long = "why")]
+    why: Vec<String>,
+    #[arg(long, value_parser = HARNESS_VALUES)]
+    harness: Option<String>,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct HandoffArgs {
+    #[command(subcommand)]
+    action: HandoffAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum HandoffAction {
+    /// Open items of the roles' sessions, oldest first; `--role` picks one, `--all` shows the
+    /// closed ones too.
+    List {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Take an open item over for this session. `<item-id>` is `<event id prefix>:<n>`.
+    Adopt {
+        item_id: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Close an open item without taking it.
+    Drop {
+        item_id: String,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct WakeArgs {
+    #[command(subcommand)]
+    action: Option<WakeAction>,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long)]
+    role: Option<String>,
+    /// Claim `--role` instead of reading only; ignored unless `--role` is also given.
+    #[arg(long)]
+    claim: bool,
+    #[arg(long, value_parser = ["startup", "resume", "clear", "compact"])]
+    source: Option<String>,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum WakeAction {
+    /// Startup checks: add, remove, list.
+    Check {
+        #[command(subcommand)]
+        action: WakeCheckAction,
+    },
+    /// Trust a listed probe's SHA-256 locally (`all-listed` trusts every listed hash).
+    Trust {
+        /// A probe hash prefix of at least 8 hex characters, or `all-listed`.
+        #[arg(value_name = "PROBE-SHA8|ALL-LISTED")]
+        probe: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Run the trusted checks now and print the results.
+    RunChecks {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WakeCheckAction {
+    /// File a startup check; the probe runs at wake only once trusted on this machine.
+    Add {
+        /// `[a-z0-9][a-z0-9-]{0,39}`.
+        name: String,
+        #[arg(long)]
+        probe: String,
+        /// A regex the probe's stdout must match (besides exiting 0) for the check to be ok.
+        #[arg(long)]
+        expect: Option<String>,
+        /// Text shown when the check is not ok.
+        #[arg(long = "if-missing")]
+        if_missing: Option<String>,
+        /// Only checks carrying this role run/list when the filter is given.
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Remove a check by name.
+    Remove {
+        name: String,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The active checks, each with its probe's sha8 and trusted|untrusted on this machine.
+    List {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("from").required(true).multiple(false).args(["from_remote", "from_project"])))]
 struct AliasWriteArgs {
@@ -1585,11 +2026,19 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
+        Some("role") => cmd_role(&args[1..], usage),
+        Some("snap") => cmd_snap(&args[1..], usage),
+        Some("sleep") => cmd_sleep(&args[1..], usage),
+        Some("handoff") => cmd_handoff(&args[1..], usage),
+        Some("wake") => cmd_wake(&args[1..], usage),
         Some("measure") => cmd_measure(&args[1..], usage),
         Some("hook-suggest") => cmd_hook_suggest(&args[1..], usage),
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
         Some("hook-recall") => cmd_hook_recall(&args[1..], usage, started),
         Some("hook-remind") => cmd_hook_remind(&args[1..], usage),
+        Some("hook-wake") => cmd_hook_wake(&args[1..], usage, started),
+        Some("hook-snap") => cmd_hook_snap(&args[1..], usage, started),
+        Some("hook-sleep") => cmd_hook_sleep(&args[1..], usage, started),
         Some("hook-gate") => cmd_hook_gate(&args[1..]),
         Some("hook-install") => cmd_hook_install(&args[1..], usage),
         Some("internal-shim") => cmd_internal_shim(&args[1..], usage),
@@ -2022,7 +2471,26 @@ fn cmd_hook_suggest(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         row = hook_args_tag(&row, "gate_ms", &ms.to_string());
     }
     let row = hook_args_tag(&row, "collect", cort::collect::kick(&harness));
-    usage.args_summary = hook_args_tag(&row, "notes", cort::notes_kick::kick(None));
+    let row = hook_args_tag(&row, "notes", cort::notes_kick::kick(None));
+    // A fire that names its session also keeps that session's role lease alive: at most one
+    // detached `cort role renew` per session per 5 minutes, never waited on (docs/memory.md).
+    let renew = v
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            let root = v
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(cwd);
+            cort::wake::renew_kick(id, &root, model)
+        });
+    usage.args_summary = match renew {
+        Some(tag) => hook_args_tag(&row, "renew", tag),
+        None => row,
+    };
     if let Some(reason) = hand_off.deny_reason {
         Ok(Emit {
             payload: json!({"hookSpecificOutput": {
@@ -2037,6 +2505,198 @@ fn cmd_hook_suggest(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         quiet()
     }
 }
+
+/// `SessionStart`: claim or renew this session's role lease and print the wake brief.
+///
+/// The usage row names the outcome, the resolution kind and the lease step, plus the harness and
+/// model every hook row carries -- never role text, session ids or card text. It is its own row
+/// schema (`v: 1`), not `hook_row`'s `v: 6`. Every outcome is `Ok` with exit 0: a session start
+/// must never be blocked, and the watchdog in `main` ends a run that outlasts its budget.
+fn cmd_hook_wake(
+    args: &[String],
+    usage: &mut UsageEvent,
+    started: Instant,
+) -> Result<Emit, CortError> {
+    let declared = HookSuggestArgs::try_parse_from(args.iter())
+        .ok()
+        .and_then(|a| a.harness)
+        .unwrap_or_else(|| "unspecified".to_string());
+    let mut input = String::new();
+    let parsed = std::io::stdin()
+        .read_to_string(&mut input)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&input).ok());
+    let (harness, differs) = parsed
+        .as_ref()
+        .map(|v| harness_of(v, &declared))
+        .unwrap_or((declared, None));
+    let model = parsed.as_ref().and_then(model_of_payload);
+    // Published before anything can stall, so the watchdog's row names the harness and model.
+    let mut watchdog_row = hook_row("watchdog", &harness, differs.as_deref(), model);
+    watchdog_row["v"] = json!(1);
+    let _ = WAKE_WATCHDOG_ROW.set(watchdog_row);
+    let text_of = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let session_id = text_of("session_id");
+    let source = cort::wake::Source::parse(text_of("source").as_deref());
+    let root = text_of("cwd").map(PathBuf::from).unwrap_or_else(cwd);
+    usage.project_id = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|p| p.to_str().map(project_id_for));
+    if let Some(project) = &usage.project_id {
+        let _ = WAKE_WATCHDOG_PROJECT.set(project.clone());
+    }
+    let result = if parsed.is_none() {
+        cort::wake::unavailable("failed")
+    } else {
+        cort::wake::run(&root, session_id.as_deref(), source, model, started)
+    };
+    let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
+    row["v"] = json!(1);
+    if let Some(fields) = cort::wake::row_fields(&result).as_object() {
+        for (key, value) in fields {
+            row[key] = value.clone();
+        }
+    }
+    usage.args_summary = row.to_string();
+    let payload = result
+        .text
+        .map(|text| {
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+                .to_string()
+        })
+        .unwrap_or_default();
+    Ok(Emit {
+        payload: Value::String(payload),
+        format: Format::Lean,
+        render_command: Some("hook-wake"),
+    })
+}
+
+fn parse_hook_stdin(
+    args: &[String],
+) -> (
+    Option<Value>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    PathBuf,
+) {
+    let declared = HookSuggestArgs::try_parse_from(args.iter())
+        .ok()
+        .and_then(|a| a.harness)
+        .unwrap_or_else(|| "unspecified".to_string());
+    let mut input = String::new();
+    let parsed = std::io::stdin()
+        .read_to_string(&mut input)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&input).ok());
+    let (harness, differs) = parsed
+        .as_ref()
+        .map(|v| harness_of(v, &declared))
+        .unwrap_or((declared, None));
+    let model = parsed
+        .as_ref()
+        .and_then(model_of_payload)
+        .map(str::to_string);
+    let text_of = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let session_id = text_of("session_id");
+    let root = text_of("cwd").map(PathBuf::from).unwrap_or_else(cwd);
+    (parsed, harness, differs, model, session_id, root)
+}
+
+/// `PreCompact` (`hook-snap`): write a zero-item snap for each held role when this session has
+/// active snap items to carry forward, silent `{}` and exit 0 on every path.
+fn cmd_hook_snap(
+    args: &[String],
+    usage: &mut UsageEvent,
+    started: Instant,
+) -> Result<Emit, CortError> {
+    let (parsed, harness, differs, model, session_id, root) = parse_hook_stdin(args);
+    let mut watchdog_row = hook_row("watchdog", &harness, differs.as_deref(), model.as_deref());
+    watchdog_row["v"] = json!(1);
+    let _ = END_WATCHDOG_ROW.set(watchdog_row);
+    usage.project_id = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|p| p.to_str().map(project_id_for));
+    if let Some(project) = &usage.project_id {
+        let _ = END_WATCHDOG_PROJECT.set(project.clone());
+    }
+    let outcome = if parsed.is_none() {
+        "failed"
+    } else {
+        cort::wake::run_snap(&root, session_id.as_deref(), &harness, started).outcome
+    };
+    let mut row = hook_row(outcome, &harness, differs.as_deref(), model.as_deref());
+    row["v"] = json!(1);
+    usage.args_summary = row.to_string();
+    Ok(Emit {
+        payload: json!({}),
+        format: Format::Lean,
+        render_command: Some("hook-snap"),
+    })
+}
+
+/// `SessionEnd` (`hook-sleep`): if the session's last handoff event is not already a sleep, write
+/// a sleep with its last snap's items marked `unhandled` (leaving out items another session already
+/// adopted or dropped), and release every lease the session holds, all in one pipeline. No empty
+/// sleep is written when the session never snapped or has nothing left to hand over.
+fn cmd_hook_sleep(
+    args: &[String],
+    usage: &mut UsageEvent,
+    started: Instant,
+) -> Result<Emit, CortError> {
+    let (parsed, harness, differs, model, session_id, root) = parse_hook_stdin(args);
+    let mut watchdog_row = hook_row("watchdog", &harness, differs.as_deref(), model.as_deref());
+    watchdog_row["v"] = json!(1);
+    let _ = END_WATCHDOG_ROW.set(watchdog_row);
+    usage.project_id = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|p| p.to_str().map(project_id_for));
+    if let Some(project) = &usage.project_id {
+        let _ = END_WATCHDOG_PROJECT.set(project.clone());
+    }
+    let outcome = if parsed.is_none() {
+        "failed"
+    } else {
+        cort::wake::run_sleep(
+            &root,
+            session_id.as_deref(),
+            model.as_deref(),
+            &harness,
+            started,
+        )
+        .outcome
+    };
+    let mut row = hook_row(outcome, &harness, differs.as_deref(), model.as_deref());
+    row["v"] = json!(1);
+    usage.args_summary = row.to_string();
+    Ok(Emit {
+        payload: json!({}),
+        format: Format::Lean,
+        render_command: Some("hook-sleep"),
+    })
+}
+
+// The wake hook's own pair, published the same way and for the same reason.
+static WAKE_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
+static WAKE_WATCHDOG_PROJECT: OnceLock<String> = OnceLock::new();
+static END_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
+static END_WATCHDOG_PROJECT: OnceLock<String> = OnceLock::new();
 
 // Published separately so a stall resolving the project cannot hide already parsed fields.
 static RECALL_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
@@ -2867,7 +3527,7 @@ fn cmd_hook_install(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, Co
         Some(s) => cort::settings::HookEvent::parse(s).ok_or_else(|| {
             CortError::new(
                 "bad_flag",
-                json!({ "message": format!("--event must be pre, post, session or prompt, not `{s}`") }),
+                json!({ "message": format!("--event must be pre, post, session, prompt, wake, snap or sleep, not `{s}`") }),
             )
         })?,
     };
@@ -3796,6 +4456,26 @@ fn question_error(error: cort::memory_store::LedgerError) -> CortError {
 }
 
 /// Write failures keep the memory vocabulary (`remote: <kind>`, the code word at the start of a
+/// refusal) but name `cort handoff list` as the way to settle an unknown outcome.
+fn handoff_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "memory_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "memory_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; handoff event {id} may or may not have been written; run `cort handoff list --all` before re-running",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+/// Write failures keep the memory vocabulary (`remote: <kind>`, the code word at the start of a
 /// refusal) but name `cort remind list` as the way to settle an unknown outcome.
 fn remind_error(error: cort::memory_store::LedgerError) -> CortError {
     use cort::memory_store::LedgerError;
@@ -4029,6 +4709,687 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 remind_store::note_rm(&root, &id, n, harness, dry_run).map_err(remind_error)?,
             ),
         },
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
+/// Write and read failures keep the memory vocabulary but name `cort role who` as the way to
+/// settle an outcome. A `Refused` (role_held, role_not_permitted, role_not_held) keeps its own
+/// code and detail.
+fn role_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "role_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "role_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; role event {id} may or may not have been written; run `cort role who` before re-running",kind.as_str())}),
+        ),
+        LedgerError::CommittedUnverified { id, kind, detail } => CortError::new(
+            "role_committed_unverified",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("committed_unverified: {}{}; {id} was written but the re-read failed; run `cort role who` when the database is readable",kind.as_str(),detail.map(|d| format!(" ({d})")).unwrap_or_default())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    use cort::role_store::{self, Identity};
+    let a = RoleArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("role", args, &RoleArgs::command(), e))?;
+    // The row names the verb and the declared harness only: role text, quotes, session ids,
+    // hosts and accounts are the caller's words and never enter usage.db.
+    let (verb, harness, root, format) = match &a.action {
+        RoleAction::Define {
+            harness,
+            root,
+            format,
+            ..
+        } => ("define", harness, root, format),
+        RoleAction::Show { root, format, .. } => ("show", &None, root, format),
+        RoleAction::Assign {
+            harness,
+            root,
+            format,
+            ..
+        } => ("assign", harness, root, format),
+        RoleAction::Unassign {
+            harness,
+            root,
+            format,
+            ..
+        } => ("unassign", harness, root, format),
+        RoleAction::Claim {
+            harness,
+            root,
+            format,
+            ..
+        } => ("claim", harness, root, format),
+        RoleAction::Release {
+            harness,
+            root,
+            format,
+            ..
+        } => ("release", harness, root, format),
+        RoleAction::Renew {
+            harness,
+            root,
+            format,
+            ..
+        } => ("renew", harness, root, format),
+        RoleAction::Who { root, format } => ("who", &None, root, format),
+    };
+    let mut row = json!({"v": 1, "verb": verb});
+    if let Some(h) = harness {
+        row["harness_declared"] = json!(h);
+    }
+    usage.args_summary = row.to_string();
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        RoleAction::Define {
+            role,
+            duties,
+            keeps,
+            may,
+            must_not,
+            answers_to,
+            if_coordinator_absent,
+            deputy,
+            model,
+            account,
+            host_kind,
+            stale_after,
+            priority,
+            quote,
+            harness,
+            root,
+            format: _,
+        } => {
+            // Bounds and the role-name rule need no network, so they are refused here, before
+            // the store opens the ledger: an unconfigured machine answers them as itself.
+            let args = cort::role::DefineArgs {
+                role,
+                duties,
+                keeps,
+                may,
+                must_not,
+                answers_to,
+                if_coordinator_absent,
+                deputy,
+                model,
+                account,
+                host_kind,
+                stale_after,
+                priority,
+                quote,
+            };
+            cort::role::validate_define(&args).map_err(memory_error)?;
+            (
+                "role-define",
+                role_store::define(&root, args, harness).map_err(role_error)?,
+            )
+        }
+        RoleAction::Show {
+            role,
+            root,
+            format: _,
+        } => {
+            if let Some(name) = &role {
+                cort::role::check_role_name(name).map_err(memory_error)?;
+            }
+            (
+                "role-show",
+                role_store::show(&root, role.as_deref()).map_err(memory_read_error)?,
+            )
+        }
+        RoleAction::Assign {
+            role,
+            host,
+            session,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            cort::role::validate_host(&host).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-assign",
+                role_store::assign(&root, &role, &host, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
+            )
+        }
+        RoleAction::Unassign {
+            role,
+            host,
+            session,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            cort::role::validate_host(&host).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-unassign",
+                role_store::unassign(&root, &role, &host, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
+            )
+        }
+        RoleAction::Claim {
+            role,
+            session,
+            model,
+            account,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            let identity = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
+                .map_err(role_error)?;
+            (
+                "role-claim",
+                role_store::claim(&root, &role, &identity, harness).map_err(role_error)?,
+            )
+        }
+        RoleAction::Release {
+            role,
+            session,
+            holder,
+            why,
+            as_human,
+            harness,
+            root,
+            format: _,
+        } => {
+            cort::role::check_role_name(&role).map_err(memory_error)?;
+            if let Some(why) = &why {
+                cort::role::validate_why(why).map_err(memory_error)?;
+            }
+            let identity = Identity::new(session.as_deref(), None, None).map_err(role_error)?;
+            (
+                "role-release",
+                role_store::release(
+                    &root,
+                    &role,
+                    &identity,
+                    holder.as_deref(),
+                    why,
+                    as_human.as_deref(),
+                    harness,
+                )
+                .map_err(role_error)?,
+            )
+        }
+        RoleAction::Renew {
+            session,
+            model,
+            account,
+            background,
+            harness,
+            root,
+            format: _,
+        } => {
+            let result = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
+                .and_then(|identity| role_store::renew(&root, &identity, harness));
+            if background {
+                // `--background` is kicked from a hook: it prints nothing and exits 0 on every
+                // path, so a failure becomes a payload, never an error exit.
+                let payload = result
+                    .map_err(role_error)
+                    .unwrap_or_else(|e| json!({"outcome": "error", "error": e.code}));
+                ("role-renew", payload)
+            } else {
+                ("role-renew", result.map_err(role_error)?)
+            }
+        }
+        RoleAction::Who { root, format: _ } => (
+            "role-who",
+            role_store::who(&root).map_err(memory_read_error)?,
+        ),
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
+/// `--item` plus one parallel list applied by index. A list given at all has exactly one entry
+/// per `--item` (like `--status`): an empty entry means that item gets nothing -- the way to
+/// skip an index without shifting the rest -- and a list not given gives every item nothing.
+fn zipped(name: &str, list: &[String], items: usize) -> Result<Vec<Option<String>>, String> {
+    if !list.is_empty() && list.len() != items {
+        return Err(format!(
+            "handoff_list_length: --{name} has {} entries for {items} --item values (a list needs one entry per --item; an empty entry skips an item)",
+            list.len()
+        ));
+    }
+    Ok((0..items)
+        .map(|index| {
+            list.get(index)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        })
+        .collect())
+}
+
+/// `cort snap`'s `--item` list with `--probe`/`--until` zipped on by index.
+fn snap_items(
+    items: &[String],
+    probe: &[String],
+    until: &[String],
+) -> Result<Vec<cort::handoff::HandoffItem>, String> {
+    let probe = zipped("probe", probe, items.len())?;
+    let until = zipped("until", until, items.len())?;
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(index, text)| cort::handoff::HandoffItem {
+            text: text.clone(),
+            probe: probe[index].clone(),
+            until: until[index].clone(),
+            status: None,
+            why: None,
+        })
+        .collect())
+}
+
+/// `cort sleep`'s `--item` list: one `--status` per item (a shape the parser alone cannot
+/// express), `--probe`, `--until` and `--why` zipped on by index.
+fn sleep_items(
+    items: &[String],
+    status: &[String],
+    probe: &[String],
+    until: &[String],
+    why: &[String],
+) -> Result<Vec<cort::handoff::HandoffItem>, String> {
+    if status.len() != items.len() {
+        return Err(format!(
+            "handoff_status_mismatch: --status needs one entry per --item ({} for {})",
+            status.len(),
+            items.len()
+        ));
+    }
+    let probe = zipped("probe", probe, items.len())?;
+    let until = zipped("until", until, items.len())?;
+    let why = zipped("why", why, items.len())?;
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(index, text)| cort::handoff::HandoffItem {
+            text: text.clone(),
+            probe: probe[index].clone(),
+            until: until[index].clone(),
+            status: Some(status[index].clone()),
+            why: why[index].clone(),
+        })
+        .collect())
+}
+
+/// The row both write verbs share: verb, item count and the declared harness only -- item
+/// text, probes, roles and sessions are the caller's words and never enter usage.db.
+fn handoff_row(verb: &str, items: usize, harness: Option<&str>) -> String {
+    let mut row = json!({"v": 1, "verb": verb, "items": items});
+    if let Some(harness) = harness {
+        row["harness_declared"] = json!(harness);
+    }
+    row.to_string()
+}
+
+fn cmd_snap(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = SnapArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("snap", args, &SnapArgs::command(), e))?;
+    usage.args_summary = handoff_row("snap", a.item.len(), a.harness.as_deref());
+    usage.project_id = cort::memory_store::project(&a.root).ok();
+    let format = resolve_fmt(a.format.as_deref())?;
+    let session = a
+        .session
+        .or_else(|| std::env::var("CORT_SESSION").ok())
+        .unwrap_or_default();
+    // Bounds need no network, so they are refused here, before the store opens the ledger.
+    cort::handoff::normalize_identity("session", &session).map_err(memory_error)?;
+    if let Some(role) = a.role.as_deref() {
+        cort::handoff::normalize_identity("role", role).map_err(memory_error)?;
+    }
+    let items = snap_items(&a.item, &a.probe, &a.until).map_err(memory_error)?;
+    cort::handoff::validate_items(false, &items).map_err(memory_error)?;
+    cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
+    let payload =
+        cort::handoff_store::snap_for(&a.root, a.role.as_deref(), &session, items, a.harness)
+            .map_err(handoff_error)?;
+    Ok(Emit {
+        render_command: Some("handoff-snap"),
+        format,
+        payload,
+    })
+}
+
+fn cmd_sleep(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = SleepArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("sleep", args, &SleepArgs::command(), e))?;
+    usage.args_summary = handoff_row("sleep", a.item.len(), a.harness.as_deref());
+    usage.project_id = cort::memory_store::project(&a.root).ok();
+    let format = resolve_fmt(a.format.as_deref())?;
+    let session = a
+        .session
+        .or_else(|| std::env::var("CORT_SESSION").ok())
+        .unwrap_or_default();
+    cort::handoff::normalize_identity("session", &session).map_err(memory_error)?;
+    if let Some(role) = a.role.as_deref() {
+        cort::handoff::normalize_identity("role", role).map_err(memory_error)?;
+    }
+    let items =
+        sleep_items(&a.item, &a.status, &a.probe, &a.until, &a.why).map_err(memory_error)?;
+    cort::handoff::validate_items(true, &items).map_err(memory_error)?;
+    cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
+    let payload =
+        cort::handoff_store::sleep_for(&a.root, a.role.as_deref(), &session, items, a.harness)
+            .map_err(handoff_error)?;
+    Ok(Emit {
+        render_command: Some("handoff-sleep"),
+        format,
+        payload,
+    })
+}
+
+fn cmd_handoff(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = HandoffArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("handoff", args, &HandoffArgs::command(), e))?;
+    // As with remind: the row names the verb (and, for the write verbs, the item count) and
+    // the declared harness only. Item ids are pointers into the shared database, not content,
+    // but `cort handoff list` answers the same question the row would, so only the verb goes in.
+    let (verb, harness, root, format) = match &a.action {
+        HandoffAction::List { root, format, .. } => ("list", &None, root, format),
+        HandoffAction::Adopt {
+            harness,
+            root,
+            format,
+            ..
+        } => ("adopt", harness, root, format),
+        HandoffAction::Drop {
+            harness,
+            root,
+            format,
+            ..
+        } => ("drop", harness, root, format),
+    };
+    usage.args_summary = handoff_row(verb, 0, harness.as_deref());
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        HandoffAction::List {
+            role, all, root, ..
+        } => (
+            "handoff-list",
+            cort::handoff_store::list(&root, role.as_deref(), all).map_err(memory_read_error)?,
+        ),
+        HandoffAction::Adopt {
+            item_id,
+            session,
+            harness,
+            root,
+            ..
+        } => {
+            cort::handoff::normalize_identity("session", &session).map_err(memory_error)?;
+            // The id's shape needs no network; ambiguity and existence are the read's.
+            cort::handoff::check_item_id(&item_id).map_err(memory_error)?;
+            (
+                "handoff-adopt",
+                cort::handoff_store::adopt(&root, &item_id, &session, harness)
+                    .map_err(handoff_error)?,
+            )
+        }
+        HandoffAction::Drop {
+            item_id,
+            why,
+            session,
+            harness,
+            root,
+            ..
+        } => {
+            if let Some(why) = why.as_deref() {
+                cort::handoff::validate_why(why).map_err(memory_error)?;
+            }
+            if let Some(session) = session.as_deref() {
+                cort::handoff::normalize_identity("session", session).map_err(memory_error)?;
+            }
+            cort::handoff::check_item_id(&item_id).map_err(memory_error)?;
+            (
+                "handoff-drop",
+                cort::handoff_store::drop_item(&root, &item_id, why, session, harness)
+                    .map_err(handoff_error)?,
+            )
+        }
+    };
+    Ok(Emit {
+        render_command: Some(render_command),
+        format,
+        payload,
+    })
+}
+
+/// Write failures keep the memory vocabulary but name `cort wake check list` as the way to
+/// settle an unknown outcome.
+fn wake_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "memory_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "memory_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; wake check event {id} may or may not have been written; run `cort wake check list` before re-running",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+fn cmd_wake(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    cmd_wake_with_ledger(args, usage, None)
+}
+
+fn cmd_wake_with_ledger(
+    args: &[String],
+    usage: &mut UsageEvent,
+    ledger: Option<&cort::memory_store::Ledger>,
+) -> Result<Emit, CortError> {
+    use cort::wake_check_store;
+    let a = WakeArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("wake", args, &WakeArgs::command(), e))?;
+    // The row names the verb and the declared harness only: probe commands, expect
+    // patterns, if-missing text and check names are the user's words and never enter
+    // usage.db.
+    let (verb, harness, root, format) = match &a.action {
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::Add {
+                    harness,
+                    root,
+                    format,
+                    ..
+                },
+        }) => ("check-add", harness, root, format),
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::Remove {
+                    harness,
+                    root,
+                    format,
+                    ..
+                },
+        }) => ("check-remove", harness, root, format),
+        Some(WakeAction::Check {
+            action: WakeCheckAction::List { root, format, .. },
+        }) => ("check-list", &None, root, format),
+        Some(WakeAction::Trust { root, format, .. }) => ("trust", &None, root, format),
+        Some(WakeAction::RunChecks { root, format, .. }) => ("run-checks", &None, root, format),
+        None => ("brief", &None, &a.root, &a.format),
+    };
+    let mut row = json!({ "v": 1, "verb": verb });
+    if let Some(h) = harness {
+        row["harness_declared"] = json!(h);
+    }
+    usage.args_summary = row.to_string();
+    usage.project_id = cort::memory_store::project(root).ok();
+    let format = resolve_fmt(format.as_deref())?;
+    let (render_command, payload) = match a.action {
+        None => {
+            let session = a.session.or_else(|| std::env::var("CORT_SESSION").ok());
+            if let Some(role) = a.role.as_deref() {
+                cort::role::check_role_name(role).map_err(memory_error)?;
+            }
+            if let Some(session) = session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cort::role::validate_session(session).map_err(memory_error)?;
+            }
+            let source = cort::wake::Source::parse(a.source.as_deref());
+            let cli_wake = match ledger {
+                Some(ledger) => {
+                    let identity = cort::role_store::Identity::new(session.as_deref(), None, None)
+                        .map_err(memory_read_error)?;
+                    let trust = cort::probe::Trust::empty();
+                    cort::wake::run_cli_with(
+                        ledger,
+                        &a.root,
+                        &identity.session,
+                        a.role.as_deref(),
+                        a.claim,
+                        source,
+                        &trust,
+                        None,
+                        cort::probe::PER_PROBE,
+                        cort::probe::TOTAL,
+                    )
+                }
+                None => cort::wake::run_cli(
+                    &a.root,
+                    session.as_deref(),
+                    a.role.as_deref(),
+                    a.claim,
+                    source,
+                ),
+            }
+            .map_err(role_error)?;
+            if let Some(fields) = cort::wake::row_fields(&cli_wake.result).as_object() {
+                for (key, value) in fields {
+                    row[key] = value.clone();
+                }
+                usage.args_summary = row.to_string();
+            }
+            ("wake-brief", cli_wake.json)
+        }
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::Add {
+                    name,
+                    probe,
+                    expect,
+                    if_missing,
+                    role,
+                    harness,
+                    root,
+                    format: _,
+                },
+        }) => {
+            // Bounds and the expect regex need no network, so they are refused here, before
+            // the store opens the ledger: an unconfigured machine answers them as itself.
+            cort::wake_check::validate_add(
+                &name,
+                &probe,
+                expect.as_deref(),
+                if_missing.as_deref(),
+                role.as_deref(),
+            )
+            .map_err(memory_error)?;
+            let args = wake_check_store::AddArgs {
+                name,
+                probe,
+                expect,
+                if_missing,
+                role,
+                harness,
+            };
+            (
+                "wake-check-add",
+                match ledger {
+                    Some(ledger) => wake_check_store::add_with(&root, args, ledger),
+                    None => wake_check_store::add(&root, args),
+                }
+                .map_err(wake_error)?,
+            )
+        }
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::Remove {
+                    name,
+                    harness,
+                    root,
+                    format: _,
+                },
+        }) => (
+            "wake-check-remove",
+            wake_check_store::remove(&root, &name, harness).map_err(wake_error)?,
+        ),
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::List {
+                    role,
+                    root,
+                    format: _,
+                },
+        }) => (
+            "wake-check-list",
+            match ledger {
+                Some(ledger) => wake_check_store::list_with(&root, role.as_deref(), ledger),
+                None => wake_check_store::list(&root, role.as_deref()),
+            }
+            .map_err(memory_read_error)?,
+        ),
+        Some(WakeAction::Trust {
+            probe,
+            root,
+            format: _,
+        }) => {
+            let prefix = (probe != "all-listed").then_some(probe);
+            (
+                "wake-trust",
+                match ledger {
+                    Some(ledger) => wake_check_store::trust_with(&root, prefix.as_deref(), ledger),
+                    None => wake_check_store::trust(&root, prefix.as_deref()),
+                }
+                .map_err(wake_error)?,
+            )
+        }
+        Some(WakeAction::RunChecks {
+            role,
+            root,
+            format: _,
+        }) => (
+            "wake-run-checks",
+            match ledger {
+                Some(ledger) => wake_check_store::run_checks_with(&root, role.as_deref(), ledger),
+                None => wake_check_store::run_checks(&root, role.as_deref()),
+            }
+            .map_err(memory_read_error)?,
+        ),
     };
     Ok(Emit {
         render_command: Some(render_command),
@@ -4279,7 +5640,7 @@ fn memory_ledger_error(error: cort::memory_store::LedgerError) -> CortError {
             json!({"kind":kind.as_str(),
                 "message":format!("not recorded: {}; nothing was saved locally; re-run the same command when the database is reachable",kind.as_str())}),
         ),
-        LedgerError::CommittedUnverified { id, kind } => CortError::new(
+        LedgerError::CommittedUnverified { id, kind, .. } => CortError::new(
             "memory_committed_unverified",
             json!({"id":id,"kind":kind.as_str(),
                 "message":format!("committed_unverified: {}; {id} was written but could not be read back; run `cort memory check` when the database is readable",kind.as_str())}),
@@ -4810,6 +6171,10 @@ fn main() {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let recall_hook = args.first().is_some_and(|a| a == "hook-recall");
+    let wake_hook = args.first().is_some_and(|a| a == "hook-wake");
+    let end_hook = args
+        .first()
+        .is_some_and(|a| a == "hook-snap" || a == "hook-sleep");
     // Tests reach the end of the recall budget without waiting for it: the run counts as already
     // this old, so the deadline and the watchdog move together. Release builds never read it.
     #[cfg(debug_assertions)]
@@ -4895,6 +6260,112 @@ fn main() {
             return;
         }
     }
+    if wake_hook {
+        // The wake brief has its own, shorter budget than recall's: a watchdog that ends the run
+        // at `WAKE_WATCHDOG` without printing anything, inside the 15 s hook limit. Winning the
+        // claim means the main path has not started writing, so no stdout is written, but the
+        // run still leaves one `watchdog` usage row (the way recall's watchdog does, on a thread
+        // of its own so a stuck database cannot hold the exit) within `WAKE_WRITE_GRACE`; losing
+        // means the main path is writing, and it gets the same grace before the process ends.
+        // The network deadline (`WAKE_DEADLINE`) normally ends the run first; this covers what it
+        // cannot bound -- a stalled stdin, a resolver, the local clock. Debug builds read a
+        // shorter delay for tests.
+        let watchdog_claim = Arc::clone(&claim);
+        let watchdog_args = args.clone();
+        let delay = cort::wake::WAKE_WATCHDOG;
+        #[cfg(debug_assertions)]
+        let delay = std::env::var("CORT_TEST_WAKE_WATCHDOG_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(|ms| Duration::from_millis(ms).min(delay))
+            .unwrap_or(delay);
+        let _ = std::thread::Builder::new()
+            .name("hook-wake-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                let exit_at = Instant::now() + cort::wake::WAKE_WRITE_GRACE;
+                if watchdog_claim
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("hook-wake-watchdog-row".into())
+                        .spawn(move || {
+                            // Never wait on stdin's parser: with no published attribution the
+                            // row says the harness is unknown.
+                            let row = WAKE_WATCHDOG_ROW.get().cloned().unwrap_or_else(|| {
+                                let declared =
+                                    HookSuggestArgs::try_parse_from(watchdog_args.iter().skip(1))
+                                        .ok()
+                                        .and_then(|a| a.harness);
+                                let mut row =
+                                    hook_row("watchdog", "unknown", declared.as_deref(), None);
+                                row["v"] = json!(1);
+                                row
+                            });
+                            let mut usage_ev = usage_from_args(&watchdog_args);
+                            usage_ev.project_id = WAKE_WATCHDOG_PROJECT.get().cloned();
+                            usage_ev.args_summary = row.to_string();
+                            finish_record(&usage_ev, "ok", None, 0);
+                            let _ = done_tx.send(());
+                        });
+                    let _ = done_rx.recv_timeout(exit_at.saturating_duration_since(Instant::now()));
+                } else {
+                    std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
+                }
+                cort::probe::kill_active_probe_group();
+                std::process::exit(0);
+            });
+    }
+    if end_hook {
+        let watchdog_claim = Arc::clone(&claim);
+        let watchdog_args = args.clone();
+        let delay = cort::wake::HOOK_END_WATCHDOG;
+        #[cfg(debug_assertions)]
+        let delay = std::env::var("CORT_TEST_END_WATCHDOG_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(|ms| Duration::from_millis(ms).min(delay))
+            .unwrap_or(delay);
+        let _ = std::thread::Builder::new()
+            .name("hook-end-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                let exit_at = Instant::now() + cort::wake::WAKE_WRITE_GRACE;
+                if watchdog_claim
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("hook-end-watchdog-row".into())
+                        .spawn(move || {
+                            let row = END_WATCHDOG_ROW.get().cloned().unwrap_or_else(|| {
+                                let declared =
+                                    HookSuggestArgs::try_parse_from(watchdog_args.iter().skip(1))
+                                        .ok()
+                                        .and_then(|a| a.harness);
+                                let mut row =
+                                    hook_row("watchdog", "unknown", declared.as_deref(), None);
+                                row["v"] = json!(1);
+                                row
+                            });
+                            let mut usage_ev = usage_from_args(&watchdog_args);
+                            usage_ev.project_id = END_WATCHDOG_PROJECT.get().cloned();
+                            usage_ev.args_summary = row.to_string();
+                            finish_record(&usage_ev, "ok", None, 0);
+                            let _ = done_tx.send(());
+                        });
+                    let _ = done_rx.recv_timeout(exit_at.saturating_duration_since(Instant::now()));
+                } else {
+                    std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
+                }
+                std::process::exit(0);
+            });
+    }
     // A kicked `measure {health,collect} --background` child prints nothing on any path, the early
     // `--help`/`--version` returns included: its stdio is null and `measure.log` is its only output.
     let background_measure = args.first().is_some_and(|a| a == "measure")
@@ -4906,7 +6377,13 @@ fn main() {
         && args.get(1).is_some_and(|a| a == "notes")
         && args.get(2).is_some_and(|a| a == "upload")
         && args.iter().any(|a| a == "--background");
-    let background_measure = background_measure || background_notes;
+    // A kicked `cort role renew --background` child is a hook's: it prints nothing and exits 0
+    // on every path, the `--help` early return included. Only the bare flag counts: clap's
+    // `--background` takes no value, so `--background=false` is an ordinary argument error.
+    let background_role = args.first().is_some_and(|a| a == "role")
+        && args.get(1).is_some_and(|a| a == "renew")
+        && args.iter().any(|a| a == "--background");
+    let background_quiet = background_measure || background_notes || background_role;
     if wants_help(&args) {
         let usage = if args.first().is_some_and(|a| a == "memory") {
             narrow_usage(memory_usage_value(), &args[1..])
@@ -4914,10 +6391,16 @@ fn main() {
             narrow_usage(question_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "remind") {
             narrow_usage(remind_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "role") {
+            narrow_usage(role_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "handoff") {
+            narrow_usage(handoff_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "wake") {
+            narrow_usage(wake_usage_value(), &args[1..])
         } else {
             narrow_usage(usage_value(), &args)
         };
-        if !background_measure {
+        if !background_quiet {
             print!("{}", render(None, Format::Json, &usage));
         }
         return;
@@ -4925,7 +6408,7 @@ fn main() {
     // Before `usage_from_args`, for the reason `--help` is: asking a binary its version must not
     // create a cache directory, a project database or a usage row.
     if wants_version(&args) {
-        if !background_measure {
+        if !background_quiet {
             println!(
                 "cort {} (rust, {})",
                 env!("CARGO_PKG_VERSION"),
@@ -4938,7 +6421,7 @@ fn main() {
     match dispatch(&args, &mut usage_ev, started) {
         Ok(emitted) => {
             let rendered = render_emit(&emitted);
-            if recall_hook
+            if (recall_hook || wake_hook || end_hook)
                 && claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
@@ -4947,8 +6430,8 @@ fn main() {
                     std::thread::park();
                 }
             }
-            if !background_measure {
-                if recall_hook {
+            if !background_quiet {
+                if recall_hook || wake_hook || end_hook {
                     let mut stdout = std::io::stdout().lock();
                     let _ = stdout.write_all(rendered.as_bytes());
                     let _ = stdout.flush();
@@ -4960,11 +6443,7 @@ fn main() {
                 &usage_ev,
                 "ok",
                 None,
-                if background_measure {
-                    0
-                } else {
-                    rendered.len()
-                },
+                if background_quiet { 0 } else { rendered.len() },
             );
             // Only here: never after an error, and never when the watchdog won the claim
             // (that case parked above).
@@ -4973,7 +6452,7 @@ fn main() {
         Err(err) => {
             // `cmd_hook_recall` answers every outcome with Ok today, but an error here must still
             // yield to a watchdog that already claimed the exit and wrote its row.
-            if recall_hook
+            if (recall_hook || wake_hook || end_hook)
                 && claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
@@ -4988,13 +6467,13 @@ fn main() {
             // `}` and read the failure as success (issue #12).
             let rendered = match render_error(format, &err) {
                 ErrorOutput::Stdout(text) => {
-                    if !background_measure {
+                    if !background_quiet {
                         print!("{text}");
                     }
                     text.len()
                 }
                 ErrorOutput::Stderr(line) => {
-                    if !background_measure {
+                    if !background_quiet {
                         eprint!("{line}");
                     }
                     line.len()
@@ -5004,9 +6483,11 @@ fn main() {
                 &usage_ev,
                 "error",
                 Some(&err.code),
-                if background_measure { 0 } else { rendered },
+                if background_quiet { 0 } else { rendered },
             );
-            std::process::exit(1);
+            // A kicked `role renew --background` is a hook's: clap and format errors included,
+            // it exits 0 and says nothing.
+            std::process::exit(if background_role { 0 } else { 1 });
         }
     }
 }
@@ -5017,6 +6498,166 @@ mod tests {
     use cort::memory_store::LedgerError;
     use cort::remote::ErrorKind;
     use serde_json::json;
+
+    #[test]
+    fn sleep_status_binds_to_each_item_by_index() {
+        let strings = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let items = super::sleep_items(
+            &strings(&["a", "b", "c", "d"]),
+            &strings(&["done", "handed_over", "abandoned", "unhandled"]),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.text.as_str(), i.status.as_deref().unwrap()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", "done"),
+                ("b", "handed_over"),
+                ("c", "abandoned"),
+                ("d", "unhandled")
+            ]
+        );
+    }
+
+    #[test]
+    fn wake_success_usage_rows_exclude_user_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", root.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://example.test/wake-usage.git"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let previous_memory = std::env::var_os("CORT_MEMORY_DIR");
+        let previous_cache = std::env::var_os("CORT_CACHE_DIR");
+        std::env::set_var("CORT_MEMORY_DIR", temp.path().join("memory"));
+        std::env::set_var("CORT_CACHE_DIR", temp.path());
+        let ledger = cort::memory_store::Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(cort::remote::SqliteTransport::new().unwrap()),
+        )
+        .unwrap();
+        let root_arg = root.to_str().unwrap();
+        let probe = "echo secret-probe";
+        let hash = cort::probe::Trust::sha8(probe);
+        let operations = [
+            vec![
+                "wake",
+                "check",
+                "add",
+                "secret-name",
+                "--probe",
+                probe,
+                "--expect",
+                "secret-probe",
+                "--if-missing",
+                "secret-missing",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+            vec![
+                "wake",
+                "check",
+                "list",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+            vec!["wake", "trust", &hash, "--root", root_arg],
+            vec!["wake", "trust", "all-listed", "--root", root_arg],
+            vec![
+                "wake",
+                "run-checks",
+                "--role",
+                "secret-role",
+                "--root",
+                root_arg,
+            ],
+        ];
+        for (args, verb) in
+            operations
+                .iter()
+                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
+        {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut usage = super::usage_from_args(&args);
+            let result = super::cmd_wake_with_ledger(&args[1..], &mut usage, Some(&ledger));
+            assert!(
+                result.is_ok(),
+                "{verb}: {:?}",
+                result.err().map(|e| e.to_json())
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&usage.args_summary).unwrap(),
+                json!({"v": 1, "verb": verb})
+            );
+            super::finish_record(&usage, "ok", None, 0);
+            for secret in [
+                "secret-name",
+                "secret-probe",
+                "secret-missing",
+                "secret-role",
+                &hash,
+            ] {
+                assert!(
+                    !usage.args_summary.contains(secret),
+                    "{}",
+                    usage.args_summary
+                );
+            }
+        }
+        let db = rusqlite::Connection::open(temp.path().join("usage.db")).unwrap();
+        let mut query = db.prepare("SELECT args_summary, status FROM command_log WHERE command = 'wake' ORDER BY rowid").unwrap();
+        let rows: Vec<(String, String)> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 5);
+        for ((summary, status), verb) in
+            rows.iter()
+                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
+        {
+            assert_eq!(status, "ok");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(summary).unwrap(),
+                json!({"v": 1, "verb": verb})
+            );
+        }
+        for (key, value) in [
+            ("CORT_MEMORY_DIR", previous_memory),
+            ("CORT_CACHE_DIR", previous_cache),
+        ] {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
 
     /// A statement the server refused keeps recall's error code and adds the statement under
     /// `detail.detail`; every other remote failure is unchanged.

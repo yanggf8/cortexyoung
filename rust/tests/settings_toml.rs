@@ -1047,20 +1047,26 @@ fn timeout_of(entry: &toml_edit::Table) -> Option<i64> {
     entry.get("timeout").and_then(|v| v.as_integer())
 }
 
-/// Only recall reads a database that cold-starts; every other hook keeps the short limit.
+/// Only recall and wake read a database that cold-starts; every other hook keeps the short limit.
+/// Wake shares `SessionStart` with recall, so each entry is found by its own command.
 #[test]
-fn codex_gives_only_the_recall_entry_the_longer_timeout() {
+fn codex_gives_only_recall_and_wake_the_longer_timeout() {
     let (_d, p) = tmp();
     for &event in cort::settings::events_for("codex") {
         let command = format!("/bin/cort {} --harness codex", event.subcommand());
         install_hook(&p, &command, event).unwrap();
         let doc = read(&p);
-        let entry = doc["hooks"][event.name()][0]["hooks"]
-            .as_array_of_tables()
-            .unwrap()
-            .get(0)
+        let groups = doc["hooks"][event.name()].as_array_of_tables().unwrap();
+        let entry = groups
+            .iter()
+            .flat_map(|g| g["hooks"].as_array_of_tables().unwrap().iter())
+            .find(|h| h.get("command").and_then(|c| c.as_str()) == Some(command.as_str()))
             .unwrap();
-        let want = if event == HookEvent::Recall { 15 } else { 5 };
+        let want = if matches!(event, HookEvent::Recall | HookEvent::Wake) {
+            15
+        } else {
+            5
+        };
         assert_eq!(timeout_of(entry), Some(want), "{event:?}");
     }
 }
@@ -1361,5 +1367,79 @@ fn a_kimi_remove_never_loses_a_comment() {
          # below ours\n\
          [[hooks]]\nevent = \"Stop\"\ncommand = \"theirs\"\n",
         "comments",
+    );
+}
+
+/// Codex wires wake as a second `SessionStart` group beside recall: all four events install,
+/// reinstall changes nothing, trust is looked up under `session_start` at wake's own group index,
+/// and install-then-uninstall hands the file back byte for byte (comments and the user's own
+/// groups included).
+#[test]
+fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
+    let (_d, p) = tmp();
+    with_existing_hooks(&p);
+    let mut body = fs::read_to_string(&p).unwrap();
+    body.push_str("\n# a comment that belongs to the user\n");
+    fs::write(&p, &body).unwrap();
+    let before = fs::read(&p).unwrap();
+    let events = cort::settings::events_for("codex");
+    assert_eq!(events.len(), 4);
+    for &event in events {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        install_hook(&p, &command, event).unwrap();
+        assert!(cort::settings_toml::entry_shape_ok(&p, event, &command));
+    }
+    let installed = fs::read(&p).unwrap();
+    for &event in events {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        assert_eq!(
+            install_hook(&p, &command, event).unwrap().change,
+            Change::AlreadyPresent
+        );
+    }
+    assert_eq!(fs::read(&p).unwrap(), installed);
+    let doc = read(&p);
+    let session = doc["hooks"]["SessionStart"].as_array_of_tables().unwrap();
+    assert_eq!(session.len(), 3, "the user's group, recall's, wake's");
+    let wake_group = 2;
+    assert_eq!(
+        doc["hooks"]["SessionStart"][wake_group]["hooks"][0]["command"].as_str(),
+        Some("/bin/cort hook-wake --harness codex")
+    );
+    assert!(doc["hooks"]["SessionStart"][wake_group]
+        .get("matcher")
+        .is_none());
+    assert_eq!(
+        doc["hooks"]["SessionStart"][wake_group]["hooks"][0]["timeout"].as_integer(),
+        Some(15)
+    );
+    // Snap and sleep are not wired for Codex.
+    assert!(install_hook(&p, "/bin/cort hook-snap --harness codex", HookEvent::Snap).is_err());
+    assert!(install_hook(&p, "/bin/cort hook-sleep --harness codex", HookEvent::Sleep).is_err());
+    // Uninstall hands the file back byte for byte, the user's comment included.
+    remove_hook(&p).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), before);
+    // Reinstalled, trust is judged per entry position: wake is trusted only once its own row
+    // exists, and that row does not vouch for recall.
+    for &event in events {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        install_hook(&p, &command, event).unwrap();
+    }
+    assert_eq!(
+        installed_entry(&p, HookEvent::Wake).map(|(_, t)| t),
+        Some(false)
+    );
+    append(
+        &p,
+        &trust_block("config.toml", wake_group, 0).replace("pre_tool_use", "session_start"),
+    );
+    assert_eq!(
+        installed_entry(&p, HookEvent::Wake).map(|(_, t)| t),
+        Some(true)
+    );
+    assert_eq!(
+        installed_entry(&p, HookEvent::Recall).map(|(_, t)| t),
+        Some(false),
+        "wake's trust row does not vouch for recall"
     );
 }

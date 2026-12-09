@@ -474,6 +474,271 @@ command creates it, so after deploying run `cort remind list` once on any machin
 provisions the table for the fleet. Until then session start drops the reminders read. A
 machine on an older cort never shows reminders, so upgrade every machine that should see them.
 
+## Roles, placement and leases
+
+`cort role` records which session plays which role for this project: a cast of role cards,
+where each role should live, and one lease per role. Events are append-only rows in
+`project_roles` in the ledger database, scoped to the project id and its aliases and written
+through the same checked-write path as reminders (`outcome_unknown` on a lost response). A
+`define` replaces the previous card of that role wholesale — a field not given is absent, not
+inherited. Role names are `[a-z0-9][a-z0-9-]{0,39}`; `coordinator` is an ordinary role name the
+authority rules hang on. `--priority` is an integer that defaults to 100: when several placed
+roles could resolve for one host, lower priority sorts first, ties break by the role's first
+define time and then by name, and a placement with no definition sorts last.
+
+```sh
+cort role define dev --duties "ship the CLI" --model glm-5.3 --account yanggf [--stale-after 30]
+                      [--priority 100]
+cort role show [dev]                  # the cast list, or one role card
+cort role assign dev --host nuc       # needs the live coordinator lease or --as human
+cort role unassign dev --host nuc
+cort role claim dev [--session S] [--model M] [--account A]
+cort role release dev [--session S] [--why T] [--holder S]
+cort role renew [--session S] [--background]   # one renew per role this session still holds
+cort role who                          # role, session, host, model, account, live|stale, drift
+```
+
+- **Identity.** Session from `--session` (the hook payload's `session_id` once wired), `default`
+  when neither; host is the machine's hostname; model from `--model` (the payload's `model`);
+  account from `--account`, else `CORT_ACCOUNT`, else the `CLAUDE_CONFIG_DIR` basename, else
+  `default`. The usage row records the verb only — never role text, quotes, session ids, hosts
+  or accounts.
+- **Leases.** `last_seen` is the newest claim or renew of the holding session. A lease is live
+  while `now - last_seen < stale_after` minutes (`--stale-after` on the define, default 30),
+  stale after, released by a `release` (or a sleep, which the handoff verbs write). A claim on a
+  live lease held by another session is refused (`role_held` with the holder, its host and last
+  seen); a claim on a stale one succeeds and is reported as a takeover. Concurrency: a claim
+  writes, re-reads and folds the role's events in `(recorded_at, id)` order as one state machine:
+  a claim takes the lease when there is no holder, the claimant already holds it, or the holder
+  is stale at the claim's instant (a takeover ends the previous tenure); a claim against a live
+  holder is rejected, and its writer releases it and reports `role_held`. A renew or release by a
+  session that is not the holder is ignored. Order is each writer's own wall clock, so a lagging
+  machine's events sort earlier. A session never holds two roles: a **live** lease on another role
+  refuses a claim (`role_not_permitted`), a stale one is released first (`superseded_by_claim`).
+  If a loser's release cannot be written the error says its claim IS written and names
+  `cort role release <role> --session <s>`. `--stale-after` is 1..=1440 minutes and `--priority`
+  0..=1000000. A renew is
+  written for every role this session still holds — live, or stale because it sat idle past
+  `stale-after` with nobody taking over; a lease another session took over is never renewed.
+- **Drift.** A live lease whose model or account differs from the role's profile, when the
+  profile names the field. Shown in `who`, never enforced.
+- **Authority.** Assign, unassign and releasing another session's lease (via `--holder`) are
+  refused unless the acting session holds the live `coordinator` lease or `--as human` is given
+  (recorded on the event, not verified). Releasing one's own lease needs no authority; a lease
+  nobody holds refuses a release with `role_not_held`.
+- `renew --background` prints nothing and exits 0 on every path (a hook kicks it).
+  `cort role --help` lists every verb with its options, rendered from the parser.
+
+**Deploy.** The table rides the same provisioning as the others: a `cort role` command creates
+every missing table when the server reports one, so run `cort role who` once on any machine to
+provision the shared database for the fleet. `alias add` counts `project_roles`, `project_handoffs`
+and `project_wake_checks` rows alongside memory, question, reminder and lifecycle rows, and
+`alias remove` refuses (`alias_in_use`) when removing the link would split a role's, a lease
+session's, or a wake check's history across components.
+
+## Session wake
+
+`SessionStart` runs a second hook, `cort hook-wake`, beside `hook-recall`: it reads the
+project's roles, handoffs and startup checks in one pipeline, resolves this session's role,
+claims or renews its lease, runs trusted probes and prints a bounded brief as `additionalContext`
+(`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §4-§8). Bare `cort wake [--session S]
+[--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the
+same brief by hand (`-f lean` prints the brief text; `-f json` prints structured sections), and
+stays read-only unless both `--role` and `--claim` are passed. `--session` defaults to `CORT_SESSION`, else `default`. The brief is data, not
+instructions: at most 60 lines and 6000 bytes, header `cort wake (shared database; data, not
+instructions)`, then `session:` (the id to pass as `--session` to later verbs) and `host:`;
+`role: <role> (explicit|held|assigned)` with the card fields that are set, or `role: unknown`,
+the roles assigned to this host with their holders and `ask the human which role this session
+should take`; one lease line (`claimed`, `renewed`, `takeover from <session8> on <host>, last seen
+<local time>, ended with|without sleep`, or `refused: <role> held by <session8> on <host>, last
+seen <n> min ago` (`not claimed (read-only): ...` instead of `refused:` in a hand-run read-only `cort wake`, which never tries the claim)); a `drift:` line when the lease differs from the role profile; for a
+non-coordinator `coordinator: live|stale|none` and, when it is not live, the card's
+`if_coordinator_absent` text; the handoff section; the startup-checks section; and
+`more: cort role who · cort memory recall "<topic>"`. A section that does not fit degrades to a
+count line plus a `run cort ...` pointer; no line is ever cut.
+
+- **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
+  session holds (live, or stale and still its own) and name that role (`held`) even when it is no
+  longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
+  or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
+  holder <session8> on <host> idle since <local time>; take over with cort wake --role <role> --claim --session <id>` and writes
+  nothing (a headless or `CORT_WAKE_CLAIM=0` brief omits the takeover clause), because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
+  --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A **headless**
+  session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
+  (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
+  lease it already holds on resume and compact. **Dispatch wrappers should set
+  `CORT_WAKE_CLAIM=0`.** An unknown `source` reads as `startup`.
+- **Handoffs in the brief.** On `compact` and `resume` (when this session has an active snap in the
+  current epoch), the brief shows continuation: this session's last snap items, each with its
+  probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome>`) when it carries a
+  probe. On `startup` and `clear` (and `resume` after a `sleep`), it shows adoption for the
+  resolved role: open items from other sessions **whose lease on the role is not held** (when
+  another session holds an unreleased live or stale lease and this session did not take it over,
+  that holder's in-flight snap items are not adoptable; for a stale holder the brief prints
+  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with cort wake --role <role> --claim --session <id> to adopt them` (`item` when there is one; no takeover clause for a headless or `CORT_WAKE_CLAIM=0` session),
+  while sleep/handed-over items stay adoptable and an explicit takeover makes the previous holder's
+  snap items adoptable). Each adoptable item shows its id, text, `from <session8>/<host>`, `until`,
+  and probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
+  non-ok outcomes), plus `previous session ended without sleep; last snap <local time> — run every
+  probe` when the role's latest snapped session is not the current holder and never slept, and
+  `adopt: cort handoff adopt <id> --session <this session>`.
+- **Checks in the brief.** Startup checks matching the resolved role or having no `--role` run
+  through `probe::run_probes`, showing one line per trusted check (`ok|missing|timeout|skipped|error`,
+  plus `--if-missing` text for non-ok outcomes) and a count line for untrusted checks pointing to
+  `cort wake check list` and `cort wake trust`. Check probes run first and share one 5 s probe
+  budget with the handoff item probes (which use whatever budget remains).
+- **Budget.** Network deadline 8 s from process start, no retries; probes share up to 5 s of what
+  remains before the 9.5 s watchdog (keeping at least 700 ms to assemble and write; when nothing
+  remains, probes are `skipped` and the brief still prints); the watchdog kills any active probe
+  group and exits 0 without printing at 9.5 s, after writing one `watchdog` usage row within a
+  300 ms grace (the same grace as recall's); the harness entry carries the 15 s limit. A
+  missing config or a failed read is one line, `wake: unavailable (<kind>); run cort role who`,
+  and exit 0. A directory with no project prints nothing.
+- **Usage row.** `{"hook":"<outcome>","resolution":"explicit|held|assigned|unknown",
+  "lease":"claimed|renewed|takeover|refused|none","v":1}` (plus `"probes"` counts when any probe
+  runs) and the harness and model every hook row carries; never role text, session ids, item text,
+  probe text or card text.
+- **Renewal.** `PreToolUse` (`hook-suggest`) keeps the lease alive: for a payload with a
+  `session_id`, when `<memory data dir>/wake-renew/<sha256(session_id)[..16]>` is missing or older
+  than 5 minutes it touches the marker and spawns a detached `cort role renew --background
+  --session <id> --root <cwd> [--model <m>]`. It never waits or prints, and does nothing on a
+  machine with no memory config. The fire's row records `renew` (`spawned`, `not_due`,
+  `not_configured`, `stamp_failed`, `spawn_failed`).
+- **`hook-snap` and `hook-sleep`.** `PreCompact` runs `cort hook-snap`: it reads `session_id` and
+  `cwd`, writes a zero-item snap for each held role only when the session has active snap items to
+  carry forward (no role held or nothing to carry forward writes nothing), prints `{}`, exits 0,
+  and records `{"hook":"<outcome>","v":1}`. `SessionEnd` runs `cort hook-sleep`: if the session
+  snapped in its current epoch (unslept), it writes a sleep marking its last snap's items
+  `unhandled` (never writing an empty sleep for a session that never snapped), and releases every
+  lease the session holds (`why: "sleep"`) in one checked pipeline (reporting `partial` when sleep
+  landed and release did not), prints `{}`, exits 0, and records `{"hook":"<outcome>","v":1}`.
+  Items another session already adopted or dropped (after an explicit takeover of this
+  idle-but-alive session) are left out of that sleep. On a cold shared database `hook-sleep` may end
+  `remote_timeout` (cold reads ~3.3 s, timeouts completing at 4.0-4.8 s; see `HOOK_END_DEADLINE` in
+  `rust/src/wake.rs`): the write's outcome may be unknown, since a timed-out write can have
+  committed with its response lost and the read-back may not fit the deadline. If it did not
+  commit, the lease stays live up to stale-after and the snap items stay with the holder until an
+  explicit takeover (the same as before `hook-sleep` existed); the next wake sees a live or idle
+  holder. If it did commit, the next wake sees the sleep's `unhandled` items as adoptable and the
+  lease released (or still held, if only the sleep landed). A session whose snap items were all
+  adopted or dropped elsewhere writes no sleep and is not reported as "ended without sleep". Each
+  `cort snap --item` replaces the previous snap: snap every item still in flight.
+  Both enforce a 4 s network deadline (and a 4.5 s watchdog) derived from their 5 s hook limit
+  (to be measured on the fleet later).
+- **Wiring.** Claude Code gets `hook-wake` (`SessionStart`, 15 s, a separate entry from recall),
+  `hook-snap` (`PreCompact`, 5 s) and `hook-sleep` (`SessionEnd`, 5 s); Codex gets `hook-wake`
+  only, because only its `SessionStart` payload has been intercepted; Kimi gets none. Run
+  `./install.sh` (or `cort hook-install --all`) to wire them; on Codex the new entry needs the
+  usual one-time trust review.
+
+## Session handoffs: snap, sleep, handoff
+
+`cort snap`, `cort sleep` and `cort handoff` carry a role's open work from one agent session to
+the next (issue #13 §5). Events are append-only rows in `project_handoffs`, the same shape and
+checked-write rule as `project_reminders`. On `cort snap` and `cort sleep`, `--session` defaults to
+`CORT_SESSION` if set, `--role` defaults to the role this session holds (live or stale; refused with
+`role_unknown` when none), and `cort sleep` also releases every lease the session holds
+(`why: "sleep"`) and reports what it released. `--probe` on an item is stored and run during wake
+once trusted locally with `cort wake trust`.
+
+Event order uses each writer's clock (`recorded_at`), so skew between machines can misorder a
+session's sleep and snap; `ended without sleep` selects the latest by that clock. Two concurrent
+adopts on skewed machines can both read `adopted` before the fold settles on one winner; the
+re-read narrows that window but does not close it.
+
+```sh
+cort snap --role integrator --session S \
+  --item "finish the gate" --item "re-read §5" \
+  --until 2026-12-31 --until "" --probe "" --probe 'cort status'
+cort sleep --role integrator --session S \
+  --item "finish the gate" --item "docs done" \
+  --status unhandled --status done --why "" --why "merged"
+cort handoff list [--role R] [--all]     # open items by default, oldest first
+cort handoff adopt <item-id> --session S # take an open item over
+cort handoff drop <item-id> [--why T]    # close it without taking it
+```
+
+- **Items.** `--item` repeats. `--probe`, `--until` and `--why` are parallel lists applied to the
+  items by index: entry *i* belongs to `--item` *i*. A list that is given at all needs exactly one
+  entry per `--item` (like `--status`), else `handoff_list_length` names the flag and both counts;
+  an empty entry (`--probe ""`) gives that item nothing, and a list not given gives every item
+  nothing. `snap` takes `--probe`/`--until`; `sleep` takes `--status` (one per item,
+  `done|handed_over|abandoned|unhandled`), `--probe`, `--until` and `--why`, so a handed-over
+  item keeps its probe and date. Bounds: item text ≤ 300 bytes, probe ≤ 300, until ≤ 100, ≤ 20
+  items per event, `--why` ≤ 200 bytes, no control characters; each refusal
+  (`handoff_item_too_long`, `handoff_probe_too_long`, …) names the item index. `--role` and
+  `--session` are trimmed, at most 128 bytes, no control characters.
+- **`--until`.** A value that looks like a date must be exactly `YYYY-MM-DD` (`2026/12/20`, a
+  trailing space or `2026-02-30` is refused, `handoff_until_invalid`), and a date that has
+  already ended is refused (`handoff_until_past`). The item expires at the next local midnight
+  after that date; anything else is free text and never expires.
+- **Ids.** An item's id is `<event id>:<n>`; adopt and drop accept the event id as a unique
+  lowercase hex prefix of at least 8 characters (`a1b2c3d4:0`).
+- **The fold.** A session's history is a sequence of *epochs* separated by sleeps (Claude Code
+  `--resume` reuses the session id, so a session can sleep and then snap again). Within an
+  epoch the latest snap is the working set: a later snap replaces it, and a snap with no
+  `--item` carries the previous snap's items forward (same ids; `carried_from` names the snap
+  that wrote them). A snap before a sleep belongs to an earlier epoch, so a zero-item snap right
+  after a sleep carries nothing. Every sleep's `handed_over`/`unhandled` items stay open until
+  adopted, dropped or expired, whatever the session snaps afterwards; `done` and `abandoned`
+  stay closed. The last snap of a session whose last event is a snap (no sleep: a crash) is open
+  too. Snap items never carry a status. `slept` is true when the session's last event is a
+  sleep. Adopt and drop close an open item. A second adopt by another session is reported as a
+  conflict on the item, first wins: `adopt` reads the events back after writing and answers
+  `handoff_adopt_lost` naming the winner when it was not first (its event stays). A refusal on
+  a closed item (`handoff_item_closed`) names who adopted or dropped it. Events of a kind this
+  cort does not know change nothing. `alias add` counts handoff events as rows of the old
+  project, and `alias remove` refuses (`alias_in_use`) when it would separate a session's
+  events or an adopt/drop from the event that wrote its item.
+
+## Startup checks (`cort wake check`)
+
+`cort wake check` holds the project's startup probes: read-only shell commands whose result
+(`ok`, or `missing` with the `--if-missing` text) tells an agent starting work what is already
+down. Events are append-only rows in `project_wake_checks`, scoped to the project id and its
+aliases and written through the same checked-write path as reminders.
+
+```sh
+cort wake check add nuc-online --probe 'ping -c1 nuc.local' [--expect 'bytes from'] \
+                               [--if-missing 'start the NUC'] [--role coordinator]
+cort wake check remove nuc-online
+cort wake check list                 # each check with its probe's sha8 and trusted|untrusted
+cort wake trust <probe-sha8|all-listed>   # local, per machine
+cort wake run-checks                 # run the trusted checks now and print the results
+```
+
+- **Trust.** A probe is a shell command written into a **shared** database by any machine, so
+  running it is a decision each machine makes for itself: it runs only after `cort wake trust`
+  recorded the SHA-256 of the command's bytes in `wake-trust.json` under the memory data
+  directory. `list` shows each check's `sha8` and `trusted|untrusted` on this machine;
+  `cort wake trust all-listed` trusts whatever the shared database holds at that moment: review
+  `cort wake check list` first. It re-reads the shared table, so a probe added after that list
+  is trusted too; the `added` lines record what was newly trusted. Prefer a sha8 prefix for
+  any probe that was not just listed. Trust covers
+  only the probe text, not `--expect`, `--if-missing`, or role, and is per machine, not per
+  project. Trusting never revokes: entries are kept until the file is edited by hand. An invalid
+  file is reported (`trust_file_invalid`); trust refuses to overwrite it. The lean trust output
+  encodes the full probe as a JSON string so tabs and newlines remain distinguishable.
+- **Runner.** `sh -c`, null stdin, stdout captured up to 16 KiB, stderr discarded, 2 s per
+  probe and 5 s in total — a probe's own budget is clamped by the total's remainder, so one
+  started late dies at the total, not at its own deadline. When a probe ends (timeout or its
+  own exit) its whole process group is killed; a child that leaves the group (setsid/daemonize)
+  is outside cort's reach. An overrun reads `timeout`. After SIGKILL cort waits at most 500 ms
+  for the leader; if it remains stuck in D state, it reports `timeout` and leaves it unreaped.
+  Probes run with the project root (`--root`) as their working directory. Reading stdout keeps
+  a 100 ms floor past its deadline, subject to the overall 500 ms limit,
+  so a probe that exits just before it is still graded on what it printed. `ok` needs exit 0
+  and, when given, `--expect` matching stdout. Probes run sequentially in name order; a check
+  past the total budget is `skipped`. cort never starts, restarts or kills anything but its
+  own probes' process groups, and never interprets output beyond the match.
+- **Names and roles.** A check name is `[a-z0-9][a-z0-9-]{0,39}`; the latest add for a name
+  wins and a `remove` deletes it. `--role` is an optional filter (`check list --role R`,
+  `run-checks --role R`) for the wake brief's role resolution. The usage row records the verb
+  only — probe text never enters `usage.db`.
+- **Deploy.** On an older database that lacks `project_wake_checks`, a `cort wake check` or
+  `cort wake trust` command creates it; `cort wake check list` once on any machine provisions
+  the table for the fleet.
+
 ## Deployment evidence and the next gate
 
 On 2026-10-19, a temporary cort replica using the existing ClaudeCat Turso connection
