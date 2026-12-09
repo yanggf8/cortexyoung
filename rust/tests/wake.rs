@@ -184,6 +184,97 @@ impl Fixture {
             Some(why),
         )
     }
+
+    fn wake_with_trust(
+        &self,
+        session: &str,
+        source: Source,
+        explicit: Option<&str>,
+        trust: &cort::probe::Trust,
+        per_probe: Duration,
+        total: Duration,
+    ) -> WakeResult {
+        wake::run_with_trust(
+            &self.ledger,
+            self.root(),
+            session,
+            source,
+            Some("glm-5.3"),
+            explicit,
+            None,
+            trust,
+            per_probe,
+            total,
+        )
+    }
+
+    fn add_check(&self, name: &str, probe: &str, if_missing: Option<&str>, role: Option<&str>) {
+        cort::wake_check_store::add_with(
+            self.root(),
+            cort::wake_check_store::AddArgs {
+                name: name.into(),
+                probe: probe.into(),
+                expect: None,
+                if_missing: if_missing.map(str::to_string),
+                role: role.map(str::to_string),
+                harness: None,
+            },
+            &self.ledger,
+        )
+        .unwrap();
+    }
+
+    fn snap(&self, role: &str, session: &str, items: Vec<cort::handoff::HandoffItem>) -> Value {
+        cort::handoff_store::snap_with(
+            self.root(),
+            cort::handoff_store::SnapArgs {
+                role: role.into(),
+                session: session.into(),
+                items,
+                harness: None,
+            },
+            &self.ledger,
+        )
+        .unwrap()
+    }
+
+    fn insert_sleep_only(&self, role: &str, session: &str) {
+        let project = memory_store::project(self.root()).unwrap();
+        let ev = json!({
+            "id": format!("51ee00000000{:04x}", NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+            "kind": "sleep",
+            "role": role,
+            "session": session,
+            "recorded_at": now_ns().to_string(),
+        });
+        self.sql(&format!(
+            "INSERT INTO project_handoffs VALUES ('{project}', '{}', '{}')",
+            ev["id"].as_str().unwrap(),
+            ev.to_string().replace('\'', "''")
+        ));
+    }
+}
+
+fn handoff_item(
+    text: &str,
+    probe: Option<&str>,
+    until: Option<&str>,
+) -> cort::handoff::HandoffItem {
+    cort::handoff::HandoffItem {
+        text: text.into(),
+        probe: probe.map(str::to_string),
+        until: until.map(str::to_string),
+        status: None,
+        why: None,
+    }
+}
+
+fn trust_cmds(cmds: &[&str]) -> cort::probe::Trust {
+    cort::probe::Trust::from_commands(
+        cmds.iter()
+            .map(|cmd| cort::probe::Trust::hash(cmd))
+            .collect(),
+    )
 }
 
 fn text(result: &WakeResult) -> &str {
@@ -1009,27 +1100,673 @@ fn the_watchdog_exits_zero_silently_when_the_network_never_answers() {
 }
 
 #[test]
-fn snap_and_sleep_are_silent_no_ops_that_record_a_pending_row() {
+fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeout() {
     for (subcommand, event) in [("hook-snap", "PreCompact"), ("hook-sleep", "SessionEnd")] {
+        // Unconfigured -> silent `{}` and exit 0, outcome `not_configured`.
         let bin = Bin::new();
-        bin.configure("https://127.0.0.1:1");
-        let payload = json!({"hook_event_name": event, "session_id": "s-pending",
+        let payload = json!({"hook_event_name": event, "session_id": "s-secret-id",
             "model": "glm-5.3", "cwd": bin.root})
         .to_string();
         let (out, _) = bin.run(subcommand, &payload, &[]);
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            "{}",
-            "{subcommand}"
-        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let rows = bin.rows(subcommand);
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["hook"], "pending_wiring");
+        assert_eq!(rows[0]["hook"], "not_configured");
+        assert_eq!(rows[0]["v"], 1);
         assert_eq!(rows[0]["harness"], "claude-code");
-        assert!(!rows[0].to_string().contains("s-pending"));
-        // Nothing was written anywhere: no memory data appeared.
-        assert!(!bin.data.join("wake-renew").exists());
+        assert!(!rows[0].to_string().contains("s-secret-id"));
+        assert!(!rows[0].to_string().contains("pending_wiring"));
+
+        // Unreachable -> silent `{}` and exit 0, outcome `remote_*`.
+        bin.configure("https://127.0.0.1:1");
+        let (out, _) = bin.run(subcommand, &payload, &[]);
+        assert_eq!(out.status.code(), Some(0), "{subcommand}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+        let rows = bin.rows(subcommand);
+        assert!(rows[1]["hook"].as_str().unwrap().starts_with("remote_"));
+
+        // No session id -> silent `{}` and exit 0, outcome `no_session_id`.
+        let (out, _) = bin.run(subcommand, &json!({"cwd": bin.root}).to_string(), &[]);
+        assert_eq!(out.status.code(), Some(0), "{subcommand}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+        assert_eq!(bin.rows(subcommand)[2]["hook"], "no_session_id");
+    }
+
+    // Network blackhole on `hook-sleep` (real 4 s deadline, no test override): exits 0 within 5 s.
+    let bin = Bin::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let holder = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        listener.set_nonblocking(false).unwrap();
+        if let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+            std::thread::sleep(Duration::from_secs(7));
+        }
+    });
+    bin.configure(&format!("https://127.0.0.1:{port}"));
+    let payload = json!({"hook_event_name": "SessionEnd", "session_id": "s-timeout",
+        "model": "glm-5.3", "cwd": bin.root})
+    .to_string();
+    let (out, took) = bin.run("hook-sleep", &payload, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        took < Duration::from_secs(5),
+        "hook-sleep exceeded 5 s limit: {took:?}"
+    );
+    let row = &bin.rows("hook-sleep")[0];
+    assert!(
+        matches!(row["hook"].as_str(), Some("remote_timeout" | "watchdog")),
+        "{row}"
+    );
+    assert!(!row.to_string().contains("s-timeout"));
+    drop(holder);
+}
+
+#[test]
+fn brief_continuation_on_compact_runs_trusted_probes_and_skips_untrusted() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    let sentinel = f.root().join("untrusted-cont.sentinel");
+    let untrusted_cmd = format!("touch '{}'", sentinel.display());
+    let snap = f.snap(
+        "dev",
+        "s1",
+        vec![
+            handoff_item("run tests", Some("true"), Some("2099-12-31")),
+            handoff_item("check lint", Some("false"), None),
+            handoff_item("untrusted probe", Some(&untrusted_cmd), None),
+            handoff_item("plain item", None, None),
+        ],
+    );
+    let event_id = snap["event"].as_str().unwrap();
+    let trust = trust_cmds(&["true", "false"]);
+    let res = f.wake_with_trust(
+        "s1",
+        Source::Compact,
+        None,
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t = text(&res);
+    assert!(t.contains("handoff: continuation (snap "), "{t}");
+    assert!(
+        t.contains(&format!(
+            "- {event_id}:0 run tests (until 2099-12-31; probe ok)"
+        )),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!("- {event_id}:1 check lint (probe missing)")),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "- {event_id}:2 untrusted probe (probe untrusted ("
+        )),
+        "{t}"
+    );
+    assert!(t.contains(&format!("- {event_id}:3 plain item\n")), "{t}");
+    assert!(
+        !sentinel.exists(),
+        "untrusted continuation probe must never execute"
+    );
+    let fields = wake::row_fields(&res);
+    assert_eq!(fields["probes"]["ok"], 1, "{fields}");
+    assert_eq!(fields["probes"]["missing"], 1, "{fields}");
+    assert_eq!(fields["probes"]["untrusted"], 1, "{fields}");
+}
+
+#[test]
+fn brief_adoption_excludes_live_holders_items_and_notes_ended_without_sleep() {
+    // 1. Live holder's snap items are its own in-flight work, never adoptable.
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "live-holder-1", "other-host", 1);
+    f.snap(
+        "dev",
+        "live-holder-1",
+        vec![handoff_item("live in-flight task", None, None)],
+    );
+    // An older handed-over item from a non-live session IS adoptable.
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "slept-earlier-1".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "old handed over".into(),
+                probe: None,
+                until: Some("2099-12-31".into()),
+                status: Some("handed_over".into()),
+                why: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
+    let res = f.wake("observer-s2", Source::Startup, Some("dev"));
+    let t = text(&res);
+    assert!(!t.contains("live in-flight task"), "{t}");
+    assert!(
+        !t.contains("previous session ended without sleep"),
+        "a live holder has not ended: {t}"
+    );
+    assert!(t.contains("old handed over"), "{t}");
+    assert!(
+        t.contains("adopt: cort handoff adopt <id> --session observer-s2"),
+        "{t}"
+    );
+
+    // 2. Stale/crashed previous session (no sleep) triggers ended-without-sleep line and probe
+    //    results (`stale` when not ok).
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "crashed-session-1", "crashed-host", 45);
+    let sentinel = f.root().join("untrusted-adopt.sentinel");
+    let untrusted_cmd = format!("touch '{}'", sentinel.display());
+    let snap = f.snap(
+        "dev",
+        "crashed-session-1",
+        vec![
+            handoff_item("ok item", Some("true"), Some("2099-12-31")),
+            handoff_item("stale item", Some("false"), None),
+            handoff_item("untrusted item", Some(&untrusted_cmd), None),
+        ],
+    );
+    let event_id = snap["event"].as_str().unwrap();
+    let trust = trust_cmds(&["true", "false"]);
+    let res = f.wake_with_trust(
+        "fresh-session",
+        Source::Startup,
+        Some("dev"),
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t = text(&res);
+    assert!(
+        t.lines().any(|l| l
+            .starts_with("handoff: previous session ended without sleep; last snap ")
+            && l.ends_with(" — run every probe")),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "- {event_id}:0 ok item (from crashed-/{}; until 2099-12-31; probe ok)",
+            f.host
+        )),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "- {event_id}:1 stale item (from crashed-/{}; probe missing (stale))",
+            f.host
+        )),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "- {event_id}:2 untrusted item (from crashed-/{}; probe untrusted (",
+            f.host
+        )),
+        "{t}"
+    );
+    assert!(!sentinel.exists());
+}
+
+#[test]
+fn brief_checks_show_role_and_roleless_lines_if_missing_and_untrusted_count() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    let sentinel = f.root().join("untrusted-check.sentinel");
+    let untrusted_cmd = format!("touch '{}'", sentinel.display());
+    f.add_check("a-ok", "true", Some("should not appear"), Some("dev"));
+    f.add_check("b-shared-miss", "false", Some("start shared service"), None);
+    f.add_check("c-other-role", "false", Some("ops only"), Some("ops"));
+    f.add_check("d-untrusted-1", &untrusted_cmd, None, Some("dev"));
+    f.add_check("e-untrusted-2", "echo hi", None, None);
+
+    let trust = trust_cmds(&["true", "false"]);
+    let res = f.wake_with_trust(
+        "s-checks",
+        Source::Startup,
+        None,
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t = text(&res);
+    assert!(t.contains("- a-ok: ok\n"), "{t}");
+    assert!(!t.contains("should not appear"), "{t}");
+    assert!(
+        t.contains("- b-shared-miss: missing — start shared service\n"),
+        "{t}"
+    );
+    assert!(!t.contains("c-other-role"), "{t}");
+    assert!(!t.contains("ops only"), "{t}");
+    assert!(
+        t.contains(
+            "checks: 2 untrusted (not run); run cort wake check list · cort wake trust <sha8>"
+        ),
+        "{t}"
+    );
+    assert!(!sentinel.exists(), "untrusted check must not execute");
+    let fields = wake::row_fields(&res);
+    assert_eq!(fields["probes"]["ok"], 1, "{fields}");
+    assert_eq!(fields["probes"]["missing"], 1, "{fields}");
+    assert_eq!(fields["probes"]["untrusted"], 2, "{fields}");
+}
+
+#[test]
+fn brief_degrades_cleanly_with_twenty_items_and_twenty_checks() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "old-sess", "old-host", 45);
+    let items: Vec<_> = (0..20)
+        .map(|i| {
+            handoff_item(
+                &format!("handoff work item {i:02} {}", "x".repeat(250)),
+                None,
+                None,
+            )
+        })
+        .collect();
+    f.snap("dev", "old-sess", items);
+    let mut cmds = Vec::new();
+    for i in 0..20 {
+        let cmd = format!("true # check-{i:02}");
+        f.add_check(
+            &format!("chk-{i:02}"),
+            &cmd,
+            Some("missing text"),
+            Some("dev"),
+        );
+        cmds.push(cmd);
+    }
+    let trust = cort::probe::Trust::from_commands(
+        cmds.iter().map(|c| cort::probe::Trust::hash(c)).collect(),
+    );
+    let res = f.wake_with_trust(
+        "s-big",
+        Source::Startup,
+        Some("dev"),
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let t = text(&res);
+    assert_within_caps(t);
+    assert!(
+        t.contains("handoff: 20 open items for dev; run cort handoff list"),
+        "{t}"
+    );
+    // With handoff degraded to 2 lines, the 20 short check lines fit cleanly without being cut.
+    assert!(t.contains("- chk-00: ok\n"), "{t}");
+    // No line is ever cut mid-item.
+    for line in t.lines() {
+        assert!(!line.ends_with("..."), "cut line: {line}");
+    }
+}
+
+#[test]
+fn brief_checks_and_handoff_probes_share_the_probe_budget_checks_first() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    let check_never_ran = f.root().join("check-after-budget.sentinel");
+    let handoff_never_ran = f.root().join("handoff-after-budget.sentinel");
+    let c_slow = "sleep 5";
+    let c_after = format!("touch '{}'", check_never_ran.display());
+    let h_after = format!("touch '{}'", handoff_never_ran.display());
+    f.add_check("a-slow", c_slow, Some("slow timed out"), Some("dev"));
+    f.add_check("b-after", &c_after, None, Some("dev"));
+    f.snap(
+        "dev",
+        "s1",
+        vec![handoff_item("item", Some(&h_after), None)],
+    );
+    let trust = trust_cmds(&[c_slow, &c_after, &h_after]);
+    let started = Instant::now();
+    let res = f.wake_with_trust(
+        "s1",
+        Source::Compact,
+        None,
+        &trust,
+        Duration::from_millis(120),
+        Duration::from_millis(120),
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let t = text(&res);
+    assert!(t.contains("- a-slow: timeout — slow timed out\n"), "{t}");
+    assert!(t.contains("- b-after: skipped\n"), "{t}");
+    assert!(t.contains("(probe skipped)"), "{t}");
+    assert!(!check_never_ran.exists());
+    assert!(!handoff_never_ran.exists());
+}
+
+#[test]
+fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
+    let f = Fixture::new();
+    // No role held -> no write.
+    let res = wake::run_snap_with(&f.ledger, f.root(), "s-none", "claude-code").unwrap();
+    assert_eq!(res.outcome, "no_role");
+    let listed = cort::handoff_store::list_with(f.root(), None, true, &f.ledger).unwrap();
+    assert!(listed["items"].as_array().unwrap().is_empty());
+
+    // Role held with an active snap -> writes a zero-item snap carrying items forward.
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    let first = f.snap(
+        "dev",
+        "s1",
+        vec![
+            handoff_item("first task", Some("true"), None),
+            handoff_item("second task", None, Some("2099-12-31")),
+        ],
+    );
+    let first_id = first["event"].as_str().unwrap().to_string();
+    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    assert_eq!(res.outcome, "snapped");
+    let raw =
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap();
+    assert_eq!(raw.len(), 2);
+    let folded = cort::handoff::fold(raw, now_ns());
+    let cont = cort::handoff::continuation(&folded, "s1").unwrap();
+    assert_eq!(cont.carried_from.as_deref(), Some(first_id.as_str()));
+    assert_eq!(cont.items.len(), 2);
+}
+
+#[test]
+fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s1", Source::Startup, None);
+    // Seed a snap directly so it can carry an `--until` date that has since expired.
+    let project = memory_store::project(f.root()).unwrap();
+    let snap_ev = json!({
+        "id": "5aa9000000000001",
+        "kind": "snap",
+        "role": "dev",
+        "session": "s1",
+        "items": [
+            {"text": "item one", "probe": "true", "until": "2020-01-01"},
+            {"text": "item two"}
+        ],
+        "recorded_at": now_ns().to_string(),
+    });
+    f.sql(&format!(
+        "INSERT INTO project_handoffs VALUES ('{project}', '5aa9000000000001', '{}')",
+        snap_ev.to_string().replace('\'', "''")
+    ));
+    // First hook-sleep: writes sleep with unhandled items (even with a past `--until`!) and
+    // releases the lease with `why: "sleep"`.
+    let res =
+        wake::run_sleep_with(&f.ledger, f.root(), "s1", Some("glm-5.3"), "claude-code").unwrap();
+    assert_eq!(res.outcome, "slept");
+    let who = role_store::who_with(f.root(), &f.ledger).unwrap();
+    assert!(who["holders"].as_array().unwrap().is_empty(), "{who}");
+    let events =
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap();
+    assert_eq!(events.len(), 2);
+    let sleep_ev = events
+        .iter()
+        .find(|e| e.kind == cort::handoff::EventKind::Sleep)
+        .unwrap();
+    let statuses: Vec<_> = sleep_ev
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.status.as_deref())
+        .collect();
+    assert_eq!(statuses, [Some("unhandled"), Some("unhandled")]);
+    // Next holder sees `ended with sleep` on takeover.
+    let next = f.wake("s2", Source::Startup, None);
+    assert!(text(&next).contains("ended with sleep"), "{}", text(&next));
+
+    // Already-slept session that still holds a lease -> only releases, does NOT write a second sleep.
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s-already", Source::Startup, None);
+    // Write a sleep directly without releasing (simulating an older client or manual event).
+    f.insert_sleep_only("dev", "s-already");
+    let before_handoffs =
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap()
+            .len();
+    let res = wake::run_sleep_with(&f.ledger, f.root(), "s-already", None, "claude-code").unwrap();
+    assert_eq!(res.outcome, "released");
+    let after_handoffs =
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap()
+            .len();
+    assert_eq!(after_handoffs, before_handoffs);
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cort_wake_cli_is_read_only_unless_role_and_claim_are_both_given() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    let trust = cort::probe::Trust::empty();
+    // 1. Default bare `cort wake` never claims an assigned role.
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        None,
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(cli.result.lease, Some("none"));
+    assert_eq!(cli.json["read_only"], true);
+    assert_eq!(cli.json["brief"], text(&cli.result));
+    assert_eq!(f.count("claim"), 0);
+
+    // 2. `--role dev` without `--claim` stays read-only.
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        Some("dev"),
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(cli.result.lease, Some("none"));
+    assert_eq!(f.count("claim"), 0);
+
+    // 3. `--claim` without `--role` stays read-only.
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        None,
+        true,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(cli.result.lease, Some("none"));
+    assert_eq!(f.count("claim"), 0);
+
+    // 4. `--role dev --claim` claims the role.
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        Some("dev"),
+        true,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(cli.result.lease, Some("claimed"));
+    assert_eq!(cli.json["read_only"], false);
+    assert_eq!(f.count("claim"), 1);
+
+    // 5. `Resume` without `--claim` is still read-only and writes NO renew.
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s1",
+        None,
+        false,
+        Source::Resume,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(f.count("renew"), 0);
+    assert!(text(&cli.result).contains("lease: held by this session (live)"));
+}
+
+#[test]
+fn snap_and_sleep_resolve_held_role_refuse_role_unknown_and_sleep_releases_leases() {
+    let f = Fixture::new();
+    // No role held -> refused with `role_unknown`.
+    let err =
+        cort::handoff_store::snap_for_with(f.root(), None, "s-orphan", Vec::new(), None, &f.ledger)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            cort::memory_store::LedgerError::Refused {
+                code: "role_unknown",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let err = cort::handoff_store::sleep_for_with(
+        f.root(),
+        None,
+        "s-orphan",
+        Vec::new(),
+        None,
+        &f.ledger,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            cort::memory_store::LedgerError::Refused {
+                code: "role_unknown",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // Held stale role resolves on `snap_for_with` and `sleep_for_with`, and `sleep` releases it.
+    f.foreign_claim("dev", "s-stale", &f.host, 45);
+    let snapped = cort::handoff_store::snap_for_with(
+        f.root(),
+        None,
+        "s-stale",
+        vec![handoff_item("stale snap", None, None)],
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(snapped["role"], "dev");
+    let slept = cort::handoff_store::sleep_for_with(
+        f.root(),
+        None,
+        "s-stale",
+        vec![cort::handoff::HandoffItem {
+            text: "stale snap".into(),
+            probe: None,
+            until: None,
+            status: Some("done".into()),
+            why: None,
+        }],
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(slept["role"], "dev");
+    assert_eq!(slept["released_leases"], json!(["dev"]));
+    let lean = cort::handoff_store::render_lean("sleep", &slept);
+    assert!(lean.contains(" released=dev\n"), "{lean}");
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn wake_usage_rows_never_leak_item_probe_role_or_session_text() {
+    let f = Fixture::new();
+    let secret_role = "secret-role-xyz";
+    let secret_session = "secret-session-xyz";
+    let secret_item = "secret item text xyz";
+    let secret_probe = "echo secret-probe-xyz";
+    f.assign_here(secret_role);
+    f.add_check(
+        "secret-check",
+        secret_probe,
+        Some("secret-missing-xyz"),
+        Some(secret_role),
+    );
+    f.snap(
+        secret_role,
+        secret_session,
+        vec![handoff_item(secret_item, Some(secret_probe), None)],
+    );
+    let trust = trust_cmds(&[secret_probe]);
+    let res = f.wake_with_trust(
+        secret_session,
+        Source::Compact,
+        None,
+        &trust,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let serialized = wake::row_fields(&res).to_string();
+    for secret in [
+        secret_role,
+        secret_session,
+        secret_item,
+        "secret-probe-xyz",
+        "secret-missing-xyz",
+        "secret-check",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "{secret} leaked: {serialized}"
+        );
     }
 }
 

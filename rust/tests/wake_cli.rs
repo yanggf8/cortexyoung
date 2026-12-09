@@ -169,11 +169,39 @@ fn top_level_usage_lists_wake() {
 }
 
 #[test]
-fn bare_wake_is_a_usage_error() {
+fn bare_wake_validates_args_before_config_and_records_safe_usage_row() {
     let f = Fixture::new();
-    let (output, value) = f.run(&["wake"]);
+    // Invalid --role is refused before config.
+    let (output, value) = f.run(&["wake", "--role", "Bad Role"]);
     assert!(!output.status.success());
-    assert_eq!(value["error"], "unknown_command", "{value}");
+    let message = value["detail"]["message"].as_str().unwrap();
+    assert!(message.starts_with("role_name_invalid"), "{value}");
+
+    // Valid bare `cort wake` variants reach config (both json and lean).
+    f.assert_unconfigured(&["wake"]);
+    f.assert_unconfigured(&["wake", "-f", "lean"]);
+    f.assert_unconfigured(&[
+        "wake",
+        "--session",
+        "SECRET-CLI-SESSION",
+        "--role",
+        "secret-role",
+        "--source",
+        "compact",
+    ]);
+    f.assert_unconfigured(&[
+        "wake",
+        "--session",
+        "SECRET-CLI-SESSION",
+        "--role",
+        "secret-role",
+        "--claim",
+    ]);
+    let db = String::from_utf8_lossy(&fs::read(f.cache.join("usage.db")).unwrap()).into_owned();
+    assert!(db.contains("\"verb\":\"brief\""), "{db}");
+    for secret in ["SECRET-CLI-SESSION", "secret-role"] {
+        assert!(!db.contains(secret), "{secret} leaked into usage.db");
+    }
 }
 
 #[test]

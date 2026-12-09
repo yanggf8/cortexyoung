@@ -169,17 +169,40 @@ fn top_level_usage_lists_the_handoff_commands() {
 #[test]
 fn snap_argument_shapes_are_refused_before_the_network() {
     let f = Fixture::new();
-    // --role and --session are required here.
+    // Without --session (and without CORT_SESSION), snap/sleep refuse before config; when
+    // --session (or CORT_SESSION) is given and --role is omitted, they reach config (to resolve
+    // the held role).
     for args in [
         vec!["snap"],
         vec!["snap", "--role", "integrator"],
-        vec!["snap", "--session", "s1"],
         vec!["sleep"],
         vec!["sleep", "--role", "integrator"],
     ] {
-        let (_, value) = f.run(&args);
-        assert_eq!(value["error"], "invalid_argument", "{args:?}: {value}");
+        f.assert_refused(&args, "handoff_session_empty");
     }
+    f.assert_unconfigured(&["snap", "--session", "s1"]);
+    f.assert_unconfigured(&["sleep", "--session", "s1"]);
+    // CORT_SESSION supplies --session when omitted.
+    let output = Command::new(env!("CARGO_BIN_EXE_cort"))
+        .current_dir(&f.repo)
+        .env("CORT_MEMORY_DIR", &f.memory)
+        .env("CORT_CACHE_DIR", &f.cache)
+        .env("HOME", &f.home)
+        .env("CORT_SESSION", "env-session-1")
+        .env_remove("CORT_MEMORY_PROJECT")
+        .env_remove("CLAUDECAT_MEMORY_PROJECT")
+        .args(["snap", "--role", "integrator"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        value["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not configured"),
+        "{value}"
+    );
     // A blank role or session is a bounds refusal, not a clap one.
     f.assert_refused(
         &["snap", "--role", "  ", "--session", "s1"],

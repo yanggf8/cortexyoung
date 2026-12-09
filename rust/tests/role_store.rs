@@ -1037,3 +1037,73 @@ fn takeover_then_the_new_holder_releases_leaves_the_role_free_in_the_store() {
         role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
     assert_eq!(renewed["outcome"], "noop", "{renewed}");
 }
+
+#[test]
+fn alias_add_counts_role_rows_and_remove_refuses_to_split_a_role_or_session() {
+    use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
+    use cort::role::DefineArgs;
+    let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let define = |f: &Fixture, role: &str, duties: &str| {
+        role_store::define_with(
+            f.root(),
+            DefineArgs {
+                role: role.into(),
+                duties: Some(duties.into()),
+                ..Default::default()
+            },
+            None,
+            &f.ledger,
+        )
+        .unwrap();
+    };
+
+    // An old project holding only role rows is accepted by `alias add`.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    let added = alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    assert_eq!(added.outcome, "linked");
+    assert_eq!(
+        role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap()["role"]["duties"],
+        "build"
+    );
+    // All events of `dev` live on `old`, nothing on current: `alias remove` succeeds.
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+
+    // Splitting one role (`define` on old, `claim` on current) is refused with `alias_in_use`.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    f.claim("dev", "session-a").unwrap();
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    let err = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(err.starts_with("alias_in_use"), "{err}");
+    assert!(err.contains("role dev"), "{err}");
+
+    // Splitting one session across two roles (`claim dev` on old, `release` or `claim ops` on
+    // current) is also refused with `alias_in_use`.
+    let f = Fixture::new();
+    stale_claim(&f, "57a5e00000000002", "dev", "session-s");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    f.claim("ops", "session-s").unwrap();
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    let err = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(err.starts_with("alias_in_use"), "{err}");
+    assert!(err.contains("role session session-s"), "{err}");
+
+    // Disjoint roles and disjoint sessions separate cleanly.
+    let f = Fixture::new();
+    define(&f, "dev", "build");
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    define(&f, "ops", "operate");
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+}

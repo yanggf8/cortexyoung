@@ -62,20 +62,12 @@ impl Identity {
     }
 }
 
-/// Every role event of the component. The read carries no `CREATE`: when the server reports a
-/// table missing the tables are created and the read repeated, so a fresh database answers with
-/// no events rather than an error.
-pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>, LedgerError> {
+pub(crate) fn read_stmt(project: &str) -> Stmt {
     let sql = format!("SELECT project, body FROM project_roles WHERE project IN ({COMPONENT})");
-    let results = pipeline_provisioned(
-        ledger.db(),
-        &[Stmt::new(sql, vec![Cell::Text(project.into())])],
-    )
-    .map_err(|e| LedgerError::Remote(e.kind))?;
-    let rows = &results
-        .first()
-        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
-        .rows;
+    Stmt::new(sql, vec![Cell::Text(project.into())])
+}
+
+pub(crate) fn parse_rows(rows: &[Vec<Cell>]) -> Result<Vec<RoleEvent>, LedgerError> {
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(Cell::Text(body)) = row.get(1) else {
@@ -86,6 +78,19 @@ pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>
         events.push(event);
     }
     Ok(events)
+}
+
+/// Every role event of the component. The read carries no `CREATE`: when the server reports a
+/// table missing the tables are created and the read repeated, so a fresh database answers with
+/// no events rather than an error.
+pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>, LedgerError> {
+    let results = pipeline_provisioned(ledger.db(), &[read_stmt(project)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
+        .rows;
+    parse_rows(rows)
 }
 
 /// The folded component and the fold's `now`.

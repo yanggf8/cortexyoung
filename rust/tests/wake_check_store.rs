@@ -763,3 +763,48 @@ fn an_error_result_carries_no_if_missing_text() {
         "{lean}"
     );
 }
+
+#[test]
+fn alias_add_counts_wake_checks_and_remove_refuses_to_split_a_check() {
+    use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
+    let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // An old project holding only wake checks is accepted by `alias add`.
+    let f = Fixture::new();
+    f.add_ok("nuc-online", "echo up");
+    f.query(&format!("UPDATE project_wake_checks SET project = '{old}'"))
+        .unwrap();
+    let added = alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    assert_eq!(added.outcome, "linked");
+    assert_eq!(
+        wake_check_store::list_with(f.root(), None, &f.ledger).unwrap()["checks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // All events of `nuc-online` are on `old`: `alias remove` succeeds.
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+
+    // `add` on old and `remove` on current for the same check name refuses with `alias_in_use`.
+    let f = Fixture::new();
+    f.add_ok("nuc-online", "echo up");
+    f.query(&format!("UPDATE project_wake_checks SET project = '{old}'"))
+        .unwrap();
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    wake_check_store::remove_with(f.root(), "nuc-online", None, &f.ledger).unwrap();
+    let err = message(
+        alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap_err(),
+    );
+    assert!(err.starts_with("alias_in_use"), "{err}");
+    assert!(err.contains("wake check nuc-online"), "{err}");
+
+    // Disjoint check names separate cleanly.
+    let f = Fixture::new();
+    f.add_ok("nuc-online", "echo up");
+    f.query(&format!("UPDATE project_wake_checks SET project = '{old}'"))
+        .unwrap();
+    f.add_ok("db-up", "echo db");
+    alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+    alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
+}

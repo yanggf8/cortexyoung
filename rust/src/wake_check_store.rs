@@ -29,24 +29,13 @@ pub struct AddArgs {
     pub harness: Option<String>,
 }
 
-/// Every wake-check event of the component. The read carries no `CREATE`: when the server
-/// reports a table missing the tables are created and the read repeated, so a fresh
-/// database answers with no events rather than an error.
-pub fn read_events_with(
-    ledger: &Ledger,
-    project: &str,
-) -> Result<Vec<WakeCheckEvent>, LedgerError> {
+pub(crate) fn read_stmt(project: &str) -> Stmt {
     let sql =
         format!("SELECT project, body FROM project_wake_checks WHERE project IN ({COMPONENT})");
-    let results = pipeline_provisioned(
-        ledger.db(),
-        &[Stmt::new(sql, vec![Cell::Text(project.into())])],
-    )
-    .map_err(|e| LedgerError::Remote(e.kind))?;
-    let rows = &results
-        .first()
-        .ok_or_else(|| LedgerError::Message("missing remote wake check result".into()))?
-        .rows;
+    Stmt::new(sql, vec![Cell::Text(project.into())])
+}
+
+pub(crate) fn parse_rows(rows: &[Vec<Cell>]) -> Result<Vec<WakeCheckEvent>, LedgerError> {
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(Cell::Text(body)) = row.get(1) else {
@@ -57,6 +46,22 @@ pub fn read_events_with(
         events.push(event);
     }
     Ok(events)
+}
+
+/// Every wake-check event of the component. The read carries no `CREATE`: when the server
+/// reports a table missing the tables are created and the read repeated, so a fresh
+/// database answers with no events rather than an error.
+pub fn read_events_with(
+    ledger: &Ledger,
+    project: &str,
+) -> Result<Vec<WakeCheckEvent>, LedgerError> {
+    let results = pipeline_provisioned(ledger.db(), &[read_stmt(project)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote wake check result".into()))?
+        .rows;
+    parse_rows(rows)
 }
 
 /// The events and the fold, in one read.
@@ -611,6 +616,13 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                         lean_field(reason)
                     ));
                 }
+            }
+        }
+        "brief" => {
+            let brief = payload["brief"].as_str().unwrap_or("");
+            out.push_str(brief);
+            if !brief.ends_with('\n') {
+                out.push('\n');
             }
         }
         _ => {}
