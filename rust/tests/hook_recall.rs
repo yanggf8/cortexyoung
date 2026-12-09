@@ -890,11 +890,13 @@ fn cli_connect_black_hole_ends_well_before_the_deadline() {
 #[test]
 fn cli_hung_resolver_ends_well_before_the_deadline() {
     // The connect bound, then the configured timeout, then what is left of the deadline: at most
-    // 3000 ms, minus 100 ms.
+    // 3000 ms, minus 100 ms. The last range allows scheduling overshoot: macOS CI runners read
+    // dns_ms 3030 (2026-12-08, run 48078731608) and 3022 (2026-12-09, run 48254662556) against a
+    // 2900 ms bound; the upper end stays under the 3500 ms connect bound of the first case.
     for (setting, spent, dns_ms) in [
         ("99999", "0", 3400..6000),
         ("400", "0", 350..2500),
-        ("99999", "9000", 1..3000),
+        ("99999", "9000", 1..3400),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

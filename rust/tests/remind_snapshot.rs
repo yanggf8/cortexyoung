@@ -312,6 +312,78 @@ fn timed_lead_zero_is_selected_at_its_instant_from_the_same_snapshot() {
     assert!(pick(DUE + MINUTE).is_empty());
 }
 
+fn edit(id: &str, of: &str, text: &str, note: &str, at: u32) -> ReminderEvent {
+    parse_event(&format!(
+        r#"{{"id":"{id}","kind":"edit","reminder":"{of}","text":"{text}","note":"{note}","recorded_at":"{at}"}}"#
+    ))
+    .unwrap()
+}
+
+fn retract(id: &str, of: &str, target: &str, n: u32, at: u32) -> ReminderEvent {
+    parse_event(&format!(
+        r#"{{"id":"{id}","kind":"note_retract","reminder":"{of}","retracts":"{target}","retract_note":{n},"recorded_at":"{at}"}}"#
+    ))
+    .unwrap()
+}
+
+/// Issue #14 (item 3): the SessionStart line shows the edited text and the latest
+/// unretracted note under it; a retracted note is not shown.
+#[test]
+fn recall_line_shows_the_edited_text_and_the_latest_unretracted_note() {
+    let folded = fold(
+        vec![
+            add(&id(1), DUE, "Reboot the NUC", 1),
+            edit(
+                &id(2),
+                &id(1),
+                "Reboot the NUC after the move",
+                "the rack moves first",
+                2,
+            ),
+            edit(&id(3), &id(1), "Reboot the NUC next month", "first note", 3),
+            retract(&id(4), &id(1), &id(3), 2, 4),
+        ],
+        DUE,
+    );
+    let (section, keys) = render_reminders(&folded.reminders).expect("block");
+    assert_eq!(keys.len(), 1, "{section}");
+    assert!(
+        section.contains("Reboot the NUC next month  (note: the rack moves first)"),
+        "{section}"
+    );
+    assert!(!section.contains("first note"), "{section}");
+    assert!(section.len() <= MAX_REMINDER_BYTES, "{section}");
+}
+
+/// Issue #14 (item 3): inside the 800-byte budget the notes degrade first -- a block
+/// whose lines would have to be cut drops every note before it cuts any text.
+#[test]
+fn recall_block_drops_notes_before_cutting_text() {
+    let mut events = Vec::new();
+    for n in 1..=4 {
+        // ~100 characters of text and a long note each: with notes the lines bust
+        // their shares; without them each line still fits its share whole.
+        let text = format!("task {n} {}", "x".repeat(95));
+        events.push(add(&id(n), DUE, &text, 1));
+        events.push(edit(
+            &id(10 + n),
+            &id(n),
+            &text,
+            &format!("note {n} {}", "y".repeat(120)),
+            5,
+        ));
+    }
+    let folded = fold(events, DUE);
+    let (section, keys) = render_reminders(&folded.reminders).expect("block");
+    assert_eq!(keys.len(), 4, "{section}");
+    assert!(!section.contains("(note:"), "{section}");
+    for n in 1..=4 {
+        assert!(section.contains(&format!("task {n} ")), "{section}");
+        assert!(!section.contains('…'), "{section}");
+    }
+    assert!(section.len() <= MAX_REMINDER_BYTES, "{section}");
+}
+
 #[test]
 fn snapshot_stays_version_1_both_ways() {
     let dir = temp();

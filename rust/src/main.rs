@@ -75,12 +75,12 @@ fn usage_value() -> Value {
             "usage": "cort usage [days] [-f json|lean]",
             "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
-            "remind": "cort remind <add|list|defer|close> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "role": "cort role <define|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
+            "remind": "cort remind <add|list|show|defer|close|edit|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
@@ -129,7 +129,12 @@ fn remind_usage_value() -> Value {
     verbs_usage_value(
         RemindArgs::command(),
         "cort remind",
-        "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>.",
+        &format!(
+            "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>; add --supersedes <id> files the new reminder and closes <id> as superseded by it. Length limits are counted in characters: --text {} characters, --blocks {} characters, --note {} characters. --dry-run on add, defer, close, edit and note rm runs every check and writes nothing.",
+            cort::remind::TEXT_LIMIT_CHARS,
+            cort::remind::BLOCKS_LIMIT_CHARS,
+            cort::remind::NOTE_LIMIT_CHARS,
+        ),
     )
 }
 
@@ -826,6 +831,15 @@ fn clap_fail(path: &str, args: &[String], command: &clap::Command, err: clap::Er
             if let Some(suggest) = suggest {
                 detail["suggest"] = json!(suggest);
             }
+            // Issue #14: a bad `cort remind close --reason` is almost always free text
+            // that belongs in --note; say so on the refusal itself (the lean line
+            // carries the hint too, see render::error_line).
+            if reached == "remind close"
+                && detail["argument"] == json!("--reason")
+                && detail.get("value").is_some()
+            {
+                detail["hint"] = json!("free text goes in --note");
+            }
             CortError::new("invalid_argument", detail)
         }
     }
@@ -1334,6 +1348,12 @@ enum RemindAction {
         blocks: Option<String>,
         #[arg(long)]
         force: bool,
+        /// File this reminder and close that one as superseded by it, in one write.
+        #[arg(long, value_name = "ID")]
+        supersedes: Option<String>,
+        /// Run every check (including the similar/exists read) and write nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1357,6 +1377,15 @@ enum RemindAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
+    /// Show one reminder with its event history; an alias of `list <id>` (the usage
+    /// row's verb is `show`).
+    Show {
+        id: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
     /// Move the effective date to a new `--on`; refused on a closed reminder. The lead stays, unless
     /// a date becomes a time of day or the other way round.
     Defer {
@@ -1366,6 +1395,9 @@ enum RemindAction {
         on: String,
         #[arg(long)]
         note: Option<String>,
+        /// Run every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1386,6 +1418,52 @@ enum RemindAction {
         by: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// Run every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Correct the reminder's text; the previous text stays in the event history.
+    /// Refused on a closed reminder.
+    Edit {
+        id: String,
+        /// The new text, at most 600 characters.
+        #[arg(long)]
+        text: String,
+        /// Why the text changed; becomes the reminder's latest note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Run every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Retract one of a reminder's notes by its number as `list <id>` shows it.
+    Note {
+        #[command(subcommand)]
+        action: NoteAction,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum NoteAction {
+    /// Retract note `<n>` (1-based, as `list <id>` numbers it) of a reminder.
+    Rm {
+        id: String,
+        n: u32,
+        /// Run every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -4423,30 +4501,56 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         .map_err(|e| clap_fail("remind", args, &RemindArgs::command(), e))?;
     // The row names the verb and the declared harness only: reminder text, notes, ids,
     // dates and search terms are the user's words and never enter usage.db.
-    let (verb, harness, root, format) = match &a.action {
+    // The verb `show` is its own usage verb (issue #14: an alias of `list <id>` in
+    // output, `show` in the row); `note rm` rows as `note-rm`. A dry run is tagged
+    // `dry_run: true` either way: the row is still recorded, nothing is written.
+    let (verb, harness, root, format, dry_run) = match &a.action {
         RemindAction::Add {
             harness,
             root,
             format,
+            dry_run,
             ..
-        } => ("add", harness, root, format),
-        RemindAction::List { root, format, .. } => ("list", &None, root, format),
+        } => ("add", harness, root, format, *dry_run),
+        RemindAction::List { root, format, .. } => ("list", &None, root, format, false),
+        RemindAction::Show { root, format, .. } => ("show", &None, root, format, false),
         RemindAction::Defer {
             harness,
             root,
             format,
+            dry_run,
             ..
-        } => ("defer", harness, root, format),
+        } => ("defer", harness, root, format, *dry_run),
         RemindAction::Close {
             harness,
             root,
             format,
+            dry_run,
             ..
-        } => ("close", harness, root, format),
+        } => ("close", harness, root, format, *dry_run),
+        RemindAction::Edit {
+            harness,
+            root,
+            format,
+            dry_run,
+            ..
+        } => ("edit", harness, root, format, *dry_run),
+        RemindAction::Note { action } => match action {
+            NoteAction::Rm {
+                harness,
+                root,
+                format,
+                dry_run,
+                ..
+            } => ("note-rm", harness, root, format, *dry_run),
+        },
     };
     let mut row = json!({"v": 1, "verb": verb});
     if let Some(h) = harness {
         row["harness_declared"] = json!(h);
+    }
+    if dry_run {
+        row["dry_run"] = json!(true);
     }
     usage.args_summary = row.to_string();
     usage.project_id = cort::memory_store::project(root).ok();
@@ -4458,13 +4562,16 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             lead,
             blocks,
             force,
+            supersedes,
+            dry_run,
             harness,
             root,
             format: _,
         } => {
             // Bounds and the date parse need no network, so they are refused here, before
             // the store opens the ledger: an unconfigured machine answers them as itself.
-            cort::remind::validate_add(&text, blocks.as_deref(), lead).map_err(memory_error)?;
+            cort::remind::validate_add(&text, blocks.as_deref(), lead)
+                .map_err(remind_validation_error)?;
             cort::remind::parse_on(&on).map_err(memory_error)?;
             let args = AddArgs {
                 text,
@@ -4473,6 +4580,8 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 blocks,
                 harness,
                 force,
+                supersedes,
+                dry_run,
             };
             (
                 "remind-add",
@@ -4502,19 +4611,33 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     .map_err(memory_read_error)?,
             )
         }
+        RemindAction::Show {
+            id,
+            root,
+            format: _,
+        } => (
+            "remind-show",
+            remind_store::list(&root, ListFilter::Open, Some(&id), None)
+                .map_err(memory_read_error)?,
+        ),
         RemindAction::Defer {
             id,
             on,
             note,
+            dry_run,
             harness,
             root,
             format: _,
         } => {
             // As with add: a malformed --on is refused before the ledger is opened.
             cort::remind::parse_on(&on).map_err(memory_error)?;
+            if let Some(note) = note.as_deref() {
+                cort::remind::validate_note(note).map_err(remind_validation_error)?;
+            }
             (
                 "remind-defer",
-                remind_store::defer(&root, &id, &on, note, harness).map_err(remind_error)?,
+                remind_store::defer(&root, &id, &on, note, harness, dry_run)
+                    .map_err(remind_error)?,
             )
         }
         RemindAction::Close {
@@ -4523,6 +4646,7 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             of,
             by,
             note,
+            dry_run,
             harness,
             root,
             format: _,
@@ -4537,6 +4661,9 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             if reason != "superseded" && by.is_some() {
                 return Err(pairing_fail(args, "--by", "superseded"));
             }
+            if let Some(note) = note.as_deref() {
+                cort::remind::validate_note(note).map_err(remind_validation_error)?;
+            }
             let reason = match reason.as_str() {
                 "done" => CloseReason::Done,
                 "moot" => CloseReason::Moot,
@@ -4545,10 +4672,43 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             };
             (
                 "remind-close",
-                remind_store::close(&root, &id, reason, of, by, note, harness)
+                remind_store::close(&root, &id, reason, of, by, note, harness, dry_run)
                     .map_err(remind_error)?,
             )
         }
+        RemindAction::Edit {
+            id,
+            text,
+            note,
+            dry_run,
+            harness,
+            root,
+            format: _,
+        } => {
+            // The text and note bounds need no network, as add's do.
+            cort::remind::validate_text(&text).map_err(remind_validation_error)?;
+            if let Some(note) = note.as_deref() {
+                cort::remind::validate_note(note).map_err(remind_validation_error)?;
+            }
+            (
+                "remind-edit",
+                remind_store::edit(&root, &id, &text, note, harness, dry_run)
+                    .map_err(remind_error)?,
+            )
+        }
+        RemindAction::Note { action } => match action {
+            NoteAction::Rm {
+                id,
+                n,
+                dry_run,
+                harness,
+                root,
+                format: _,
+            } => (
+                "remind-note-rm",
+                remind_store::note_rm(&root, &id, n, harness, dry_run).map_err(remind_error)?,
+            ),
+        },
     };
     Ok(Emit {
         render_command: Some(render_command),
@@ -5401,6 +5561,34 @@ fn memory_error(message: String) -> CortError {
     CortError::new("memory_error", json!({"message":message}))
 }
 
+/// The structured length refusal of issue #14: `remind_too_long` with the argument,
+/// its length in characters, the limit and the unit -- never a `memory_error` frame.
+fn too_long_error(argument: &str, length: usize, limit: usize) -> CortError {
+    CortError::new(
+        "remind_too_long",
+        json!({
+            "argument": argument,
+            "length": length,
+            "limit": limit,
+            "unit": "characters",
+            "message": format!("{argument} is {length} characters; the limit is {limit} characters"),
+        }),
+    )
+}
+
+/// A `cort::remind` bounds refusal at the command line: too-long keeps its numbers,
+/// everything else keeps the `memory_error` code-word frame it always had.
+fn remind_validation_error(error: cort::remind::ValidationError) -> CortError {
+    match error {
+        cort::remind::ValidationError::TooLong {
+            argument,
+            length,
+            limit,
+        } => too_long_error(&argument, length, limit),
+        cort::remind::ValidationError::Message(m) => memory_error(m),
+    }
+}
+
 fn memory_read_error(error: cort::memory_store::LedgerError) -> CortError {
     use cort::memory_store::LedgerError;
     match error {
@@ -5437,6 +5625,11 @@ fn memory_alias_error(error: cort::memory_store::LedgerError) -> CortError {
 fn memory_ledger_error(error: cort::memory_store::LedgerError) -> CortError {
     use cort::memory_store::LedgerError;
     match error {
+        LedgerError::TooLong {
+            argument,
+            length,
+            limit,
+        } => too_long_error(&argument, length, limit),
         LedgerError::Message(message) => memory_error(message),
         // Only reads produce it, and a read's error is `memory_read_error`'s to word.
         LedgerError::RemoteStatement(failure) => {

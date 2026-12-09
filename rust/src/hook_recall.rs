@@ -457,33 +457,53 @@ fn reminder_block(
     due_ish: &[&Reminder],
     scheduled: &[&Reminder],
 ) -> (String, Vec<ShownKey>) {
-    let mut section = header;
-    // Keep room for the tail line, including large counts.
-    let spent = if header_in_budget { section.len() } else { 0 };
-    let mut left = MAX_REMINDER_BYTES.saturating_sub(spent + REMINDER_TAIL_RESERVE);
-    let lines: Vec<(String, usize)> = due_ish
+    // The notes degrade first: when a line carrying its latest note would have to be
+    // cut (or dropped) inside the budget, every note is dropped and the block is
+    // rebuilt without them, so the reminder text itself keeps its full share first.
+    let with_notes = |show_notes: bool| {
+        let header = header.clone();
+        let mut section = header;
+        // Keep room for the tail line, including large counts.
+        let spent = if header_in_budget { section.len() } else { 0 };
+        let mut left = MAX_REMINDER_BYTES.saturating_sub(spent + REMINDER_TAIL_RESERVE);
+        let lines: Vec<(String, usize)> = due_ish
+            .iter()
+            .take(MAX_REMINDERS)
+            .map(|r| reminder_line(r, show_notes))
+            .collect();
+        let mut budgets = vec![0; lines.len()];
+        let mut by_length: Vec<usize> = (0..lines.len()).collect();
+        by_length.sort_by_key(|&i| lines[i].0.len());
+        for (placed, &i) in by_length.iter().enumerate() {
+            let share = left / (lines.len() - placed);
+            budgets[i] = lines[i].0.len().min(share);
+            left -= budgets[i];
+        }
+        let mut keys = Vec::new();
+        let mut cut_any = false;
+        for (i, ((line, prefix_len), budget)) in lines.iter().zip(budgets).enumerate() {
+            if line.len() <= budget {
+                section.push_str(line);
+            } else if let Some(cut) = cut_line(line, *prefix_len, budget) {
+                section.push_str(&cut);
+                cut_any = true;
+            } else {
+                cut_any = true;
+                continue;
+            }
+            keys.extend(shown_key(due_ish[i]));
+        }
+        (section, keys, cut_any)
+    };
+    let (mut section, mut keys, cut_any) = with_notes(true);
+    let any_note = due_ish
         .iter()
         .take(MAX_REMINDERS)
-        .map(|r| reminder_line(r))
-        .collect();
-    let mut budgets = vec![0; lines.len()];
-    let mut by_length: Vec<usize> = (0..lines.len()).collect();
-    by_length.sort_by_key(|&i| lines[i].0.len());
-    for (placed, &i) in by_length.iter().enumerate() {
-        let share = left / (lines.len() - placed);
-        budgets[i] = lines[i].0.len().min(share);
-        left -= budgets[i];
-    }
-    let mut keys = Vec::new();
-    for (i, ((line, prefix_len), budget)) in lines.iter().zip(budgets).enumerate() {
-        if line.len() <= budget {
-            section.push_str(line);
-        } else if let Some(cut) = cut_line(line, *prefix_len, budget) {
-            section.push_str(&cut);
-        } else {
-            continue;
-        }
-        keys.extend(shown_key(due_ish[i]));
+        .any(|r| r.latest_note.is_some());
+    if cut_any && any_note {
+        let (section2, keys2, _) = with_notes(false);
+        section = section2;
+        keys = keys2;
     }
     let more_due = due_ish.len() - keys.len();
     let tail = match (more_due, scheduled.first()) {
@@ -555,19 +575,32 @@ fn shown_on(r: &Reminder) -> String {
 }
 
 /// One reminder line and the byte length of its prefix, so the renderer knows where the text
-/// begins: `\n- <id8>  <on> <label>  <text>` plus `  (blocks: <b>)` when set; `<on>` is
-/// [`shown_on`].
-fn reminder_line(r: &Reminder) -> (String, usize) {
+/// begins: `\n- <id8>  <on> <label>  <text>` plus `  (note: <latest unretracted note>)`
+/// under the text when `show_notes` and there is one, plus `  (blocks: <b>)` when set;
+/// `<on>` is [`shown_on`]. The note is the first thing the budget drops (see
+/// [`reminder_block`]), so it rides at the end of the text, before the blocks suffix.
+fn reminder_line(r: &Reminder, show_notes: bool) -> (String, usize) {
     let id = crate::notes::sanitize(r.add.id.get(..8).unwrap_or(&r.add.id), Some(8));
     let on = shown_on(r);
     let label = crate::notes::sanitize(&r.label, None);
     let prefix = format!("\n- {id}  {on} {label}  ");
-    let text = capped(r.add.text.as_deref().unwrap_or(""), 300);
+    let text = capped(&r.text, 300);
+    let note = match (show_notes, r.latest_note.as_deref()) {
+        (true, Some(note)) => {
+            let note = capped(note, 300);
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("  (note: {note})")
+            }
+        }
+        _ => String::new(),
+    };
     let blocks = match r.add.blocks.as_deref().map(|b| capped(b, 64)) {
         Some(blocks) if !blocks.is_empty() => format!("  (blocks: {blocks})"),
         _ => String::new(),
     };
-    (format!("{prefix}{text}{blocks}"), prefix.len())
+    (format!("{prefix}{text}{note}{blocks}"), prefix.len())
 }
 
 /// Open questions the fold did not mark stale, oldest ask first; stale ones are only counted.

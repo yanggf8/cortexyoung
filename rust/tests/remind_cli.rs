@@ -129,7 +129,11 @@ fn remind_help_lists_four_verbs() {
             .map(String::as_str)
             .collect();
         verbs.sort();
-        assert_eq!(verbs, ["add", "close", "defer", "list"], "{args:?}");
+        assert_eq!(
+            verbs,
+            ["add", "close", "defer", "edit", "list", "note", "note rm", "show"],
+            "{args:?}"
+        );
         let add = value["commands"]["add"].as_str().unwrap();
         for flag in [
             "--text",
@@ -137,12 +141,29 @@ fn remind_help_lists_four_verbs() {
             "--lead",
             "--blocks",
             "--force",
+            "--supersedes",
+            "--dry-run",
             "--harness",
             "--root",
             "--format",
         ] {
             assert!(add.contains(flag), "{add} lacks {flag}");
         }
+        // Issue #14 (item 4): the help states the length limits, in characters.
+        let note = value["note"].as_str().unwrap();
+        for limit in ["600 characters", "64 characters", "300 characters"] {
+            assert!(note.contains(limit), "{note} lacks {limit}");
+        }
+        assert!(note.contains("counted in characters"), "{note}");
+        let edit = value["commands"]["edit"].as_str().unwrap();
+        for flag in ["--text", "--note", "--dry-run"] {
+            assert!(edit.contains(flag), "{edit} lacks {flag}");
+        }
+        let note_rm = value["commands"]["note rm"].as_str().unwrap();
+        assert!(note_rm.contains("<N>"), "{note_rm}");
+        assert!(note_rm.contains("--dry-run"), "{note_rm}");
+        let show = value["commands"]["show"].as_str().unwrap();
+        assert!(show.contains("cort remind show"), "{show}");
         let defer = value["commands"]["defer"].as_str().unwrap();
         for flag in ["--on", "--note"] {
             assert!(defer.contains(flag), "{defer} lacks {flag}");
@@ -167,7 +188,7 @@ fn top_level_usage_lists_remind() {
     let (output, value) = f.run(&["--help"]);
     assert!(output.status.success());
     let line = value["commands"]["remind"].as_str().unwrap();
-    for verb in ["add", "list", "defer", "close"] {
+    for verb in ["add", "list", "show", "defer", "close", "edit", "note"] {
         assert!(line.contains(verb), "{line}");
     }
     assert!(line.contains("cort remind --help"), "{line}");
@@ -644,4 +665,321 @@ fn timed_on_and_optional_lead_at_the_command_line() {
     assert!(add.contains("[--lead <LEAD>]"), "{add}");
     let note = value["note"].as_str().unwrap();
     assert!(note.contains("YYYY-MM-DDTHH:MM"), "{note}");
+}
+
+/// Issue #14 (item 2): the bad `--reason` refusal carries the hint that free text
+/// goes in `--note`, in JSON detail and on the lean line; other commands' `--reason`
+/// refusals do not gain it.
+#[test]
+fn a_bad_close_reason_carries_the_note_hint() {
+    let f = Fixture::new();
+    let (_, value) = f.run(&[
+        "remind",
+        "close",
+        "0011223344556677",
+        "--reason",
+        "done: verified everything",
+    ]);
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["argument"], "--reason", "{value}");
+    assert_eq!(
+        value["detail"]["hint"], "free text goes in --note",
+        "{value}"
+    );
+    let out = f.run_raw(&[
+        "remind",
+        "close",
+        "0011223344556677",
+        "--reason",
+        "done: verified everything",
+        "-f",
+        "lean",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("hint='free text goes in --note'"),
+        "{stderr}"
+    );
+    // The hint is specific to `remind close --reason`, not every --reason.
+    let (_, value) = f.run(&["question", "close", "0011223344556677", "--reason", "bogus"]);
+    assert!(value["detail"].get("hint").is_none(), "{value}");
+    // A missing --reason is not a bad value: no hint rides on that refusal.
+    let (_, value) = f.run(&["remind", "close", "0011223344556677"]);
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+    assert_eq!(value["detail"]["argument"], "--reason", "{value}");
+    assert!(value["detail"].get("hint").is_none(), "{value}");
+}
+
+/// Issue #14 (item 4): a too-long argument is the structured `remind_too_long`
+/// error -- argument, length in characters, limit, unit -- never `memory_error`,
+/// in JSON and as one lean line. ~700 CJK characters are 700, not 2,100 bytes.
+#[test]
+fn too_long_arguments_are_structured_remind_too_long() {
+    let f = Fixture::new();
+    let text = "重".repeat(700);
+    let (_, value) = f.run(&["remind", "add", "--on", "2099-12-01", "--text", &text]);
+    assert_eq!(value["error"], "remind_too_long", "{value}");
+    let detail = &value["detail"];
+    assert_eq!(detail["argument"], "--text", "{value}");
+    assert_eq!(detail["length"], 700, "{value}");
+    assert_eq!(detail["limit"], 600, "{value}");
+    assert_eq!(detail["unit"], "characters", "{value}");
+    assert_eq!(
+        detail["message"], "--text is 700 characters; the limit is 600 characters",
+        "{value}"
+    );
+    // The same bound on the other arguments, each refused before any network read.
+    let (_, value) = f.run(&[
+        "remind",
+        "add",
+        "--on",
+        "2099-12-01",
+        "--text",
+        "t",
+        "--blocks",
+        &"b".repeat(65),
+    ]);
+    assert_eq!(value["error"], "remind_too_long", "{value}");
+    assert_eq!(value["detail"]["argument"], "--blocks", "{value}");
+    assert_eq!(value["detail"]["length"], 65, "{value}");
+    assert_eq!(value["detail"]["limit"], 64, "{value}");
+    let note = "註".repeat(301);
+    for args in [
+        vec![
+            "remind",
+            "defer",
+            "0011223344556677",
+            "--on",
+            "2099-12-01",
+            "--note",
+            &note,
+        ],
+        vec![
+            "remind",
+            "close",
+            "0011223344556677",
+            "--reason",
+            "done",
+            "--note",
+            &note,
+        ],
+        vec![
+            "remind",
+            "edit",
+            "0011223344556677",
+            "--text",
+            "t",
+            "--note",
+            &note,
+        ],
+    ] {
+        let (_, value) = f.run(&args);
+        assert_eq!(value["error"], "remind_too_long", "{args:?}: {value}");
+        assert_eq!(value["detail"]["argument"], "--note", "{args:?}: {value}");
+        assert_eq!(value["detail"]["length"], 301, "{args:?}: {value}");
+        assert_eq!(value["detail"]["limit"], 300, "{args:?}: {value}");
+    }
+    let (_, value) = f.run(&["remind", "edit", "0011223344556677", "--text", &text]);
+    assert_eq!(value["error"], "remind_too_long", "{value}");
+    assert_eq!(value["detail"]["argument"], "--text", "{value}");
+    // Lean: exactly one stderr line naming the count and the limit.
+    let out = f.run_raw(&[
+        "remind",
+        "add",
+        "--on",
+        "2099-12-01",
+        "--text",
+        &text,
+        "-f",
+        "lean",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+    assert!(
+        stderr.starts_with(
+            "error: remind_too_long --text is 700 characters; the limit is 600 characters"
+        ),
+        "stderr={stderr}"
+    );
+}
+
+/// Issue #14 (items 5+6): every remind subcommand honours `--format lean` for its
+/// errors too (one stderr line, empty stdout), `show` answers exactly like
+/// `list <id>`, and the new verbs reach the same unconfigured stop as the old ones.
+#[test]
+fn lean_errors_cover_every_remind_subcommand() {
+    let f = Fixture::new();
+    for args in [
+        vec![
+            "remind",
+            "add",
+            "--on",
+            "2099-12-01",
+            "--text",
+            "t",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "add",
+            "--on",
+            "2099-12-01",
+            "--text",
+            "t",
+            "--dry-run",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "add",
+            "--on",
+            "2099-12-01",
+            "--text",
+            "t",
+            "--supersedes",
+            "0011223344556677",
+            "-f",
+            "lean",
+        ],
+        vec!["remind", "list", "-f", "lean"],
+        vec!["remind", "list", "0011223344556677", "-f", "lean"],
+        vec!["remind", "show", "0011223344556677", "-f", "lean"],
+        vec![
+            "remind",
+            "defer",
+            "0011223344556677",
+            "--on",
+            "2099-12-01",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "defer",
+            "0011223344556677",
+            "--on",
+            "2099-12-01",
+            "--dry-run",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "close",
+            "0011223344556677",
+            "--reason",
+            "done",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "close",
+            "0011223344556677",
+            "--reason",
+            "done",
+            "--dry-run",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "edit",
+            "0011223344556677",
+            "--text",
+            "new",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "edit",
+            "0011223344556677",
+            "--text",
+            "new",
+            "--dry-run",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "note",
+            "rm",
+            "0011223344556677",
+            "1",
+            "-f",
+            "lean",
+        ],
+        vec![
+            "remind",
+            "note",
+            "rm",
+            "0011223344556677",
+            "1",
+            "--dry-run",
+            "-f",
+            "lean",
+        ],
+    ] {
+        f.assert_unconfigured(&args);
+    }
+    // JSON show is the same stop as list <id>.
+    for args in [
+        vec!["remind", "show", "0011223344556677"],
+        vec!["remind", "edit", "0011223344556677", "--text", "new"],
+        vec!["remind", "note", "rm", "0011223344556677", "1"],
+    ] {
+        f.assert_unconfigured(&args);
+    }
+}
+
+/// Issue #14 (items 1+6): the usage row names `show` (not `list`) for the alias,
+/// `edit` and `note-rm` for the new verbs, and tags a dry run with `dry_run: true`
+/// -- and, as before, no reminder word ever enters the row.
+#[test]
+fn usage_row_names_show_edit_note_rm_and_dry_run() {
+    let f = Fixture::new();
+    for args in [
+        vec!["remind", "show", "0011223344556677"],
+        vec!["remind", "edit", "0011223344556677", "--text", "zebra-new"],
+        vec!["remind", "note", "rm", "0011223344556677", "1"],
+        vec![
+            "remind",
+            "add",
+            "--on",
+            "2099-12-01",
+            "--text",
+            "zebra-probe",
+            "--dry-run",
+        ],
+        vec![
+            "remind",
+            "close",
+            "0011223344556677",
+            "--reason",
+            "done",
+            "--dry-run",
+        ],
+    ] {
+        let (output, _) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+    }
+    let db = fs::read(f.cache.join("usage.db")).unwrap();
+    let bytes = String::from_utf8_lossy(&db);
+    for verb in ["show", "edit", "note-rm"] {
+        assert!(
+            bytes.contains(&format!("\"verb\":\"{verb}\"")),
+            "{verb} not recorded: {bytes}"
+        );
+    }
+    assert!(
+        bytes.contains("\"dry_run\":true"),
+        "dry_run not tagged: {bytes}"
+    );
+    assert!(!bytes.contains("zebra"), "zebra leaked into usage.db");
 }
