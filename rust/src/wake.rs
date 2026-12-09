@@ -58,9 +58,13 @@ pub const WAKE_PROBE_RESERVE: Duration = Duration::from_millis(700);
 /// a later read bounded completed 4.0-4.8 s after the first read began, and after more than ten
 /// idle minutes about half of the reads were slow or timed out. The decision is that SessionEnd is
 /// the session's exit path and gets no longer limit, so on a cold database `hook-sleep` may end
-/// `remote_timeout`. The consequence: nothing was written, the lease stays live until its
-/// stale-after (30 min) and the session's snap items stay with the holder until an explicit
-/// takeover -- the same as before w4b, when no hook wrote at session end.
+/// `remote_timeout`. The consequence: the write's outcome may be unknown -- a timed-out write
+/// can have committed with its response lost, and the read-back that would tell may not fit the
+/// deadline. If it did not commit, the lease stays live until its stale-after (30 min) and the
+/// session's snap items stay with the holder until an explicit takeover (the same as before w4b),
+/// and the next wake sees the holder as live or idle. If it did commit, the next wake sees the
+/// sleep's `unhandled` items as adoptable and the lease released (or, if only the sleep landed,
+/// still held).
 pub const HOOK_END_DEADLINE: Duration = Duration::from_millis(4_000);
 /// Watchdog for `hook-snap` and `hook-sleep` inside their 5 s hook limit (see derivation above).
 pub const HOOK_END_WATCHDOG: Duration = Duration::from_millis(4_500);
@@ -1110,7 +1114,22 @@ pub fn filtered_adoption(
     let ended_without_sleep = latest_session
         .filter(|s| held_by_other.is_none_or(|h| h.session != s.session))
         .filter(|s| !s.slept)
-        .and_then(|s| s.last_snap.as_ref().map(|snap| snap.recorded_at.clone()));
+        .and_then(|s| s.last_snap.as_ref())
+        // A session whose snap items were all adopted or dropped elsewhere handed nothing over (and
+        // its hook-sleep writes no empty sleep): nothing to probe. Same test as hook-sleep's
+        // `closed_elsewhere`, so an expired item still counts.
+        .filter(|snap| {
+            snap.items.iter().any(|si| {
+                handoffs.items.iter().any(|i| {
+                    i.id == si.id
+                        && !matches!(
+                            i.state,
+                            handoff::ItemState::Adopted | handoff::ItemState::Dropped
+                        )
+                })
+            })
+        })
+        .map(|snap| snap.recorded_at.clone());
     (
         Adoption {
             items,
@@ -1647,9 +1666,22 @@ fn clean(text: &str) -> String {
 fn takeover_command(role: &str, session: &str) -> String {
     format!(
         "cort wake --role {} --claim --session {}",
-        clean(role),
-        clean(session)
+        shell_arg(&clean(role)),
+        shell_arg(&clean(session))
     )
+}
+
+/// One shell argument for display: plain `[A-Za-z0-9._:@/+=-]+` as is, anything else in POSIX
+/// single quotes with `'` written `'\''`.
+fn shell_arg(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:@/+=-".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 fn session8(session: &str) -> String {
