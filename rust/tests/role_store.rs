@@ -1365,3 +1365,29 @@ fn with_no_lease_after_the_re_read_a_failed_withdrawal_offers_who_not_release() 
     assert!(text.contains("cort role who"), "{text}");
     assert!(!text.contains("cort role release"), "{text}");
 }
+
+#[test]
+fn a_loser_whose_release_outcome_is_unknown_is_never_told_it_was_not_written() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "race0000000000003", "kind": "claim", "role": "dev",
+                "session": "earlier-session", "host": "other-host",
+                "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+            }),
+        },
+    );
+    // Post 4 the loser's release insert, 5 its read-back: both lost, so the outcome is unknown.
+    f.arm(4, Action::TimeoutOnly);
+    f.arm(5, Action::TimeoutOnly);
+    let text = message(f.claim("dev", "session-late").unwrap_err());
+    assert!(text.contains("IS written, lost"), "{text}");
+    assert!(text.contains("may or may not have been written"), "{text}");
+    assert!(text.contains("cort role who"), "{text}");
+    assert!(!text.contains("could not be written"), "{text}");
+    assert!(!text.contains("cort role release"), "{text}");
+}

@@ -551,8 +551,15 @@ fn withdrawn(error: LedgerError, id: &str) -> LedgerError {
 /// session, so `release` would refuse (`role_not_held`); no command is offered. The fold never
 /// gives a claim against a live holder the lease, so the dead claim changes nothing.
 fn lost_claim_unreleased(id: &str, role_name: &str, cause: &LedgerError) -> LedgerError {
+    let release = match cause {
+        LedgerError::OutcomeUnknown { .. } => format!(
+            "its release {}; `cort role who` shows which",
+            release_outcome(cause)
+        ),
+        other => format!("its release could not be written ({other:?})"),
+    };
     LedgerError::Message(format!(
-        "role event {id} (the claim of {role_name}) IS written, lost, and its release could not be written ({cause:?}); it is harmless: the fold never gives a claim against a live holder the lease, so no release is needed"
+        "role event {id} (the claim of {role_name}) IS written, lost, and {release}; it is harmless either way: the fold never gives a claim against a live holder the lease, so no release is needed"
     ))
 }
 
