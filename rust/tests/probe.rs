@@ -367,19 +367,22 @@ fn a_probe_started_late_dies_at_the_total_not_its_own_deadline() {
 
 #[test]
 fn second_probe_is_clamped_to_remaining_total() {
-    let specs = [spec("a", "sleep 0.14"), spec("b", "sleep 1")];
+    // Without the clamp `b` would run to its 2 s per-probe limit. The total is wide because a
+    // macOS runner spent the whole 260 ms total it used to have on `sleep 0.14` alone and
+    // skipped `b` (CI run 48279476162, 2026-12-09); the 1.5 s bound still sits well under 2 s.
+    let specs = [spec("a", "sleep 0.05"), spec("b", "sleep 5")];
     let started = Instant::now();
     let results = run_probes(
         slash(),
         &specs,
         &trusting(&specs),
-        Duration::from_millis(280),
-        Duration::from_millis(260),
+        Duration::from_secs(2),
+        Duration::from_millis(400),
     );
     assert_eq!(results[0].outcome, ProbeOutcome::Ok, "{results:?}");
     assert_eq!(results[1].outcome, ProbeOutcome::Timeout, "{results:?}");
     assert!(
-        started.elapsed() < Duration::from_millis(340),
+        started.elapsed() < Duration::from_millis(1500),
         "{:?}",
         started.elapsed()
     );
