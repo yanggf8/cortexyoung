@@ -49,6 +49,7 @@ pub mod telemetry;
 pub mod transcript;
 pub mod upgrade;
 pub mod usage;
+pub mod wake;
 
 /// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
 /// (see `build.rs`). `cort --version` prints its short form and `cort measure` uploads it whole.

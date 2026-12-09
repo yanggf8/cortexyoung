@@ -49,7 +49,11 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
         HookEvent::Refresh => Some(EDIT_MATCHER),
         // Remind is never wired for Kimi: its `UserPromptSubmit` entry is already `hook-recall`,
         // and `events_for("kimi-code")` omits Remind, so `install` refuses it with `Unsupported`.
-        HookEvent::Recall | HookEvent::Remind => None,
+        HookEvent::Recall
+        | HookEvent::Remind
+        | HookEvent::Wake
+        | HookEvent::Snap
+        | HookEvent::Sleep => None,
     }
 }
 fn event_name(event: HookEvent) -> &'static str {

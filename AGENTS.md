@@ -247,6 +247,17 @@ reads no config and makes no network call) that entered their window since they 
 later prompts do the same through `hook-recall`, and Codex waits for an intercepted payload
 (`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`).
 
+**Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
+(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it claims
+or renews this session's role lease and prints a brief of at most 60 lines and 6000 bytes under its
+own 8 s network deadline and 9.5 s silent watchdog. `Snap` (`PreCompact`, `hook-snap`) and `Sleep`
+(`SessionEnd`, `hook-sleep`) ship as silent no-ops that record `pending_wiring` until the handoff
+verbs land. Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
+wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
+`SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a
+detached `cort role renew --background` at most once per 5 minutes per session. Details: `docs/memory.md`
+"Session wake".
+
 **Both staleness checks are one-sided, and they lean opposite ways.** The head comparison
 (`main.rs`, what `hook-suggest` read while it still judged) missed an edited-but-uncommitted tree;
 the content comparison (`staleness.rs`, the `index_is_stale` printed beside every `impact` row)

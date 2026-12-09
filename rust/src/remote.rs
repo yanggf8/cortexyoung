@@ -85,7 +85,7 @@ impl RemoteError {
     pub fn server_message(&self) -> Option<&str> {
         self.server_message.as_deref()
     }
-    fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
             kind,
             step: None,
@@ -578,7 +578,7 @@ impl UreqTransport {
     /// One POST. `setup` bounds each connection's name resolution, connect and TLS together, apart
     /// from `timeout`, which bounds the whole request. Without it connect and TLS share `timeout`
     /// and nothing bounds the resolution.
-    fn post_within(
+    pub(crate) fn post_within(
         &self,
         url: &str,
         body: &[u8],

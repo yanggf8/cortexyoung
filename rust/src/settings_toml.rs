@@ -71,7 +71,11 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
         // The 2026-10-29 Codex SessionStart probe fired without a matcher key.
         // Remind is never wired for Codex (`events_for("codex")` omits it, `install` refuses it
         // with `Unsupported`); no matcher keeps this arm harmless if that ever changes.
-        HookEvent::Recall | HookEvent::Remind => None,
+        HookEvent::Recall
+        | HookEvent::Remind
+        | HookEvent::Wake
+        | HookEvent::Snap
+        | HookEvent::Sleep => None,
     }
 }
 
@@ -491,9 +495,12 @@ fn trusted_at(path: &Path, hooks: &Table, gi: usize, hi: usize, event: HookEvent
     let key = match event {
         HookEvent::Suggest => "pre_tool_use",
         HookEvent::Refresh => "post_tool_use",
-        HookEvent::Recall => "session_start",
+        HookEvent::Recall | HookEvent::Wake => "session_start",
         // Not wired for Codex; the key Codex would use for a `UserPromptSubmit` entry, unverified.
         HookEvent::Remind => "user_prompt_submit",
+        // Not wired for Codex either (events_for omits them); unverified keys, only so the match is total.
+        HookEvent::Snap => "pre_compact",
+        HookEvent::Sleep => "session_end",
     };
     let basename = path
         .file_name()

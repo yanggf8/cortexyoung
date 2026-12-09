@@ -1713,8 +1713,8 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     let lines: Vec<&str> = r.stdout.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(
         lines.len(),
-        10,
-        "all harnesses have recall plus the two tool events, Claude Code also the prompt reminder: {lines:?}"
+        14,
+        "claude-code 7 events, codex 4 (wake, no snap/sleep), kimi 3: {lines:?}"
     );
     assert_eq!(
         lines
@@ -1758,7 +1758,19 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
         .filter(|l| !l.is_empty())
         .map(|l| l.split('\t').nth(3).unwrap())
         .collect();
-    assert_eq!(files.len(), 10);
+    assert_eq!(files.len(), 14);
+    // Which harness gets which wake event: claude-code all three, codex wake only, kimi none.
+    let events_of = |harness: &str| -> Vec<String> {
+        s.stdout
+            .lines()
+            .filter(|l| l.split('\t').next() == Some(harness))
+            .map(|l| l.split('\t').nth(1).unwrap().to_string())
+            .filter(|e| matches!(e.as_str(), "wake" | "snap" | "sleep"))
+            .collect()
+    };
+    assert_eq!(events_of("claude-code"), ["wake", "snap", "sleep"]);
+    assert_eq!(events_of("codex"), ["wake"]);
+    assert!(events_of("kimi-code").is_empty());
     assert_eq!(
         s.stdout
             .lines()
@@ -1792,12 +1804,12 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     assert_eq!(
         files.iter().collect::<std::collections::HashSet<_>>().len(),
         3,
-        "ten entries across three files: {files:?}"
+        "fourteen entries across three files: {files:?}"
     );
     let removed = run(&["--all", "--remove", "--lean"]);
     assert_eq!(removed.code, 0, "{}", removed.stderr);
     let removed_rows: Vec<&str> = removed.stdout.lines().collect();
-    assert_eq!(removed_rows.len(), 10);
+    assert_eq!(removed_rows.len(), 14);
     assert_eq!(
         removed_rows
             .iter()

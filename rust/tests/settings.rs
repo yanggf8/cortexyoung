@@ -680,18 +680,22 @@ fn an_entry_with_our_command_but_a_foreign_matcher_is_not_in_shape() {
     ));
 }
 
-/// Claude Code now wires four events; the fourth is a `UserPromptSubmit` group with no matcher,
-/// and install-then-uninstall of all four returns the file byte for byte.
+/// Claude Code wires seven events: the prompt reminder is a `UserPromptSubmit` group with no
+/// matcher, and the three wake events (`SessionStart` beside recall, `PreCompact`, `SessionEnd`) are
+/// groups of their own. Install-then-uninstall of all seven returns the file byte for byte.
 #[test]
-fn claude_code_wires_four_events_and_round_trips_byte_for_byte() {
+fn claude_code_wires_seven_events_and_round_trips_byte_for_byte() {
     let (_d, p) = tmp();
     with_existing_hooks(&p);
     let body = fs::read_to_string(&p).unwrap();
     fs::write(&p, format!("{body}\n")).unwrap();
     let before = fs::read(&p).unwrap();
     let events = cort::settings::events_for("claude-code");
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 7);
     assert!(events.contains(&HookEvent::Remind));
+    for wake in [HookEvent::Wake, HookEvent::Snap, HookEvent::Sleep] {
+        assert!(events.contains(&wake), "{wake:?}");
+    }
     for &event in events {
         let command = format!("/bin/cort {} --harness claude-code", event.subcommand());
         install_hook(&p, &command, event).unwrap();
@@ -712,6 +716,36 @@ fn claude_code_wires_four_events_and_round_trips_byte_for_byte() {
         groups[0]["hooks"][0]["command"],
         "/bin/cort hook-remind --harness claude-code"
     );
+    // Wake is its own group beside recall's and the user's, never merged into either.
+    let session = read(&p)["hooks"]["SessionStart"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let commands: Vec<&str> = session
+        .iter()
+        .flat_map(|g| g["hooks"].as_array().unwrap())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "mos hook",
+            "/bin/cort hook-recall --harness claude-code",
+            "/bin/cort hook-wake --harness claude-code"
+        ]
+    );
+    for group in &session[1..] {
+        assert_eq!(group["hooks"].as_array().unwrap().len(), 1);
+        assert!(group.get("matcher").is_none());
+    }
+    assert_eq!(
+        read(&p)["hooks"]["PreCompact"][0]["hooks"][0]["command"],
+        "/bin/cort hook-snap --harness claude-code"
+    );
+    assert_eq!(
+        read(&p)["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
+        "/bin/cort hook-sleep --harness claude-code"
+    );
     // A second pass changes nothing.
     let installed = fs::read(&p).unwrap();
     for &event in events {
@@ -727,9 +761,16 @@ fn claude_code_wires_four_events_and_round_trips_byte_for_byte() {
 }
 
 #[test]
-fn codex_and_kimi_keep_three_events_and_refuse_the_prompt_reminder() {
-    assert_eq!(cort::settings::events_for("codex").len(), 3);
+fn codex_gets_wake_only_kimi_none_and_both_refuse_the_prompt_reminder() {
+    // Codex: its SessionStart payload was intercepted, PreCompact and SessionEnd never were.
+    assert_eq!(cort::settings::events_for("codex").len(), 4);
+    assert!(cort::settings::events_for("codex").contains(&HookEvent::Wake));
+    assert!(!cort::settings::events_for("codex").contains(&HookEvent::Snap));
+    assert!(!cort::settings::events_for("codex").contains(&HookEvent::Sleep));
     assert_eq!(cort::settings::events_for("kimi-code").len(), 3);
+    for wake in [HookEvent::Wake, HookEvent::Snap, HookEvent::Sleep] {
+        assert!(!cort::settings::events_for("kimi-code").contains(&wake));
+    }
     assert!(!cort::settings::events_for("codex").contains(&HookEvent::Remind));
     assert!(!cort::settings::events_for("kimi-code").contains(&HookEvent::Remind));
     let (d, _) = tmp();
@@ -747,6 +788,31 @@ fn codex_and_kimi_keep_three_events_and_refuse_the_prompt_reminder() {
         HookEvent::Remind
     )
     .is_err());
+    // What a harness does not ship is refused, not written.
+    for (event, name) in [
+        (HookEvent::Snap, "hook-snap"),
+        (HookEvent::Sleep, "hook-sleep"),
+    ] {
+        assert!(cort::settings_toml::install_hook(
+            &toml,
+            &format!("/bin/cort {name} --harness codex"),
+            event
+        )
+        .is_err());
+    }
+    for (event, name) in [
+        (HookEvent::Wake, "hook-wake"),
+        (HookEvent::Snap, "hook-snap"),
+        (HookEvent::Sleep, "hook-sleep"),
+    ] {
+        assert!(cort::settings_kimi::install_hook(
+            &kimi,
+            &format!("/bin/cort {name} --harness kimi-code"),
+            event
+        )
+        .is_err());
+    }
+    assert!(!toml.exists() && !kimi.exists(), "a refusal writes nothing");
 }
 
 #[test]
@@ -766,12 +832,20 @@ fn only_the_recall_entry_gets_the_longer_timeout() {
     for &event in cort::settings::events_for("claude-code") {
         let command = format!("/bin/cort {} --harness claude-code", event.subcommand());
         install_hook(&p, &command, event).unwrap();
-        let want = if event == HookEvent::Recall { 15 } else { 5 };
-        assert_eq!(
-            read(&p)["hooks"][event.name()][0]["hooks"][0]["timeout"],
-            want,
-            "{event:?}"
-        );
+        let want = if matches!(event, HookEvent::Recall | HookEvent::Wake) {
+            15
+        } else {
+            5
+        };
+        // Wake shares `SessionStart` with recall, so each entry is found by its own command.
+        let groups = read(&p)["hooks"][event.name()].as_array().unwrap().clone();
+        let entry = groups
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap())
+            .find(|h| h["command"] == command.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(entry["timeout"], want, "{event:?}");
     }
 }
 
@@ -809,4 +883,121 @@ fn an_old_five_second_recall_entry_is_rewritten_in_place() {
         left["hooks"]["SessionStart"],
         json!([foreign("first hook"), foreign("last hook")])
     );
+}
+
+/// The wake spellings parse to their events, the flag name is the inverse of the first spelling,
+/// and each event names its harness event and subcommand.
+#[test]
+fn the_wake_events_name_parse_and_round_trip() {
+    for (flag, event, name, sub) in [
+        ("wake", HookEvent::Wake, "SessionStart", "hook-wake"),
+        ("snap", HookEvent::Snap, "PreCompact", "hook-snap"),
+        ("sleep", HookEvent::Sleep, "SessionEnd", "hook-sleep"),
+    ] {
+        assert_eq!(HookEvent::parse(flag), Some(event));
+        assert_eq!(event.flag_name(), flag);
+        assert_eq!(event.name(), name);
+        assert_eq!(event.subcommand(), sub);
+    }
+    // Recall still owns the bare SessionStart spelling.
+    assert_eq!(HookEvent::parse("SessionStart"), Some(HookEvent::Recall));
+}
+
+/// Wake is a second `SessionStart` entry: reinstalling either one never rewrites the other, a
+/// recall entry keeps its own group, and removal takes both and nothing else.
+#[test]
+fn wake_and_recall_share_session_start_without_touching_each_other() {
+    let (_d, p) = tmp();
+    with_existing_hooks(&p);
+    let recall = "/bin/cort hook-recall --harness claude-code";
+    let wake = "/bin/cort hook-wake --harness claude-code";
+    install_hook(&p, recall, HookEvent::Recall).unwrap();
+    install_hook(&p, wake, HookEvent::Wake).unwrap();
+    let both = fs::read(&p).unwrap();
+    assert_eq!(
+        install_hook(&p, recall, HookEvent::Recall).unwrap().change,
+        Change::AlreadyPresent
+    );
+    assert_eq!(
+        install_hook(&p, wake, HookEvent::Wake).unwrap().change,
+        Change::AlreadyPresent
+    );
+    assert_eq!(fs::read(&p).unwrap(), both);
+    assert_eq!(
+        installed_command(&p, HookEvent::Recall).as_deref(),
+        Some(recall)
+    );
+    assert_eq!(
+        installed_command(&p, HookEvent::Wake).as_deref(),
+        Some(wake)
+    );
+    // A moved binary rewrites wake in place and leaves recall byte for byte.
+    let moved = "/other/cort hook-wake --harness claude-code";
+    assert_eq!(
+        install_hook(&p, moved, HookEvent::Wake).unwrap().change,
+        Change::Updated
+    );
+    assert_eq!(
+        installed_command(&p, HookEvent::Recall).as_deref(),
+        Some(recall)
+    );
+    assert_eq!(
+        installed_command(&p, HookEvent::Wake).as_deref(),
+        Some(moved)
+    );
+    let session = read(&p)["hooks"]["SessionStart"].as_array().unwrap().len();
+    assert_eq!(session, 3, "the user's group, recall's, wake's");
+    remove_hook(&p).unwrap();
+    let after = read(&p);
+    assert_eq!(after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert!(after["hooks"].get("PreCompact").is_none());
+    assert!(after["hooks"].get("SessionEnd").is_none());
+}
+
+/// `--status` reads the shape too: a wake entry with the pre-wake 5 s limit (or a stray matcher)
+/// reads out of shape, and install rewrites it in place; snap and sleep keep the short limit.
+#[test]
+fn a_drifted_wake_entry_is_out_of_shape_and_rewritten_in_place() {
+    let (_d, p) = tmp();
+    let wake = "/bin/cort hook-wake --harness claude-code";
+    let file = |timeout: u64| {
+        let root = json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "first hook", "timeout": 5}]},
+            {"hooks": [{"type": "command", "command": wake, "timeout": timeout}]},
+        ]}});
+        format!("{}\n", serde_json::to_string_pretty(&root).unwrap())
+    };
+    fs::write(&p, file(5)).unwrap();
+    let in_shape = || cort::settings::entry_shape_ok("claude-code", &p, HookEvent::Wake, wake);
+    assert!(!in_shape());
+    assert_eq!(
+        install_hook(&p, wake, HookEvent::Wake).unwrap().change,
+        Change::Updated
+    );
+    assert_eq!(fs::read_to_string(&p).unwrap(), file(15));
+    assert!(in_shape());
+    // A matcher on a group that holds only wake is dropped, as for recall.
+    let mut value = read(&p);
+    value["hooks"]["SessionStart"][1]["matcher"] = json!("startup");
+    fs::write(&p, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    assert!(!in_shape());
+    assert_eq!(
+        install_hook(&p, wake, HookEvent::Wake).unwrap().change,
+        Change::Updated
+    );
+    assert!(in_shape());
+    for (event, sub) in [
+        (HookEvent::Snap, "hook-snap"),
+        (HookEvent::Sleep, "hook-sleep"),
+    ] {
+        let command = format!("/bin/cort {sub} --harness claude-code");
+        install_hook(&p, &command, event).unwrap();
+        assert!(cort::settings::entry_shape_ok(
+            "claude-code",
+            &p,
+            event,
+            &command
+        ));
+        assert_eq!(read(&p)["hooks"][event.name()][0]["hooks"][0]["timeout"], 5);
+    }
 }
