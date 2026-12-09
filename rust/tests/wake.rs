@@ -169,6 +169,19 @@ impl Fixture {
             source,
             Some("glm-5.3"),
             explicit,
+            None,
+        )
+    }
+
+    fn wake_no_claim(&self, session: &str, source: Source, why: &'static str) -> WakeResult {
+        wake::run_with(
+            &self.ledger,
+            self.root(),
+            session,
+            source,
+            Some("glm-5.3"),
+            None,
+            Some(why),
         )
     }
 }
@@ -258,6 +271,123 @@ fn a_resumed_session_with_a_stale_lease_of_its_own_renews_it_and_does_not_reclai
     assert_eq!(result.lease, Some("renewed"), "{result:?}");
     assert!(text(&result).contains("role: dev (held)"));
     assert_eq!((f.count("claim"), f.count("renew")), (1, 1));
+}
+
+#[test]
+fn a_stale_holder_is_reported_and_never_taken_automatically() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.foreign_claim("dev", "idle-session-1", "old-host", 45);
+    let before = f.events().len();
+    let result = f.wake("session-6", Source::Startup, None);
+    assert_eq!(
+        (result.resolution, result.lease),
+        (Some("assigned"), Some("none"))
+    );
+    let t = text(&result);
+    let line = t
+        .lines()
+        .find(|l| l.starts_with("lease: dev holder"))
+        .expect(t);
+    assert!(
+        line.starts_with("lease: dev holder idle-ses on old-host idle since 20")
+            && line.ends_with("; take over with --role dev"),
+        "{line}"
+    );
+    assert!(
+        t.contains("\nrole: dev (assigned)\n"),
+        "the card is still shown: {t}"
+    );
+    assert_eq!(f.events().len(), before, "nothing is written");
+    // `clear` is a start too; a resume with no lease of its own is not a claim either.
+    for source in [Source::Clear, Source::Resume, Source::Compact] {
+        assert_eq!(f.wake("session-6", source, None).lease, Some("none"));
+    }
+    assert_eq!(f.events().len(), before);
+    // The explicit role takes it over.
+    assert_eq!(
+        f.wake("session-6", Source::Startup, Some("dev")).lease,
+        Some("takeover")
+    );
+}
+
+#[test]
+fn a_headless_session_or_claim_off_reads_the_brief_and_never_claims() {
+    assert_eq!(
+        wake::no_claim_reason(Some("sdk-cli"), None),
+        Some("headless")
+    );
+    assert_eq!(wake::no_claim_reason(Some("cli"), None), None);
+    assert_eq!(wake::no_claim_reason(None, None), None);
+    assert_eq!(wake::no_claim_reason(Some(""), None), None);
+    assert_eq!(
+        wake::no_claim_reason(Some("cli"), Some("0")),
+        Some("CORT_WAKE_CLAIM=0")
+    );
+    assert_eq!(wake::no_claim_reason(None, Some("1")), None);
+    for why in ["headless", "CORT_WAKE_CLAIM=0"] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        let result = f.wake_no_claim("session-h", Source::Startup, why);
+        assert_eq!(result.lease, Some("none"));
+        assert!(
+            text(&result).contains(&format!("\nlease: not claimed ({why})\n")),
+            "{}",
+            text(&result)
+        );
+        assert!(text(&result).contains("\nrole: dev (assigned)\n"));
+        assert_eq!(f.count("claim"), 0, "{why}");
+        // A lease this session already holds is still renewed on resume and compact.
+        f.foreign_claim("dev", "session-h", &f.host, 2);
+        let renewed = f.wake_no_claim("session-h", Source::Resume, why);
+        assert_eq!(renewed.lease, Some("renewed"), "{why}");
+        assert_eq!(f.count("renew"), 1);
+        // An explicit role is a deliberate act and still claims.
+        let f2 = Fixture::new();
+        let explicit = wake::run_with(
+            &f2.ledger,
+            f2.root(),
+            "session-x",
+            Source::Startup,
+            None,
+            Some("ops"),
+            Some(why),
+        );
+        assert_eq!(explicit.lease, Some("claimed"), "{why}");
+    }
+}
+
+#[test]
+fn a_continuing_session_renews_the_role_it_holds_even_when_the_resolution_is_unknown() {
+    // Role never assigned to this host.
+    let f = Fixture::new();
+    f.foreign_claim("dev", "session-u", &f.host, 3);
+    for source in [Source::Resume, Source::Compact] {
+        let result = f.wake("session-u", source, None);
+        assert_eq!(
+            (result.resolution, result.lease),
+            (Some("held"), Some("renewed")),
+            "{source:?}"
+        );
+        let t = text(&result);
+        assert!(t.contains("\nrole: dev (held)\n"), "{t}");
+        assert!(!t.contains("role: unknown"), "{t}");
+    }
+    assert_eq!((f.count("claim"), f.count("renew")), (1, 2));
+
+    // Its own lease went stale and every placement on this host is held by others.
+    let f = Fixture::new();
+    f.foreign_claim("dev", "session-u", &f.host, 45);
+    f.assign_here("ops");
+    f.foreign_claim("ops", "ops-session-1", &f.host, 1);
+    let result = f.wake("session-u", Source::Resume, None);
+    assert_eq!(result.lease, Some("renewed"), "{result:?}");
+    assert!(text(&result).contains("\nrole: dev (held)\n"));
+    assert_eq!(
+        f.count("claim"),
+        2,
+        "no claim was written by the resumed session"
+    );
 }
 
 #[test]
@@ -358,7 +488,8 @@ fn takeover_names_the_previous_holder_and_whether_it_slept() {
     let f = Fixture::new();
     f.assign_here("dev");
     f.foreign_claim("dev", "gone-session-1", "old-host", 45);
-    let result = f.wake("session-6", Source::Startup, None);
+    // A stale holder is only ever taken by an explicit role (`cort wake --role`).
+    let result = f.wake("session-6", Source::Startup, Some("dev"));
     assert_eq!(result.lease, Some("takeover"));
     let t = text(&result);
     let line = t
@@ -384,7 +515,11 @@ fn takeover_names_the_previous_holder_and_whether_it_slept() {
         "recorded_at": (now_ns() - 5 * MINUTE).to_string(),
     }));
     let result = f.wake("session-7", Source::Startup, None);
-    assert_eq!(result.lease, Some("takeover"));
+    assert_eq!(
+        result.lease,
+        Some("takeover"),
+        "a released post has no holder, so it is claimed automatically"
+    );
     let line = text(&result)
         .lines()
         .find(|l| l.starts_with("lease: takeover"))
@@ -589,7 +724,7 @@ fn a_failed_read_is_one_unavailable_line_never_an_error() {
     let temp = tempfile::tempdir().unwrap();
     git_origin(temp.path(), "wake-down");
     let ledger = Ledger::with_transport("https://example.test", "t", Box::new(Down)).unwrap();
-    let result = wake::run_with(&ledger, temp.path(), "s", Source::Startup, None, None);
+    let result = wake::run_with(&ledger, temp.path(), "s", Source::Startup, None, None, None);
     assert_eq!(result.outcome, "remote_timeout");
     assert_eq!(
         result.text.as_deref(),
@@ -862,6 +997,14 @@ fn the_watchdog_exits_zero_silently_when_the_network_never_answers() {
         took < Duration::from_secs(3),
         "the watchdog should end the run: {took:?}"
     );
+    // It leaves its own usage row before it exits, attributed like every hook row.
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["hook"], "watchdog");
+    assert_eq!(rows[0]["v"], 1);
+    assert_eq!(rows[0]["harness"], "claude-code");
+    assert_eq!(rows[0]["model"], "glm-5.3");
+    assert!(wake::WAKE_OUTCOMES.contains(&"watchdog"));
     drop(holder);
 }
 

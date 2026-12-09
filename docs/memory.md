@@ -505,11 +505,20 @@ non-coordinator `coordinator: live|stale|none` and, when it is not live, the car
 that does not fit degrades to a count line plus `run cort role who`; no line is ever cut. Handoff
 and startup-check sections are not in this version.
 
-- **Which action.** `startup` and `clear` claim the resolved role. `resume` and `compact` renew the
-  lease the session holds (live, or stale and still its own) and claim again only when it holds
-  none and a role is assigned to this host. An unknown `source` reads as `startup`.
+- **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
+  session holds (live, or stale and still its own) and name that role (`held`) even when it is no
+  longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
+  or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
+  holder <session8> on <host> idle since <local time>; take over with --role <role>` and writes
+  nothing, because an idle coordinator on watch is normal. An explicit role (`run_with`'s
+  `explicit` now, `cort wake --role` later) claims, a stale takeover included. A **headless**
+  session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
+  (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
+  lease it already holds on resume and compact. **Dispatch wrappers should set
+  `CORT_WAKE_CLAIM=0`.** An unknown `source` reads as `startup`.
 - **Budget.** Its own: network deadline 8 s from process start, no retries; a watchdog exits 0
-  without printing at 9.5 s; the harness entry carries the 15 s limit. A missing config or a
+  without printing at 9.5 s, after writing one `watchdog` usage row within a 300 ms grace (the
+  same grace as recall's); the harness entry carries the 15 s limit. A missing config or a
   failed read is one line, `wake: unavailable (<kind>); run cort role who`, and exit 0. A
   directory with no project prints nothing.
 - **Usage row.** `{"hook":"<outcome>","resolution":"explicit|held|assigned|unknown",

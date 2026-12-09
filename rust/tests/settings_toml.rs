@@ -1413,7 +1413,18 @@ fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
         doc["hooks"]["SessionStart"][wake_group]["hooks"][0]["timeout"].as_integer(),
         Some(15)
     );
-    // Trust is judged per entry position: wake is trusted only once its own row exists.
+    // Snap and sleep are not wired for Codex.
+    assert!(install_hook(&p, "/bin/cort hook-snap --harness codex", HookEvent::Snap).is_err());
+    assert!(install_hook(&p, "/bin/cort hook-sleep --harness codex", HookEvent::Sleep).is_err());
+    // Uninstall hands the file back byte for byte, the user's comment included.
+    remove_hook(&p).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), before);
+    // Reinstalled, trust is judged per entry position: wake is trusted only once its own row
+    // exists, and that row does not vouch for recall.
+    for &event in events {
+        let command = format!("/bin/cort {} --harness codex", event.subcommand());
+        install_hook(&p, &command, event).unwrap();
+    }
     assert_eq!(
         installed_entry(&p, HookEvent::Wake).map(|(_, t)| t),
         Some(false)
@@ -1431,13 +1442,4 @@ fn codex_wake_is_a_second_session_start_group_and_round_trips_byte_for_byte() {
         Some(false),
         "wake's trust row does not vouch for recall"
     );
-    // Snap and sleep are not wired for Codex.
-    assert!(install_hook(&p, "/bin/cort hook-snap --harness codex", HookEvent::Snap).is_err());
-    assert!(install_hook(&p, "/bin/cort hook-sleep --harness codex", HookEvent::Sleep).is_err());
-    // Remove, then drop the trust row we appended: the rest is the original, byte for byte.
-    remove_hook(&p).unwrap();
-    let after = fs::read_to_string(&p).unwrap();
-    let cleaned = after.split("\n[hooks.state").next().unwrap().to_string() + "\n";
-    let original = String::from_utf8(before).unwrap();
-    assert_eq!(cleaned.trim_end(), original.trim_end());
 }

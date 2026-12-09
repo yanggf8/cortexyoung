@@ -1981,6 +1981,10 @@ fn cmd_hook_wake(
         .map(|v| harness_of(v, &declared))
         .unwrap_or((declared, None));
     let model = parsed.as_ref().and_then(model_of_payload);
+    // Published before anything can stall, so the watchdog's row names the harness and model.
+    let mut watchdog_row = hook_row("watchdog", &harness, differs.as_deref(), model);
+    watchdog_row["v"] = json!(1);
+    let _ = WAKE_WATCHDOG_ROW.set(watchdog_row);
     let text_of = |key: &str| {
         parsed
             .as_ref()
@@ -1995,6 +1999,9 @@ fn cmd_hook_wake(
     usage.project_id = std::fs::canonicalize(&root)
         .ok()
         .and_then(|p| p.to_str().map(project_id_for));
+    if let Some(project) = &usage.project_id {
+        let _ = WAKE_WATCHDOG_PROJECT.set(project.clone());
+    }
     let result = if parsed.is_none() {
         cort::wake::WakeResult {
             outcome: "failed",
@@ -2056,6 +2063,10 @@ fn cmd_hook_pending(
         render_command: Some(name),
     })
 }
+
+// The wake hook's own pair, published the same way and for the same reason.
+static WAKE_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
+static WAKE_WATCHDOG_PROJECT: OnceLock<String> = OnceLock::new();
 
 // Published separately so a stall resolving the project cannot hide already parsed fields.
 static RECALL_WATCHDOG_ROW: OnceLock<Value> = OnceLock::new();
@@ -5038,13 +5049,17 @@ fn main() {
         }
     }
     if wake_hook {
-        // The wake brief has its own, shorter budget than recall's: a watchdog that exits 0
-        // without printing anything at `WAKE_WATCHDOG`, inside the 15 s hook limit. Winning the
-        // claim means the main path has not started writing, so nothing is written at all; losing
-        // means it has, and it gets the write grace before the process ends. The network deadline
-        // (`WAKE_DEADLINE`) normally ends the run first; this covers what it cannot bound -- a
-        // stalled stdin, a resolver, the local clock. Debug builds read a shorter delay for tests.
+        // The wake brief has its own, shorter budget than recall's: a watchdog that ends the run
+        // at `WAKE_WATCHDOG` without printing anything, inside the 15 s hook limit. Winning the
+        // claim means the main path has not started writing, so no stdout is written, but the
+        // run still leaves one `watchdog` usage row (the way recall's watchdog does, on a thread
+        // of its own so a stuck database cannot hold the exit) within `WAKE_WRITE_GRACE`; losing
+        // means the main path is writing, and it gets the same grace before the process ends.
+        // The network deadline (`WAKE_DEADLINE`) normally ends the run first; this covers what it
+        // cannot bound -- a stalled stdin, a resolver, the local clock. Debug builds read a
+        // shorter delay for tests.
         let watchdog_claim = Arc::clone(&claim);
+        let watchdog_args = args.clone();
         let delay = cort::wake::WAKE_WATCHDOG;
         #[cfg(debug_assertions)]
         let delay = std::env::var("CORT_TEST_WAKE_WATCHDOG_MS")
@@ -5057,11 +5072,36 @@ fn main() {
             .name("hook-wake-watchdog".into())
             .spawn(move || {
                 std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                let exit_at = Instant::now() + cort::wake::WAKE_WRITE_GRACE;
                 if watchdog_claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
+                    .is_ok()
                 {
-                    std::thread::sleep(cort::wake::WAKE_WRITE_GRACE);
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("hook-wake-watchdog-row".into())
+                        .spawn(move || {
+                            // Never wait on stdin's parser: with no published attribution the
+                            // row says the harness is unknown.
+                            let row = WAKE_WATCHDOG_ROW.get().cloned().unwrap_or_else(|| {
+                                let declared =
+                                    HookSuggestArgs::try_parse_from(watchdog_args.iter().skip(1))
+                                        .ok()
+                                        .and_then(|a| a.harness);
+                                let mut row =
+                                    hook_row("watchdog", "unknown", declared.as_deref(), None);
+                                row["v"] = json!(1);
+                                row
+                            });
+                            let mut usage_ev = usage_from_args(&watchdog_args);
+                            usage_ev.project_id = WAKE_WATCHDOG_PROJECT.get().cloned();
+                            usage_ev.args_summary = row.to_string();
+                            finish_record(&usage_ev, "ok", None, 0);
+                            let _ = done_tx.send(());
+                        });
+                    let _ = done_rx.recv_timeout(exit_at.saturating_duration_since(Instant::now()));
+                } else {
+                    std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
                 }
                 std::process::exit(0);
             });

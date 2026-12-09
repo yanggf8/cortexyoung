@@ -250,7 +250,7 @@ later prompts do the same through `hook-recall`, and Codex waits for an intercep
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
 (`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it claims
 or renews this session's role lease and prints a brief of at most 60 lines and 6000 bytes under its
-own 8 s network deadline and 9.5 s silent watchdog. `Snap` (`PreCompact`, `hook-snap`) and `Sleep`
+own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row). It claims only a post nobody holds: a stale holder is reported, never taken, and headless sessions or `CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. `Snap` (`PreCompact`, `hook-snap`) and `Sleep`
 (`SessionEnd`, `hook-sleep`) ship as silent no-ops that record `pending_wiring` until the handoff
 verbs land. Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
 wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or

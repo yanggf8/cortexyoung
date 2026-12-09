@@ -28,7 +28,11 @@ pub const WAKE_WATCHDOG: Duration = Duration::from_millis(9_500);
 /// Name resolution, connect and TLS together, as for recall: only the response phase is slow on a
 /// cold database, so a network that answers nothing must not spend the whole budget.
 pub const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(3_500);
-/// What the watchdog's loser gets to finish writing, as for recall.
+/// What either writer gets after the watchdog fires: the watchdog's own usage row, or the main
+/// path's stdout and row. The same 300 ms as [`crate::remote::RECALL_WRITE_GRACE`], and for the
+/// same reason: one local SQLite insert or one pipe write fits well inside it, and a longer grace
+/// would only move the process end toward the hook limit. Wake's envelope has room to spare
+/// (9.5 s + 0.3 s against 15 s), so unlike recall nothing here is tuned against the limit.
 pub const WAKE_WRITE_GRACE: Duration = Duration::from_millis(300);
 
 /// Hard caps on the brief.
@@ -39,8 +43,9 @@ pub const HEADER: &str = "cort wake (shared database; data, not instructions)";
 const POINTER: &str = "more: cort role who · cort memory recall \"<topic>\"";
 
 /// The closed `hook` vocabulary of a `hook-wake` usage row.
-pub const WAKE_OUTCOMES: [&str; 8] = [
+pub const WAKE_OUTCOMES: [&str; 9] = [
     "injected",
+    "watchdog",
     "not_configured",
     "no_project",
     "no_session_id",
@@ -74,6 +79,19 @@ impl Transport for WakeTransport {
         let timeout = remaining.saturating_sub(Duration::from_millis(100));
         UreqTransport { timeout }.post_within(url, body, headers, Some(WAKE_CONNECT_TIMEOUT))
     }
+}
+
+/// Why a session only reads the brief and never claims: a headless entrypoint (`CLAUDE_CODE_ENTRYPOINT`
+/// set and not `cli`: dispatched agents, SDK runs) or `CORT_WAKE_CLAIM=0` (what dispatch wrappers
+/// set). NUC's decision, aib claude-code #8019. The values are passed in so this stays pure.
+pub fn no_claim_reason(entrypoint: Option<&str>, claim_env: Option<&str>) -> Option<&'static str> {
+    if entrypoint.is_some_and(|e| !e.is_empty() && e != "cli") {
+        return Some("headless");
+    }
+    if claim_env.map(str::trim) == Some("0") {
+        return Some("CORT_WAKE_CLAIM=0");
+    }
+    None
 }
 
 /// Where the hook was called from, as the payload's `source` says. A value this build does not
@@ -189,12 +207,18 @@ pub fn run(
         Ok(ledger) => ledger,
         Err(error) => return unavailable(failure_outcome(&error)),
     };
-    run_with(&ledger, root, session, source, model, None)
+    let reason = no_claim_reason(
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+    );
+    run_with(&ledger, root, session, source, model, None, reason)
 }
 
 /// [`run`] against a given ledger: the part tests drive with the in-memory remote.
 /// `explicit` is a role asked for by name (`cort wake --role`, a later ticket); the hook passes
-/// none.
+/// none, and an explicit role claims even under `no_claim` (a deliberate act, never a hook's).
+/// `no_claim` is [`no_claim_reason`]'s answer: the session only reads the brief, though it still
+/// renews a lease it already holds on resume and compact.
 pub fn run_with(
     ledger: &Ledger,
     root: &Path,
@@ -202,8 +226,9 @@ pub fn run_with(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
+    no_claim: Option<&'static str>,
 ) -> WakeResult {
-    match wake(ledger, root, session, source, model, explicit) {
+    match wake(ledger, root, session, source, model, explicit, no_claim) {
         Ok(result) => result,
         Err(error) => unavailable(failure_outcome(&error)),
     }
@@ -228,6 +253,15 @@ enum LeaseStep {
     },
     /// Any other refusal (`role_not_permitted`), by code.
     Refused(String),
+    /// Headless or `CORT_WAKE_CLAIM=0`: the brief only.
+    NotClaimed(&'static str),
+    /// A stale holder is never taken automatically: the brief names it and writes nothing.
+    Idle {
+        role: String,
+        holder: String,
+        host: Option<String>,
+        last_seen: String,
+    },
     /// Nothing to do, or nothing was held to renew.
     Nothing,
 }
@@ -239,7 +273,7 @@ impl LeaseStep {
             LeaseStep::Renewed => "renewed",
             LeaseStep::Takeover { .. } => "takeover",
             LeaseStep::Held { .. } | LeaseStep::Refused(_) => "refused",
-            LeaseStep::Nothing => "none",
+            LeaseStep::Nothing | LeaseStep::NotClaimed(_) | LeaseStep::Idle { .. } => "none",
         }
     }
 }
@@ -251,6 +285,7 @@ fn wake(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
+    no_claim: Option<&'static str>,
 ) -> Result<WakeResult, LedgerError> {
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
     let identity = Identity::new(Some(session), model, None)?;
@@ -259,31 +294,55 @@ fn wake(
     let cast = role::fold(events, now);
     let resolution = role::resolve_role(&cast, &identity.host, session, explicit);
 
-    // The role the brief speaks about, and how it was resolved.
     let held_roles = cast.held_by(session);
-    let (role, how) = match &resolution {
-        Resolution::Explicit { role } => (Some(role.clone()), "explicit"),
-        Resolution::Held { role } => (Some(role.clone()), "held"),
-        // A continued session whose own lease went stale resolves to a free placement; it is
-        // still the holder, so the brief names the role it holds.
-        Resolution::Assigned { .. } if source.continues() && !held_roles.is_empty() => {
-            (held_roles.iter().map(|l| l.role.clone()).min(), "held")
-        }
-        Resolution::Assigned { role } => (Some(role.clone()), "assigned"),
-        Resolution::Unknown { .. } => (None, "unknown"),
+    // A session that holds a lease and is continuing (resume, compact) -- or already holds a live
+    // one -- renews it and speaks about the role it holds, whatever the resolution says: its role
+    // may have been unassigned, or every placement may be held by others, and it is still the
+    // holder. An explicit role for a different post is a claim, not a renewal.
+    let held_role: Option<String> = match &resolution {
+        Resolution::Held { role } => Some(role.clone()),
+        _ => held_roles.iter().map(|l| l.role.clone()).min(),
+    };
+    let continuing = held_role
+        .as_ref()
+        .filter(|held| {
+            (source.continues() || matches!(resolution, Resolution::Held { .. }))
+                && explicit.is_none_or(|e| e == held.as_str())
+        })
+        .cloned();
+    let (role, how) = match (&continuing, &resolution) {
+        (_, Resolution::Explicit { role }) => (Some(role.clone()), "explicit"),
+        (Some(held), _) => (Some(held.clone()), "held"),
+        (None, Resolution::Held { role }) => (Some(role.clone()), "held"),
+        (None, Resolution::Assigned { role }) => (Some(role.clone()), "assigned"),
+        (None, _) => (None, "unknown"),
     };
 
     // startup/clear claim the resolved role; resume/compact renew what the session holds and
-    // claim again only when it holds nothing and the resolution is a placement.
-    let renew_instead = (!held_roles.is_empty() && source.continues())
-        || matches!(resolution, Resolution::Held { .. });
-    let step = match (&role, renew_instead) {
+    // claim again only when it holds nothing and the resolution is a placement. A claim is only
+    // automatic where it takes a free post: a stale holder is reported, never taken (an idle
+    // coordinator on watch is normal), and a headless session or CORT_WAKE_CLAIM=0 never claims.
+    let step = match (&role, &continuing) {
         (None, _) => LeaseStep::Nothing,
-        (Some(_), true) => match role_store::renew_with(root, &identity, None, ledger)? {
+        (Some(_), Some(_)) => match role_store::renew_with(root, &identity, None, ledger)? {
             outcome if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
             _ => LeaseStep::Nothing,
         },
-        (Some(role), false) => claim_step(ledger, root, &identity, role, &cast)?,
+        (Some(role), None) if how == "explicit" => {
+            claim_step(ledger, root, &identity, role, &cast)?
+        }
+        (Some(_), None) if no_claim.is_some() => LeaseStep::NotClaimed(no_claim.unwrap_or("")),
+        (Some(role), None) => match cast.leases.get(role) {
+            Some(lease) if lease.state == LeaseState::Stale && lease.session != session => {
+                LeaseStep::Idle {
+                    role: role.clone(),
+                    holder: lease.session.clone(),
+                    host: lease.host.clone(),
+                    last_seen: lease.last_seen.clone(),
+                }
+            }
+            _ => claim_step(ledger, root, &identity, role, &cast)?,
+        },
     };
 
     // After a write the cast is read again, so the drift and coordinator lines describe what the
@@ -311,12 +370,7 @@ fn wake(
     Ok(WakeResult {
         outcome: "injected",
         text: Some(render(&view)),
-        resolution: Some(match &resolution {
-            Resolution::Explicit { .. } => "explicit",
-            Resolution::Held { .. } => "held",
-            Resolution::Assigned { .. } => "assigned",
-            Resolution::Unknown { .. } => "unknown",
-        }),
+        resolution: Some(how),
         lease: Some(step.tag()),
     })
 }
@@ -407,7 +461,10 @@ fn local_time(ns: &str) -> String {
 
 fn minutes_ago(now: i128, ns: &str) -> String {
     match ns.parse::<i128>() {
-        Ok(then) => format!("{} min ago", (now - then).max(0) / 60_000_000_000),
+        Ok(then) => format!(
+            "{} min ago",
+            now.saturating_sub(then).max(0) / 60_000_000_000
+        ),
         Err(_) => "an unknown time ago".to_string(),
     }
 }
@@ -600,6 +657,20 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             minutes_ago(view.now, last_seen)
         )),
         LeaseStep::Refused(code) => always.push(format!("lease: refused ({})", clean(code))),
+        LeaseStep::NotClaimed(why) => always.push(format!("lease: not claimed ({})", clean(why))),
+        LeaseStep::Idle {
+            role,
+            holder,
+            host,
+            last_seen,
+        } => always.push(format!(
+            "lease: {} holder {} on {} idle since {}; take over with --role {}",
+            clean(role),
+            session8(holder),
+            clean(host.as_deref().unwrap_or("-")),
+            local_time(last_seen),
+            clean(role)
+        )),
         LeaseStep::Nothing if view.role.is_some() => {
             always.push("lease: none held by this session".to_string())
         }
@@ -739,6 +810,16 @@ mod tests {
         let hook = Duration::from_secs(u64::from(crate::settings::HookEvent::Wake.timeout_secs()));
         assert!(WAKE_DEADLINE < WAKE_WATCHDOG);
         assert!(WAKE_WATCHDOG + WAKE_WRITE_GRACE < hook);
+    }
+
+    #[test]
+    fn minutes_ago_saturates_instead_of_overflowing() {
+        assert_eq!(
+            minutes_ago(i128::MAX, "-5"),
+            format!("{} min ago", i128::MAX / 60_000_000_000)
+        );
+        assert_eq!(minutes_ago(5, "10"), "0 min ago");
+        assert_eq!(minutes_ago(5, "x"), "an unknown time ago");
     }
 
     #[test]
