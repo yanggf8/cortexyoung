@@ -1039,8 +1039,71 @@ fn show_omits_a_released_lease_and_who_keeps_omitting_it() {
     let one = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
     assert!(one["role"].get("lease").is_none(), "{one}");
     let all = role_store::show_with(f.root(), None, &f.ledger).unwrap();
-    assert!(all["roles"][0].get("lease").is_none(), "{all}");
+    // `dev` has no card and no placement, so with its lease released it is not listed at all.
+    assert_eq!(all["roles"], json!([]), "{all}");
     assert!(f.who()["holders"].as_array().unwrap().is_empty());
+}
+
+fn listed_roles(f: &Fixture) -> Vec<String> {
+    role_store::show_with(f.root(), None, &f.ledger).unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["role"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn release_own(f: &Fixture, role: &str, session: &str) {
+    role_store::release_with(
+        f.root(),
+        role,
+        &f.identity(session),
+        None,
+        None,
+        None,
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_undefined_role_with_a_released_lease_leaves_the_cast_list() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    f.claim("dev", "session-a").unwrap();
+    release_own(&f, "dev", "session-a");
+    undefine(&f, "dev", "plain", Some("human")).unwrap();
+    assert_eq!(listed_roles(&f), Vec::<String>::new());
+    // Asked by name, the role still answers.
+    let one = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(one["role"]["role"], "dev", "{one}");
+    assert_eq!(one["role"]["defined"], false, "{one}");
+}
+
+#[test]
+fn a_never_defined_role_is_listed_only_while_its_lease_is_held() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    stale_claim(&f, "57a6e00000000001", "ops", "session-b");
+    let who = f.who();
+    assert_eq!(who["holders"][0]["state"], "live", "{who}");
+    assert_eq!(who["holders"][1]["state"], "stale", "{who}");
+    assert_eq!(listed_roles(&f), ["dev", "ops"]);
+
+    release_own(&f, "dev", "session-a");
+    assert_eq!(listed_roles(&f), ["ops"]);
+    release_own(&f, "ops", "session-b");
+    assert_eq!(listed_roles(&f), Vec::<String>::new());
+}
+
+#[test]
+fn a_defined_role_with_a_released_lease_stays_in_the_cast_list() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    f.claim("dev", "session-a").unwrap();
+    release_own(&f, "dev", "session-a");
+    assert_eq!(listed_roles(&f), ["dev"]);
 }
 
 #[test]

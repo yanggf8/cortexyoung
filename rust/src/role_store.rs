@@ -412,14 +412,17 @@ pub fn show_with(
     match role_name {
         Some(name) => Ok(json!({"project_id": project, "role": role_json(&cast, name)})),
         None => {
-            // The cast list covers every named role: defined, placed, or leased.
+            // The cast list covers every named role: defined, placed, or held (live or stale). A
+            // released lease holds nobody, so it names no role here.
             let mut names: std::collections::BTreeSet<&str> =
                 cast.definitions.keys().map(String::as_str).collect();
             for placement in &cast.placements {
                 names.insert(placement.role.as_str());
             }
             for lease in cast.leases.values() {
-                names.insert(lease.role.as_str());
+                if lease.state != LeaseState::Released {
+                    names.insert(lease.role.as_str());
+                }
             }
             Ok(json!({
                 "project_id": project,
