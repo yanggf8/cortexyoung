@@ -345,9 +345,35 @@ fn help_for_one_command_answers_with_that_command_alone() {
         ["alias", "alias add", "alias list", "alias remove"]
     );
     assert_eq!(keys(&["impact", "--symbol", "x", "--help"]), ["impact"]);
+    assert_eq!(keys(&["zoneout", "--help"]), ["zoneout"]);
     assert!(keys(&["memory", "nonsense", "--help"]).len() > 5);
     assert!(keys(&["--help"]).len() > 5);
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+}
+
+/// `cort zoneout --help` names the verb's own line in the top-level table.
+#[test]
+fn zoneout_help_lists_its_fields() {
+    let (_p, cwd, _c, cache) = sandbox();
+    let r = run_cort(&["zoneout", "--help"], &cwd, &cache);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let help = payload(&r);
+    let line = help["commands"]["zoneout"].as_str().unwrap();
+    for needle in [
+        "cort zoneout",
+        "--session",
+        "--doing",
+        "--next",
+        "--promised",
+        "--waiting",
+        "--clear",
+        "--root",
+        "-f json|lean",
+    ] {
+        assert!(line.contains(needle), "{needle} missing from {line}");
+    }
+    let all = payload(&run_cort(&["--help"], &cwd, &cache));
+    assert_eq!(all["commands"]["zoneout"], line);
 }
 
 /// `memory` has its own verbs and options, none of which fit on the one line the top-level

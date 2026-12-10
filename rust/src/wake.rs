@@ -1318,7 +1318,7 @@ fn run_cli_inner(
     )
 }
 
-enum EndWrite<'a> {
+pub(crate) enum EndWrite<'a> {
     Handoff(&'a HandoffEvent),
     Role(&'a RoleEvent),
 }
@@ -1327,7 +1327,7 @@ enum EndWrite<'a> {
 /// answer (`outcome_unknown`) with one read-back `FIND` pipeline across the uncertain ids.
 /// Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if committed,
 /// `Some(false)` if confirmed not written, or `None` if still unknown after settlement.
-fn write_end_pipeline(
+pub(crate) fn write_end_pipeline(
     ledger: &Ledger,
     project: &str,
     ops: &[EndWrite<'_>],

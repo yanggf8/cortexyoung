@@ -57,6 +57,7 @@ pub mod usage;
 pub mod wake;
 pub mod wake_check;
 pub mod wake_check_store;
+pub mod zoneout;
 
 /// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
 /// (see `build.rs`). `cort --version` prints its short form and `cort measure` uploads it whole.

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 27] = [
+const KNOWN_COMMANDS: [&str; 28] = [
     "index",
     "status",
     "projects",
@@ -45,6 +45,7 @@ const KNOWN_COMMANDS: [&str; 27] = [
     "remind",
     "role",
     "snap",
+    "zoneout",
     "sleep",
     "handoff",
     "wake",
@@ -77,6 +78,7 @@ fn usage_value() -> Value {
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
+            "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note; the note also rides in a seed event for each role this session holds)",
             "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
@@ -547,6 +549,14 @@ fn render_emit(emit: &Emit) -> String {
         // Emitted raw. Wrapping these lines in a JSON string would put the installer back where it
         // started -- reaching into a serialised object with a regex -- which is the whole thing
         // `--all --lean` exists to stop.
+        emit.payload
+            .get("lean")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else if emit.render_command == Some("zoneout-lean") {
+        // The lean line is built in `zoneout` from the outcome (it knows whether the
+        // database was absent, which the JSON payload deliberately does not say).
         emit.payload
             .get("lean")
             .and_then(Value::as_str)
@@ -1694,6 +1704,37 @@ struct SnapArgs {
     disable_help_flag = true,
     disable_version_flag = true
 )]
+struct ZoneoutArgs {
+    /// Defaults to `CORT_SESSION` when set.
+    #[arg(long)]
+    session: Option<String>,
+    /// What this session is doing now (one text, at most 280 bytes).
+    #[arg(long)]
+    doing: Option<String>,
+    /// This session's next step (one text, at most 280 bytes).
+    #[arg(long)]
+    next: Option<String>,
+    /// What this session promised; repeats.
+    #[arg(long = "promised")]
+    promised: Vec<String>,
+    /// Whom this session is waiting for; repeats.
+    #[arg(long = "waiting")]
+    waiting: Vec<String>,
+    /// Remove the note instead of writing one; refused together with any field.
+    #[arg(long)]
+    clear: bool,
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+    format: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
 struct SleepArgs {
     /// Defaults to the role this session holds (live or stale); refused (`role_unknown`) when none.
     #[arg(long)]
@@ -2056,6 +2097,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("remind") => cmd_remind(&args[1..], usage),
         Some("role") => cmd_role(&args[1..], usage),
         Some("snap") => cmd_snap(&args[1..], usage),
+        Some("zoneout") => cmd_zoneout(&args[1..], usage),
         Some("sleep") => cmd_sleep(&args[1..], usage),
         Some("handoff") => cmd_handoff(&args[1..], usage),
         Some("wake") => cmd_wake(&args[1..], usage),
@@ -5190,6 +5232,59 @@ fn cmd_snap(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
         format,
         payload,
     })
+}
+
+/// `cort zoneout`: parse only -- the bounds, the write cases and the outcome live in
+/// [`cort::zoneout`]. The usage row is set before the verb runs (as `snap` sets its item
+/// count before validating), so a secret refusal still records its count on the error path.
+fn cmd_zoneout(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = ZoneoutArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("zoneout", args, &ZoneoutArgs::command(), e))?;
+    usage.args_summary = cort::zoneout::row_fields(0, a.clear, 0, 0).to_string();
+    usage.project_id = cort::memory_store::project(&a.root).ok();
+    let format = resolve_fmt(a.format.as_deref())?;
+    let input = cort::zoneout::Input {
+        session: a
+            .session
+            .or_else(|| std::env::var("CORT_SESSION").ok())
+            .unwrap_or_default(),
+        doing: a.doing,
+        next: a.next,
+        promised: a.promised,
+        waiting: a.waiting,
+        clear: a.clear,
+        root: a.root,
+    };
+    match cort::zoneout::run(&input) {
+        Ok(outcome) => {
+            usage.args_summary = cort::zoneout::row_fields(
+                outcome.fields_set(),
+                outcome.cleared,
+                0,
+                outcome.db_written,
+            )
+            .to_string();
+            if format == Format::Lean {
+                Ok(Emit {
+                    render_command: Some("zoneout-lean"),
+                    format,
+                    payload: json!({"lean": outcome.render_lean()}),
+                })
+            } else {
+                Ok(Emit {
+                    render_command: Some("zoneout"),
+                    format,
+                    payload: outcome.payload(),
+                })
+            }
+        }
+        Err(error) => {
+            usage.args_summary =
+                cort::zoneout::row_fields(error.fields_set, error.cleared, error.refused_secret, 0)
+                    .to_string();
+            Err(error.to_cort_error())
+        }
+    }
 }
 
 fn cmd_sleep(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
