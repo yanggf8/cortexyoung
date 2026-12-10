@@ -5,6 +5,9 @@ Source: GitHub yanggf8/cortexyoung #21 (NUC, aib claude-code #8372, 2026-12-10).
 `2026-12-09-cort-wake-design.md` (#13). Integrator: cortgpu (i514400RTX4060Ti), 2026-12-10. Design
 questions: #8373 (§10 records the answers).
 
+**Revision 3.** Revision 2's review (Hydrogen block, Ember concern) left the structure standing and asked for
+what an implementer would otherwise guess; §11's second table maps each finding. R1-R3 still await NUC (§9).
+
 **Revision 2.** Both external reviews of revision 1 blocked it (Hydrogen and Ember, logs
 `spec21-review.{agy.log,oremcode.jsonl}`). §11 maps every finding to the section that settles it. Three
 revision-1 points change, and NUC is asked to confirm them (#8419 and the r2 notice; §9):
@@ -86,12 +89,17 @@ cort zoneout [--session <id>] [--doing <text>] [--next <text>] [--promised <text
   - each text ≤ **280 bytes**, so the longest handover prefix (`promised: `, 10 bytes) still fits #19's
     300-byte `MAX_ITEM_TEXT` (§2.3);
   - never blank;
-  - control characters refused, including U+2028/U+2029, as `cort snap --item` refuses them;
+  - control characters refused (`handoff::check_text`, `char::is_control`), and U+2028/U+2029 refused
+    by an explicit check of their own: `is_control` does not cover them (`wake::clean` tests them
+    separately for the same reason);
   - at most 8 texts in all.
+  - A bound broken refuses the whole call (usage error, exit 2), naming the field; nothing is cut.
 - **The secret screen** (`notes::looks_secret`) runs on each raw text first, as #19 §3.4 does for seed
   text.
   - A text that trips it **refuses the whole call**. Nothing is written, and the error names each
-    offending field (`--promised[2]`).
+    offending field, 1-based among repeats (`--promised #2`; a single `--doing` is just `--doing`).
+  - The usage row is still written, with `refused_secret` set before the error returns (as `cmd_snap`
+    sets its summary before validating).
   - The agent wrote the text on purpose and can rewrite it, so it is never silently dropped.
 - **No `--probe`** *(changed in r2, NUC to confirm)*.
   - `cort wake trust` trusts only hashes it reads from the shared `project_wake_checks` table, so a probe
@@ -99,13 +107,30 @@ cort zoneout [--session <id>] [--doing <text>] [--next <text>] [--promised <text
   - Liveness through the output files (§5) covers the background work. A local trust path is a separate
     ticket if anyone asks for it.
 - **Roles:** the verb works with or without a role. It never touches a lease.
-- **Writes, in order:**
-  1. The local file, at once (§2.2).
-  2. For each role the session holds, one `seed` event, as `hook-snap` writes one per held role, in one
-     pipeline under the CLI's ordinary network timeout.
-  - The event's `items` are the session's current seed items: the local file's when it exists, otherwise
-    the database's current seed for this session, read first in the same call.
-  - A failed database write is reported (`db_written: false`, the error named); the local file stands.
+- **Held roles** come from the same read `hook-snap` uses (`cast.held_by` for this session, sorted).
+- **Order, so a local file never shadows the database's items** (#19's `own_seed` treats an existing
+  local file as authoritative, even with `items: []`):
+  1. **Local file exists:** its items are current. Write the local file with the new note, then one
+     `seed` event per held role (items from the file, the new note), in one pipeline under the CLI's
+     ordinary network timeout.
+  2. **No local file, no held role:** no database seed can exist for the session. Write the local file
+     with `items: []` and the note; no event.
+  3. **No local file, a held role:** read the held roles and the database's current seed for this session
+     first (one read). Then write the local file with those items and the note, then the events.
+     - If that read fails, **refuse the whole call**: nothing is written, exit 1, the error says the
+       database could not be read and to retry. Writing `items: []` would hide the database's items for
+       good.
+- **Outcome and exit:**
+  - Usage error or secret refusal: exit 2. Case 3's failed read: exit 1.
+  - Otherwise the local file is written and the call exits **0**, even when an event write failed. The
+    local file is the note's home, and a failed write is reported, not hidden.
+  - **JSON** (`-f json`):
+    `{"session", "note": {…}|null, "cleared": bool, "local_written": true, "roles": [<role>…],
+    "db_written": <events written>, "db_error": <string>|null}`.
+  - **Lean:** one line, `zoneout: <n> texts (or: cleared); local written; db <k>/<r> roles` with
+    `; db error: <message>` appended when one failed.
+  - `db_written` is a count everywhere (JSON and usage row): 0 with no role, `k` of `r` when some
+    failed.
 
 ### 2.2 Where it lives
 
@@ -134,11 +159,16 @@ Note     { doing: Option<String>, next: Option<String>, promised: Vec<String>, w
     `Unknown`, never a crash.
   - The capture fields (`zoned_out_at_ns`, `transcript_path`, output baselines) and every path stay
     local. They are this machine's facts, and #19 §3.4 keeps paths out of the database.
+- **The database copy is read back too.** `handoff::SessionSeed` and `wake::db_seed` gain `note`, so:
+  - `own_seed`'s database fallback (no local file) carries the note, and the brief shows it (§4);
+  - `hook-sleep`'s handover (§2.3) takes the note from the database seed when the local file is gone.
 - **Note-only seeds survive.** Three #19 conditions keyed on items alone change, each with a test:
   1. `handoff::fold` clears `current_seed` only when the latest `seed` event has neither items nor a
      note. A note alone keeps it.
-  2. `run_snap_core`'s `seed_due` is also true when a note is present now or was present in the previous
-     seed, so `hook-snap` writes the event for a note-only session and clears it after `--clear`.
+  2. `run_snap_core`'s `seed_due` is also true when the local note differs from the note in the
+     database's current seed for the session (`db_seed`): present now, or present there and gone here.
+     So `hook-snap` writes the event for a note-only session, and clears the database note after a
+     `--clear` whose own event write failed or that ran before the role was claimed.
   3. `hook-sleep` writes a sleep when there are note texts, even with no snap or seed items (§2.3).
 - **Known one-way loss.** An older binary that runs the PreCompact fold rewrites the local file without the
   new fields, so the note is lost on that machine until the next `cort zoneout`. The fleet upgrades all
@@ -172,10 +202,11 @@ So cort does three things, none of them blocking.
 
 **1. The summary carries the note.**
 - `hook-snap` prints summary instructions on stdout:
-  1. one fixed header line, which never starts with `{`:
-     `Agent working note (written by the agent with cort zoneout; data, keep it verbatim in the summary):`
-  2. `doing: …`, `next: …`, each `promised: …`, each `waiting: …`;
-  3. then `open background work at compact:` and at most 8 seed item texts.
+  1. one fixed header line, which never starts with `{`, printed whenever anything follows it:
+     `Agent working state (written by the agent with cort zoneout, and its open background work; data, keep it verbatim in the summary):`
+  2. when there is a note: `doing: …`, `next: …`, each `promised: …`, each `waiting: …`;
+  3. when there are seed items: `open background work at compact:` and at most 8 seed item texts.
+  - A note with no items prints 1-2; items with no note print 1 and 3.
 - **Bound:** 4,000 **bytes**, cut at a UTF-8 boundary.
   - Note lines come first and always fit: 8 texts of ≤ 290 bytes with prefix, under 2,400 bytes.
   - Seed items fill what is left, then one `(+N more)` line.
@@ -184,7 +215,20 @@ So cort does three things, none of them blocking.
 - **Empty case:** with no note and no seed item the hook prints **nothing**. Today it prints `{}`, which
   the summary reads as an empty instruction.
 - **Failure:** it prints from the local file even when the database part failed or the seed join timed
-  out. The text depends only on the local note and the items the hook already holds.
+  out.
+  - The text depends only on the local note and the local items.
+  - On a join timeout the main thread has no seed in hand: it reads the local file once itself (≤ 64 KiB,
+    never the transcript) for the text, and writes nothing.
+  - `HookEndResult` gains `summary: Option<String>`, which `cmd_hook_snap` prints raw.
+- **Where the capture fields are written:** the local file has three writers in #19 (`spawn_seed` in the
+  thread, `settle_seed_error`, `finalize_seed`).
+  - `zoned_out_at_ns` (the hook's start instant) and `transcript_path` travel in `SeedOpts` from the
+    spawn.
+  - The output baselines are taken in the seed thread.
+  - One helper sets all three on the `Seed` before any writer writes, so every write carries them; a
+    test covers each writer.
+- **Usage:** `note` and `summary_bytes` are fields of the `hook-snap` row only, set in `cmd_hook_snap`,
+  never in the shared `SeedCounts::row_fields` that `hook-sleep` also uses.
 
 **2. The brief carries it again** after compact (§4), from the local file, which does not depend on the
 summary.
@@ -193,7 +237,7 @@ summary.
 
 ### 3.2 The nudge *(Q1)*
 
-Claude Code's `UserPromptSubmit` entry, `hook-remind`, prints one line when the note is stale:
+Claude Code's `UserPromptSubmit` entry, `hook-remind`, prints two lines when the note is stale:
 
 ```
 zoneout note is stale (written 14:02, transcript +2.3 MiB since); update it:
@@ -206,19 +250,29 @@ cort zoneout --session <id> --doing "…" --next "…" --promised "…" --waitin
   - `cort zoneout` cannot know the transcript's size: it has no payload, and a file's past size cannot be
     read back from metadata.
   - So `hook-remind` records the baseline itself, in a local marker per session under the memory data
-    directory: `zoneout-nudge/<sha256(session)>.json` = `{written_at_ns, base_bytes, last_nudged_bytes}`.
-  - When it first sees a note whose `written_at_ns` differs from the marker's, it sets `base_bytes` to the
-    transcript's current size (`metadata().len()` of the payload's `transcript_path`, no read of the
-    contents).
-  - With no note, `base_bytes` is 0.
+    directory: `zoneout-nudge/<sha256(session)>.json` = `{note_key, base_bytes, last_nudged_bytes}`.
+    `note_key` is the note's `written_at_ns`, or 0 for no note.
+  - The marker is written as the seed file is (temp file, rename, 0600 in a 0700 directory) and swept
+    by the same 7-day cleanup.
+  - `size` below is `metadata().len()` of the payload's `transcript_path`; the contents are never read.
+- **State transitions**, all in the marker:
+  - **No marker yet:** `note_key` = the current key. With a note, `base_bytes` = `last_nudged_bytes` =
+    `size`. With no note, both are 0, so a long session that never wrote a note is nudged at once.
+  - **`note_key` changed** (a new note, or a `--clear` back to none): `base_bytes` = `last_nudged_bytes`
+    = `size`. A fresh note, or an explicit clear, starts a new 2 MiB count.
+  - **Stale** when `size − max(base_bytes, last_nudged_bytes) ≥ 2 MiB`. When the lines print,
+    `last_nudged_bytes` = `size`, so the next nudge needs another 2 MiB.
+  - The growth shown (`transcript +2.3 MiB since`) is `size − base_bytes`, measured from the note's
+    baseline, not from the last nudge.
   - **Known undercount:** growth between the note's writing and the next prompt is not counted. That errs
     towards nudging later, never towards a false nudge.
-- **Stale and once:** stale means the transcript is ≥ 2 MiB past `base_bytes`. The line prints at most once
-  per 2 MiB of growth: when it prints, `last_nudged_bytes` is set to the current size, and the next line
-  needs another 2 MiB past it.
 - **Independence:** the nudge is decided apart from reminders.
   - `pick_prompt_reminders`' early returns (no snapshot, stale snapshot, no project) do not suppress it.
   - `REMIND_OUTCOMES` is unchanged; the nudge has its own usage field (§7).
+  - **Output:** with both, `additionalContext` is the reminders text, one empty line, then the nudge's two
+    lines.
+- **Home:** the marker logic and the nudge text live in the new `zoneout.rs`, which `cmd_hook_remind`
+  calls.
 - **Gates:** `harness == "claude-code"` only (§1). No network, no config read: the local seed file and the
   marker only.
 - **Plain statement:** the zonein view says so when no note existed: `note: none written before this
@@ -226,27 +280,54 @@ cort zoneout --session <id> --doing "…" --next "…" --promised "…" --waitin
 
 ## 4. zonein: the brief after compact
 
-On `SessionStart source=compact` with `harness == "claude-code"`, the brief changes in two places. The
-section order stays #13's (`role` → `lease` → `handoff` → `seeded` → `checks` → `related`).
+The zonein view applies on `SessionStart source=compact` when the harness is `claude-code`, and on
+`cort wake --source compact` and `cort zonein` (no harness: a person or agent asked for it). It never
+applies under `--harness codex` or `kimi`. The section order stays #13's (`role` → `lease` → `handoff` →
+`seeded` → `checks` → `related`); two sections change.
 
-- **`note` is a new section between `lease` and `handoff`.**
-  - Full form: `note (written <HH:MM>):`, then `doing: …`, `next: …`, each `promised: …`, each `waiting:
-    …` (≤ 8 lines).
-  - Degraded form: `note: <doing or first text> (+N more; cort zonein --session <id>)`.
-  - It shows on `compact` and on `resume` (the same session continues on both), from the local file.
-  - It never shows on `startup` or `clear`: a new session id has no note.
-  - With no note on compact: `note: none written before this compact`.
-- **On compact with a stamp, the `seeded` section becomes the zonein view (§4.1, §4.2, §5).**
-  - Every seed item appears **once**, with its state (§5), so nothing is listed twice.
-  - Full form: at most 8 item lines (each with its `check:` line when quiet), then the board part.
-  - Degraded form: one line,
-    `zonein: finished N, running N, quiet N; board P pending (M new); cort zonein --session <id>`.
-- **On compact without a stamp** (no PreCompact ran, or the file is gone):
-  - `seeded` keeps #19's form;
-  - then one line `during compact: unknown (no zoneout stamp)`;
-  - the board part still shows (§4.2): it needs no stamp, only the stamp's `new` marks are skipped.
-- **`resume` gets the note and #19's seeded section, without the zonein view.** A resume is not a
-  compact: there is no stamp for it.
+**`note`: a new section between `lease` and `handoff`.**
+- **Source:** the local file, or else the database seed's note (§2.2).
+- **When:** on `compact` and on `resume` (the same session continues on both). Never on `startup` or
+  `clear`: a new session id has no note.
+- **Full form:** `note (written <HH:MM>):`, then `doing: …`, `next: …`, each `promised: …`, each
+  `waiting: …`. That is at most 9 lines with the header.
+- **Degraded form:** `note: <first text with its prefix> (+N more; cort zonein --session <id>)`.
+  - The first text is `doing: …` when there is one, else the first of `next`, `promised`, `waiting` in
+    that order, with its prefix.
+  - The parenthesis is left out when N is 0.
+- **With no note on compact:** `note: none written before this compact` (full and degraded alike).
+- **`snap: none`:** #19's line (`snap: none for this session yet; run cort snap …`) is not printed when a
+  note exists. The note is the session's own account; telling it to run `cort snap` contradicts that.
+
+**`seeded`, on compact with a stamp: the zonein view (§4.1, §4.2, §5).**
+- **Lines:**
+  - The header is `zonein (since <HH:MM>):`. When the session holds no role, #19's
+    `continuing (no role)` line stays first, above it.
+  - Every seed item appears **once**, with its state (§5): at most 8 item lines, each quiet one followed
+    by its `check:` line.
+  - Over 8: `zonein: 8 of <n> shown; cort zonein --session <id>`.
+  - No items: `zonein (since <HH:MM>): no open background work at zoneout`.
+  - Then the board part (§4.2).
+- **Degraded form:** one line, after `continuing (no role)` when that applies:
+  `zonein: finished F, running R, quiet Q, open O, wake-ups W; <board>; cort zonein --session <id>`
+  - Zero counts are kept, so the shape is fixed.
+  - `<board>` is the board part's own degraded form: `board P pending (M new)`, `board P+ pending (M new)`,
+    `board unavailable (<reason>)` or `board skipped`.
+
+**`seeded`, on compact without a stamp** (no PreCompact ran, or the file is gone).
+- **Full form:** #19's seeded lines; then `during compact: unknown (no zoneout stamp)`; then the board
+  part.
+  - The board needs no stamp; only the `new` marks are left out, and its total line reads
+    `board: <P> pending`.
+- **Degraded form:** #19's degraded seeded line, then `during compact: unknown (no zoneout stamp)`, then
+  `<board>` as above. That is three lines at most.
+
+**`resume`** gets the note and #19's seeded section, without the zonein view: a resume is not a compact,
+and there is no stamp for it.
+
+**Fit.** `assemble()` degrades front to back. In tests at the 60-line cap (note 9 lines, 8 items with check
+lines, 5 board lines, plus role, lease, handoff and checks), every section keeps at least its degraded
+line, and the brief never falls to `wake: the brief did not fit`.
 
 ### 4.1 Background tasks that finished
 
@@ -256,6 +337,9 @@ section order stays #13's (`role` → `lease` → `handoff` → `seeded` → `ch
   - otherwise the one `hook-snap` stored in the local file.
   - #19's intercepted SessionStart `source=compact` payload lists `session_id` and `model`;
     `transcript_path` was not recorded there, so the local copy is the one to rely on.
+- **A partial read counts.** `seed_store::read_window` returns the lines it read when it hits its bound.
+  The scan uses them, and `scan_outcome` is `timeout`. An item whose end was not seen is then judged by
+  §5's other states, never marked `open` by default.
 - **A seed item is `finished <status>`** when its task's end appears in that window.
   - The stored seed holds only items that were open at the stamp, so any end found now came after it;
     no timestamp comparison is needed.
@@ -268,23 +352,34 @@ section order stays #13's (`role` → `lease` → `handoff` → `seeded` → `ch
 ### 4.2 Board messages *(Q4)*
 
 - **Call:** `aib pending --all-boards --to-me --json`, as a child process in its own process group.
-  - On timeout the whole group is killed (as `probe.rs` kills a probe), so an `aib` that runs `llm4cc`
-    leaves nothing holding the pipe.
-  - Bound: 2 s.
-  - `pending` never marks anything read (board contract, "已讀回條").
-- **Whose mail:** whatever `--to-me` covers in the hook's environment, `AIB_NAME`.
-  - Per #8380, claudecat exports `AIB_NAME=<session name>,<aliases…>` per session, with the session name
-    first; `--to-me` queries every name in it.
-  - cort passes nothing of its own and never reads `~/.secrets`.
+  - Bound: 2 s. `pending` never marks anything read (board contract, "已讀回條").
+  - Its stdout is read on a reader thread, capped at 1 MiB, as `probe.rs` reads a probe's output; past the
+    cap the call counts as `bad json`.
+  - **Killing the group:** the board's group id is kept in its own `ACTIVE_BOARD_PGID`, never in
+    `probe.rs`'s `ACTIVE_PROBE_PGID`, so a board call and a probe running together never overwrite each
+    other's slot. The group is killed in three places:
+    - on the 2 s bound;
+    - by the `hook-wake` watchdog, which kills the board group as well as the probe group;
+    - by a guard dropped when `hook-wake` returns on any path, early errors included.
+  - So an `aib` that runs `llm4cc` never outlives the hook or holds its pipe.
+- **Whose mail:** whatever `--to-me` covers in the hook's environment.
+  - cort passes `--to-me` and nothing of its own, and never reads `~/.secrets`; which names that covers is
+    aib's contract, not cort's.
+  - `aib readme` says `--to-me` takes `AIB_NAME`'s first name. NUC #8380 reports it queries every name.
+    Either way, claudecat exports `AIB_NAME=<session name>,<aliases…>` per session with the session name
+    first (#8380), so the session's own mail is covered.
   - Until claudecat exports a per-session name (#8316, catgpu), a session on a shared machine sees the
     machine name's mail. That is the machine's configuration, and cort does not guess around it.
 - **Reading the JSON** (`{"name","boards":[{"board","receipt","pending":[{id,author,body,created_at,…}]}]}`):
   - Messages are deduplicated by `(board, id)`.
   - `created_at` is **milliseconds**. A message is `new` when `created_at × 1_000_000 > zoned_out_at_ns`.
   - "Newest first" sorts by `created_at`, never by `id`: ids are per board.
-  - The title is the body's first line that is not a `To:` header or a bare `Re #N` line, matched without
-    case, as `aib read --titles` does. It is cut to 80 bytes at a UTF-8 boundary and cleaned like every
-    brief text: board text is third-party data.
+  - The title follows `aib read --titles`' rule (`aib readme`):
+    - skip blank lines and `To:` header lines, matched without case;
+    - a `Re #N` line is kept together with the first non-blank line after it;
+    - a body with nothing left is titled `(no title)`.
+    - It is cut to 80 bytes at a UTF-8 boundary.
+  - Title, author and board all go through `clean()`: board text is third-party data.
 - **Lines:**
   - at most 5, each `<board> #<id> <author> [new] <title>`;
   - then `board: <total> pending (<new> new)`, written `<total>+` when any board has `receipt: null`
@@ -297,9 +392,22 @@ section order stays #13's (`role` → `lease` → `handoff` → `seeded` → `ch
   - `board: unavailable (exit 3: connection or a board read failed)` — aib still prints the other boards,
     so any boards in the JSON are listed and the line is added;
   - `board: unavailable (timeout)`, `board: unavailable (exit <n>)`, `board: unavailable (bad json)`.
-- **Tests:** a Rust test bin `fake_aib`, declared beside `fake_ast_grep` and never installed, placed first
-  on `PATH` by the tests. It covers the JSON shapes, each exit code and a timeout. No test reaches the real
-  board.
+- **Tests never reach the real board.**
+  - **Pure part:** the board result is an input to the brief (`View`/the zonein renderer). Library tests,
+    such as `wake_brief.rs` through `run_with_seed`, pass it in and spawn nothing. The compact path in
+    those seams takes the board result from the caller and never spawns.
+  - **Process part:** a Rust test bin `fake_aib`, declared in `rust/Cargo.toml` beside `fake_ast_grep`
+    and never installed (`tests/install-smoke.sh` already asserts the payload ships only `cort` and the
+    pack; the ticket re-runs it).
+    - Each test makes a temporary directory holding a symlink **named `aib`** to
+      `env!("CARGO_BIN_EXE_fake_aib")`, and runs the `cort` binary with `PATH` set to that directory
+      first. A bin named `fake_aib` on `PATH` would never be found as `aib`.
+    - A test with no `aib` sets `PATH` to a directory without one.
+    - `fake_aib` reads its behaviour from its own environment: `FAKE_AIB_JSON=<file>` (print it, exit
+      0), `FAKE_AIB_EXIT=<n>`, and `FAKE_AIB_HANG=1` (start a copy of itself that sleeps, then sleep, to prove the
+      group kill). These are knobs of a test bin, not of `cort`.
+    - Covered: the JSON shapes, `receipt: null`, exit 2, exit 3 with partial JSON, a timeout with the
+      group killed, the watchdog kill, bad JSON and output over the cap.
 
 ## 5. Liveness
 
@@ -313,7 +421,7 @@ as "dead" *(Q5)*.
   1. `finished <status>: <text>` — its end is in the window (§4.1).
   2. `running (output +<N> bytes since zoneout): <text>` — the file is a regular file and its size grew
      past the baseline. A file that was rewritten (mtime later, size not larger) reads
-     `running (output rewritten since zoneout)`.
+     `running (output rewritten since zoneout): <text>`.
   3. `quiet since <HH:MM>: <text>` — no end and no change.
      - `<HH:MM>` is the file's mtime in local time.
      - The next line is `check: tail <path>`.
@@ -322,7 +430,8 @@ as "dead" *(Q5)*.
      at either moment.
      - No `check:` line here, since the path may mislead.
      - NUC #8375: with no path only `finished` is claimed.
-- **Wake-up items** keep #19's `wake-up at <HH:MM>` line. An expired one is already gone from the seed.
+- **Wake-up items** are outside states 1-4: they keep #19's `wake-up at <HH:MM>` line and count under
+  `wake-ups`. An expired one is already gone from the seed.
 - **The path is never re-derived;** it is the transcript's `toolUseResult.backgroundOutputPath` that #19
   keeps.
 
@@ -350,18 +459,25 @@ as "dead" *(Q5)*.
 - **zonein runs inside `hook-wake`** (SessionStart), not as a second entry. It shares the 8 s deadline and
   the 9.5 s watchdog.
   - **Thread start:** both side reads start on their own threads right after the payload is parsed, when
-    `source == compact` and `harness == claude-code` and a project is resolved, **before** the main
-    network read. They overlap it rather than following it:
+    `source == compact`, the zonein view applies (§4: `claude-code`, or no harness) and a project is
+    resolved, **before** the main network read. They overlap it rather than following it:
     - the transcript scan for §4.1, bounded at 1500 ms;
     - the board call, bounded at 2 s.
   - **No stray spawns:** no other source and no other harness spawns either.
-  - **Join:** each is joined before rendering with what is left of its own bound. A side that is not back
-    in time prints its `unavailable (timeout)` line or, for the scan, leaves every item `open`.
+  - **Join:** each is joined before rendering with what is left of its own bound.
+    - A board call not back in time prints `board: unavailable (timeout)`; its group is killed.
+    - A scan not back in time uses the lines it read (§4.1) and records `scan_outcome: timeout`.
   - Neither moves `RELATED_MIN_REMAINING` or the probe reserve, since both were started before the read
     that those budgets follow.
 - **`cort zonein [--session <id>] [--root <path>] [-f json|lean]`** prints the note and the zonein view by
   hand.
-  - It uses the stored `transcript_path`.
+  - `--session` defaults to `CORT_SESSION`, as `cort snap` does.
+  - It uses the stored `transcript_path`; with none, the scan is skipped (`scan_outcome: no_path`) and
+    items are judged by §5's states 2-4.
+  - With no local file and no database seed it prints `note: none` and
+    `zonein: no seed for this session`; with a seed but no stamp, the no-stamp form of §4.
+  - **Lean** prints the lines; **JSON** prints `{"session", "lines": [...], "counts": {…the §7 hook-wake
+    fields…}}`. Exit 0 unless the arguments are wrong (2).
   - It has no watchdog. The board call keeps its 2 s bound and the scan its 1500 ms.
 - **Lease:** compact renews only (#19 already does). The brief never prints `accept:` for a role this
   session holds (already true: a proposal is computed only for `role: unknown`).
@@ -373,12 +489,12 @@ Counts only, never text:
   - `fields_set` (the number of texts written);
   - `cleared` (0/1);
   - `refused_secret` (the number of fields refused);
-  - `db_written` (the number of seed events written; absent with no role).
+  - `db_written` (the number of seed events written; 0 with no role).
 - `hook-remind`: `zoneout_nudged` (0/1), beside the existing outcome.
 - `hook-snap`: `note` (0/1), `summary_bytes`.
 - `hook-wake` on compact:
   - `note` (0/1), `note_age_s`;
-  - `finished`, `running`, `quiet`, `open`;
+  - `finished`, `running`, `quiet`, `open`, `wakeups`;
   - `board_pending`, `board_new`, `board_outcome` (`ok`, `no_aib`, `exit_2`, `exit_3`, `timeout`,
     `exit_other`, `bad_json`, `skipped`);
   - `scan_outcome` (`ok`, `timeout`, `no_path`).
@@ -387,15 +503,15 @@ Counts only, never text:
 
 ## 8. Tickets
 
-i19-t6 (the scan defect, §4.1) lands before z3, which changes the same `scan`.
+i19-t6 (the scan defect, §4.1) lands before z1 starts: z1 and z3 change `snap_seed.rs`.
 
 | ticket | what | files | depends |
 |---|---|---|---|
-| z1 | note data and verb: `Seed` new fields, apply keeps them, fold/`seed_due` note rules, seed event `note` (decode, `Unknown` fallback), `cort zoneout` (bounds, secret refusal, local write, per-role events with current items) | `snap_seed.rs`, `seed_store.rs`, `handoff.rs`, `handoff_store.rs`, `wake.rs` (`run_snap_core`), `main.rs` (verb, help), tests `snap_seed.rs`, `wake_seed.rs`, new `zoneout.rs` | t6 landed |
-| z2 | `hook-snap`: stamp, `transcript_path`, output baselines, §3.1 stdout, `render_emit`; tests that asserted `{}`; then the manual `/compact` check | `wake.rs`, `main.rs`, tests `wake.rs`, `wake_seed.rs` | z1 |
-| z3 | zonein view: `scan` ends with status, `note` section, liveness, seeded-to-zonein switch with degraded forms, scan thread in `hook-wake`, `cort zonein` (board part stubbed as `skipped`) | `snap_seed.rs`, `wake.rs`, new `zonein.rs`, `lib.rs`, `main.rs`, tests `wake_brief.rs`, new `zonein.rs` | z2 |
-| z4 | board: `aib pending` thread, process-group kill, JSON reading, lines, failure lines, `fake_aib` test bin | `zonein.rs`, `wake.rs`, `rust/Cargo.toml`, new `rust/src/bin/fake_aib.rs`, tests | z3 |
-| z5 | nudge in `hook-remind` (marker, baseline, harness gate); note handover in `hook-sleep` (prefix, order, dedupe, note-only sleep) | `main.rs` (`cmd_hook_remind`), `wake.rs` (sleep), tests `cli.rs`/`wake_seed.rs` | z1 |
+| z1 | note data and verb: `Seed` new fields, apply keeps them, `SessionSeed`/`db_seed` carry `note`, fold/`seed_due` note rules, seed event `note` (decode, `Unknown` fallback), `cort zoneout` (bounds incl. U+2028/9, secret refusal, the three write cases, JSON/lean, exit codes, usage row) | `snap_seed.rs`, `seed_store.rs`, `handoff.rs`, `handoff_store.rs`, `wake.rs` (`run_snap_core`, `db_seed`, `own_seed`), new `zoneout.rs`, `lib.rs`, `main.rs` (verb, help), tests `snap_seed.rs`, `wake_seed.rs`, `cli.rs`, new `tests/zoneout.rs` | t6 landed |
+| z2 | `hook-snap`: capture helper used by all three writers (`spawn_seed`, `settle_seed_error`, `finalize_seed`), `SeedOpts` stamp/path, output baselines, §3.1 stdout incl. the join-timeout local read, `HookEndResult.summary`, `render_emit`, `hook-snap`-only usage fields; tests that asserted `{}`; then the manual `/compact` check | `wake.rs`, `main.rs`, tests `wake.rs`, `wake_seed.rs` | z1 |
+| z3 | zonein view: `scan` ends keep status (map) incl. unit tests, partial window, `note` section and `snap: none` suppression, liveness, seeded-to-zonein switch with every degraded form and the fit test, scan thread in `hook-wake` (`run` gains `transcript_path`), `cort zonein` (board part `skipped`) | `snap_seed.rs`, `wake.rs`, new `zonein.rs`, `lib.rs`, `main.rs` (`cmd_hook_wake`, verb, help), tests `snap_seed.rs`, `wake_brief.rs`, new `tests/zonein.rs` | z2 |
+| z4 | board: `aib pending` thread, reader thread and 1 MiB cap, `ACTIVE_BOARD_PGID` with the three kill points, JSON reading, title rule, lines, failure lines, board as an input to the pure renderer, `fake_aib` bin and `PATH` symlink tests | `zonein.rs`, `wake.rs`, `main.rs` (watchdog), `rust/Cargo.toml`, new `rust/src/bin/fake_aib.rs`, tests `tests/zonein.rs`; re-run `tests/install-smoke.sh` | z3 |
+| z5 | nudge in `hook-remind` (marker, state transitions, output join, harness gate); note handover in `hook-sleep` (prefix, order, dedupe, note-only sleep, database note fallback) | `zoneout.rs` (marker, nudge text), `main.rs` (`cmd_hook_remind`), `wake.rs` (sleep), tests `hook_remind.rs`, `wake_seed.rs` | z1 |
 | z6 | docs: `docs/memory.md` "Session wake", AGENTS.md (`hook-snap` output, zoneout, zonein), skill, help strings | `docs/memory.md`, `AGENTS.md`, `skills/cort/SKILL.md`, `main.rs` | z1-z5 |
 
 - **Ordering:** z3, z4 and z5 touch `wake.rs`. z5 may run beside z3; the integrator merges z3 first.
@@ -410,7 +526,14 @@ i19-t6 (the scan defect, §4.1) lands before z3, which changes the same `scan`.
 To NUC (#8419 and the r2 notice); revision 2 is written on the recommended answers:
 - R1: drop `--probe` from the note (§2.1).
 - R2: keep the subcommand `hook-snap` instead of renaming it (§6).
-- R3: zonein does not re-list reminders; `hook-recall` and `hook-remind` already do (§1).
+- R3: zonein does not re-list reminders; `hook-recall` and `hook-remind` already do (§1). What #21 loses
+  by it (Hydrogen and Ember, r2 review):
+  - no mark for reminders that entered their window *during* the compact, as board messages get `new`;
+  - `cort zonein` by hand shows no reminders: run `cort remind list` beside it;
+  - when `hook-recall` times out on a cold database (its reminders part is dropped on its own error), the
+    brief has no reminders until the next prompt's `hook-remind`, and no line says so.
+  - If NUC wants them back, the cheapest form is read-only: zonein lists, from the local remind snapshot,
+    the reminders whose window opened after `zoned_out_at_ns`, at most 3, without marking them shown.
 
 ## 10. NUC answers (#8375, 2026-12-10)
 
@@ -428,9 +551,9 @@ NUC decides cort design (supervisor, 11/14).
 - #8379/#8380: the session name comes first in `AIB_NAME`, exported per session by claudecat; the
   machine-wide value stays the machine name (§4.2).
 
-## 11. Revision 1 review findings and where r2 settles them
+## 11. Review findings and where they are settled
 
-| finding (H = Hydrogen, E = Ember) | r2 |
+| finding (H = Hydrogen, E = Ember; r1 review) | r2 |
 |---|---|
 | H1/E-B1 liveness has no baseline; `bg_ends` drops status | §5 baselines at the stamp; §4.1 `bg_ends` keeps status; ends after the stamp need no time |
 | H1 `Seed.zoned_out_at_ns` missing from the struct | §2.2 |
@@ -453,3 +576,21 @@ NUC decides cort design (supervisor, 11/14).
 | E-M6 probe bounds | moot (R1) |
 | E-M7 "fields set" unclear | §7 |
 | H13 missing or symlinked output file; wake-up items | §5 `open`, `symlink_metadata`, wake-up line |
+
+Revision 2's review (logs `spec21-review2.{agy.log,oremcode.jsonl}`; Hydrogen block, Ember concern), settled
+in revision 3:
+
+| finding (H2 = Hydrogen, E2 = Ember; r2 review) | r3 |
+|---|---|
+| H2-B1/E2-9 local write shadows the database's items; note has no database fallback; `seed_due` misses a cleared note | §2.1 the three write cases; §2.2 database copy read back, `seed_due` against `db_seed` |
+| H2-B2/E2-2/E2-8 seeded→zonein forms: header, overflow, no items, `open`, no-stamp degraded, `snap: none` | §4 |
+| H2-B3/E2-5/E2-6 `fake_aib` never found as `aib`; board group orphaned; library tests spawn the real `aib` | §4.2 symlink named `aib`, board as an input, `ACTIVE_BOARD_PGID` and three kill points |
+| H2-B4/E2-11 CLI output, exit codes, `db_written` type; `cort zonein` and `cort wake --source compact` | §2.1 outcome; §4 scope; §6 `cort zonein` |
+| H2-I5/E2-4 summary on join timeout; three writers; headers; usage fields | §3.1 |
+| H2-I6/E2-7 U+2028/9 not covered by `check_text`; field naming; usage on refusal | §2.1 |
+| H2-I7/E2-3 nudge state transitions, output join, growth shown | §3.2 |
+| H2-I8/E2-14 ticket files; t6 order; marker home and cleanup; aib output cap | §8; §3.2; §4.2 |
+| E2-1/H2-9 `--to-me` names; title rule; one line vs two; 9 lines; `: <text>` | §4.2; §3.2; §4; §5 |
+| E2-10 partial window on scan timeout | §4.1; §6 |
+| E2-12 held roles and the read failure mode | §2.1 |
+| E2/H2 R3 losses | §9 |
