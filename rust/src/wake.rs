@@ -484,12 +484,142 @@ enum SeedMsg {
 }
 
 /// The seed inputs a hook run carries: the payload's transcript path and trigger (hook-snap),
-/// and the memory data directory the local seed file lives under.
+/// the zoneout stamp (the hook's start instant as epoch ns, hook-snap only: `None` on
+/// hook-sleep, where the capture helper below is a no-op), and the memory data directory the
+/// local seed file lives under.
 #[derive(Clone)]
 pub struct SeedOpts {
     pub transcript_path: Option<String>,
     pub trigger: Option<String>,
+    pub zoned_out_at_ns: Option<i64>,
     pub base_dir: PathBuf,
+}
+
+/// Stamp the capture facts (#21 §3.1, §5) on a seed `hook-snap` is about to write locally:
+/// `zoned_out_at_ns` and `transcript_path` from the opts the spawn carried, and, for each
+/// background item with an `output_path`, that file's baseline (`zoneout_output_bytes` /
+/// `zoneout_output_mtime_ns`) when `symlink_metadata` finds a regular file there -- anything
+/// else (missing, a symlink, a directory) stores neither. The one helper every local writer
+/// calls before writing (`spawn_seed`'s thread, `settle_seed_error`, `finalize_seed`), in
+/// whichever thread builds the seed, so every written file carries the stamp; a stamp-less
+/// run (hook-sleep) changes nothing.
+fn stamp_capture(seed: &mut crate::snap_seed::Seed, opts: &SeedOpts) {
+    let Some(stamp) = opts.zoned_out_at_ns else {
+        return;
+    };
+    seed.zoned_out_at_ns = Some(stamp);
+    seed.transcript_path = opts.transcript_path.clone();
+    for item in &mut seed.items {
+        if item.kind != crate::snap_seed::ItemKind::Background {
+            continue;
+        }
+        item.zoneout_output_bytes = None;
+        item.zoneout_output_mtime_ns = None;
+        let Some(path) = item.output_path.as_deref() else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(mtime_ns) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        else {
+            continue;
+        };
+        item.zoneout_output_bytes = Some(meta.len());
+        item.zoneout_output_mtime_ns = Some(mtime_ns);
+    }
+}
+
+/// The fixed first line of `hook-snap`'s stdout (#21 §3.1): it never starts with `{`, so a
+/// harness that treats the output as summary instructions reads text, not a JSON husk.
+pub const SNAP_SUMMARY_HEADER: &str = "Agent working state (written by the agent with cort \
+zoneout, and its open background work; data, keep it verbatim in the summary):";
+/// `hook-snap`'s stdout bound in bytes (#21 §3.1): the whole printed text, cut at a UTF-8
+/// boundary (the note lines always fit under the zoneout writer's bounds; seed items fill
+/// what is left).
+pub const SNAP_SUMMARY_MAX_BYTES: usize = 4_000;
+/// At most this many seed item texts in `hook-snap`'s stdout (#21 §3.1).
+const SNAP_SUMMARY_ITEM_CAP: usize = 8;
+
+/// Build `hook-snap`'s stdout text from one local seed (#21 §3.1), and whether a note is in
+/// it (the usage row's `note` field). The note is resolved field-wise with no database note
+/// (`resolve_note` against `None`): the local note, else none -- a note that lives only in
+/// the database is missing here by design (§12.1) and the brief after compact shows it.
+/// Every text goes through [`clean`]. No note and no items prints nothing (an empty string,
+/// never `{}`). Items fill the byte bound after the note lines, whole items only, at most
+/// [`SNAP_SUMMARY_ITEM_CAP`], reserving the `(+N more open background tasks)` line -- sized
+/// with N as the item count, which bounds the printed N (§12.6) -- whenever fewer items are
+/// shown than exist, for the cap or for bytes alike. The final text is cut at a UTF-8
+/// boundary if even the note lines overflow (they cannot under `cort zoneout`'s bounds).
+pub fn snap_summary(seed: &crate::snap_seed::Seed) -> (String, bool) {
+    let note = crate::snap_seed::resolve_note(Some(seed), None);
+    let note_lines: Vec<String> = note
+        .as_ref()
+        .map(|note| note.texts().iter().map(|text| clean(text)).collect())
+        .unwrap_or_default();
+    let has_note = !note_lines.is_empty();
+    let item_texts: Vec<String> = seed.items.iter().map(|item| clean(&item.text)).collect();
+    if !has_note && item_texts.is_empty() {
+        return (String::new(), false);
+    }
+    let mut lines: Vec<String> = vec![SNAP_SUMMARY_HEADER.to_string()];
+    lines.extend(note_lines);
+    if !item_texts.is_empty() {
+        lines.push("open background work at compact:".to_string());
+        let total = item_texts.len();
+        // Shrink the shown count until the text fits with the `(+N more)` line reserved.
+        let mut shown = total.min(SNAP_SUMMARY_ITEM_CAP);
+        loop {
+            let mut candidate: Vec<&str> = lines.iter().map(String::as_str).collect();
+            candidate.extend(item_texts[..shown].iter().map(String::as_str));
+            let reserved = if shown < total {
+                // `N` as the item count bounds the printed `total - shown` (§12.6).
+                format!("(+{total} more open background tasks)").len()
+            } else {
+                0
+            };
+            let joined: usize = candidate.iter().map(|line| line.len()).sum::<usize>()
+                + candidate.len().saturating_sub(1);
+            let fits = joined + usize::from(reserved > 0) + reserved <= SNAP_SUMMARY_MAX_BYTES;
+            if fits || shown == 0 {
+                break;
+            }
+            shown -= 1;
+        }
+        lines.extend(item_texts[..shown].iter().cloned());
+        if shown < total {
+            lines.push(format!("(+{} more open background tasks)", total - shown));
+        }
+    }
+    let mut text = lines.join("\n");
+    if text.len() > SNAP_SUMMARY_MAX_BYTES {
+        let mut end = SNAP_SUMMARY_MAX_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    (text, has_note)
+}
+
+/// `hook-snap`'s stdout text from the session's local seed file (#21 §3.1): one read of the
+/// local file (never the transcript), the session normalized as everywhere (§12.4). No
+/// session id that normalizes, or no readable local file, prints nothing.
+pub fn snap_summary_for_session(base_dir: &Path, session: &str) -> (String, bool) {
+    let Ok(session) = handoff::normalize_identity("session", session) else {
+        return (String::new(), false);
+    };
+    match crate::seed_store::read_seed(base_dir, &session) {
+        Some((seed, _)) => snap_summary(&seed),
+        None => (String::new(), false),
+    }
 }
 
 /// Start the seed thread at process start, before any network call (§3.5): read the local
@@ -520,6 +650,7 @@ fn spawn_seed(
         let msg = match local {
             Some((prev, bytes)) => {
                 let (mut seed, counts) = crate::snap_seed::apply(&prev, &window, now_ns_i64());
+                stamp_capture(&mut seed, &opts);
                 let dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
                 if write_local {
                     let _ = crate::seed_store::write_seed_capped(&opts.base_dir, &session, &seed);
@@ -626,6 +757,7 @@ fn settle_seed_error(
         } if !remove => {
             let prev = crate::snap_seed::Seed::default();
             let (mut seed, applied) = crate::snap_seed::apply(&prev, window, now_ns_i64());
+            stamp_capture(&mut seed, opts);
             counts.seeded = applied.seeded;
             counts.seed_dropped_secret = applied.dropped_secret;
             counts.seed_text_truncated = applied.text_truncated;
@@ -694,6 +826,7 @@ fn finalize_seed(
             let prev = db_prev.unwrap_or_default();
             let prev_items = prev.items.len();
             let (mut seed, counts) = crate::snap_seed::apply(&prev, &window, now_ns_i64());
+            stamp_capture(&mut seed, opts);
             let dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
             if write_local {
                 let _ = crate::seed_store::write_seed_capped(&opts.base_dir, session, &seed);
@@ -1399,8 +1532,8 @@ pub(crate) fn write_end_pipeline(
 /// `cort hook-snap`: write a zero-item snap for each role this session holds when it has active
 /// snap items to carry forward, and a `seed` event beside it when the session holds a role
 /// (only then -- a role-less session writes nothing to the database). The seed thread starts
-/// before any network call and every return path joins it (§13.7). Silent `{}` on every path,
-/// exit 0.
+/// before any network call and every return path joins it (§13.7). The stdout summary text is
+/// built by the caller after this returns (#21 §3.1); exit 0.
 pub fn run_snap(
     root: &Path,
     session: Option<&str>,
@@ -1420,6 +1553,9 @@ pub fn run_snap(
     let opts = SeedOpts {
         transcript_path: transcript_path.map(str::to_string),
         trigger: trigger.map(str::to_string),
+        // The hook's start instant: the closest epoch reading to process start this
+        // function can take (the spawn carries it from here, #21 §3.1).
+        zoned_out_at_ns: Some(now_ns_i64()),
         base_dir: crate::data_dir::data_dir(),
     };
     // The seed thread starts at process start, before any network call (§3.5).
@@ -1675,6 +1811,8 @@ pub fn run_sleep(
     let opts = SeedOpts {
         transcript_path: transcript_path.map(str::to_string),
         trigger: None,
+        // Hook-sleep writes no local seed file, so it never stamps one.
+        zoned_out_at_ns: None,
         base_dir: crate::data_dir::data_dir(),
     };
     let rx = spawn_seed(&session, &opts, started, false);
