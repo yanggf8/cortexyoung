@@ -349,6 +349,7 @@ dependencies = [
  "clap",
  "globset",
  "ignore",
+ "libc",
  "regex",
  "rusqlite",
  "rustls",

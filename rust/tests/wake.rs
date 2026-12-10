@@ -943,6 +943,12 @@ impl Bin {
         let root = temp.path().canonicalize().unwrap().join("repo");
         fs::create_dir(&root).unwrap();
         git_origin(&root, "wake-bin");
+        // A compact brief calls `aib` (#21 §4.2): the fake, under that name, with nothing pending,
+        // so no run here reaches the real board.
+        let aib_dir = root.parent().unwrap().join("aib-bin");
+        fs::create_dir(&aib_dir).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_aib"), aib_dir.join("aib")).unwrap();
+        fs::write(aib_dir.join("pending.json"), r#"{"name":"t","boards":[]}"#).unwrap();
         Bin {
             data: root.parent().unwrap().join("data"),
             cache: root.parent().unwrap().join("cache"),
@@ -971,7 +977,19 @@ impl Bin {
         command
             .args([subcommand, "--harness", "claude-code"])
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(self.root.parent().unwrap().join("aib-bin")).chain(
+                        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+                    ),
+                )
+                .unwrap(),
+            )
+            .env(
+                "FAKE_AIB_JSON",
+                self.root.parent().unwrap().join("aib-bin/pending.json"),
+            )
             .env("HOME", self.root.parent().unwrap())
             .env("CORT_MEMORY_DIR", &self.data)
             .env("CORT_CACHE_DIR", &self.cache)
@@ -2501,6 +2519,8 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
         .unwrap();
     assert!(brief.contains(secret_item), "{brief}");
     assert!(brief.contains("probe ok"), "{brief}");
+    // The board came from the fake `aib` on PATH, never the real board.
+    assert!(brief.contains("board: 0 pending"), "{brief}");
 
     let rows = bin.rows("hook-wake");
     assert_eq!(rows.len(), 1, "{rows:?}");

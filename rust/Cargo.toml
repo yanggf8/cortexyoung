@@ -23,6 +23,11 @@ path = "src/bin/fake_ast_grep.rs"
 name = "fake_gate"
 path = "src/bin/fake_gate.rs"
 
+# Dev-only stand-in for the `aib` board client (#21 §4.2); never copied into the installed payload.
+[[bin]]
+name = "fake_aib"
+path = "src/bin/fake_aib.rs"
+
 # Repo-local upgrader: diagnoses an existing install and brings it to what THIS tree
 # requires. Never installed — it runs the new tree's code, so it belongs to the tree.
 [[bin]]
@@ -64,6 +69,11 @@ ignore = "0.4"
 # comments elsewhere in the file -- the same "everything else survives byte-identical" guarantee
 # settings.rs already holds for the JSON side. It is what `cargo` itself uses to edit Cargo.toml.
 toml_edit = "0.25"
+
+[target.'cfg(unix)'.dependencies]
+# Already locked transitively; waitid's platform-specific siginfo layout must come from
+# libc so the board group can be killed before its leader is reaped.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

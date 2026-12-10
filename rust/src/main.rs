@@ -6797,6 +6797,7 @@ fn main() {
                     std::thread::sleep(exit_at.saturating_duration_since(Instant::now()));
                 }
                 cort::probe::kill_active_probe_group();
+                cort::zonein::kill_active_board_group();
                 std::process::exit(0);
             });
     }

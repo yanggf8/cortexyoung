@@ -3,18 +3,20 @@
 //! `cort zonein` verb (the same code as `cort wake --source compact` reduced to the note and
 //! seeded sections).
 //!
-//! The board part is an *input* to this renderer, never a call made here: in z3 every live path
-//! passes [`BoardView::skipped`], and the seams pass any board result so every degraded/full
-//! shape of §4/§12.9 is testable without spawning `aib`. The real `aib pending` call is z4.
+//! The board part is an input to the pure renderer. Live paths run `aib pending` under a
+//! two-second bound; seams pass the result so every degraded/full shape is testable
+//! without spawning `aib`.
 //! The transcript scan is likewise an input ([`ScanInput`]) except on the live paths, where
 //! [`spawn_scan`]/[`join_scan`] run it on a thread bounded at 1500 ms read / 2500 ms join (§6),
 //! started inside `wake()` before the main network read.
 
 use crate::snap_seed::{ItemKind, Note, SeedItem};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The transcript scan's read bound, from the scan thread's start (§6): the same 1500 ms
@@ -76,7 +78,7 @@ pub struct BoardMessage {
 /// `no_aib`, `exit_2`, `exit_3`, `timeout`, `exit_other`, `bad_json`), the messages it
 /// returned, the totals over *all* of them (never just the listed ones, §12.8), whether any
 /// board's receipt was null (the `+` mark), and the unavailable reason phrase for the
-/// failure lines. In z3 the only live value is [`BoardView::skipped`].
+/// failure lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardView {
     pub outcome: &'static str,
@@ -88,7 +90,7 @@ pub struct BoardView {
 }
 
 impl BoardView {
-    /// The z3 stand-in (§8 row z3): no board call is made yet. Its full line is
+    /// No board call was made. Its full line is
     /// `board: skipped` (the §4.2 failure-line shape) and its degraded segment `board skipped`.
     pub fn skipped() -> BoardView {
         BoardView {
@@ -125,7 +127,7 @@ impl Default for BoardView {
 }
 
 /// Which side reads a `wake()` run takes (§6): `Live` from `wake::run` (the hook) and the
-/// `cort wake` / `cort zonein` CLI entries only -- it starts the scan thread inside `wake()`
+/// `cort wake` / `cort zonein` CLI entries only -- it starts both threads inside `wake()`
 /// when the source is compact, the zonein view applies and a project was resolved, and never
 /// spawns otherwise. `Provided` from every seam: the scan and board results ride in as
 /// inputs and nothing is spawned.
@@ -594,6 +596,386 @@ pub fn build_counts(
     build_counts_with_states(note, states.as_deref(), board, scan_outcome, now_ns)
 }
 
+// ---------------------------------------------------------------------------
+// The board (§4.2): one `aib pending` child, its kill slot, and the reading of its answer.
+// ---------------------------------------------------------------------------
+
+/// The board call's bound, from its start.
+pub const BOARD_BOUND: Duration = Duration::from_secs(2);
+/// How much of `aib`'s stdout is kept. Past it the read is drained and counts as `bad json`.
+pub const BOARD_OUTPUT_CAP: usize = 1024 * 1024;
+/// What the join allows past [`BOARD_BOUND`] for the board thread to kill, reap and report.
+const BOARD_JOIN_GRACE: Duration = Duration::from_millis(300);
+const BOARD_POLL: Duration = Duration::from_millis(5);
+/// How long a finished child's stdout, and a killed child's reap, are waited for.
+const BOARD_END_GRACE: Duration = Duration::from_millis(500);
+const TITLE_BYTES: usize = 80;
+
+/// The one place that knows whether a board child exists. The spawn happens while the lock
+/// is held and the reap clears `pgid` under it, so a canceller never meets a child the slot
+/// does not know, nor signals a group that was already reaped.
+#[derive(Debug, Default)]
+pub struct BoardSlot {
+    pub cancelled: bool,
+    pub pgid: Option<i32>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stop a board call: no spawn from now on, and the running group, if any, is killed.
+pub fn cancel_board(slot: &Mutex<BoardSlot>) {
+    let mut held = locked(slot);
+    held.cancelled = true;
+    if let Some(pgid) = held.pgid.take() {
+        crate::probe::kill_group(pgid as u32);
+    }
+}
+
+struct ActiveBoard {
+    /// The watchdog fired: a call registered from now on starts cancelled.
+    ended: bool,
+    slot: Option<Arc<Mutex<BoardSlot>>>,
+}
+
+/// The live board call's slot, for the `hook-wake` watchdog. Its own slot, never the
+/// probes': the two run together.
+static ACTIVE_BOARD_PGID: Mutex<ActiveBoard> = Mutex::new(ActiveBoard {
+    ended: false,
+    slot: None,
+});
+
+/// Called by the `hook-wake` watchdog before it exits the process.
+pub fn kill_active_board_group() {
+    let mut active = locked(&ACTIVE_BOARD_PGID);
+    active.ended = true;
+    if let Some(slot) = &active.slot {
+        cancel_board(slot);
+    }
+}
+
+/// How one `aib` call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardEnd {
+    /// The exit code; a death by signal reads as `128 + signal`.
+    Exited(i32),
+    TimedOut,
+    /// It could not be started: no `aib` on `PATH`.
+    NoAib,
+    /// The slot was cancelled: the caller is leaving.
+    Cancelled,
+}
+
+/// What one `aib` call left behind.
+#[derive(Clone, Debug)]
+pub struct BoardRun {
+    pub end: BoardEnd,
+    pub stdout: Vec<u8>,
+    /// More than [`BOARD_OUTPUT_CAP`] bytes came.
+    pub overflowed: bool,
+}
+
+impl BoardRun {
+    fn without_output(end: BoardEnd) -> BoardRun {
+        BoardRun {
+            end,
+            stdout: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+fn aib_command() -> Command {
+    let mut command = Command::new("aib");
+    command.args(["pending", "--all-boards", "--to-me", "--json"]);
+    command
+}
+
+/// Run one board command in its own process group under `bound`, registering it in `slot`.
+/// The whole group is killed on the bound, and again when the leader exits: `aib` is a
+/// wrapper, and nothing it started may outlive the call or hold the pipe.
+pub fn run_board(mut command: Command, slot: &Mutex<BoardSlot>, bound: Duration) -> BoardRun {
+    let deadline = Instant::now() + bound;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = {
+        let mut held = locked(slot);
+        if held.cancelled {
+            return BoardRun::without_output(BoardEnd::Cancelled);
+        }
+        let Ok(child) = command.spawn() else {
+            return BoardRun::without_output(BoardEnd::NoAib);
+        };
+        held.pgid = Some(child.id() as i32);
+        child
+    };
+    let pipe = child.stdout.take();
+    let kept = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+    let shared = Arc::clone(&kept);
+    let (sent, got) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        if let Some(mut pipe) = pipe {
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut out = locked(&shared);
+                        let room = BOARD_OUTPUT_CAP - out.0.len();
+                        out.0.extend_from_slice(&buf[..n.min(room)]);
+                        out.1 |= n > room;
+                    }
+                }
+            }
+        }
+        let _ = sent.send(());
+    });
+    let end = loop {
+        {
+            // The reap and the clearing of `pgid` are one step under the lock.
+            let mut held = locked(slot);
+            match board_exited(&mut child) {
+                Ok(true) => {
+                    if held.pgid.take().is_some() {
+                        crate::probe::kill_group(child.id());
+                    }
+                    let status = child.wait();
+                    break if held.cancelled {
+                        BoardEnd::Cancelled
+                    } else {
+                        status.map_or(BoardEnd::TimedOut, |status| {
+                            BoardEnd::Exited(exit_code(status))
+                        })
+                    };
+                }
+                Ok(false) if Instant::now() < deadline => {}
+                _ => {
+                    if held.pgid.take().is_some() {
+                        crate::probe::kill_group(child.id());
+                    }
+                    drop(held);
+                    let reap_by = Instant::now() + BOARD_END_GRACE;
+                    while Instant::now() < reap_by && !matches!(child.try_wait(), Ok(Some(_))) {
+                        std::thread::sleep(BOARD_POLL);
+                    }
+                    break BoardEnd::TimedOut;
+                }
+            }
+        }
+        std::thread::sleep(BOARD_POLL);
+    };
+    let _ = got.recv_timeout(BOARD_END_GRACE);
+    let (stdout, overflowed) = std::mem::take(&mut *locked(&kept));
+    BoardRun {
+        end,
+        stdout,
+        overflowed,
+    }
+}
+
+/// Detect exit without reaping: the leader pins its pid until the group has been swept.
+/// Holding the slot lock across this check, kill and wait also excludes a late canceller.
+#[cfg(unix)]
+fn board_exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    // SAFETY: zero is a valid initial siginfo_t; waitid writes it through a live pointer.
+    // WNOWAIT keeps this process's child waitable, preventing reuse of its pid/group id.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == -1
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(info.si_pid() != 0)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn board_exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(-1)
+}
+
+/// The live board call: started beside the transcript scan, joined before rendering. It is
+/// also the guard: dropping it, on any path, cancels the call and kills its group.
+pub(crate) struct BoardCall {
+    slot: Arc<Mutex<BoardSlot>>,
+    started: Instant,
+    rx: mpsc::Receiver<BoardRun>,
+}
+
+impl BoardCall {
+    pub(crate) fn start() -> BoardCall {
+        let slot = Arc::new(Mutex::new(BoardSlot::default()));
+        {
+            let mut active = locked(&ACTIVE_BOARD_PGID);
+            locked(&slot).cancelled = active.ended;
+            active.slot = Some(Arc::clone(&slot));
+        }
+        let started = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let theirs = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let _ = tx.send(run_board(aib_command(), &theirs, BOARD_BOUND));
+        });
+        BoardCall { slot, started, rx }
+    }
+
+    /// The board's answer, `new` marks judged against `stamp_ns`.
+    pub(crate) fn join(&self, stamp_ns: Option<i64>) -> BoardView {
+        let wait = (self.started + BOARD_BOUND + BOARD_JOIN_GRACE)
+            .saturating_duration_since(Instant::now());
+        let run = self.rx.recv_timeout(wait).unwrap_or_else(|_| {
+            cancel_board(&self.slot);
+            BoardRun::without_output(BoardEnd::TimedOut)
+        });
+        board_view(&run, stamp_ns)
+    }
+}
+
+impl Drop for BoardCall {
+    fn drop(&mut self) {
+        cancel_board(&self.slot);
+    }
+}
+
+/// One finished call as the renderer's input (§4.2, §12.8).
+pub fn board_view(run: &BoardRun, stamp_ns: Option<i64>) -> BoardView {
+    let unavailable = |outcome: &'static str, reason: Option<String>| BoardView {
+        outcome,
+        reason,
+        ..BoardView::skipped()
+    };
+    let code = match run.end {
+        BoardEnd::Cancelled => return BoardView::skipped(),
+        BoardEnd::NoAib => return unavailable("no_aib", None),
+        BoardEnd::TimedOut => return unavailable("timeout", None),
+        BoardEnd::Exited(2) => return unavailable("exit_2", None),
+        BoardEnd::Exited(code @ (0 | 3)) => code,
+        BoardEnd::Exited(code) => {
+            return unavailable("exit_other", Some(format!("exit {code}")));
+        }
+    };
+    let outcome = if code == 0 { "ok" } else { "exit_3" };
+    if run.overflowed {
+        return unavailable("bad_json", None);
+    }
+    // Exit 3 with nothing printed is every board failing, never bad json.
+    if code == 3 && run.stdout.iter().all(u8::is_ascii_whitespace) {
+        return unavailable(outcome, None);
+    }
+    let Some((mut read, plus)) = read_pending(&run.stdout) else {
+        return unavailable("bad_json", None);
+    };
+    // Ids are per board, so only the time orders messages across boards.
+    read.sort_by_key(|(created_ms, _)| std::cmp::Reverse(*created_ms));
+    let messages: Vec<BoardMessage> = read
+        .into_iter()
+        .map(|(created_ms, mut message)| {
+            message.is_new = stamp_ns
+                .is_some_and(|stamp| i128::from(created_ms) * 1_000_000 > i128::from(stamp));
+            message
+        })
+        .collect();
+    BoardView {
+        outcome,
+        reason: None,
+        pending: messages.len(),
+        new: messages.iter().filter(|message| message.is_new).count(),
+        plus,
+        messages,
+    }
+}
+
+/// `{"boards":[{"board","receipt","pending":[{id,author,body,created_at}]}]}` as messages
+/// with their `created_at` (milliseconds), deduplicated by `(board, id)`, and whether any
+/// board's receipt was null. `None` is not that shape.
+fn read_pending(stdout: &[u8]) -> Option<(Vec<(i64, BoardMessage)>, bool)> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    let mut seen = BTreeSet::new();
+    let mut messages = Vec::new();
+    let mut plus = false;
+    for entry in value.get("boards")?.as_array()? {
+        let board = entry.get("board")?.as_str()?;
+        plus |= entry.get("receipt").is_some_and(Value::is_null);
+        for message in entry.get("pending")?.as_array()? {
+            let id = message.get("id")?.as_i64()?;
+            let created_ms = message.get("created_at")?.as_i64()?;
+            if !seen.insert((board.to_string(), id)) {
+                continue;
+            }
+            let author = message.get("author")?.as_str()?;
+            let body = message.get("body")?.as_str()?;
+            messages.push((
+                created_ms,
+                BoardMessage {
+                    board: board.to_string(),
+                    id: id.to_string(),
+                    author: author.to_string(),
+                    title: board_title(body),
+                    is_new: false,
+                },
+            ));
+        }
+    }
+    Some((messages, plus))
+}
+
+/// `aib read --titles`' rule: the first line that is neither blank nor a `To:` header, a
+/// bare `Re #N` line joined with the one after it, cut to [`TITLE_BYTES`].
+fn board_title(body: &str) -> String {
+    let mut lines = body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(body)
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line
+                    .get(..3)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("to:"))
+        });
+    let Some(first) = lines.next() else {
+        return "(no title)".to_string();
+    };
+    let is_re = first
+        .strip_prefix("Re #")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let mut title = match lines.next().filter(|_| is_re) {
+        Some(next) => format!("{first} {next}"),
+        None => first.to_string(),
+    };
+    let mut end = title.len().min(TITLE_BYTES);
+    while !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    title.truncate(end);
+    title
+}
+
 /// Start the transcript scan thread (§6): it reads the window at [`SCAN_READ_BOUND`] from
 /// `started` and scans what it read -- a partial read still counts (§4.1) -- then sends the
 /// ends and outcome. No path, or a window that reads as no transcript, is `no_path`.
@@ -694,8 +1076,7 @@ impl Outcome {
 /// seeded sections, read-only (it never claims, renews or releases a lease and never runs
 /// probes -- `wake`'s zonein-only mode). When the database is absent or the read fails it
 /// prints from the local file alone, then `roles: unavailable (<failure_outcome word>)`,
-/// role unknown, and still exits 0 through its caller. The board part in z3 is `skipped`
-/// on every path.
+/// role unknown, and still exits 0 through its caller. The board runs on degraded paths too.
 pub fn run(input: &Input) -> Result<Outcome, String> {
     let session =
         crate::handoff::normalize_identity("session", input.session.as_deref().unwrap_or(""))?;
@@ -754,12 +1135,13 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
 /// neither `continuing (no role)` nor `snap: none` prints), the scan still run against the
 /// stored transcript path when a stamp is present, then the one `roles:` line.
 fn degraded(session: String, word: &str) -> Outcome {
-    let board = BoardView::skipped();
+    let call = BoardCall::start();
     let local = crate::seed_store::read_seed(&crate::data_dir::data_dir(), &session)
         .map(|(seed, _bytes)| seed);
     let roles_line = format!("roles: unavailable ({word})");
     match local {
         None => {
+            let board = call.join(None);
             let mut lines = vec![
                 "note: none".to_string(),
                 "zonein: no seed for this session".to_string(),
@@ -781,6 +1163,7 @@ fn degraded(session: String, word: &str) -> Outcome {
                 }
                 None => ScanInput::default(),
             };
+            let board = call.join(seed.zoned_out_at_ns);
             let (note_full, _) = render_note_section(
                 seed.note.as_ref(),
                 &session,

@@ -2617,12 +2617,12 @@ fn wake(
     // The trimmed identity session is the canonical one every lookup below uses
     // (the local seed file and the db seed event included), never the raw argument.
     let session = identity.session.as_str();
-    // The zonein side reads (§6): `Live` starts the transcript scan thread here -- after the
+    // The zonein side reads (§6): `Live` starts the scan and board threads here -- after the
     // project and identity, before the main network read -- only on compact under the
-    // zonein gate, so the read overlaps the pipeline instead of following it. The board part
-    // is `skipped` in z3 on every live path; `Provided` spawns nothing.
-    let (mut live_scan, mut provided_scan, board) = match sides {
-        crate::zonein::SideReads::Provided(scan, board) => (None, Some(scan), board),
+    // zonein gate, so both reads overlap the pipeline. `Provided` spawns nothing.
+    // Keep the board guard alive through every fallible operation below.
+    let (mut live_scan, mut provided_scan, live_board, mut board) = match sides {
+        crate::zonein::SideReads::Provided(scan, board) => (None, Some(scan), None, board),
         crate::zonein::SideReads::Live => {
             let handle = (source == Source::Compact && zonein_gate(source, harness)).then(|| {
                 let stored = seed_base.as_ref().and_then(|base| {
@@ -2637,7 +2637,14 @@ fn wake(
                 let rx = crate::zonein::spawn_scan(path, started);
                 (started, rx)
             });
-            (handle, None, crate::zonein::BoardView::skipped())
+            let board_call = (source == Source::Compact && zonein_gate(source, harness))
+                .then(crate::zonein::BoardCall::start);
+            (
+                handle,
+                None,
+                board_call,
+                crate::zonein::BoardView::skipped(),
+            )
         }
     };
     let stmts = [
@@ -2979,6 +2986,9 @@ fn wake(
             None
         };
 
+    if let Some(call) = &live_board {
+        board = call.join(own_seed.as_ref().and_then(|seed| seed.zoned_out_at_ns));
+    }
     let view = View {
         session,
         host: &identity.host,

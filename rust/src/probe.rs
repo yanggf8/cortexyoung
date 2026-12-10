@@ -184,14 +184,14 @@ extern "C" {
 /// within microseconds). A child that leaves the group on its own (setsid/daemonize) is
 /// outside this reach entirely.
 #[cfg(unix)]
-fn kill_group(leader: u32) {
+pub(crate) fn kill_group(leader: u32) {
     // SAFETY: kill(2) is an async-signal-safe syscall whose arguments are plain integers;
     // the return is deliberately ignored (ESRCH means the group is already gone).
     unsafe { kill(-(leader as c_int), 9) };
 }
 
 #[cfg(not(unix))]
-fn kill_group(leader: u32) {
+pub(crate) fn kill_group(leader: u32) {
     // Without process groups only the leader can be signalled; a non-unix build still
     // reaps it below and never leaves a zombie of its own.
     let _ = leader;

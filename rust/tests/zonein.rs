@@ -14,13 +14,16 @@ use cort::role_store::{self, Identity};
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem};
 use cort::wake::{self, Source};
-use cort::zonein::{BoardMessage, BoardView, ScanInput, SideReads};
+use cort::zonein::{
+    run_board, BoardEnd, BoardMessage, BoardRun, BoardSlot, BoardView, ScanInput, SideReads,
+    BOARD_OUTPUT_CAP,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_ns() -> i128 {
@@ -785,6 +788,27 @@ struct Bin {
     data: PathBuf,
     cache: PathBuf,
     db_path: PathBuf,
+    /// `PATH` for the `cort` runs: the directory holding the fake `aib` first.
+    path: std::ffi::OsString,
+    /// The fake's knobs (`FAKE_AIB_*`), plus any test hook a case sets.
+    envs: Vec<(&'static str, String)>,
+    /// What the fake prints; an empty pending list until a test writes its own.
+    board_json: PathBuf,
+}
+
+/// A directory holding the `fake_aib` test bin under the name `aib`, so no run here ever
+/// reaches the real board (§4.2).
+fn fake_aib_dir(base: &Path) -> PathBuf {
+    let dir = base.join("aib-bin");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_aib"), dir.join("aib")).unwrap();
+    dir
+}
+
+fn first_on_path(dir: &Path) -> std::ffi::OsString {
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&host)))
+        .unwrap()
 }
 
 impl Bin {
@@ -796,7 +820,13 @@ impl Bin {
         let root = temp.path().canonicalize().unwrap().join("repo");
         fs::create_dir(&root).unwrap();
         git_origin(&root, "zonein-bin");
+        let aib_dir = fake_aib_dir(root.parent().unwrap());
+        let board_json = root.parent().unwrap().join("board.json");
+        fs::write(&board_json, r#"{"name":"t","boards":[]}"#).unwrap();
         Bin {
+            path: first_on_path(&aib_dir),
+            envs: vec![("FAKE_AIB_JSON", board_json.display().to_string())],
+            board_json,
             data: root.parent().unwrap().join("data"),
             cache: root.parent().unwrap().join("cache"),
             db_path: root.parent().unwrap().join("wake.db"),
@@ -833,7 +863,8 @@ impl Bin {
         Command::new(env!("CARGO_BIN_EXE_cort"))
             .args(args)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", &self.path)
+            .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("HOME", self.root.parent().unwrap())
             .env("CORT_MEMORY_DIR", &self.data)
             .env("CORT_CACHE_DIR", &self.cache)
@@ -853,7 +884,8 @@ impl Bin {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cort"))
             .args(args)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", &self.path)
+            .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("HOME", self.root.parent().unwrap())
             .env("CORT_MEMORY_DIR", &self.data)
             .env("CORT_CACHE_DIR", &self.cache)
@@ -957,11 +989,8 @@ fn zonein_without_a_database_prints_local_and_roles_unavailable() {
     );
     assert_eq!(payload["counts"]["finished"], json!(1));
     assert_eq!(payload["counts"]["scan_outcome"], json!("ok"));
-    assert_eq!(payload["counts"]["board_outcome"], json!("skipped"));
-    assert!(
-        payload["counts"].get("board_pending").is_none(),
-        "{payload}"
-    );
+    assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
+    assert_eq!(payload["counts"]["board_pending"], json!(0), "{payload}");
     assert!(payload["counts"]["note_age_s"].is_number(), "{payload}");
 
     // Lean prints the same lines.
@@ -1012,12 +1041,12 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
         json!([
             "note: none",
             "zonein: no seed for this session",
-            "board: skipped"
+            "board: 0 pending"
         ])
     );
     let counts = &payload["counts"];
     assert_eq!(counts["note"], json!(0));
-    assert_eq!(counts["board_outcome"], json!("skipped"));
+    assert_eq!(counts["board_outcome"], json!("ok"));
     assert!(counts.get("scan_outcome").is_none(), "{counts}");
     assert!(counts.get("note_age_s").is_none(), "{counts}");
     assert!(counts.get("finished").is_none(), "{counts}");
@@ -1348,8 +1377,8 @@ fn hook_wake_compact_scans_the_payload_transcript_first() {
     assert_eq!(row["wakeups"], json!(0), "{row}");
     assert_eq!(row["note"], json!(1), "{row}");
     assert!(row["note_age_s"].is_number(), "{row}");
-    assert_eq!(row["board_outcome"], json!("skipped"), "{row}");
-    assert!(row.get("board_pending").is_none(), "{row}");
+    assert_eq!(row["board_outcome"], json!("ok"), "{row}");
+    assert_eq!(row["board_pending"], json!(0), "{row}");
 
     // No payload path: the stored path is used, so only b0beta finished.
     let payload = json!({
@@ -1432,4 +1461,759 @@ fn stamped_compact_suppresses_snap_none_without_items_or_a_note() {
         "{t}"
     );
     assert!(t.contains("note: none written before this compact"), "{t}");
+}
+
+// ---------------------------------------------------------------------------
+// The board (#21 §4.2, §12.8, §12.9): the live call against the fake `aib`.
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    (now_ns() / 1_000_000) as i64
+}
+
+fn wire(id: i64, body: &str, created_at: i64) -> Value {
+    json!({"id": id, "author": "alice", "body": body, "created_at": created_at})
+}
+
+/// Whether `pid` still exists, asked of `kill -0` (works on every unix the fleet runs).
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// The hanging fake's own child pid: wait for the file, then for the process to be gone
+/// within 5 s (§4.2). It would otherwise sleep 60 s.
+fn assert_board_child_gone(pidfile: &Path) {
+    let pid = fs::read_to_string(pidfile).expect("the fake aib ran and recorded its child");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(pid.trim()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "board child {pid} outlived the call"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Bin {
+    fn write_board(&self, boards: Value) {
+        fs::write(
+            &self.board_json,
+            json!({"name": "t", "boards": boards}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Make the fake hang with a child of its own; returns the child's pid file.
+    fn hang_board(&mut self) -> PathBuf {
+        let pidfile = self.root.parent().unwrap().join("board.pid");
+        self.envs.push(("FAKE_AIB_HANG", "1".into()));
+        self.envs
+            .push(("FAKE_AIB_PIDFILE", pidfile.display().to_string()));
+        pidfile
+    }
+
+    fn zonein_json(&self) -> Value {
+        let out = self.run(&["zonein", "--session", "s1", "-f", "json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+fn lines_of(payload: &Value) -> Vec<String> {
+    payload["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `cort zonein` runs the real call (§6): newest first, `new` after the stamp, five lines,
+/// the total over every message, and the §7 counts.
+#[test]
+fn zonein_lists_the_board_through_the_live_call() {
+    let bin = Bin::new();
+    bin.write_local("s1", &bin.stamped_seed());
+    let now = now_ms();
+    let old = now - 3_600_000;
+    bin.write_board(json!([
+        {"board": "ops", "receipt": 1, "pending": [
+            wire(2, "oldest", old - 5),
+            wire(3, "older", old - 4),
+            wire(4, "old", old - 3),
+            wire(5, "To: t\nfresh one", now - 2_000),
+        ]},
+        {"board": "dev", "receipt": null, "pending": [
+            wire(1, "freshest", now - 1_000),
+            wire(2, "older still", old - 6),
+        ]},
+    ]));
+    let payload = bin.zonein_json();
+    let lines = lines_of(&payload);
+    let board: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("ops #") || l.starts_with("dev #") || l.starts_with("board:"))
+        .collect();
+    assert_eq!(
+        board,
+        vec![
+            "dev #1 alice [new] freshest",
+            "ops #5 alice [new] fresh one",
+            "ops #4 alice old",
+            "ops #3 alice older",
+            "ops #2 alice oldest",
+            "board: 6+ pending (2 new)",
+        ],
+        "{lines:?}"
+    );
+    assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
+    assert_eq!(payload["counts"]["board_pending"], json!(6));
+    assert_eq!(payload["counts"]["board_new"], json!(2));
+}
+
+/// No `aib` on `PATH` (§4.2): one line, and the counts left out.
+#[test]
+fn zonein_without_aib_says_no_aib() {
+    let mut bin = Bin::new();
+    bin.write_local("s1", &bin.stamped_seed());
+    // A PATH holding git alone.
+    let only_git = bin.root.parent().unwrap().join("only-git");
+    fs::create_dir(&only_git).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .expect("git on PATH");
+    std::os::unix::fs::symlink(git, only_git.join("git")).unwrap();
+    bin.path = only_git.into_os_string();
+    let payload = bin.zonein_json();
+    assert!(
+        lines_of(&payload).contains(&"board: unavailable (no aib)".to_string()),
+        "{payload}"
+    );
+    assert_eq!(payload["counts"]["board_outcome"], json!("no_aib"));
+    assert!(
+        payload["counts"].get("board_pending").is_none(),
+        "{payload}"
+    );
+}
+
+/// Exercise real child exits as well as the pure BoardRun seam. Failure counts must be
+/// absent, while exit 3 counts all partial messages and substitutes its unavailable line.
+#[test]
+fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
+    for (code, body, outcome, line, pending) in [
+        (
+            2,
+            "",
+            "exit_2",
+            "board: unavailable (exit 2: no AIB_NAME, or an aib without pending)",
+            None,
+        ),
+        (
+            3,
+            "",
+            "exit_3",
+            "board: unavailable (exit 3: connection or a board read failed)",
+            Some(0),
+        ),
+        (7, "", "exit_other", "board: unavailable (exit 7)", None),
+        (
+            0,
+            "garbage",
+            "bad_json",
+            "board: unavailable (bad json)",
+            None,
+        ),
+        (
+            3,
+            r#"{"boards":[{"board":"ops","receipt":null,"pending":[{"id":1,"author":"a","body":"partial","created_at":1}]}]}"#,
+            "exit_3",
+            "board: unavailable (exit 3: connection or a board read failed)",
+            Some(1),
+        ),
+    ] {
+        let mut bin = Bin::new();
+        bin.envs.push(("FAKE_AIB_EXIT", code.to_string()));
+        fs::write(&bin.board_json, body).unwrap();
+        let payload = bin.zonein_json();
+        let lines = lines_of(&payload);
+        assert!(lines.contains(&line.to_string()), "{payload}");
+        assert_eq!(payload["counts"]["board_outcome"], json!(outcome));
+        match pending {
+            Some(n) => {
+                assert_eq!(payload["counts"]["board_pending"], json!(n));
+                assert_eq!(payload["counts"]["board_new"], json!(0));
+            }
+            None => {
+                assert!(
+                    payload["counts"].get("board_pending").is_none(),
+                    "{payload}"
+                );
+                assert!(payload["counts"].get("board_new").is_none(), "{payload}");
+            }
+        }
+        if pending == Some(1) {
+            assert!(lines.contains(&"ops #1 a partial".to_string()), "{payload}");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("board:") && line.contains("pending")),
+                "{payload}"
+            );
+        }
+    }
+}
+
+/// A board that never answers (§4.2): the 2 s bound, the timeout line, the whole group dead.
+#[test]
+fn zonein_kills_a_hanging_board_at_its_bound() {
+    let mut bin = Bin::new();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.hang_board();
+    let started = std::time::Instant::now();
+    let payload = bin.zonein_json();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+        "{elapsed:?}"
+    );
+    assert!(
+        lines_of(&payload).contains(&"board: unavailable (timeout)".to_string()),
+        "{payload}"
+    );
+    assert_eq!(payload["counts"]["board_outcome"], json!("timeout"));
+    assert!(payload["counts"].get("board_new").is_none(), "{payload}");
+    assert_board_child_gone(&pidfile);
+}
+
+fn compact_payload(bin: &Bin, source: &str) -> String {
+    json!({
+        "hook_event_name": "SessionStart", "session_id": "s1", "source": source,
+        "model": "glm-5.3", "cwd": bin.root,
+    })
+    .to_string()
+}
+
+/// The hook's compact brief carries the board and its usage row the §7 fields.
+#[test]
+fn hook_wake_compact_carries_the_board() {
+    let bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    bin.write_board(json!([{"board": "ops", "receipt": 1, "pending": [
+        wire(9, "Re #7\nTo: t\nagreed", now_ms() - 1_000),
+    ]}]));
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "compact"),
+    );
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let brief = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains("ops #9 alice [new] Re #7 agreed"), "{brief}");
+    assert!(brief.contains("board: 1 pending (1 new)"), "{brief}");
+    let row = bin.rows("hook-wake").pop().unwrap();
+    assert_eq!(row["board_outcome"], json!("ok"), "{row}");
+    assert_eq!(row["board_pending"], json!(1), "{row}");
+    assert_eq!(row["board_new"], json!(1), "{row}");
+    assert!(!row.to_string().contains("agreed"), "{row}");
+}
+
+/// No other source and no other harness starts the board call (§6): the hanging fake would
+/// record its child if it ran at all.
+#[test]
+fn hook_wake_calls_the_board_only_on_a_claude_code_compact() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.hang_board();
+    for (harness, source) in [
+        ("claude-code", "startup"),
+        ("claude-code", "resume"),
+        ("claude-code", "clear"),
+        ("codex", "compact"),
+        ("kimi", "compact"),
+    ] {
+        let out = bin.run_stdin(
+            &["hook-wake", "--harness", harness],
+            &compact_payload(&bin, source),
+        );
+        assert_eq!(out.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("board"),
+            "{harness} {source}"
+        );
+        assert!(!pidfile.exists(), "{harness} {source} called the board");
+    }
+}
+
+/// The watchdog kills the board group before it ends the process (§4.2): it fires here
+/// before the 2 s bound could.
+#[cfg(debug_assertions)]
+#[test]
+fn hook_wake_watchdog_kills_the_board_group() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.hang_board();
+    bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "1000".into()));
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "compact"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "the watchdog prints nothing");
+    let row = bin.rows("hook-wake").pop().unwrap();
+    assert_eq!(row["hook"], json!("watchdog"), "{row}");
+    assert_board_child_gone(&pidfile);
+}
+
+/// A hook that returns early -- the main read fails after the board call started -- still
+/// kills the group on its way out (§4.2's guard).
+#[cfg(debug_assertions)]
+#[test]
+fn hook_wake_early_error_kills_the_board_group() {
+    let mut bin = Bin::new();
+    bin.configure();
+    // A table of the wrong shape: provisioning leaves it, the role read then fails.
+    rusqlite::Connection::open(&bin.db_path)
+        .unwrap()
+        .execute_batch("CREATE TABLE project_roles (wrong TEXT)")
+        .unwrap();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.hang_board();
+    // Hold the read long enough for the fake to start and record its child.
+    bin.envs
+        .push(("CORT_TEST_WAKE_POST_DELAY_MS", "700".into()));
+    let started = std::time::Instant::now();
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "compact"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let row = bin.rows("hook-wake").pop().unwrap();
+    assert_ne!(row["hook"], json!("injected"), "the read must fail: {row}");
+    assert_ne!(row["hook"], json!("watchdog"), "{row}");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_board_child_gone(&pidfile);
+}
+
+// --- the pure reading of one `aib pending` run ---------------------------------
+
+fn exited(code: i32, stdout: &str) -> BoardRun {
+    BoardRun {
+        end: BoardEnd::Exited(code),
+        stdout: stdout.as_bytes().to_vec(),
+        overflowed: false,
+    }
+}
+
+fn pending_json(boards: Value) -> String {
+    json!({"name": "t", "boards": boards}).to_string()
+}
+
+fn full_board(run: &BoardRun, stamp: Option<i64>) -> Vec<String> {
+    cort::zonein::board_lines(&cort::zonein::board_view(run, stamp), stamp.is_some())
+}
+
+#[test]
+fn board_json_is_deduplicated_sorted_by_time_and_marked_new() {
+    // The stamp falls exactly on 5000 ms: only a later message is new.
+    let stamp = 5_000 * 1_000_000;
+    let run = exited(
+        0,
+        &pending_json(json!([
+            {"board": "a", "receipt": 1, "pending": [
+                wire(90, "high id, old", 1_000),
+                wire(2, "on the stamp", 5_000),
+                wire(3, "just after", 5_001),
+                wire(3, "just after", 5_001),
+            ]},
+            // The same id on another board is another message.
+            {"board": "b", "receipt": 1, "pending": [wire(3, "newest", 9_000)]},
+        ])),
+    );
+    let view = cort::zonein::board_view(&run, Some(stamp));
+    assert_eq!((view.outcome, view.pending, view.new), ("ok", 4, 2));
+    assert_eq!(
+        full_board(&run, Some(stamp)),
+        vec![
+            "b #3 alice [new] newest",
+            "a #3 alice [new] just after",
+            "a #2 alice on the stamp",
+            "a #90 alice high id, old",
+            "board: 4 pending (2 new)",
+        ]
+    );
+    assert_eq!(
+        cort::zonein::board_segment(&view, true),
+        "board 4 pending (2 new)"
+    );
+}
+
+#[test]
+fn board_titles_follow_the_aib_rule() {
+    let long = "中".repeat(40); // 120 bytes: 80 falls inside the 27th character.
+    let bodies = [
+        "\n  \nTo: a,b\nfirst real line\nsecond",
+        "TO: x\ntO: y\n\nshouted header",
+        "Re #12\nTo: x\n\n  the answer  \nmore",
+        "Re #12 inline\nnot joined",
+        "To: x\n\n   \n",
+        long.as_str(),
+    ];
+    let wanted = [
+        "first real line".to_string(),
+        "shouted header".to_string(),
+        "Re #12 the answer".to_string(),
+        "Re #12 inline".to_string(),
+        "(no title)".to_string(),
+        "中".repeat(26),
+    ];
+    for (body, wanted) in bodies.iter().zip(wanted) {
+        let run = exited(
+            0,
+            &pending_json(json!([{"board": "a", "receipt": 1, "pending": [wire(1, body, 1)]}])),
+        );
+        let view = cort::zonein::board_view(&run, None);
+        assert_eq!(view.messages[0].title, wanted, "{body:?}");
+    }
+}
+
+#[test]
+fn board_json_rejects_wrong_message_field_types() {
+    for (field, value) in [
+        ("id", json!("1")),
+        ("created_at", json!(null)),
+        ("author", json!(7)),
+        ("body", json!([])),
+    ] {
+        let mut message = wire(1, "title", 1);
+        message[field] = value;
+        let run = exited(
+            0,
+            &pending_json(json!([
+                {"board":"ops", "receipt":1, "pending":[message]}
+            ])),
+        );
+        assert_eq!(
+            cort::zonein::board_view(&run, None).outcome,
+            "bad_json",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn board_text_is_cleaned_and_only_five_lines_list() {
+    let pending: Vec<Value> = (1..=7)
+        .map(|i| {
+            json!({"id": i, "author": "ev\u{1b}il\nauthor", "body": "ti\u{2028}tle\u{7}",
+                   "created_at": i})
+        })
+        .collect();
+    let run = exited(
+        0,
+        &pending_json(json!([{"board": "o\nps", "receipt": 1, "pending": pending}])),
+    );
+    let lines = full_board(&run, None);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[0], "o ps #7 ev il author ti tle ");
+    assert_eq!(lines[5], "board: 7 pending");
+}
+
+#[test]
+fn a_null_receipt_marks_the_total_and_nothing_pending_reads_zero() {
+    let stamp = Some(1);
+    let run = exited(
+        0,
+        &pending_json(json!([
+            {"board": "a", "receipt": 4, "pending": [wire(1, "t", 5)]},
+            {"board": "b", "receipt": null, "pending": []},
+        ])),
+    );
+    assert_eq!(
+        full_board(&run, stamp).last().unwrap(),
+        "board: 1+ pending (1 new)"
+    );
+    assert_eq!(
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp), true),
+        "board 1+ pending (1 new)"
+    );
+    assert_eq!(
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, None), false),
+        "board 1+ pending"
+    );
+    for boards in [
+        json!([]),
+        json!([{"board": "b", "receipt": null, "pending": []}]),
+    ] {
+        let run = exited(0, &pending_json(boards));
+        assert_eq!(full_board(&run, stamp), vec!["board: 0 pending"]);
+        assert_eq!(
+            cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp), true),
+            "board 0 pending"
+        );
+    }
+}
+
+#[test]
+fn board_failure_lines_and_counts() {
+    let ok_json = pending_json(json!([{"board": "a", "receipt": 1, "pending": [wire(1, "t", 5)]}]));
+    let end = |end: BoardEnd| BoardRun {
+        end,
+        stdout: Vec::new(),
+        overflowed: false,
+    };
+    let overflowed = BoardRun {
+        overflowed: true,
+        ..exited(0, &ok_json)
+    };
+    for (run, outcome, line) in [
+        (
+            end(BoardEnd::NoAib),
+            "no_aib",
+            "board: unavailable (no aib)",
+        ),
+        (
+            exited(2, &ok_json),
+            "exit_2",
+            "board: unavailable (exit 2: no AIB_NAME, or an aib without pending)",
+        ),
+        (
+            end(BoardEnd::TimedOut),
+            "timeout",
+            "board: unavailable (timeout)",
+        ),
+        (
+            exited(1, &ok_json),
+            "exit_other",
+            "board: unavailable (exit 1)",
+        ),
+        (
+            exited(137, ""),
+            "exit_other",
+            "board: unavailable (exit 137)",
+        ),
+        (exited(0, ""), "bad_json", "board: unavailable (bad json)"),
+        (
+            exited(0, "not json"),
+            "bad_json",
+            "board: unavailable (bad json)",
+        ),
+        (
+            exited(0, r#"{"name":"t"}"#),
+            "bad_json",
+            "board: unavailable (bad json)",
+        ),
+        (
+            exited(
+                0,
+                r#"{"boards":[{"board":"a","pending":[{"author":"x"}]}]}"#,
+            ),
+            "bad_json",
+            "board: unavailable (bad json)",
+        ),
+        (
+            exited(3, "garbage"),
+            "bad_json",
+            "board: unavailable (bad json)",
+        ),
+        (overflowed, "bad_json", "board: unavailable (bad json)"),
+    ] {
+        let view = cort::zonein::board_view(&run, Some(1));
+        assert_eq!(view.outcome, outcome, "{run:?}");
+        assert_eq!(
+            cort::zonein::board_lines(&view, true),
+            vec![line],
+            "{run:?}"
+        );
+        let counts = cort::zonein::build_counts(None, None, None, &view, None, 0);
+        assert_eq!(counts.board_pending, None, "{run:?}");
+        assert_eq!(counts.board_new, None, "{run:?}");
+    }
+}
+
+#[test]
+fn exit_3_lists_the_partial_messages_without_a_total() {
+    let line = "board: unavailable (exit 3: connection or a board read failed)";
+    let pending: Vec<Value> = (1..=7).map(|i| wire(i, "t", i)).collect();
+    let partial = exited(
+        3,
+        &pending_json(json!([{"board": "a", "receipt": 1, "pending": pending}])),
+    );
+    let lines = full_board(&partial, Some(0));
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[0], "a #7 alice [new] t");
+    assert_eq!(lines[5], line);
+    for (run, count) in [(partial, 7), (exited(3, ""), 0), (exited(3, "\n"), 0)] {
+        let view = cort::zonein::board_view(&run, Some(0));
+        assert_eq!(view.outcome, "exit_3", "{run:?}");
+        let counts = cort::zonein::build_counts(None, None, None, &view, None, 0);
+        assert_eq!(counts.board_pending, Some(count), "{run:?}");
+        assert_eq!(counts.board_new, Some(count), "{run:?}");
+    }
+    assert_eq!(full_board(&exited(3, ""), Some(0)), vec![line]);
+}
+
+// --- the child process: its own slot, never the process-wide one ----------------
+
+fn fake_command(envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fake_aib"));
+    command
+        .args(["pending", "--all-boards", "--to-me", "--json"])
+        .env_clear()
+        .envs(envs.iter().copied());
+    command
+}
+
+fn hanging_command(pidfile: &Path) -> Command {
+    fake_command(&[
+        ("FAKE_AIB_HANG", "1"),
+        ("FAKE_AIB_PIDFILE", pidfile.to_str().unwrap()),
+    ])
+}
+
+fn wait_for_pidfile(pidfile: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(pidfile).map_or(true, |pid| pid.is_empty()) {
+        assert!(std::time::Instant::now() < deadline, "the fake never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_board_run_reads_stdout_and_clears_the_slot() {
+    let temp = tempfile::tempdir().unwrap();
+    let json_file = temp.path().join("b.json");
+    fs::write(&json_file, "{\"boards\":[]}").unwrap();
+    let slot = Mutex::new(BoardSlot::default());
+    let run = run_board(
+        fake_command(&[
+            ("FAKE_AIB_JSON", json_file.to_str().unwrap()),
+            ("FAKE_AIB_EXIT", "3"),
+        ]),
+        &slot,
+        Duration::from_secs(10),
+    );
+    assert_eq!(run.end, BoardEnd::Exited(3), "{run:?}");
+    assert_eq!(run.stdout, b"{\"boards\":[]}");
+    assert!(!run.overflowed);
+    assert_eq!(
+        slot.lock().unwrap().pgid,
+        None,
+        "a reaped group is not kept"
+    );
+
+    let missing = run_board(
+        Command::new(temp.path().join("no-such-aib")),
+        &slot,
+        Duration::from_secs(1),
+    );
+    assert_eq!(missing.end, BoardEnd::NoAib, "{missing:?}");
+}
+
+#[test]
+fn a_board_run_past_its_bound_kills_the_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let pidfile = temp.path().join("pid");
+    let slot = Mutex::new(BoardSlot::default());
+    let started = std::time::Instant::now();
+    let run = run_board(hanging_command(&pidfile), &slot, Duration::from_millis(700));
+    assert_eq!(run.end, BoardEnd::TimedOut, "{run:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(slot.lock().unwrap().pgid, None);
+    assert_board_child_gone(&pidfile);
+}
+
+#[test]
+fn cancelling_a_running_board_call_kills_its_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let pidfile = temp.path().join("pid");
+    let slot = Arc::new(Mutex::new(BoardSlot::default()));
+    let theirs = Arc::clone(&slot);
+    let command = hanging_command(&pidfile);
+    let runner = std::thread::spawn(move || run_board(command, &theirs, Duration::from_secs(30)));
+    wait_for_pidfile(&pidfile);
+    let started = std::time::Instant::now();
+    // What the guard and the watchdog both do.
+    cort::zonein::cancel_board(&slot);
+    assert_eq!(slot.lock().unwrap().pgid, None);
+    assert_board_child_gone(&pidfile);
+    runner.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_cancelled_slot_never_spawns() {
+    let temp = tempfile::tempdir().unwrap();
+    let pidfile = temp.path().join("pid");
+    let slot = Mutex::new(BoardSlot::default());
+    cort::zonein::cancel_board(&slot);
+    let run = run_board(hanging_command(&pidfile), &slot, Duration::from_millis(700));
+    assert_eq!(run.end, BoardEnd::Cancelled, "{run:?}");
+    assert!(!pidfile.exists());
+}
+
+#[test]
+fn board_output_over_the_cap_is_bad_json_even_when_it_parses() {
+    let temp = tempfile::tempdir().unwrap();
+    let json_file = temp.path().join("b.json");
+    let head = r#"{"boards":[]}"#;
+    for (len, over) in [(BOARD_OUTPUT_CAP, false), (BOARD_OUTPUT_CAP + 1, true)] {
+        // Valid JSON padded with whitespace: what is kept parses either way.
+        fs::write(
+            &json_file,
+            format!("{head}{}", " ".repeat(len - head.len())),
+        )
+        .unwrap();
+        let run = run_board(
+            fake_command(&[("FAKE_AIB_JSON", json_file.to_str().unwrap())]),
+            &Mutex::new(BoardSlot::default()),
+            Duration::from_secs(20),
+        );
+        assert_eq!(run.end, BoardEnd::Exited(0), "{:?}", run.end);
+        assert_eq!(run.stdout.len(), BOARD_OUTPUT_CAP);
+        assert_eq!(run.overflowed, over, "{len}");
+        let view = cort::zonein::board_view(&run, None);
+        assert_eq!(view.outcome, if over { "bad_json" } else { "ok" });
+    }
+}
+
+/// A wrapper that exits leaving its client behind (`aib` runs `llm4cc`): nothing of its
+/// group outlives the call.
+#[test]
+fn a_board_child_left_behind_by_the_leader_is_swept() {
+    let temp = tempfile::tempdir().unwrap();
+    let pidfile = temp.path().join("pid");
+    let command = fake_command(&[
+        ("FAKE_AIB_LEAVE_CHILD", "1"),
+        ("FAKE_AIB_PIDFILE", pidfile.to_str().unwrap()),
+    ]);
+    let run = run_board(
+        command,
+        &Mutex::new(BoardSlot::default()),
+        Duration::from_secs(10),
+    );
+    assert_eq!(run.end, BoardEnd::Exited(0), "{run:?}");
+    assert_board_child_gone(&pidfile);
 }
