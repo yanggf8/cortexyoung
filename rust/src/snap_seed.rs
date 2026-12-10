@@ -12,9 +12,13 @@
 //! exactly one `tool_result` for a pending start; a line holding several opens none of them and
 //! is counted (`lines_ambiguous`). It ends on a system notification line (all four marks:
 //! `type: user`, `origin.kind: task-notification`, `promptSource: system`, string content
-//! starting with `<task-notification>`) whose `<status>` is one of completed, failed, killed or
-//! stopped, or on a `TaskStop` `tool_use` for that id. Ends never need a pairing result. Items
-//! new in one window keep transcript order -- the order their pairing line opened them, newest
+//! starting with `<task-notification>`) or on an `attachment` line whose `attachment.type` is
+//! `queued_command`, `attachment.commandMode` and `attachment.origin.kind` are both
+//! `task-notification`, and whose `attachment.prompt` is a string starting with
+//! `<task-notification>` (all four marks required), whose `<status>` is one of completed,
+//! failed, killed or stopped, or on a `TaskStop` `tool_use` for that id. Ends never need a
+//! pairing result. Items new in one window keep transcript order -- the order their pairing
+//! line opened them, newest
 //! last -- because the t4 brief reads the newest seeded item as its recall query, and task ids
 //! sort arbitrarily. A wake-up starts on a
 //! `ScheduleWakeup` `tool_use` with an integer `delaySeconds >= 0` and a non-error result; a
@@ -124,11 +128,15 @@ pub struct Window {
 }
 
 /// Read one transcript window, line by line, leniently: a line that is not JSON is skipped and
-/// counted, and lines of any `type` but `assistant` and `user` are skipped unread, so copies of
-/// a notification inside `queue-operation`, `attachment` or `api-request-blob` lines never
-/// count. Starts need their pairing line: a background task opens only on the `toolUseResult`
-/// that carries its task id, a wake-up only on its non-error result. `TaskStop` and system
-/// notifications end tasks without one.
+/// counted, and lines of any `type` but `assistant`, `user` and `attachment` are skipped
+/// unread, so copies of a notification inside `queue-operation` or `api-request-blob` lines
+/// never count (an enqueue alone is not a delivery); an `attachment` line counts only when all
+/// four marks are present -- `attachment.type` is `queued_command`, `attachment.commandMode`
+/// and `attachment.origin.kind` are both `task-notification`, and `attachment.prompt` is a
+/// string starting with `<task-notification>`. Starts need their pairing line: a background
+/// task opens only on the `toolUseResult` that carries its task id, a wake-up only on its
+/// non-error result. `TaskStop` and system notifications -- the `user` form and the
+/// `attachment` form -- end tasks without one.
 pub fn scan<'a>(window_lines: impl Iterator<Item = &'a str>, now_ns: i64) -> Window {
     let mut window = Window::default();
     // tool_use id -> raw description, waiting for the result that names the task
@@ -168,6 +176,7 @@ pub fn scan<'a>(window_lines: impl Iterator<Item = &'a str>, now_ns: i64) -> Win
                 &mut pending_wakeup,
                 &mut live_wakeup,
             ),
+            Some("attachment") => read_attachment(&value, &mut window),
             _ => {}
         }
     }
@@ -347,17 +356,49 @@ fn read_user(
         if !notification {
             return;
         }
-        // No status tag, or one outside the four, ends nothing.
-        let ended = tag(text, "status").is_some_and(|status| {
-            matches!(
-                status.as_str(),
-                "completed" | "failed" | "killed" | "stopped"
-            )
-        });
-        if ended {
-            if let Some(task) = tag(text, "task-id") {
-                window.bg_ends.insert(task);
-            }
+        end_from_notification(window, text);
+    }
+}
+
+/// One `attachment` line: the form a notification takes when Claude Code absorbs it mid-turn,
+/// so no `user` line ever carries it. All four marks are required together -- a human's pasted
+/// text never carries them. `queue-operation` lines stay unread: an enqueue alone is not a
+/// delivery.
+fn read_attachment(line: &serde_json::Value, window: &mut Window) {
+    let Some(attachment) = line.get("attachment") else {
+        return;
+    };
+    if attachment.get("type").and_then(|kind| kind.as_str()) != Some("queued_command")
+        || attachment.get("commandMode").and_then(|kind| kind.as_str()) != Some("task-notification")
+        || attachment
+            .pointer("/origin/kind")
+            .and_then(|kind| kind.as_str())
+            != Some("task-notification")
+    {
+        return;
+    }
+    let Some(prompt) = attachment
+        .get("prompt")
+        .and_then(|prompt| prompt.as_str())
+        .filter(|prompt| prompt.starts_with("<task-notification>"))
+    else {
+        return;
+    };
+    end_from_notification(window, prompt);
+}
+
+/// End the task a notification text names, when its `<status>` is one of the four terminal
+/// ones. No status tag, or one outside the four, ends nothing.
+fn end_from_notification(window: &mut Window, text: &str) {
+    let ended = tag(text, "status").is_some_and(|status| {
+        matches!(
+            status.as_str(),
+            "completed" | "failed" | "killed" | "stopped"
+        )
+    });
+    if ended {
+        if let Some(task) = tag(text, "task-id") {
+            window.bg_ends.insert(task);
         }
     }
 }

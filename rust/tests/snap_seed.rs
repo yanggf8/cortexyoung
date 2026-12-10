@@ -255,6 +255,61 @@ fn notification_line(task_id: &str, status: Option<&str>, ts: &str) -> String {
     .to_string()
 }
 
+/// The mid-turn-absorbed shape: a notification that reached the transcript only as an
+/// `attachment` line's `queued_command` prompt, with no `user` line. `status: None` omits the
+/// `<status>` line entirely.
+fn attachment_notification_value(task_id: &str, status: Option<&str>) -> Value {
+    let mut prompt = format!(
+        "<task-notification>\n<task-id>{task_id}</task-id>\n\
+         <tool-use-id>toolu_01</tool-use-id>\n<output-file>/tmp/out/{task_id}</output-file>\n"
+    );
+    if let Some(status) = status {
+        prompt.push_str(&format!("<status>{status}</status>\n"));
+    }
+    prompt.push_str("<summary>Background task ended</summary>\n</task-notification>");
+    json!({
+        "parentUuid": "d1e2f3a4-1111-4222-8333-00000000a010",
+        "isSidechain": false,
+        "type": "attachment",
+        "attachment": {
+            "type": "queued_command",
+            "prompt": prompt,
+            "commandMode": "task-notification",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+            "rowSource": "recorded"
+        },
+        "uuid": "5bbbbbbb-1111-4222-8333-0000000000b5",
+        "timestamp": TS,
+        "sessionId": SESSION,
+        "version": "2.1.341"
+    })
+}
+
+fn attachment_notification_line(task_id: &str, status: Option<&str>) -> String {
+    attachment_notification_value(task_id, status).to_string()
+}
+
+/// A `queue-operation` enqueue/remove carrying the same notification text: an enqueue alone is
+/// not a delivery, and a remove only records the mid-turn absorption, so neither counts.
+fn queue_operation_notification_line(operation: &str, task_id: &str, status: &str) -> String {
+    let mut value = json!({
+        "parentUuid": "d1e2f3a4-1111-4222-8333-00000000a011",
+        "isSidechain": false,
+        "type": "queue-operation",
+        "operation": operation,
+        "content": format!(
+            "<task-notification>\n<task-id>{task_id}</task-id>\n<status>{status}</status>\n</task-notification>"
+        ),
+        "uuid": "6ccccccc-1111-4222-8333-0000000000c6",
+        "timestamp": TS,
+        "sessionId": SESSION
+    });
+    if operation == "remove" {
+        value["reason"] = json!("absorbed_mid_turn");
+    }
+    value.to_string()
+}
+
 /// The `taskstop` shape.
 fn taskstop_line(task_id: &str, ts: &str) -> String {
     let mut wire = Map::new();
@@ -579,6 +634,106 @@ fn notification_without_a_known_status_ends_nothing() {
         let (seed, counts) = apply(&Seed::default(), &scan(lines_str(&lines), NOW), NOW);
         assert_eq!(seed.items.len(), 1, "{status:?}");
         assert_eq!(counts.seeded, 1, "{status:?}");
+    }
+}
+
+#[test]
+fn attachment_notification_ends_the_task() {
+    for status in ["completed", "failed", "killed", "stopped"] {
+        let lines = [
+            bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+            bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+            attachment_notification_line("b0alpha", Some(status)),
+        ];
+        let window = scan(lines_str(&lines), NOW);
+        assert!(window.bg_ends.contains("b0alpha"), "{status}");
+        let (seed, counts) = apply(&Seed::default(), &window, NOW);
+        assert!(seed.items.is_empty(), "{status}");
+        assert_eq!(counts.seeded, 0, "{status}");
+    }
+}
+
+#[test]
+fn attachment_notification_missing_any_mark_ends_nothing() {
+    let missing_type = {
+        let mut value = attachment_notification_value("b0alpha", Some("completed"));
+        value["attachment"].as_object_mut().unwrap().remove("type");
+        value.to_string()
+    };
+    let missing_command_mode = {
+        let mut value = attachment_notification_value("b0alpha", Some("completed"));
+        value["attachment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("commandMode");
+        value.to_string()
+    };
+    let missing_origin_kind = {
+        let mut value = attachment_notification_value("b0alpha", Some("completed"));
+        value["attachment"]["origin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kind");
+        value.to_string()
+    };
+    let missing_prompt_prefix = {
+        let mut value = attachment_notification_value("b0alpha", Some("completed"));
+        let prompt = value["attachment"]["prompt"].as_str().unwrap().to_string();
+        value["attachment"]["prompt"] = json!(format!("pasted text\n{prompt}"));
+        value.to_string()
+    };
+    let missing_outer_type = {
+        let mut value = attachment_notification_value("b0alpha", Some("completed"));
+        value.as_object_mut().unwrap().remove("type");
+        value.to_string()
+    };
+    for (label, end_line) in [
+        ("attachment.type", missing_type),
+        ("commandMode", missing_command_mode),
+        ("origin.kind", missing_origin_kind),
+        ("prompt prefix", missing_prompt_prefix),
+        ("line type", missing_outer_type),
+    ] {
+        let lines = [
+            bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+            bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+            end_line,
+        ];
+        let window = scan(lines_str(&lines), NOW);
+        assert!(!window.bg_ends.contains("b0alpha"), "{label}");
+        let (seed, counts) = apply(&Seed::default(), &window, NOW);
+        assert_eq!(seed.items.len(), 1, "{label}");
+        assert_eq!(counts.seeded, 1, "{label}");
+    }
+}
+
+#[test]
+fn attachment_notification_without_a_known_status_ends_nothing() {
+    for status in [None, Some("running")] {
+        let lines = [
+            bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+            bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+            attachment_notification_line("b0alpha", status),
+        ];
+        let (seed, counts) = apply(&Seed::default(), &scan(lines_str(&lines), NOW), NOW);
+        assert_eq!(seed.items.len(), 1, "{status:?}");
+        assert_eq!(counts.seeded, 1, "{status:?}");
+    }
+}
+
+#[test]
+fn queue_operation_enqueue_or_remove_ends_nothing() {
+    for operation in ["enqueue", "remove"] {
+        let lines = [
+            bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+            bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+            queue_operation_notification_line(operation, "b0alpha", "completed"),
+        ];
+        let window = scan(lines_str(&lines), NOW);
+        assert!(!window.bg_ends.contains("b0alpha"), "{operation}");
+        let (seed, counts) = apply(&Seed::default(), &window, NOW);
+        assert_eq!(seed.items.len(), 1, "{operation}");
+        assert_eq!(counts.seeded, 1, "{operation}");
     }
 }
 
