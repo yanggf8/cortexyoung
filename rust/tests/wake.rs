@@ -1124,17 +1124,26 @@ fn the_watchdog_exits_zero_silently_when_the_network_never_answers() {
 #[test]
 fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeout() {
     for (subcommand, event) in [("hook-snap", "PreCompact"), ("hook-sleep", "SessionEnd")] {
-        // Unconfigured -> silent `{}` and exit 0, outcome `not_configured`.
+        // Unconfigured -> exit 0, outcome `not_configured`. Hook-snap prints nothing (no
+        // note, no items: #21 §3.1 replaced its `{}`); hook-sleep still prints `{}`.
         let bin = Bin::new();
         let payload = json!({"hook_event_name": event, "session_id": "s-secret-id",
             "model": "glm-5.3", "cwd": bin.root})
         .to_string();
         let (out, _) = bin.run(subcommand, &payload, &[]);
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+        let expected_stdout = if subcommand == "hook-snap" { "" } else { "{}" };
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected_stdout);
         let rows = bin.rows(subcommand);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["hook"], "not_configured");
+        if subcommand == "hook-snap" {
+            assert_eq!(rows[0]["note"], 0, "{rows:?}");
+            assert_eq!(rows[0]["summary_bytes"], 0, "{rows:?}");
+        } else {
+            assert!(rows[0].get("note").is_none(), "{rows:?}");
+            assert!(rows[0].get("summary_bytes").is_none(), "{rows:?}");
+        }
         assert_eq!(rows[0]["v"], 1);
         assert_eq!(rows[0]["harness"], "claude-code");
         assert!(!rows[0].to_string().contains("s-secret-id"));
@@ -1146,20 +1155,20 @@ fn snap_and_sleep_hooks_output_empty_json_and_stay_within_five_seconds_on_timeou
         };
         assert!(outcomes.contains(&rows[0]["hook"].as_str().unwrap()));
 
-        // Unreachable -> silent `{}` and exit 0, outcome `remote_*`.
+        // Unreachable -> exit 0, outcome `remote_*`, stdout as above (empty for hook-snap).
         bin.configure("https://127.0.0.1:1");
         let (out, _) = bin.run(subcommand, &payload, &[]);
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected_stdout);
         let rows = bin.rows(subcommand);
         let outcome = rows[1]["hook"].as_str().unwrap();
         assert!(outcome.starts_with("remote_"), "{outcome}");
         assert!(outcomes.contains(&outcome), "{outcome}");
 
-        // No session id -> silent `{}` and exit 0, outcome `no_session_id`.
+        // No session id -> exit 0, outcome `no_session_id`, stdout as above.
         let (out, _) = bin.run(subcommand, &json!({"cwd": bin.root}).to_string(), &[]);
         assert_eq!(out.status.code(), Some(0), "{subcommand}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected_stdout);
         let outcome = bin.rows(subcommand)[2]["hook"]
             .as_str()
             .unwrap()

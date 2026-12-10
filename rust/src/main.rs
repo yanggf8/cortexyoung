@@ -89,7 +89,7 @@ fn usage_value() -> Value {
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
-            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and outputs {}; not a verb to type)",
+            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and prints the summary instructions (or nothing when there is no note and no open work); not a verb to type)",
             "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items and seeded items for roles still held, releases held leases, and outputs {}; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
             "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
@@ -566,7 +566,7 @@ fn render_emit(emit: &Emit) -> String {
         cort::memory_store::render_keys_lean(&emit.payload)
     } else if matches!(
         emit.render_command,
-        Some("hook-recall" | "hook-remind" | "hook-wake")
+        Some("hook-recall" | "hook-remind" | "hook-wake" | "hook-snap")
     ) {
         emit.payload.as_str().unwrap_or_default().to_string()
     } else if let Some(verb) = emit
@@ -2700,8 +2700,9 @@ fn parse_hook_stdin(
 
 /// `PreCompact` (`hook-snap`): seed the session's open background work into the local seed
 /// file (and, for a held role, a `seed` event in the shared database), write a zero-item snap
-/// for each held role when this session has active snap items to carry forward, silent `{}` and
-/// exit 0 on every path.
+/// for each held role when this session has active snap items to carry forward, then print the
+/// summary instructions (#21 §3.1) built from one re-read of the local file after the core
+/// returns -- on every path -- or nothing when there is no note and no open work. Exit 0.
 fn cmd_hook_snap(
     args: &[String],
     usage: &mut UsageEvent,
@@ -2744,6 +2745,18 @@ fn cmd_hook_snap(
             trigger.as_deref(),
         )
     };
+    // The summary text is built after the core returns, on every path (normal, settle,
+    // early return, join timeout): one read of the local file the core just wrote (or, after
+    // a join timeout, raced). No parsed payload or no session prints nothing (#21 §12.1).
+    let (summary, has_note) = if parsed.is_some() {
+        session_id.as_deref().map_or_else(
+            || (String::new(), false),
+            |session| cort::wake::snap_summary_for_session(&cort::data_dir::data_dir(), session),
+        )
+    } else {
+        (String::new(), false)
+    };
+    let summary_bytes = summary.len();
     let mut row = hook_row(end.outcome, &harness, differs.as_deref(), model.as_deref());
     row["v"] = json!(1);
     if let Some(seed) = &end.seed {
@@ -2753,9 +2766,12 @@ fn cmd_hook_snap(
                 .extend(fields);
         }
     }
+    // Hook-snap only (#21 §3.1): never in the shared `SeedCounts::row_fields`.
+    row["note"] = json!(usize::from(has_note));
+    row["summary_bytes"] = json!(summary_bytes);
     usage.args_summary = row.to_string();
     Ok(Emit {
-        payload: json!({}),
+        payload: json!(summary),
         format: Format::Lean,
         render_command: Some("hook-snap"),
     })

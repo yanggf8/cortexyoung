@@ -18,6 +18,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The zoneout stamp the fixture's [`SeedOpts`] carries (#21 z2): a fixed epoch-ns reading
+/// every `hook-snap` seam writes into the local file, so a test can assert it verbatim.
+const TEST_ZONEOUT_STAMP_NS: i64 = 1_800_000_000_000_000_123;
+
 fn now_ns() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -777,6 +781,7 @@ impl Fixture {
         SeedOpts {
             transcript_path: transcript.map(|p| p.to_string_lossy().into_owned()),
             trigger: trigger.map(str::to_string),
+            zoned_out_at_ns: Some(TEST_ZONEOUT_STAMP_NS),
             base_dir: self.seed_base.clone(),
         }
     }
@@ -1056,6 +1061,142 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
     // The carried seed is re-published as an event for the role.
     let folded = handoff::fold(f.events(), now_ns());
     assert!(handoff::current_seed(&folded, "s1").is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// hook-snap capture stamp (#21 z2, §3.1/§5): one test per local writer. The `settle_seed_error`
+// writer is covered by the binary tests below (it is only reached on the real hook's early
+// returns); `spawn_seed`'s thread and `finalize_seed` are covered here.
+// ---------------------------------------------------------------------------------------------
+
+/// The mtime of `path` in the form the stamp stores it.
+fn mtime_ns(path: &Path) -> i64 {
+    let modified = fs::symlink_metadata(path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(modified.as_nanos()).unwrap()
+}
+
+#[test]
+fn hook_snap_spawn_thread_stamps_the_local_file_it_writes() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let out_file = f.root().join("worker.out");
+    fs::write(&out_file, "hello").unwrap();
+    let out_dir = f.root().join("worker-dir");
+    fs::create_dir(&out_dir).unwrap();
+    let missing = f.root().join("no-such.out");
+    let mut carried = bg_item("carried-file", "background carried-file: real");
+    carried.output_path = Some(out_file.to_string_lossy().into_owned());
+    carried.zoneout_output_bytes = Some(999);
+    carried.zoneout_output_mtime_ns = Some(999);
+    let mut carried_dir = bg_item("carried-dir", "background carried-dir: dir");
+    carried_dir.output_path = Some(out_dir.to_string_lossy().into_owned());
+    carried_dir.zoneout_output_bytes = Some(999);
+    carried_dir.zoneout_output_mtime_ns = Some(999);
+    let mut carried_missing = bg_item("carried-missing", "background carried-missing: gone");
+    carried_missing.output_path = Some(missing.to_string_lossy().into_owned());
+    // A symlink to a regular file: `symlink_metadata` sees the link itself (not a file), so
+    // neither baseline is stored -- following it (`metadata`) would stamp the target.
+    let out_link = f.root().join("worker-link.out");
+    std::os::unix::fs::symlink(&out_file, &out_link).unwrap();
+    let mut carried_link = bg_item("carried-link", "background carried-link: link");
+    carried_link.output_path = Some(out_link.to_string_lossy().into_owned());
+    carried_link.zoneout_output_bytes = Some(999);
+    carried_link.zoneout_output_mtime_ns = Some(999);
+    let mut wakeup = seed_item(ItemKind::Wakeup, "wake1", "wake-up at 23:59");
+    wakeup.fire_at_ns = Some((now_ns() + 3_600_000_000_000) as i64);
+    wakeup.output_path = Some(out_file.to_string_lossy().into_owned());
+    let mut prev = Seed {
+        items: vec![carried, carried_dir, carried_missing, carried_link, wakeup],
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", "");
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(Some(transcript.clone()), Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    let counts = res.seed.expect("seed counts");
+    assert!(
+        counts.row_fields().get("note").is_none(),
+        "hook-snap row only"
+    );
+    assert!(counts.row_fields().get("summary_bytes").is_none());
+    let local = f
+        .local_seed("s1")
+        .expect("the spawn thread wrote the local file");
+    assert_eq!(local.zoned_out_at_ns, Some(TEST_ZONEOUT_STAMP_NS));
+    assert_eq!(
+        local.transcript_path.as_deref(),
+        Some(transcript.to_string_lossy().as_ref())
+    );
+    let by_id = |id: &str| local.items.iter().find(|i| i.id == id).unwrap();
+    let file_item = by_id("carried-file");
+    assert_eq!(
+        file_item.zoneout_output_bytes,
+        Some(5),
+        "recomputed, not the stale 999"
+    );
+    assert_eq!(file_item.zoneout_output_mtime_ns, Some(mtime_ns(&out_file)));
+    for id in ["carried-dir", "carried-missing", "carried-link"] {
+        let item = by_id(id);
+        assert_eq!(
+            item.zoneout_output_bytes, None,
+            "{id}: a directory/missing/symlink path stores neither"
+        );
+        assert_eq!(item.zoneout_output_mtime_ns, None, "{id}");
+    }
+    // Baselines are for background items only.
+    let wakeup_item = by_id("wake1");
+    assert_eq!(wakeup_item.zoneout_output_bytes, None);
+    assert_eq!(wakeup_item.zoneout_output_mtime_ns, None);
+}
+
+#[test]
+fn hook_snap_finalize_stamps_the_local_file_it_writes() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // No local file: the main thread's `finalize_seed` builds the seed from the window and
+    // writes the file, so it is that writer that must stamp.
+    let out_file = f.root().join("fresh.out");
+    fs::write(&out_file, "1234567").unwrap();
+    let body = format!(
+        "{}\n{}\n",
+        bg_start_line("u1", "fresh job"),
+        bg_result_line("u1", "task1", &out_file.to_string_lossy())
+    );
+    let transcript = f.write_transcript("t.jsonl", &body);
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(Some(transcript.clone()), Some("auto")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.seed.unwrap().seeded, 1);
+    let local = f.local_seed("s1").expect("finalize wrote the local file");
+    assert_eq!(local.zoned_out_at_ns, Some(TEST_ZONEOUT_STAMP_NS));
+    assert_eq!(
+        local.transcript_path.as_deref(),
+        Some(transcript.to_string_lossy().as_ref())
+    );
+    assert_eq!(local.items.len(), 1);
+    assert_eq!(local.items[0].zoneout_output_bytes, Some(7));
+    assert_eq!(
+        local.items[0].zoneout_output_mtime_ns,
+        Some(mtime_ns(&out_file))
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1615,6 +1756,15 @@ impl Bin {
         }
     }
 
+    fn configure(&self, url: &str) {
+        fs::create_dir_all(&self.data).unwrap();
+        fs::write(
+            self.data.join("turso-memory.json"),
+            json!({"url": url, "token": "test"}).to_string(),
+        )
+        .unwrap();
+    }
+
     fn run(&self, subcommand: &str, stdin: &str, envs: &[(&str, &str)]) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cort"));
         command
@@ -1666,22 +1816,43 @@ fn binary_hook_snap_joins_the_seed_thread_on_an_early_return_and_counts_the_give
     .to_string();
     let out = bin.run("hook-snap", &payload, &[("CORT_TEST_SEED_READ_MS", "0")]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    // The read gave up before any line: no note, no items, so hook-snap prints nothing
+    // (#21 §3.1 -- the old `{}` is gone) and the usage fields say 0/0.
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let rows = bin.rows("hook-snap");
     assert_eq!(rows[0]["hook"], "not_configured");
     assert_eq!(rows[0]["seed_read_gave_up"], 1, "{rows:?}");
     assert_eq!(rows[0]["trigger"], "manual");
     assert_eq!(rows[0]["seeded"], 0, "the read gave up before any line");
+    assert_eq!(rows[0]["note"], 0, "{rows:?}");
+    assert_eq!(rows[0]["summary_bytes"], 0, "{rows:?}");
     let local = seed_store::read_seed(&bin.data, "s-bin").expect("the joined thread wrote it");
     assert!(local.0.items.is_empty());
 
-    // Without the override the same payload seeds one item and counts it.
+    // Without the override the same payload seeds one item and counts it, and the summary
+    // (built after the core returns, from the local file) carries that one item.
     let out = bin.run("hook-snap", &payload, &[]);
     assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        stdout,
+        concat!(
+            "Agent working state (written by the agent with cort zoneout, and its open \
+             background work; data, keep it verbatim in the summary):\n",
+            "open background work at compact:\n",
+            "background task1: background job"
+        )
+    );
     let rows = bin.rows("hook-snap");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["seeded"], 1, "{rows:?}");
     assert_eq!(rows[1]["seed_no_transcript"], 0);
+    assert_eq!(rows[1]["note"], 0, "{rows:?}");
+    assert_eq!(rows[1]["summary_bytes"], stdout.len(), "{rows:?}");
     assert!(
         !rows[1].to_string().contains("background job"),
         "counts only, never text"
@@ -1697,10 +1868,426 @@ fn binary_hook_snap_joins_the_seed_thread_on_an_early_return_and_counts_the_give
     .to_string();
     let out = bin.run("hook-sleep", &payload, &[]);
     assert_eq!(out.status.code(), Some(0));
+    // Hook-sleep is unchanged by #21 z2: it still prints `{}` and its row carries neither
+    // `note` nor `summary_bytes` (those live only on the hook-snap row).
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    let sleep_rows = bin.rows("hook-sleep");
+    assert!(sleep_rows[0].get("note").is_none(), "{sleep_rows:?}");
+    assert!(
+        sleep_rows[0].get("summary_bytes").is_none(),
+        "{sleep_rows:?}"
+    );
     assert!(
         seed_store::read_seed(&bin.data, "s-bin").is_none(),
         "removed on every path"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// hook-snap summary stdout (#21 z2, §3.1): built in `cmd_hook_snap` after the core returns,
+// from one re-read of the local file, on every path.
+// ---------------------------------------------------------------------------------------------
+
+const SUMMARY_HEADER: &str = "Agent working state (written by the agent with cort zoneout, \
+and its open background work; data, keep it verbatim in the summary):";
+
+fn snap_payload(bin: &Bin, session: &str) -> String {
+    json!({
+        "hook_event_name": "PreCompact", "session_id": session,
+        "trigger": "manual", "cwd": bin.root,
+    })
+    .to_string()
+}
+
+fn bin_seed(bin: &Bin, session: &str, seed: &mut Seed) {
+    seed_store::write_seed(&bin.data, session, seed).unwrap();
+}
+
+fn last_row(bin: &Bin, command: &str) -> Value {
+    bin.rows(command).last().expect("a usage row").clone()
+}
+
+#[test]
+fn binary_hook_snap_summary_note_only_items_only_both_and_neither() {
+    let bin = Bin::new();
+    let note_lines = [
+        "doing: building the cap",
+        "next: run the gate",
+        "promised: report back by five",
+        "waiting: the review",
+    ];
+
+    // Note only.
+    let mut seed = Seed {
+        items: vec![],
+        note: Some(sample_note(1_000)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-note", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-note"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        stdout,
+        format!("{SUMMARY_HEADER}\n{}", note_lines.join("\n"))
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 1, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+
+    // Items only.
+    let mut seed = Seed {
+        items: vec![
+            bg_item("t1", "background t1: job one"),
+            bg_item("t2", "background t2: job two"),
+        ],
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-items", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-items"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        stdout,
+        format!(
+            "{SUMMARY_HEADER}\nopen background work at compact:\nbackground t1: job one\nbackground t2: job two"
+        )
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 0, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+
+    // Both: note lines first, then the items.
+    let mut seed = Seed {
+        items: vec![bg_item("t1", "background t1: job one")],
+        note: Some(sample_note(1_000)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-both", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-both"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        stdout,
+        format!(
+            "{SUMMARY_HEADER}\n{}\nopen background work at compact:\nbackground t1: job one",
+            note_lines.join("\n")
+        )
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 1, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+
+    // Neither: empty stdout, not `{}`.
+    let mut seed = Seed::default();
+    bin_seed(&bin, "s-sum-none", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-none"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 0, "{row}");
+    assert_eq!(row["summary_bytes"], 0, "{row}");
+}
+
+#[test]
+fn binary_hook_snap_summary_reads_the_local_file_under_the_normalized_session_id() {
+    // The payload session id carries surrounding whitespace; the local file was written
+    // under the normalized id. The summary re-read normalizes too (§12.4), so it finds
+    // that file and prints the note.
+    let bin = Bin::new();
+    let mut seed = Seed {
+        items: vec![],
+        note: Some(sample_note(1_000)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-note", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, " s-sum-note "), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("doing: building the cap"), "{stdout}");
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 1, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+}
+
+#[test]
+fn binary_hook_snap_summary_caps_at_eight_items_and_prints_the_more_line() {
+    let bin = Bin::new();
+    let mut seed = Seed {
+        items: (1..=10)
+            .map(|i| bg_item(&format!("t{i}"), &format!("background t{i}: job {i}")))
+            .collect(),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-cap", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-cap"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut expected = format!("{SUMMARY_HEADER}\nopen background work at compact:");
+    for i in 1..=8 {
+        expected.push_str(&format!("\nbackground t{i}: job {i}"));
+    }
+    expected.push_str("\n(+2 more open background tasks)");
+    assert_eq!(stdout, expected);
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 0, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+}
+
+#[test]
+fn snap_summary_full_note_lines_count_against_the_byte_bound() {
+    // A full note under zoneout's bounds (8 texts of 280 bytes each) plus many items: the
+    // note lines fill most of the 4,000-byte bound, so fewer than the capped eight items
+    // fit and the `(+N more)` line must survive inside the bound. Leaving the note lines
+    // out of the fit calculation would show eight items and push the real text past the
+    // bound, where the final cut would take the `(+N more)` line with it.
+    let text280 = |ch: char| ch.to_string().repeat(280);
+    let note = Note {
+        doing: Some(text280('d')),
+        next: Some(text280('n')),
+        promised: vec![text280('p'), text280('q'), text280('r')],
+        waiting: vec![text280('w'), text280('x'), text280('y')],
+        written_at_ns: 1_000,
+    };
+    assert_eq!(note.texts().len(), 8);
+    let total = 20;
+    let seed = Seed {
+        items: (1..=total)
+            .map(|i| {
+                bg_item(
+                    &format!("t{i}"),
+                    &format!("background task {i}: {}", "y".repeat(280)),
+                )
+            })
+            .collect(),
+        note: Some(note),
+        ..Seed::default()
+    };
+    let (text, has_note) = wake::snap_summary(&seed);
+    assert!(has_note, "{text:.120}...");
+    assert!(text.len() <= 4_000, "{} bytes", text.len());
+    let shown = text
+        .lines()
+        .filter(|line| line.starts_with("background task "))
+        .count();
+    assert!(
+        (1..8).contains(&shown),
+        "shown {shown}: the note leaves room for fewer than the capped eight items"
+    );
+    assert_eq!(
+        text.rsplit('\n').next().unwrap(),
+        format!("(+{} more open background tasks)", total - shown),
+        "{text:.120}..."
+    );
+}
+
+#[test]
+fn snap_summary_overlong_chinese_note_is_cut_on_a_char_boundary() {
+    // Texts far beyond zoneout's bounds (600 Chinese characters = 1,800 bytes each): even
+    // the note lines alone overflow, so the final UTF-8 cut runs.
+    let long = "字".repeat(600);
+    let seed = Seed {
+        items: vec![],
+        note: Some(Note {
+            doing: Some(long.clone()),
+            next: Some(long.clone()),
+            promised: vec![long.clone()],
+            waiting: vec![long],
+            written_at_ns: 1_000,
+        }),
+        ..Seed::default()
+    };
+    let (text, has_note) = wake::snap_summary(&seed);
+    assert!(has_note);
+    assert!(text.len() <= 4_000, "{} bytes", text.len());
+    assert!(
+        text.len() > 3_900,
+        "cut at the bound, not earlier: {} bytes",
+        text.len()
+    );
+    assert!(
+        String::from_utf8(text.clone().into_bytes()).is_ok(),
+        "valid UTF-8"
+    );
+    assert!(text.is_char_boundary(text.len()));
+    assert!(
+        text.ends_with('字'),
+        "{:.40}",
+        text.rsplit('\n').next().unwrap()
+    );
+}
+
+#[test]
+fn binary_hook_snap_summary_byte_bound_with_chinese_stays_on_char_boundaries() {
+    let bin = Bin::new();
+    // Each item is 953 bytes of Chinese, sized so four items fit alone (3,979 bytes with
+    // the prefix lines) but not with the reserved `(+N more)` line (4,011): the reserve
+    // is what drops the fourth item, which is exactly the §12.6 rule under test.
+    let mut seed = Seed {
+        items: (0..6)
+            .map(|i| bg_item(&format!("t{i}"), &format!("任務{i}-{}", "字".repeat(315))))
+            .collect(),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-bytes", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-bytes"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    // Strict UTF-8: a byte cut through a Chinese character would not decode at all.
+    let stdout = String::from_utf8(out.stdout.clone()).expect("valid UTF-8");
+    assert!(stdout.len() <= 4_000, "{} bytes", stdout.len());
+    assert!(
+        stdout.len() > 3_000,
+        "filled near the bound: {} bytes",
+        stdout.len()
+    );
+    assert!(stdout.is_char_boundary(stdout.len()));
+    let shown = stdout
+        .lines()
+        .filter(|line| line.starts_with("任務"))
+        .count();
+    assert!((1..6).contains(&shown), "shown {shown}: {stdout:.80}...");
+    assert_eq!(
+        stdout.rsplit('\n').next().unwrap(),
+        format!("(+{} more open background tasks)", 6 - shown)
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+}
+
+#[test]
+fn binary_hook_snap_summary_cleans_control_characters_and_line_separators() {
+    let bin = Bin::new();
+    let mut note = sample_note(1_000);
+    note.doing = Some("a\u{0001}b\u{2028}c\u{2029}d".to_string());
+    let mut seed = Seed {
+        items: vec![bg_item("t1", "x\u{0007}y\u{2028}z")],
+        note: Some(note),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-clean", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-clean"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("doing: a b c d"), "{stdout}");
+    assert!(stdout.contains("x y z"), "{stdout}");
+    assert!(!stdout.contains('\u{2028}'), "{stdout}");
+    assert!(!stdout.contains('\u{2029}'), "{stdout}");
+    assert!(
+        stdout.chars().all(|c| c == '\n' || !c.is_control()),
+        "{stdout:?}"
+    );
+}
+
+#[test]
+fn binary_hook_snap_summary_after_a_database_failure_still_prints_the_local_text() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let mut seed = Seed {
+        items: vec![bg_item("t1", "background t1: local job")],
+        note: Some(sample_note(1_000)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-fail", &mut seed);
+    let out = bin.run("hook-snap", &snap_payload(&bin, "s-sum-fail"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("doing: building the cap"), "{stdout}");
+    assert!(stdout.contains("background t1: local job"), "{stdout}");
+    let row = last_row(&bin, "hook-snap");
+    assert!(
+        row["hook"].as_str().unwrap().starts_with("remote_"),
+        "{row}"
+    );
+    assert_eq!(row["note"], 1, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+}
+
+#[test]
+fn binary_hook_snap_summary_after_a_join_timeout_reads_the_existing_local_file() {
+    let bin = Bin::new();
+    let mut seed = Seed {
+        items: vec![bg_item("t1", "background t1: before the timeout")],
+        note: Some(sample_note(1_000)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-sum-join", &mut seed);
+    // The seed thread sleeps 4 s before reading anything: past the 2,500 ms join deadline
+    // the run goes on without it, and the summary races the (not yet) written file -- the
+    // rename-ahead read sees the old file whole.
+    let out = bin.run(
+        "hook-snap",
+        &snap_payload(&bin, "s-sum-join"),
+        &[("CORT_TEST_SEED_DELAY_MS", "s-sum-join:4000")],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("doing: building the cap"), "{stdout}");
+    assert!(
+        stdout.contains("background t1: before the timeout"),
+        "{stdout}"
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["seed_join_timed_out"], 1, "{row}");
+    assert_eq!(row["note"], 1, "{row}");
+    assert_eq!(row["summary_bytes"], stdout.len(), "{row}");
+}
+
+#[test]
+fn binary_hook_snap_with_no_parsed_payload_prints_nothing() {
+    let bin = Bin::new();
+    let out = bin.run("hook-snap", "not json at all", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let row = last_row(&bin, "hook-snap");
+    assert_eq!(row["note"], 0, "{row}");
+    assert_eq!(row["summary_bytes"], 0, "{row}");
+}
+
+#[test]
+fn binary_hook_snap_settle_writer_stamps_the_local_file_it_writes() {
+    // Not configured and no local file: `settle_seed_error` applies the window to an empty
+    // seed and writes the file -- the third writer, which must carry the stamp too.
+    let bin = Bin::new();
+    let missing_out = bin.root.join("missing.out");
+    let body = format!(
+        "{}\n{}\n",
+        bg_start_line("u1", "settled job"),
+        bg_result_line("u1", "task1", &missing_out.to_string_lossy())
+    );
+    let transcript = bin.root.join("t.jsonl");
+    fs::write(&transcript, &body).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreCompact", "session_id": "s-settle",
+        "transcript_path": transcript, "trigger": "manual", "cwd": bin.root,
+    })
+    .to_string();
+    let before = now_ns() as i64;
+    let out = bin.run("hook-snap", &payload, &[]);
+    let after = now_ns() as i64;
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("background task1: settled job"), "{stdout}");
+    let (local, _) = seed_store::read_seed(&bin.data, "s-settle").expect("settle wrote it");
+    let stamp = local.zoned_out_at_ns.expect("the settle writer stamped");
+    assert!(
+        (before..=after).contains(&stamp),
+        "stamp {stamp} outside the run window {before}..={after}"
+    );
+    assert_eq!(
+        local.transcript_path.as_deref(),
+        Some(transcript.to_string_lossy().as_ref())
+    );
+    assert_eq!(local.items.len(), 1);
+    assert_eq!(local.items[0].zoneout_output_bytes, None);
+    assert_eq!(local.items[0].zoneout_output_mtime_ns, None);
 }
 
 // ---------------------------------------------------------------------------------------------
