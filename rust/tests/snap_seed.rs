@@ -620,7 +620,11 @@ fn notification_status_ends_the_task() {
             notification_line("b0alpha", Some(status), TS),
         ];
         let window = scan(lines_str(&lines), NOW);
-        assert!(window.bg_ends.contains("b0alpha"), "{status}");
+        assert_eq!(
+            window.bg_ends.get("b0alpha").map(String::as_str),
+            Some(status),
+            "{status}"
+        );
         let (seed, counts) = apply(&Seed::default(), &window, NOW);
         assert!(seed.items.is_empty(), "{status}");
         assert_eq!(counts.seeded, 0, "{status}");
@@ -650,7 +654,11 @@ fn attachment_notification_ends_the_task() {
             attachment_notification_line("b0alpha", Some(status)),
         ];
         let window = scan(lines_str(&lines), NOW);
-        assert!(window.bg_ends.contains("b0alpha"), "{status}");
+        assert_eq!(
+            window.bg_ends.get("b0alpha").map(String::as_str),
+            Some(status),
+            "{status}"
+        );
         let (seed, counts) = apply(&Seed::default(), &window, NOW);
         assert!(seed.items.is_empty(), "{status}");
         assert_eq!(counts.seeded, 0, "{status}");
@@ -704,7 +712,7 @@ fn attachment_notification_missing_any_mark_ends_nothing() {
             end_line,
         ];
         let window = scan(lines_str(&lines), NOW);
-        assert!(!window.bg_ends.contains("b0alpha"), "{label}");
+        assert!(!window.bg_ends.contains_key("b0alpha"), "{label}");
         let (seed, counts) = apply(&Seed::default(), &window, NOW);
         assert_eq!(seed.items.len(), 1, "{label}");
         assert_eq!(counts.seeded, 1, "{label}");
@@ -734,7 +742,7 @@ fn queue_operation_enqueue_or_remove_ends_nothing() {
             queue_operation_notification_line(operation, "b0alpha", "completed"),
         ];
         let window = scan(lines_str(&lines), NOW);
-        assert!(!window.bg_ends.contains("b0alpha"), "{operation}");
+        assert!(!window.bg_ends.contains_key("b0alpha"), "{operation}");
         let (seed, counts) = apply(&Seed::default(), &window, NOW);
         assert_eq!(seed.items.len(), 1, "{operation}");
         assert_eq!(counts.seeded, 1, "{operation}");
@@ -772,9 +780,68 @@ fn taskstop_ends_the_task() {
         bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
         taskstop_line("b0alpha", TS),
     ];
-    let (seed, counts) = apply(&Seed::default(), &scan(lines_str(&lines), NOW), NOW);
+    let window = scan(lines_str(&lines), NOW);
+    // A TaskStop records the `stopped` status (#21 §4.1), like a stopped notification.
+    assert_eq!(
+        window.bg_ends.get("b0alpha").map(String::as_str),
+        Some("stopped")
+    );
+    let (seed, counts) = apply(&Seed::default(), &window, NOW);
     assert!(seed.items.is_empty());
     assert_eq!(counts.seeded, 0);
+}
+
+#[test]
+fn the_first_end_recorded_for_a_task_wins() {
+    // A TaskStop after the task already reported `completed` does not overwrite it.
+    let lines = [
+        bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+        bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+        notification_line("b0alpha", Some("completed"), TS),
+        taskstop_line("b0alpha", TS),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert_eq!(
+        window.bg_ends.get("b0alpha").map(String::as_str),
+        Some("completed"),
+        "the notification's end was recorded first"
+    );
+    // And the other way round: a TaskStop first keeps `stopped` against a later
+    // notification.
+    let lines = [
+        bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+        bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+        taskstop_line("b0alpha", TS),
+        notification_line("b0alpha", Some("completed"), TS),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert_eq!(
+        window.bg_ends.get("b0alpha").map(String::as_str),
+        Some("stopped")
+    );
+}
+
+#[test]
+fn bg_ends_keep_each_notifications_status() {
+    // #21 §4.1: the map keeps the status a notification carried, per task.
+    let lines = [
+        bg_start_line("toolu_01A", "cargo build", Some("build"), TS),
+        bg_result_line("toolu_01A", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+        bg_start_line("toolu_01B", "cargo test", Some("test"), TS),
+        bg_result_line("toolu_01B", "b0beta", "/tmp/out/b0beta.log", false, TS),
+        notification_line("b0alpha", Some("completed"), TS),
+        notification_line("b0beta", Some("failed"), TS),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert_eq!(window.bg_ends.len(), 2);
+    assert_eq!(
+        window.bg_ends.get("b0alpha").map(String::as_str),
+        Some("completed")
+    );
+    assert_eq!(
+        window.bg_ends.get("b0beta").map(String::as_str),
+        Some("failed")
+    );
 }
 
 #[test]

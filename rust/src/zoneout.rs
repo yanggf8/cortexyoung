@@ -319,7 +319,7 @@ enum DbRead {
     },
 }
 
-fn ledger_for(url: &str, token: &str) -> Result<Ledger, String> {
+pub(crate) fn ledger_for(url: &str, token: &str) -> Result<Ledger, String> {
     // The wake tests' sqlite seam: a debug binary pointed at a file-backed database
     // reaches it the same way `hook-wake` does (`CORT_TEST_WAKE_SQLITE_DB`).
     #[cfg(debug_assertions)]

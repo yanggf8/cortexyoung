@@ -401,6 +401,28 @@ fn afk_help_says_present_only_means_nobody_recorded_afk() {
         .contains("cort afk"));
 }
 
+/// `cort zonein --help` names the verb's own line in the top-level table (#21 §6).
+#[test]
+fn zonein_help_lists_its_options() {
+    let (_p, cwd, _c, cache) = sandbox();
+    let r = run_cort(&["zonein", "--help"], &cwd, &cache);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let help = payload(&r);
+    let keys: Vec<String> = help["commands"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, vec!["zonein".to_string()]);
+    let line = help["commands"]["zonein"].as_str().unwrap();
+    for needle in ["cort zonein", "--session", "--root", "-f json|lean"] {
+        assert!(line.contains(needle), "{needle} missing from {line}");
+    }
+    let all = payload(&run_cort(&["--help"], &cwd, &cache));
+    assert_eq!(all["commands"]["zonein"], line);
+}
+
 /// `memory` has its own verbs and options, none of which fit on the one line the top-level
 /// usage gives it, so `cort memory --help` used to answer with the whole top-level usage. The
 /// memory usage is rendered from the parser itself, so a verb or option cannot drift out of it.

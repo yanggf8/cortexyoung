@@ -30,7 +30,7 @@
 use crate::handoff::MAX_ITEM_TEXT;
 use crate::notes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 /// The local seed file's byte bound (§3.1); [`Seed::cap_bytes`] enforces it on the serialized
 /// local form.
@@ -192,7 +192,10 @@ pub struct Window {
     pub bg_starts: BTreeMap<String, BgStart>,
     /// Task ids in the order their pairing line opened them; same key set as `bg_starts`.
     pub bg_open_order: Vec<String>,
-    pub bg_ends: BTreeSet<String>,
+    /// Task id → the status its end carried (#21 §4.1): a notification's `<status>` verbatim
+    /// (`completed`/`failed`/`killed`/`stopped`), or `stopped` for a `TaskStop` tool call. The
+    /// zonein view prints it (`finished <status>`), so it must survive the scan.
+    pub bg_ends: BTreeMap<String, String>,
     pub wakeup: Option<WakeupStart>,
     pub wakeup_touched: bool,
     pub lines_unparsed: usize,
@@ -280,7 +283,12 @@ fn read_tool_use(
                 .and_then(|input| input.get("task_id"))
                 .and_then(|task| task.as_str())
             {
-                window.bg_ends.insert(task.to_string());
+                // The first end recorded for a task wins: a TaskStop after the task already
+                // reported `completed` does not rewrite history.
+                window
+                    .bg_ends
+                    .entry(task.to_string())
+                    .or_insert_with(|| "stopped".to_string());
             }
         }
         Some("ScheduleWakeup") => {
@@ -460,17 +468,19 @@ fn read_attachment(line: &serde_json::Value, window: &mut Window) {
 }
 
 /// End the task a notification text names, when its `<status>` is one of the four terminal
-/// ones. No status tag, or one outside the four, ends nothing.
+/// ones, keeping that status in [`Window::bg_ends`] (#21 §4.1). No status tag, or one outside
+/// the four, ends nothing.
 fn end_from_notification(window: &mut Window, text: &str) {
-    let ended = tag(text, "status").is_some_and(|status| {
+    let status = tag(text, "status").filter(|status| {
         matches!(
             status.as_str(),
             "completed" | "failed" | "killed" | "stopped"
         )
     });
-    if ended {
+    if let Some(status) = status {
         if let Some(task) = tag(text, "task-id") {
-            window.bg_ends.insert(task);
+            // The first end recorded for a task wins, as at the TaskStop site.
+            window.bg_ends.entry(task).or_insert(status);
         }
     }
 }
@@ -505,7 +515,7 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
     let mut prev_wakeup: Option<SeedItem> = None;
     for item in &prev.items {
         match item.kind {
-            ItemKind::Background if window.bg_ends.contains(&item.id) => {}
+            ItemKind::Background if window.bg_ends.contains_key(&item.id) => {}
             ItemKind::Wakeup => prev_wakeup = Some(item.clone()),
             _ => items.push(item.clone()),
         }
@@ -517,7 +527,7 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
             // The map and the order list are written together; this cannot fire.
             continue;
         };
-        if window.bg_ends.contains(task_id) {
+        if window.bg_ends.contains_key(task_id) {
             continue;
         }
         if items
@@ -702,7 +712,7 @@ impl Seed {
 /// `HH:MM` of an instant in this machine's local zone, through the crate's existing
 /// `localtime_r` helper, [`crate::remind_snapshot::local_parts`]; off unix, where that helper
 /// cannot answer, the raw ns stand in, the same fallback `local_stamp` uses.
-fn local_hhmm(ns: i64) -> String {
+pub(crate) fn local_hhmm(ns: i64) -> String {
     crate::remind_snapshot::local_parts(i128::from(ns))
         .map_or_else(|| format!("{ns}ns"), |(_, hhmm)| hhmm)
 }

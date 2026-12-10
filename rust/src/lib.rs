@@ -59,6 +59,7 @@ pub mod usage;
 pub mod wake;
 pub mod wake_check;
 pub mod wake_check_store;
+pub mod zonein;
 pub mod zoneout;
 
 /// The commit this binary was built from: 40 hex digits, optionally `-dirty`, or `unknown`
