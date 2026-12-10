@@ -43,6 +43,7 @@ pub mod render;
 pub mod role;
 pub mod role_store;
 pub mod scan;
+pub mod seed_store;
 pub mod settings;
 pub mod settings_kimi;
 pub mod settings_sidecar;

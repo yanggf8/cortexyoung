@@ -1,0 +1,236 @@
+//! Local seed file storage and transcript-window reading for the wake hooks
+//! (`2026-12-10-wake-compact-defaults-design.md` §3.1, §3.3, §3.5, §13.7-13.8).
+//!
+//! The seed file is `seeds/<sha256(session) hex>.json` under the memory data directory
+//! ([`crate::data_dir::data_dir`], the same directory `wake-renew` hashes session ids into):
+//! the session id is hashed, as there and in the reminder snapshot, so it never becomes a path
+//! component. The directory is 0700 and the file 0600; a symlink or a non-regular file at the
+//! target is refused before writing, as `memory_store`'s token file refuses one. Writes go to a
+//! temp file, then a rename. It may hold a background task's `output_path`, which never leaves
+//! the machine; the db form ([`crate::snap_seed::Seed::to_db`]) is what is written to the
+//! shared database instead.
+
+use crate::snap_seed::{Seed, MAX_SEED_BYTES};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+/// The transcript window: the last 16 MiB (§3.3).
+pub const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+/// Seed files older than this are removed by every write (§3.1).
+pub const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The seeds directory under the memory data directory `base`.
+pub fn seed_dir(base: &Path) -> PathBuf {
+    base.join("seeds")
+}
+
+/// The seed file for `session`: the full sha256 hex of the session id, as `wake-renew` and the
+/// reminder snapshot already hash it (there truncated to 16 chars, here the whole hex, §3.1).
+pub fn seed_path(base: &Path, session: &str) -> PathBuf {
+    seed_dir(base).join(format!("{}.json", crate::memory::hash(session.as_bytes())))
+}
+
+fn refuse_non_regular(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{} must not be a symlink", path.display()))
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            Err(format!("{} must be a regular file", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Read the session's local seed and the exact bytes it came from (the bytes are what
+/// `hook-sleep` compares before removing the file, §3.1). `None` when the file is missing, a
+/// symlink, not a regular file, or does not parse: all read as "no local file".
+pub fn read_seed(base: &Path, session: &str) -> Option<(Seed, Vec<u8>)> {
+    let path = seed_path(base, session);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let seed: Seed = serde_json::from_slice(&bytes).ok()?;
+    Some((seed, bytes))
+}
+
+/// Remove `.tmp` leftovers and seed files older than [`SEED_MAX_AGE`] in the seeds directory.
+/// A `.tmp` left by a watchdog exit is removed by the next write (§13.7); errors are ignored,
+/// as the reminder snapshot's pruning ignores them.
+fn cleanup(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_tmp = name.starts_with(".tmp.") || name.ends_with(".tmp") || name.contains(".tmp.");
+        let is_seed = name.ends_with(".json");
+        if !is_tmp && !is_seed {
+            continue;
+        }
+        let old = is_seed
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > SEED_MAX_AGE);
+        if (is_tmp || old) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Write `seed` to the session's local file, capping it at [`MAX_SEED_BYTES`] first (the
+/// oldest items drop first). Returns how many items the cap dropped. Refuses a symlink or a
+/// non-regular file at the target, writes a temp file (0600) and renames it over the target,
+/// and runs the [`cleanup`] every write runs.
+pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, String> {
+    let dropped = seed.cap_bytes(MAX_SEED_BYTES);
+    write_seed_capped(base, session, seed)?;
+    Ok(dropped)
+}
+
+/// Write an already-capped seed (the caller took the drop count from `cap_bytes` itself).
+pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), String> {
+    let dir = seed_dir(base);
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symlink", dir.display()));
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    cleanup(&dir);
+    let path = seed_path(base, session);
+    refuse_non_regular(&path)?;
+    let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".tmp.{}.{}.tmp", std::process::id(), stamp));
+    let write = (|| -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write.map_err(|e| e.to_string())
+}
+
+/// Remove the session's local file only when its bytes are still `expected` -- the bytes
+/// `hook-sleep` read -- so a later write is never lost (§3.1). Returns whether it removed.
+pub fn remove_if_unchanged(base: &Path, session: &str, expected: &[u8]) -> bool {
+    let path = seed_path(base, session);
+    if fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+    {
+        return false;
+    }
+    fs::read(&path).is_ok_and(|bytes| bytes == expected) && fs::remove_file(&path).is_ok()
+}
+
+/// What one transcript-window read produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowRead {
+    /// Complete lines from the first complete line of the last 16 MiB.
+    pub lines: Vec<String>,
+    /// The read gave up at its bound (`started + bound`), keeping what it had (§3.5).
+    pub gave_up: bool,
+    /// No usable transcript: absent from the payload, missing, a symlink, or not a regular
+    /// file. The previous seed then carries forward unchanged (§3.3).
+    pub no_transcript: bool,
+}
+
+/// Read the last [`WINDOW_BYTES`] of `transcript`, line by line from the first complete line
+/// (the partial first line after a mid-file seek is skipped), giving up once `started` is
+/// `bound` in the past and keeping what it has. A transcript that is not a regular file -- a
+/// symlink, a FIFO, a device, a missing path, or none at all -- reads as no transcript.
+pub fn read_window(transcript: Option<&str>, started: Instant, bound: Duration) -> WindowRead {
+    let mut read = WindowRead::default();
+    let Some(path) = transcript.filter(|p| !p.is_empty()) else {
+        read.no_transcript = true;
+        return read;
+    };
+    let path = Path::new(path);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            read.no_transcript = true;
+            return read;
+        }
+        Ok(meta) => meta,
+        Err(_) => {
+            read.no_transcript = true;
+            return read;
+        }
+    };
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            read.no_transcript = true;
+            return read;
+        }
+    };
+    let start = meta.len().saturating_sub(WINDOW_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        read.no_transcript = true;
+        return read;
+    }
+    let mut reader = BufReader::new(file);
+    if start > 0 {
+        // Skip the partial first line: the window begins at the first complete line.
+        if read_line(&mut reader).is_none() {
+            return read;
+        }
+    }
+    loop {
+        if started.elapsed() >= bound {
+            read.gave_up = true;
+            break;
+        }
+        match read_line(&mut reader) {
+            Some(line) => read.lines.push(line),
+            None => break,
+        }
+    }
+    read
+}
+
+/// One `\n`-terminated line as text (lossy: a torn multibyte tail at a window edge is a line
+/// that does not parse, not a failed read). `None` at EOF or on a read error.
+fn read_line(reader: &mut BufReader<fs::File>) -> Option<String> {
+    let mut buf = Vec::new();
+    match reader.read_until(b'\n', &mut buf) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+    }
+}

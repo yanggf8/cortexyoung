@@ -30,8 +30,9 @@ use crate::wake_check_store;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Network deadline, from process start. Retries are not made: a brief that is late is a brief
 /// the session does without (`cort role who` answers the same thing by hand).
@@ -284,10 +285,359 @@ pub struct CliWake {
     pub result: WakeResult,
 }
 
+/// The transcript read gives up this long after process start, keeping what it has (§3.5).
+pub const SEED_READ_BOUND: Duration = Duration::from_millis(1_500);
+/// Joining the seed thread waits no later than this long after process start (§13.7): inside
+/// the 4.5 s watchdog (`HOOK_END_WATCHDOG`).
+pub const SEED_JOIN_DEADLINE: Duration = Duration::from_millis(4_300);
+
+/// Seed counts for a `hook-snap` / `hook-sleep` usage row (§3.6): counts only, never text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeedCounts {
+    /// Items this run's apply added to the seed.
+    pub seeded: usize,
+    pub seed_dropped_secret: usize,
+    pub seed_dropped_size: usize,
+    pub seed_text_truncated: usize,
+    pub seed_read_gave_up: bool,
+    pub seed_no_transcript: bool,
+    /// The PreCompact `trigger` (`manual|auto`), absent on hook-sleep and on unknown values.
+    pub trigger: Option<String>,
+    /// Sleep only: seed/snap items left out by the `MAX_ITEMS` cap (§13.9).
+    pub seed_left_out: usize,
+}
+
+impl SeedCounts {
+    /// The usage-row fields: counts only, plus the trigger word.
+    pub fn row_fields(&self) -> Value {
+        let mut fields = serde_json::Map::new();
+        fields.insert("seeded".into(), json!(self.seeded));
+        fields.insert(
+            "seed_dropped_secret".into(),
+            json!(self.seed_dropped_secret),
+        );
+        fields.insert("seed_dropped_size".into(), json!(self.seed_dropped_size));
+        fields.insert(
+            "seed_text_truncated".into(),
+            json!(self.seed_text_truncated),
+        );
+        fields.insert(
+            "seed_read_gave_up".into(),
+            json!(usize::from(self.seed_read_gave_up)),
+        );
+        fields.insert(
+            "seed_no_transcript".into(),
+            json!(usize::from(self.seed_no_transcript)),
+        );
+        if let Some(trigger) = &self.trigger {
+            fields.insert("trigger".into(), json!(trigger));
+        }
+        fields.insert("seed_left_out".into(), json!(self.seed_left_out));
+        Value::Object(fields)
+    }
+}
+
 /// What `hook-snap` or `hook-sleep` did, for its usage row.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HookEndResult {
     pub outcome: &'static str,
+    /// Present when the seed thread ran (the real hooks; absent in the seed-less test seams).
+    pub seed: Option<SeedCounts>,
+}
+
+fn hook_end(outcome: &'static str) -> HookEndResult {
+    HookEndResult {
+        outcome,
+        seed: None,
+    }
+}
+
+/// The seed thread's read bound: [`SEED_READ_BOUND`], or the debug test override
+/// `CORT_TEST_SEED_READ_MS` (the same debug-only pattern as `CORT_TEST_WAKE_PROBE_RESERVE_MS`;
+/// release builds never read it). A test may set it to 0 to see the give-up at once.
+fn seed_read_bound() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("CORT_TEST_SEED_READ_MS") {
+        if let Ok(ms) = raw.parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    SEED_READ_BOUND
+}
+
+/// The clock as the seed parser wants it: ns since the epoch in an `i64`.
+fn now_ns_i64() -> i64 {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+/// What the seed thread sends back. With a local file present it has already applied the
+/// window to it and -- for `hook-snap` -- written the file; without one it sends the window
+/// only and the main thread applies it to the `seed` event (or an empty seed) once its own
+/// network read lands (§13.7).
+#[derive(Clone)]
+enum SeedMsg {
+    Local {
+        seed: crate::snap_seed::Seed,
+        counts: crate::snap_seed::Counts,
+        dropped_size: usize,
+        prev_items: usize,
+        /// The exact local bytes read (hook-sleep's compare-before-remove, §13.8).
+        bytes: Vec<u8>,
+        gave_up: bool,
+        no_transcript: bool,
+    },
+    Window {
+        window: crate::snap_seed::Window,
+        gave_up: bool,
+        no_transcript: bool,
+    },
+}
+
+/// The seed inputs a hook run carries: the payload's transcript path and trigger (hook-snap),
+/// and the memory data directory the local seed file lives under.
+#[derive(Clone)]
+pub struct SeedOpts {
+    pub transcript_path: Option<String>,
+    pub trigger: Option<String>,
+    pub base_dir: PathBuf,
+}
+
+/// Start the seed thread at process start, before any network call (§3.5): read the local
+/// file, read the transcript window (giving up at [`seed_read_bound`]), scan it. For
+/// `hook-snap` (`write_local`) a present local file is applied and rewritten at once; for
+/// `hook-sleep` the file is never written (§13.8).
+fn spawn_seed(
+    session: &str,
+    opts: &SeedOpts,
+    started: Instant,
+    write_local: bool,
+) -> mpsc::Receiver<SeedMsg> {
+    let (tx, rx) = mpsc::channel();
+    let session = session.to_string();
+    let opts = opts.clone();
+    let bound = seed_read_bound();
+    std::thread::spawn(move || {
+        let local = crate::seed_store::read_seed(&opts.base_dir, &session);
+        let read = crate::seed_store::read_window(opts.transcript_path.as_deref(), started, bound);
+        let window = crate::snap_seed::scan(read.lines.iter().map(String::as_str), now_ns_i64());
+        let msg = match local {
+            Some((prev, bytes)) => {
+                let (mut seed, counts) = crate::snap_seed::apply(&prev, &window, now_ns_i64());
+                let dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
+                if write_local {
+                    let _ = crate::seed_store::write_seed_capped(&opts.base_dir, &session, &seed);
+                }
+                SeedMsg::Local {
+                    prev_items: prev.items.len(),
+                    seed,
+                    counts,
+                    dropped_size,
+                    bytes,
+                    gave_up: read.gave_up,
+                    no_transcript: read.no_transcript,
+                }
+            }
+            None => SeedMsg::Window {
+                window,
+                gave_up: read.gave_up,
+                no_transcript: read.no_transcript,
+            },
+        };
+        let _ = tx.send(msg);
+    });
+    rx
+}
+
+/// Join the seed thread, waiting no later than [`SEED_JOIN_DEADLINE`] after process start.
+fn join_seed(rx: &mpsc::Receiver<SeedMsg>, started: Instant) -> Option<SeedMsg> {
+    let remaining = (started + SEED_JOIN_DEADLINE).saturating_duration_since(Instant::now());
+    rx.recv_timeout(remaining).ok()
+}
+
+fn counts_from_parts(
+    counts: &crate::snap_seed::Counts,
+    dropped_size: usize,
+    gave_up: bool,
+    no_transcript: bool,
+    trigger: Option<&str>,
+) -> SeedCounts {
+    SeedCounts {
+        seeded: counts.seeded,
+        seed_dropped_secret: counts.dropped_secret,
+        seed_dropped_size: dropped_size,
+        seed_text_truncated: counts.text_truncated,
+        seed_read_gave_up: gave_up,
+        seed_no_transcript: no_transcript,
+        trigger: trigger.map(str::to_string),
+        seed_left_out: 0,
+    }
+}
+
+/// Counts for a join that carries no apply (an early return before any db seed was read):
+/// what the thread itself counted, with the window unapplied (`seeded` 0).
+fn counts_from_msg(msg: &SeedMsg, trigger: Option<&str>) -> SeedCounts {
+    match msg {
+        SeedMsg::Local {
+            counts,
+            dropped_size,
+            gave_up,
+            no_transcript,
+            ..
+        } => counts_from_parts(counts, *dropped_size, *gave_up, *no_transcript, trigger),
+        SeedMsg::Window {
+            gave_up,
+            no_transcript,
+            ..
+        } => counts_from_parts(
+            &crate::snap_seed::Counts::default(),
+            0,
+            *gave_up,
+            *no_transcript,
+            trigger,
+        ),
+    }
+}
+
+/// Settle the seed thread on a path that never reached the main thread's apply (an early
+/// return, a network error): join first (§13.7), and -- hook-snap only -- apply a window-only
+/// result to an empty seed and write the local file, so the local seed survives a cold or
+/// failed database. Hook-sleep (`remove`) instead removes the local file when its bytes are
+/// still those the thread read.
+fn settle_seed_error(
+    rx: &mpsc::Receiver<SeedMsg>,
+    started: Instant,
+    opts: &SeedOpts,
+    session: &str,
+    remove: bool,
+) -> SeedCounts {
+    let Some(msg) = join_seed(rx, started) else {
+        return SeedCounts {
+            seed_read_gave_up: true,
+            trigger: opts.trigger.clone(),
+            ..SeedCounts::default()
+        };
+    };
+    let mut counts = counts_from_msg(&msg, opts.trigger.as_deref());
+    match &msg {
+        SeedMsg::Window {
+            window,
+            gave_up,
+            no_transcript,
+        } if !remove => {
+            let prev = crate::snap_seed::Seed::default();
+            let (mut seed, applied) = crate::snap_seed::apply(&prev, window, now_ns_i64());
+            counts.seeded = applied.seeded;
+            counts.seed_dropped_secret = applied.dropped_secret;
+            counts.seed_text_truncated = applied.text_truncated;
+            counts.seed_dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
+            counts.seed_read_gave_up = *gave_up;
+            counts.seed_no_transcript = *no_transcript;
+            let _ = crate::seed_store::write_seed_capped(&opts.base_dir, session, &seed);
+        }
+        SeedMsg::Local { bytes, .. } if remove => {
+            crate::seed_store::remove_if_unchanged(&opts.base_dir, session, bytes);
+        }
+        _ => {}
+    }
+    counts
+}
+
+/// The seed finalized against the previous seed the main thread read: the thread's own result
+/// when the local file was present, else the window applied to the db seed (or an empty seed).
+struct SeedFinal {
+    seed: crate::snap_seed::Seed,
+    counts: SeedCounts,
+    /// Items the previous seed (file or event) held: an empty seed event is written only when
+    /// this was non-zero and none remain (§3.1).
+    prev_items: usize,
+    /// The local bytes the thread read, when it read a local file (hook-sleep removes them).
+    expected_bytes: Option<Vec<u8>>,
+}
+
+fn finalize_seed(
+    msg: Option<SeedMsg>,
+    db_prev: Option<crate::snap_seed::Seed>,
+    opts: &SeedOpts,
+    session: &str,
+    write_local: bool,
+) -> SeedFinal {
+    match msg {
+        Some(SeedMsg::Local {
+            seed,
+            counts,
+            dropped_size,
+            prev_items,
+            bytes,
+            gave_up,
+            no_transcript,
+        }) => SeedFinal {
+            counts: counts_from_parts(
+                &counts,
+                dropped_size,
+                gave_up,
+                no_transcript,
+                opts.trigger.as_deref(),
+            ),
+            seed,
+            prev_items,
+            expected_bytes: Some(bytes),
+        },
+        Some(SeedMsg::Window {
+            window,
+            gave_up,
+            no_transcript,
+        }) => {
+            let prev = db_prev.unwrap_or_default();
+            let prev_items = prev.items.len();
+            let (mut seed, counts) = crate::snap_seed::apply(&prev, &window, now_ns_i64());
+            let dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
+            if write_local {
+                let _ = crate::seed_store::write_seed_capped(&opts.base_dir, session, &seed);
+            }
+            SeedFinal {
+                counts: counts_from_parts(
+                    &counts,
+                    dropped_size,
+                    gave_up,
+                    no_transcript,
+                    opts.trigger.as_deref(),
+                ),
+                seed,
+                prev_items,
+                expected_bytes: None,
+            }
+        }
+        None => {
+            let seed = db_prev.unwrap_or_default();
+            let prev_items = seed.items.len();
+            SeedFinal {
+                counts: SeedCounts {
+                    seed_read_gave_up: true,
+                    trigger: opts.trigger.clone(),
+                    ..SeedCounts::default()
+                },
+                seed,
+                prev_items,
+                expected_bytes: None,
+            }
+        }
+    }
+}
+
+/// The db seed of `session` as a [`crate::snap_seed::Seed`], from the fold: its newest `seed`
+/// event's db-form items (no output paths -- those never left the machine that wrote them).
+fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_seed::Seed> {
+    handoff::current_seed(handoffs, session).map(|seed| crate::snap_seed::Seed {
+        items: seed
+            .items
+            .iter()
+            .map(crate::snap_seed::SeedItem::from)
+            .collect(),
+    })
 }
 
 /// The wake-specific keys of the usage row: the resolution kind, the lease step, and probe
@@ -792,36 +1142,41 @@ fn write_end_pipeline(
 }
 
 /// `cort hook-snap`: write a zero-item snap for each role this session holds when it has active
-/// snap items to carry forward. No role held or nothing to carry forward -> no write. Silent `{}`
-/// on every path, exit 0.
+/// snap items to carry forward, and a `seed` event beside it when the session holds a role
+/// (only then -- a role-less session writes nothing to the database). The seed thread starts
+/// before any network call and every return path joins it (§13.7). Silent `{}` on every path,
+/// exit 0.
 pub fn run_snap(
     root: &Path,
     session: Option<&str>,
     harness: &str,
     started: Instant,
+    transcript_path: Option<&str>,
+    trigger: Option<&str>,
 ) -> HookEndResult {
     let Some(session) = session else {
-        return HookEndResult {
-            outcome: "no_session_id",
-        };
+        return hook_end("no_session_id");
+    };
+    let opts = SeedOpts {
+        transcript_path: transcript_path.map(str::to_string),
+        trigger: trigger.map(str::to_string),
+        base_dir: crate::data_dir::data_dir(),
+    };
+    // The seed thread starts at process start, before any network call (§3.5).
+    let rx = spawn_seed(session, &opts, started, true);
+    let settle = |outcome: &'static str| HookEndResult {
+        outcome,
+        seed: Some(settle_seed_error(&rx, started, &opts, session, false)),
     };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
-        Ok(None) => {
-            return HookEndResult {
-                outcome: "not_configured",
-            }
-        }
-        Err(_) => return HookEndResult { outcome: "failed" },
+        Ok(None) => return settle("not_configured"),
+        Err(_) => return settle("failed"),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
-        Err(SessionProjectError::NoProject) => {
-            return HookEndResult {
-                outcome: "no_project",
-            }
-        }
-        Err(SessionProjectError::Failed(_)) => return HookEndResult { outcome: "failed" },
+        Err(SessionProjectError::NoProject) => return settle("no_project"),
+        Err(SessionProjectError::Failed(_)) => return settle("failed"),
     }
     let ledger = match Ledger::with_transport(
         &url,
@@ -833,24 +1188,53 @@ pub fn run_snap(
     ) {
         Ok(ledger) => ledger,
         Err(error) => {
-            return HookEndResult {
-                outcome: failure_outcome(&error),
-            }
+            let outcome = failure_outcome(&error);
+            return settle(outcome);
         }
     };
-    match run_snap_with(&ledger, root, session, harness) {
+    match run_snap_core(&ledger, root, session, harness, Some((&rx, &opts, started))) {
         Ok(result) => result,
-        Err(error) => HookEndResult {
-            outcome: failure_outcome(&error),
-        },
+        Err(error) => {
+            // Before the join (a read failure): settle joins and writes the local seed from an
+            // empty previous seed. After the join the core reports its own outcome.
+            let outcome = failure_outcome(&error);
+            settle(outcome)
+        }
     }
 }
 
+/// [`run_snap`] against a given ledger without the seed thread (test seam: the pre-seed
+/// behaviour, unchanged).
 pub fn run_snap_with(
     ledger: &Ledger,
     root: &Path,
     session: &str,
     harness: &str,
+) -> Result<HookEndResult, LedgerError> {
+    run_snap_core(ledger, root, session, harness, None)
+}
+
+/// [`run_snap_with`] with the seed thread (test seam): `started` is the process start the
+/// thread's bounds measure from. A read failure before the join returns its error; the caller
+/// (the real hook) settles the thread on that path.
+pub fn run_snap_with_seed(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    harness: &str,
+    opts: &SeedOpts,
+    started: Instant,
+) -> Result<HookEndResult, LedgerError> {
+    let rx = spawn_seed(session, opts, started, true);
+    run_snap_core(ledger, root, session, harness, Some((&rx, opts, started)))
+}
+
+fn run_snap_core(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    harness: &str,
+    seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
@@ -876,66 +1260,125 @@ pub fn run_snap_with(
         .map(|l| l.role.clone())
         .collect();
     roles.sort();
+
+    // Join the seed thread on every path from here (§13.7), and finalize the seed against the
+    // db seed -- used as the previous seed only when the local file was missing.
+    let seed_final = seed_ctx.map(|(rx, opts, started)| {
+        finalize_seed(
+            join_seed(rx, started),
+            db_seed(&handoffs, &session),
+            opts,
+            &session,
+            true,
+        )
+    });
+    let seed_counts = seed_final.as_ref().map(|f| f.counts.clone());
+    let end = |outcome: &'static str| HookEndResult {
+        outcome,
+        seed: seed_counts.clone(),
+    };
+
     if roles.is_empty() {
-        return Ok(HookEndResult { outcome: "no_role" });
+        // A role-less session writes nothing to the database; its seed lives only locally
+        // (already written by the thread, or by finalize when the file was missing).
+        return Ok(end("no_role"));
     }
     // Do not write an empty snap at compaction when there is nothing to carry forward.
-    if handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty()) {
-        return Ok(HookEndResult { outcome: "noop" });
+    let snap_due =
+        !handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty());
+    // The seed event: written when the session holds a role and the seed is non-empty, or when
+    // the previous seed had items and none remain (an empty seed clears them, §3.1).
+    let seed_due = seed_final
+        .as_ref()
+        .is_some_and(|f| !f.seed.items.is_empty() || f.prev_items > 0);
+    if !snap_due && !seed_due {
+        return Ok(end("noop"));
     }
-    let mut snap_events = Vec::with_capacity(roles.len());
-    for role in &roles {
-        snap_events.push(handoff_store::build_session_event(
-            EventKind::Snap,
-            role,
-            &session,
-            Vec::new(),
-            Some(harness.to_string()),
-        )?);
+    let mut snap_events = Vec::new();
+    if snap_due {
+        for role in &roles {
+            snap_events.push(handoff_store::build_session_event(
+                EventKind::Snap,
+                role,
+                &session,
+                Vec::new(),
+                Some(harness.to_string()),
+            )?);
+        }
     }
-    let ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
+    let mut seed_events = Vec::new();
+    if seed_due {
+        let seed = &seed_final.expect("seed_due implies a seed").seed;
+        for role in &roles {
+            seed_events.push(handoff_store::build_seed_event(
+                role,
+                &session,
+                seed,
+                Some(harness.to_string()),
+            )?);
+        }
+    }
+    // The seed events ride in the same pipeline as the zero-item snaps (§3.5).
+    let snap_count = snap_events.len();
+    let mut ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
+    ops.extend(seed_events.iter().map(EndWrite::Handoff));
     let (landed, first_err) = write_end_pipeline(ledger, &project, &ops)?;
-    if landed.contains(&Some(true)) {
-        Ok(HookEndResult { outcome: "snapped" })
+    if landed[..snap_count].contains(&Some(true)) {
+        Ok(end("snapped"))
+    } else if landed.contains(&Some(true)) {
+        // Only a seed landed (no snap was due, or none landed): the snap outcome stays `noop`.
+        Ok(end("noop"))
     } else if let Some(kind) = first_err {
-        Err(LedgerError::Remote(kind))
+        if seed_ctx.is_some() {
+            // Already joined: report the failure outcome with the seed counts attached.
+            Ok(end(failure_outcome(&LedgerError::Remote(kind))))
+        } else {
+            Err(LedgerError::Remote(kind))
+        }
+    } else if seed_ctx.is_some() {
+        Ok(end("failed"))
     } else {
         Err(LedgerError::Message("snap insert did not commit".into()))
     }
 }
 
 /// `cort hook-sleep`: if the session snapped in its current epoch (unslept), write a sleep with
-/// its last snap's items marked `unhandled`, and release every lease the session holds
-/// (`why: "sleep"`), in one pipeline. Must finish inside the 5 s hook limit (4 s network deadline).
+/// its last snap's items marked `unhandled` -- plus its seed's open items, for each role it
+/// still holds (§6, §13.9) -- and release every lease the session holds (`why: "sleep"`), in
+/// one pipeline. The seed thread reads the local file and the transcript window in parallel
+/// with the network read and never writes the local file; on every path the file is removed
+/// only when its bytes are still those read (§13.8). The sleep and release are never delayed
+/// or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
 pub fn run_sleep(
     root: &Path,
     session: Option<&str>,
     model: Option<&str>,
     harness: &str,
     started: Instant,
+    transcript_path: Option<&str>,
 ) -> HookEndResult {
     let Some(session) = session else {
-        return HookEndResult {
-            outcome: "no_session_id",
-        };
+        return hook_end("no_session_id");
+    };
+    let opts = SeedOpts {
+        transcript_path: transcript_path.map(str::to_string),
+        trigger: None,
+        base_dir: crate::data_dir::data_dir(),
+    };
+    let rx = spawn_seed(session, &opts, started, false);
+    let settle = |outcome: &'static str| HookEndResult {
+        outcome,
+        seed: Some(settle_seed_error(&rx, started, &opts, session, true)),
     };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
-        Ok(None) => {
-            return HookEndResult {
-                outcome: "not_configured",
-            }
-        }
-        Err(_) => return HookEndResult { outcome: "failed" },
+        Ok(None) => return settle("not_configured"),
+        Err(_) => return settle("failed"),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
-        Err(SessionProjectError::NoProject) => {
-            return HookEndResult {
-                outcome: "no_project",
-            }
-        }
-        Err(SessionProjectError::Failed(_)) => return HookEndResult { outcome: "failed" },
+        Err(SessionProjectError::NoProject) => return settle("no_project"),
+        Err(SessionProjectError::Failed(_)) => return settle("failed"),
     }
     let ledger = match Ledger::with_transport(
         &url,
@@ -947,25 +1390,67 @@ pub fn run_sleep(
     ) {
         Ok(ledger) => ledger,
         Err(error) => {
-            return HookEndResult {
-                outcome: failure_outcome(&error),
-            }
+            let outcome = failure_outcome(&error);
+            return settle(outcome);
         }
     };
-    match run_sleep_with(&ledger, root, session, model, harness) {
+    match run_sleep_core(
+        &ledger,
+        root,
+        session,
+        model,
+        harness,
+        Some((&rx, &opts, started)),
+    ) {
         Ok(result) => result,
-        Err(error) => HookEndResult {
-            outcome: failure_outcome(&error),
-        },
+        Err(error) => {
+            let outcome = failure_outcome(&error);
+            settle(outcome)
+        }
     }
 }
 
+/// [`run_sleep`] against a given ledger without the seed thread (test seam: the pre-seed
+/// behaviour, unchanged).
 pub fn run_sleep_with(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    model: Option<&str>,
+    harness: &str,
+) -> Result<HookEndResult, LedgerError> {
+    run_sleep_core(ledger, root, session, model, harness, None)
+}
+
+/// [`run_sleep_with`] with the seed thread (test seam): the thread never writes the local
+/// file, and the file is removed on every path when its bytes are unchanged (§13.8).
+pub fn run_sleep_with_seed(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    model: Option<&str>,
+    harness: &str,
+    opts: &SeedOpts,
+    started: Instant,
+) -> Result<HookEndResult, LedgerError> {
+    let rx = spawn_seed(session, opts, started, false);
+    run_sleep_core(
+        ledger,
+        root,
+        session,
+        model,
+        harness,
+        Some((&rx, opts, started)),
+    )
+}
+
+fn run_sleep_core(
     ledger: &Ledger,
     root: &Path,
     session: &str,
     _model: Option<&str>,
     harness: &str,
+    seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
@@ -995,6 +1480,35 @@ pub fn run_sleep_with(
         .collect();
     held_roles.sort();
 
+    // Join the seed thread and finalize the seed against the db seed (used only when the
+    // local file was missing). The thread never writes the local file (§13.8); the file is
+    // removed at the end of every post-join path, only when its bytes are unchanged.
+    let seed_final = seed_ctx.map(|(rx, opts, started)| {
+        finalize_seed(
+            join_seed(rx, started),
+            db_seed(&handoffs, &session),
+            opts,
+            &session,
+            false,
+        )
+    });
+    let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
+    let seed_base = seed_ctx.map(|(_, opts, _)| opts.base_dir.clone());
+    let remove_seed_file = || {
+        if let (Some(bytes), Some(base)) = (&expected_bytes, &seed_base) {
+            crate::seed_store::remove_if_unchanged(base, &session, bytes);
+        }
+    };
+    let mut seed_counts = seed_final.as_ref().map(|f| f.counts.clone());
+    let seed_items: Vec<crate::snap_seed::SeedItem> = if already_slept {
+        Vec::new()
+    } else {
+        seed_final
+            .as_ref()
+            .map(|f| f.seed.items.clone())
+            .unwrap_or_default()
+    };
+
     // Do not write an empty sleep for a session that never snapped (or has no items in its
     // current epoch): the release's `why: sleep` already marks a clean end.
     //
@@ -1010,78 +1524,178 @@ pub fn run_sleep_with(
                 )
         })
     };
-    let sleep_event = if !already_slept {
-        let snap = session_state
+    // The snap items of the current epoch (empty when already slept, never snapped, or every
+    // item was closed elsewhere), beside the role that wrote them.
+    let (snap_role, snap_items): (Option<String>, Vec<HandoffItem>) = if !already_slept {
+        match session_state
             .and_then(|s| s.last_snap.as_ref())
-            .filter(|s| s.items.iter().any(|i| !closed_elsewhere(&i.id)));
-        if let Some(snap) = snap {
-            let items: Vec<HandoffItem> = snap
-                .items
-                .iter()
-                .filter(|item| !closed_elsewhere(&item.id))
-                .map(|item| HandoffItem {
-                    text: item.text.clone(),
-                    probe: item.probe.clone(),
-                    until: item.until.clone(),
-                    status: Some("unhandled".to_string()),
-                    why: None,
-                })
-                .collect();
-            Some(handoff_store::build_session_event(
-                EventKind::Sleep,
-                &snap.role,
-                &session,
-                items,
-                Some(harness.to_string()),
-            )?)
-        } else {
-            None
+            .filter(|s| s.items.iter().any(|i| !closed_elsewhere(&i.id)))
+        {
+            Some(snap) => (
+                Some(snap.role.clone()),
+                snap.items
+                    .iter()
+                    .filter(|item| !closed_elsewhere(&item.id))
+                    .map(|item| HandoffItem {
+                        text: item.text.clone(),
+                        probe: item.probe.clone(),
+                        until: item.until.clone(),
+                        status: Some("unhandled".to_string()),
+                        why: None,
+                    })
+                    .collect(),
+            ),
+            None => (None, Vec::new()),
         }
     } else {
-        None
+        (None, Vec::new())
     };
+
+    // One sleep per role still held (§13.9): written when there are snap items or seed items,
+    // even with no snap at all. Seed items go only to held roles; a seed item whose text
+    // equals a snap item's is dropped (the snap item keeps its probe/until). At most
+    // `MAX_ITEMS`: snap items first, then seed; the left-out count goes into the sleep's
+    // `why` and the usage row. The snap role's own sleep stands even when the role is no
+    // longer held (as before), with snap items only.
+    let mut sleep_roles: Vec<String> = held_roles.clone();
+    if let Some(role) = &snap_role {
+        if !sleep_roles.contains(role) {
+            sleep_roles.push(role.clone());
+        }
+    }
+    let mut sleep_events: Vec<HandoffEvent> = Vec::new();
+    for role in &sleep_roles {
+        let base: Vec<HandoffItem> = if snap_role.as_deref() == Some(role.as_str()) {
+            snap_items.clone()
+        } else {
+            Vec::new()
+        };
+        let held = held_roles.contains(role);
+        let mut items = base.clone();
+        if held {
+            for seed_item in &seed_items {
+                if base.iter().any(|item| item.text == seed_item.text) {
+                    continue;
+                }
+                items.push(HandoffItem {
+                    text: seed_item.text.clone(),
+                    probe: None,
+                    until: None,
+                    status: Some("unhandled".to_string()),
+                    why: None,
+                });
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let mut left_out = 0usize;
+        if items.len() > handoff::MAX_ITEMS {
+            left_out = items.len() - handoff::MAX_ITEMS;
+            items.truncate(handoff::MAX_ITEMS);
+        }
+        if let Some(counts) = &mut seed_counts {
+            counts.seed_left_out += left_out;
+        }
+        let mut event = match handoff_store::build_session_event(
+            EventKind::Sleep,
+            role,
+            &session,
+            items,
+            Some(harness.to_string()),
+        ) {
+            Ok(event) => event,
+            Err(error) => {
+                remove_seed_file();
+                return Err(error);
+            }
+        };
+        if left_out > 0 {
+            event.why = Some(format!(
+                "{left_out} items left out: cap {}",
+                handoff::MAX_ITEMS
+            ));
+        }
+        sleep_events.push(event);
+    }
 
     let mut release_events = Vec::with_capacity(held_roles.len());
     for role in &held_roles {
-        release_events.push(role_store::build_release_event(
-            role,
-            &session,
-            "sleep",
-            Some(harness.to_string()),
-        )?);
+        match role_store::build_release_event(role, &session, "sleep", Some(harness.to_string())) {
+            Ok(event) => release_events.push(event),
+            Err(error) => {
+                remove_seed_file();
+                return Err(error);
+            }
+        }
     }
 
-    let mut ops = Vec::with_capacity(usize::from(sleep_event.is_some()) + release_events.len());
-    if let Some(ev) = &sleep_event {
+    let mut ops = Vec::with_capacity(sleep_events.len() + release_events.len());
+    for ev in &sleep_events {
         ops.push(EndWrite::Handoff(ev));
     }
     for ev in &release_events {
         ops.push(EndWrite::Role(ev));
     }
     if ops.is_empty() {
-        return Ok(HookEndResult { outcome: "noop" });
+        remove_seed_file();
+        return Ok(HookEndResult {
+            outcome: "noop",
+            seed: seed_counts,
+        });
     }
 
-    let (landed, first_err) = write_end_pipeline(ledger, &project, &ops)?;
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+        Ok(pair) => pair,
+        Err(error) => {
+            remove_seed_file();
+            return if seed_ctx.is_some() {
+                Ok(HookEndResult {
+                    outcome: failure_outcome(&error),
+                    seed: seed_counts,
+                })
+            } else {
+                Err(error)
+            };
+        }
+    };
     let all_landed = landed.iter().all(|x| *x == Some(true));
     let any_landed = landed.contains(&Some(true));
-    if all_landed {
+    let result = if all_landed {
         Ok(HookEndResult {
-            outcome: if sleep_event.is_some() {
-                "slept"
-            } else {
+            outcome: if sleep_events.is_empty() {
                 "released"
+            } else {
+                "slept"
             },
+            seed: seed_counts,
         })
     } else if any_landed {
-        Ok(HookEndResult { outcome: "partial" })
+        Ok(HookEndResult {
+            outcome: "partial",
+            seed: seed_counts,
+        })
     } else if let Some(kind) = first_err {
-        Err(LedgerError::Remote(kind))
+        if seed_ctx.is_some() {
+            Ok(HookEndResult {
+                outcome: failure_outcome(&LedgerError::Remote(kind)),
+                seed: seed_counts,
+            })
+        } else {
+            Err(LedgerError::Remote(kind))
+        }
+    } else if seed_ctx.is_some() {
+        Ok(HookEndResult {
+            outcome: "failed",
+            seed: seed_counts,
+        })
     } else {
         Err(LedgerError::Message(
             "sleep/release insert did not commit".into(),
         ))
-    }
+    };
+    remove_seed_file();
+    result
 }
 
 /// What the lease step reported, for the lease line.

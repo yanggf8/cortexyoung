@@ -28,6 +28,7 @@ pub enum EventKind {
     Sleep,
     Adopt,
     Drop,
+    Seed,
     /// A kind written by a newer cort. It is kept (in [`Handoffs::unknown_events`]) and changes
     /// nothing: not the sessions, the snaps, nor any item's state.
     #[serde(other)]
@@ -41,6 +42,7 @@ pub fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Sleep => "sleep",
         EventKind::Adopt => "adopt",
         EventKind::Drop => "drop",
+        EventKind::Seed => "seed",
         EventKind::Unknown => "unknown",
     }
 }
@@ -58,6 +60,42 @@ pub struct HandoffItem {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+}
+
+/// One item of a `seed` event, in the db form (`snap_seed::Seed::to_db`): `kind`, `id`, `text`
+/// and `fire_at_ns` only -- never a path, which stays in the local seed file (§3.1, §13.6). The
+/// `seed` event's body carries these under `items`; on [`HandoffEvent`] they live in
+/// `seed_items` (never serialized under that name -- `handoff_store` writes them as `items`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedDbItem {
+    pub kind: crate::snap_seed::ItemKind,
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_at_ns: Option<i64>,
+}
+
+impl From<&crate::snap_seed::SeedItem> for SeedDbItem {
+    fn from(item: &crate::snap_seed::SeedItem) -> Self {
+        SeedDbItem {
+            kind: item.kind,
+            id: item.id.clone(),
+            text: item.text.clone(),
+            fire_at_ns: item.fire_at_ns,
+        }
+    }
+}
+
+impl From<&SeedDbItem> for crate::snap_seed::SeedItem {
+    fn from(item: &SeedDbItem) -> Self {
+        crate::snap_seed::SeedItem {
+            kind: item.kind,
+            id: item.id.clone(),
+            text: item.text.clone(),
+            fire_at_ns: item.fire_at_ns,
+            output_path: None,
+        }
+    }
 }
 
 /// One stored event body. `snap`/`sleep` carry `role`, `session`, `host` and `items`;
@@ -78,6 +116,10 @@ pub struct HandoffEvent {
     pub items: Option<Vec<HandoffItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// A `seed` event's items in the db form. Serialized by `handoff_store` under `items` (see
+    /// [`SeedDbItem`]); this field itself is skipped so the stored body has exactly one `items`.
+    #[serde(default, skip_serializing)]
+    pub seed_items: Option<Vec<SeedDbItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     pub recorded_at: String,
@@ -102,7 +144,7 @@ fn check_event(event: &HandoffEvent) -> Result<(), String> {
         ))
     };
     match event.kind {
-        EventKind::Snap | EventKind::Sleep => {
+        EventKind::Snap | EventKind::Sleep | EventKind::Seed => {
             if !nonempty(&event.role) {
                 return missing("role");
             }
@@ -137,13 +179,25 @@ fn check_event(event: &HandoffEvent) -> Result<(), String> {
 /// nothing, so a newer cort cannot break an older one.
 pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
     let error = match serde_json::from_str::<HandoffEvent>(body) {
-        Ok(event) => return check_event(&event).map(|()| event),
+        Ok(mut event) => {
+            check_event(&event)?;
+            if event.kind == EventKind::Seed {
+                // The typed parse read the db-form `items` as snap items (only `text` survives
+                // that); re-read them as seed items and drop the snap reading.
+                event.seed_items = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| value.get("items").cloned())
+                    .and_then(|items| serde_json::from_value(items).ok());
+                event.items = None;
+            }
+            return Ok(event);
+        }
         Err(error) => error.to_string(),
     };
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("snap" | "sleep" | "adopt" | "drop") | None => return Err(error),
+        Some("snap" | "sleep" | "adopt" | "drop" | "seed") | None => return Err(error),
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
@@ -155,6 +209,7 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
         host: text("host"),
         items: None,
         item: text("item"),
+        seed_items: None,
         why: text("why"),
         recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
         recorded_machine: text("recorded_machine"),
@@ -265,6 +320,17 @@ pub struct SessionSnap {
     pub items: Vec<SnapItem>,
 }
 
+/// A session's current seed as the fold sees it: its newest `seed` event (which replaces its
+/// earlier ones; an empty seed clears them, as does its sleep). Read-only in-flight lines for
+/// the role's holder -- never adoptable, never a snap item (§3.1); t4 reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionSeed {
+    pub event: String,
+    pub role: String,
+    pub recorded_at: String,
+    pub items: Vec<SeedDbItem>,
+}
+
 /// What the fold knows about one session.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionState {
@@ -280,6 +346,9 @@ pub struct SessionState {
     pub slept: bool,
     /// The session wrote at least one snap (in any epoch).
     pub snapped: bool,
+    /// The session's current seed (newest `seed` event, cleared by an empty seed or a sleep).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<SessionSeed>,
     /// The newest `recorded_at` among the session's events.
     pub last_activity: String,
 }
@@ -416,7 +485,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
     for event in &events {
         match event.kind {
             EventKind::Unknown => unknown_events.push(event.clone()),
-            EventKind::Snap | EventKind::Sleep => {
+            EventKind::Snap | EventKind::Sleep | EventKind::Seed => {
                 if let Some(session) = event.session.clone().filter(|s| !s.trim().is_empty()) {
                     let a = acc.entry(session).or_insert(SessionAcc {
                         events: Vec::new(),
@@ -453,7 +522,24 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         let mut slept = false;
         let mut snapped = false;
         let mut last_role: Option<String> = None;
+        let mut current_seed: Option<SessionSeed> = None;
         for event in &a.events {
+            if event.kind == EventKind::Seed {
+                // The newest seed replaces the earlier ones; an empty seed clears them. A seed
+                // changes no other state: it never sets `slept`/`snapped`, never ends a session
+                // without sleep, and its items are never candidates (never adoptable).
+                current_seed = event
+                    .seed_items
+                    .clone()
+                    .filter(|items| !items.is_empty())
+                    .map(|items| SessionSeed {
+                        event: event.id.clone(),
+                        role: event.role.clone().unwrap_or_default(),
+                        recorded_at: event.recorded_at.clone(),
+                        items,
+                    });
+                continue;
+            }
             last_role = event.role.clone();
             if event.kind == EventKind::Snap {
                 slept = false;
@@ -461,6 +547,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                 effective = Some(next_effective(effective.take(), event));
             } else {
                 slept = true;
+                current_seed = None;
                 effective = None;
                 // Every sleep's items count: the sleep is that epoch's final word.
                 for (index, item) in event.items.iter().flatten().enumerate() {
@@ -515,6 +602,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
             last_snap: snap_state,
             slept,
             snapped,
+            seed: current_seed,
             last_activity: a.last_activity.clone(),
         });
     }
@@ -636,6 +724,17 @@ pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
         carried_from: snap.carried_from.clone(),
         items: snap.items.clone(),
     })
+}
+
+/// This session's current seed: the newest `seed` event's items, unless a later empty seed or
+/// its sleep cleared them. The holder's seed is read-only in-flight state for t4 (§3.1); it is
+/// never an adoptable item.
+pub fn current_seed(handoffs: &Handoffs, session: &str) -> Option<SessionSeed> {
+    handoffs
+        .sessions
+        .iter()
+        .find(|s| s.session == session)
+        .and_then(|s| s.seed.clone())
 }
 
 fn days_in_month(y: i32, m: u32) -> Option<u32> {

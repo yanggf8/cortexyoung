@@ -120,6 +120,7 @@ pub(crate) fn new_event(
         host: None,
         items: None,
         item: None,
+        seed_items: None,
         why: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
@@ -128,8 +129,19 @@ pub(crate) fn new_event(
     })
 }
 
+/// The stored body of an event. A `seed` event's db-form items go under `items` (§3.1) --
+/// [`HandoffEvent::seed_items`] itself is never serialized under its own name.
+fn event_body(event: &HandoffEvent) -> Result<String, LedgerError> {
+    let mut value = serde_json::to_value(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    if let Some(seed_items) = &event.seed_items {
+        value["items"] =
+            serde_json::to_value(seed_items).map_err(|e| LedgerError::Message(e.to_string()))?;
+    }
+    serde_json::to_string(&value).map_err(|e| LedgerError::Message(e.to_string()))
+}
+
 pub(crate) fn insert_stmt(project: &str, event: &HandoffEvent) -> Result<Stmt, LedgerError> {
-    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    let body = event_body(event)?;
     Ok(Stmt::new(
         INSERT,
         vec![
@@ -150,7 +162,7 @@ pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
 /// Insert one event by id. A lost response is settled by reading the id back: found means it
 /// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
 fn write_event(ledger: &Ledger, project: &str, event: &HandoffEvent) -> Result<(), LedgerError> {
-    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    let body = event_body(event)?;
     let args = vec![
         Cell::Text(project.into()),
         Cell::Text(event.id.clone()),
@@ -260,6 +272,32 @@ pub(crate) fn build_session_event(
     event.session = Some(session.to_string());
     event.host = Some(crate::measure::host_name());
     event.items = (!items.is_empty()).then_some(items);
+    Ok(event)
+}
+
+/// A `seed` event for `role`: body `{session, role, items}` with the items in the db form
+/// ([`SeedDbItem`]: kind, id, text, fire_at_ns -- never a path). An empty seed (items empty)
+/// is how a cleared seed is told to the fold.
+pub(crate) fn build_seed_event(
+    role: &str,
+    session: &str,
+    seed: &crate::snap_seed::Seed,
+    harness: Option<String>,
+) -> Result<HandoffEvent, LedgerError> {
+    let mut event = new_event(
+        EventKind::Seed,
+        &format!("{role}\0{session}\0seed\0{}", seed.items.len()),
+        harness,
+    )?;
+    event.role = Some(role.to_string());
+    event.session = Some(session.to_string());
+    event.host = Some(crate::measure::host_name());
+    event.seed_items = Some(
+        seed.items
+            .iter()
+            .map(crate::handoff::SeedDbItem::from)
+            .collect(),
+    );
     Ok(event)
 }
 

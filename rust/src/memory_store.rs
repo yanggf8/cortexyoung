@@ -3595,7 +3595,9 @@ pub fn alias_remove_with(
             .insert(component);
         if matches!(
             event.kind,
-            crate::handoff::EventKind::Snap | crate::handoff::EventKind::Sleep
+            crate::handoff::EventKind::Snap
+                | crate::handoff::EventKind::Sleep
+                | crate::handoff::EventKind::Seed
         ) {
             if let Some(session) = event.session.as_deref() {
                 session_components

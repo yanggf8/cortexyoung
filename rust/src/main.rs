@@ -2671,13 +2671,42 @@ fn cmd_hook_snap(
     if let Some(project) = &usage.project_id {
         let _ = END_WATCHDOG_PROJECT.set(project.clone());
     }
-    let outcome = if parsed.is_none() {
-        "failed"
+    let transcript_path = parsed
+        .as_ref()
+        .and_then(|v| v.get("transcript_path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let trigger = parsed
+        .as_ref()
+        .and_then(|v| v.get("trigger"))
+        .and_then(Value::as_str)
+        .filter(|t| matches!(*t, "manual" | "auto"))
+        .map(str::to_string);
+    let end = if parsed.is_none() {
+        cort::wake::HookEndResult {
+            outcome: "failed",
+            seed: None,
+        }
     } else {
-        cort::wake::run_snap(&root, session_id.as_deref(), &harness, started).outcome
+        cort::wake::run_snap(
+            &root,
+            session_id.as_deref(),
+            &harness,
+            started,
+            transcript_path.as_deref(),
+            trigger.as_deref(),
+        )
     };
-    let mut row = hook_row(outcome, &harness, differs.as_deref(), model.as_deref());
+    let mut row = hook_row(end.outcome, &harness, differs.as_deref(), model.as_deref());
     row["v"] = json!(1);
+    if let Some(seed) = &end.seed {
+        if let Value::Object(fields) = seed.row_fields() {
+            row.as_object_mut()
+                .expect("hook_row builds an object")
+                .extend(fields);
+        }
+    }
     usage.args_summary = row.to_string();
     Ok(Emit {
         payload: json!({}),
@@ -2705,8 +2734,17 @@ fn cmd_hook_sleep(
     if let Some(project) = &usage.project_id {
         let _ = END_WATCHDOG_PROJECT.set(project.clone());
     }
-    let outcome = if parsed.is_none() {
-        "failed"
+    let transcript_path = parsed
+        .as_ref()
+        .and_then(|v| v.get("transcript_path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let end = if parsed.is_none() {
+        cort::wake::HookEndResult {
+            outcome: "failed",
+            seed: None,
+        }
     } else {
         cort::wake::run_sleep(
             &root,
@@ -2714,11 +2752,18 @@ fn cmd_hook_sleep(
             model.as_deref(),
             &harness,
             started,
+            transcript_path.as_deref(),
         )
-        .outcome
     };
-    let mut row = hook_row(outcome, &harness, differs.as_deref(), model.as_deref());
+    let mut row = hook_row(end.outcome, &harness, differs.as_deref(), model.as_deref());
     row["v"] = json!(1);
+    if let Some(seed) = &end.seed {
+        if let Value::Object(fields) = seed.row_fields() {
+            row.as_object_mut()
+                .expect("hook_row builds an object")
+                .extend(fields);
+        }
+    }
     usage.args_summary = row.to_string();
     Ok(Emit {
         payload: json!({}),
