@@ -6,11 +6,11 @@ Source: GitHub yanggf8/cortexyoung #21 (NUC, aib claude-code #8372, 2026-12-10).
 questions: #8373 (§10 records the answers).
 
 **Revision 3.** Revision 2's review (Hydrogen block, Ember concern) left the structure standing and asked for
-what an implementer would otherwise guess; §11's second table maps each finding. R1-R3 still await NUC (§9).
+what an implementer would otherwise guess; §11's second table maps each finding. NUC confirmed R1-R3 (§9).
 
 **Revision 2.** Both external reviews of revision 1 blocked it (Hydrogen and Ember, logs
 `spec21-review.{agy.log,oremcode.jsonl}`). §11 maps every finding to the section that settles it. Three
-revision-1 points change, and NUC is asked to confirm them (#8419 and the r2 notice; §9):
+revision-1 points change; NUC confirmed them (#8421, #8423; §9):
 - the PreCompact subcommand keeps its name `hook-snap` (Q6 is withdrawn, §6);
 - `--probe` is dropped from the note (§2.1);
 - the reminders part of "during compact" is dropped (§4).
@@ -86,7 +86,9 @@ cort zoneout [--session <id>] [--doing <text>] [--next <text>] [--promised <text
   - `--clear` together with any field is a usage error.
   - So is a call with neither a field nor `--clear`.
 - **Text bounds:**
-  - each text ≤ **280 bytes**, so the longest handover prefix (`promised: `, 10 bytes) still fits #19's
+  - **each text on its own** ≤ **280 bytes** (each `--doing`, `--next`, and each repeat of `--promised` and
+    `--waiting`; never a total across fields): about 93 Chinese characters (3 bytes each in UTF-8) or 280
+    ASCII ones. The bound is per text so that the longest handover prefix (`promised: `, 10 bytes) still fits #19's
     300-byte `MAX_ITEM_TEXT` (§2.3);
   - never blank;
   - control characters refused (`handoff::check_text`, `char::is_control`), and U+2028/U+2029 refused
@@ -101,7 +103,7 @@ cort zoneout [--session <id>] [--doing <text>] [--next <text>] [--promised <text
   - The usage row is still written, with `refused_secret` set before the error returns (as `cmd_snap`
     sets its summary before validating).
   - The agent wrote the text on purpose and can rewrite it, so it is never silently dropped.
-- **No `--probe`** *(changed in r2, NUC to confirm)*.
+- **No `--probe`** *(r2; NUC #8421, #8423)*.
   - `cort wake trust` trusts only hashes it reads from the shared `project_wake_checks` table, so a probe
     kept only in the local seed file could never be trusted and would never run.
   - Liveness through the output files (§5) covers the background work. A local trust path is a separate
@@ -437,7 +439,7 @@ as "dead" *(Q5)*.
 
 ## 6. Hooks and timing
 
-- **PreCompact keeps the subcommand `hook-snap`** *(r2; Q6 withdrawn, NUC to confirm)*.
+- **PreCompact keeps the subcommand `hook-snap`** *(r2; Q6 withdrawn, NUC #8423)*.
   - Renaming it needs a legacy name in `settings::ours_subcommand`, or `hook-install` stacks a second
     entry beside the old one and `--remove` leaves the old one behind. That would break the byte-for-byte
     uninstall test.
@@ -521,9 +523,10 @@ i19-t6 (the scan defect, §4.1) lands before z1 starts: z1 and z3 change `snap_s
   - the full gate;
   - a bsr trial before done.
 
-## 9. Open questions
+## 9. Changes NUC confirmed (#8421, #8423, 2026-12-10)
 
-To NUC (#8419 and the r2 notice); revision 2 is written on the recommended answers:
+Raised in #8419 and #8422; NUC agreed to all three, and asked that the 280-byte bound be per text and say
+how much Chinese fits (§2.1):
 - R1: drop `--probe` from the note (§2.1).
 - R2: keep the subcommand `hook-snap` instead of renaming it (§6).
 - R3: zonein does not re-list reminders; `hook-recall` and `hook-remind` already do (§1). What #21 loses
