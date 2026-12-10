@@ -3061,8 +3061,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
         .as_ref()
         .and_then(|v| v.get("session_id"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .and_then(|s| cort::handoff::normalize_identity("session", s).ok());
     let root = parsed
         .as_ref()
         .and_then(|v| v.get("cwd"))
@@ -3081,8 +3080,21 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
         (Some(_), None) => PromptPick::silent("missing_session_id"),
         (Some(_), Some(id)) => pick_prompt_reminders(&root, id, now_ns),
     };
+    // The zoneout nudge is decided apart from the reminders (#21 §3.2): none of the pick's
+    // early returns suppresses it.
+    let nudge = session_id
+        .as_deref()
+        .filter(|_| harness == "claude-code")
+        .and_then(|id| {
+            let transcript = parsed
+                .as_ref()
+                .and_then(|v| v.get("transcript_path"))
+                .and_then(Value::as_str);
+            cort::zoneout::nudge(&cort::data_dir::data_dir(), id, transcript)
+        });
     let mut row = hook_row(pick.outcome, &harness, differs.as_deref(), model);
     row["reminders_shown"] = json!(pick.lines);
+    row["zoneout_nudged"] = json!(u8::from(nudge.is_some()));
     usage.args_summary = row.to_string();
     if let (Some(id), false) = (session_id, pick.keys.is_empty()) {
         let data = cort::data_dir::data_dir();
@@ -3091,8 +3103,11 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
             let _ = cort::remind_snapshot::append_shown(&data, &id, &keys);
         }));
     }
-    let payload = pick
-        .text
+    let text = match (pick.text, nudge) {
+        (Some(reminders), Some(nudge)) => Some(format!("{}\n\n{nudge}", reminders.trim_end())),
+        (reminders, nudge) => reminders.or(nudge),
+    };
+    let payload = text
         .map(|text| {
             json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
                 .to_string()

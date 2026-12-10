@@ -13,6 +13,7 @@ use crate::errors::CortError;
 use crate::handoff;
 use crate::memory_store::{self, Ledger, LedgerError, SessionProjectError};
 use crate::snap_seed::{Note, Seed};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -591,4 +592,99 @@ fn write_local(
         refused_secret: 0,
     })?;
     Ok(())
+}
+
+/// The transcript growth that makes a note stale (#21 §3.2).
+pub const NUDGE_STALE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What the nudge remembers per session: the note it is counting for (`written_at_ns`, 0 for no
+/// note), the transcript size that count started at, and the size at the last nudge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Marker {
+    note_key: i64,
+    base_bytes: u64,
+    last_nudged_bytes: u64,
+}
+
+/// The nudge's state transitions (§3.2): the marker to keep, and whether to speak.
+fn step(previous: Option<Marker>, note_key: i64, size: u64) -> (Marker, bool) {
+    let from = |bytes| Marker {
+        note_key,
+        base_bytes: bytes,
+        last_nudged_bytes: bytes,
+    };
+    let mut marker = match previous {
+        // A session that never wrote a note counts from 0, so a long one is nudged at once.
+        None => from(if note_key == 0 { 0 } else { size }),
+        // A new note, or a clear back to none, starts a new count.
+        Some(old) if old.note_key != note_key => return (from(size), false),
+        Some(old) => old,
+    };
+    let since = marker.base_bytes.max(marker.last_nudged_bytes);
+    let stale = size.saturating_sub(since) >= NUDGE_STALE_BYTES;
+    if stale {
+        marker.last_nudged_bytes = size;
+    }
+    (marker, stale)
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// The two lines of the nudge. `note_key` 0 is no note, else the note's `written_at_ns`.
+fn nudge_text(session: &str, note_key: i64, base_bytes: u64, size: u64) -> String {
+    let first = if note_key == 0 {
+        format!(
+            "zoneout note: none yet (transcript {}); write one:",
+            mib(size)
+        )
+    } else {
+        format!(
+            "zoneout note is stale (written {}, transcript +{} since); update it:",
+            crate::snap_seed::local_hhmm(note_key),
+            mib(size.saturating_sub(base_bytes))
+        )
+    };
+    let session = crate::wake::flag_arg("--session", session, "<this session's id>");
+    format!(
+        "{first}\ncort zoneout {session} --doing \"…\" --next \"…\" --promised \"…\" --waiting \"…\""
+    )
+}
+
+/// `UserPromptSubmit`'s question for Claude Code (§3.2): is this session's note stale? Reads the
+/// local seed file and this session's marker only -- no config, no network -- and takes the
+/// transcript's size from `symlink_metadata`, never its contents. No usable transcript leaves the
+/// marker alone. A marker that cannot be written says nothing, or every later prompt would
+/// repeat the same nudge.
+pub fn nudge(base_dir: &Path, session: &str, transcript_path: Option<&str>) -> Option<String> {
+    let session = handoff::normalize_identity("session", session).ok()?;
+    let meta = std::fs::symlink_metadata(transcript_path?).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let size = meta.len();
+    let local = crate::seed_store::read_seed(base_dir, &session).map(|(seed, _bytes)| seed);
+    let note_key =
+        crate::snap_seed::resolve_note(local.as_ref(), None).map_or(0, |note| note.written_at_ns);
+
+    let dir = base_dir.join("zoneout-nudge");
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let path = dir.join(format!("{}.json", crate::memory::hash(session.as_bytes())));
+    // An undecodable (or non-regular) marker counts as none and is rewritten.
+    let previous: Option<Marker> = std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_file())
+        .then(|| std::fs::read(&path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let (marker, stale) = step(previous, note_key, size);
+    if previous != Some(marker) {
+        crate::seed_store::private_dir(&dir).ok()?;
+        crate::seed_store::sweep(&dir);
+        let body = serde_json::to_vec(&marker).ok()?;
+        crate::seed_store::replace_file(&dir, &path, &body).ok()?;
+    }
+    stale.then(|| nudge_text(&session, note_key, marker.base_bytes, size))
 }
