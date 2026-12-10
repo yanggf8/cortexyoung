@@ -5,7 +5,9 @@
 //! before anything reads a local time.
 
 use cort::handoff::MAX_ITEM_TEXT;
-use cort::snap_seed::{apply, scan, Counts, ItemKind, Seed, SeedItem, MAX_SEED_BYTES};
+use cort::snap_seed::{
+    apply, resolve_note, scan, Counts, ItemKind, Note, Seed, SeedItem, Window, MAX_SEED_BYTES,
+};
 use serde_json::{json, Map, Value};
 
 const SESSION: &str = "b18f0c2d-1111-4222-8333-000000000001";
@@ -566,6 +568,8 @@ fn open_task(id: &str) -> SeedItem {
         text: format!("background {id}: earlier work"),
         fire_at_ns: None,
         output_path: Some(format!("/tmp/out/{id}.log")),
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
     }
 }
 
@@ -807,6 +811,10 @@ fn a_start_without_its_result_line_opens_nothing() {
 #[test]
 fn a_prev_item_whose_start_is_outside_the_window_is_kept_until_its_end() {
     let prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![open_task("b0old"), open_task("b0keep")],
     };
     // No word of either task in the window: both carry.
@@ -1002,12 +1010,18 @@ fn stop_true_cancels_the_wakeup() {
     assert_eq!(counts.seeded, 0);
     // A stop in the window also clears a wake-up the previous seed carried.
     let prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![SeedItem {
             kind: ItemKind::Wakeup,
             id: "call_w1".to_string(),
             text: "wake-up at 09:32: check CI".to_string(),
             fire_at_ns: Some(FIRE_1500),
             output_path: None,
+            zoneout_output_bytes: None,
+            zoneout_output_mtime_ns: None,
         }],
     };
     let stop_only = [wakeup_line(
@@ -1246,6 +1260,10 @@ fn the_db_form_carries_no_path_and_keeps_fire_at() {
 #[test]
 fn cap_bytes_drops_the_oldest_items_until_it_fits() {
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: (0..90)
             .map(|index| SeedItem {
                 kind: ItemKind::Background,
@@ -1253,6 +1271,8 @@ fn cap_bytes_drops_the_oldest_items_until_it_fits() {
                 text: "t".repeat(900),
                 fire_at_ns: None,
                 output_path: None,
+                zoneout_output_bytes: None,
+                zoneout_output_mtime_ns: None,
             })
             .collect(),
     };
@@ -1283,23 +1303,192 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
         text: format!("t {id}"),
         fire_at_ns: None,
         output_path: None,
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
     };
     let two_newest = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![item("b0x2"), item("b0x3")],
     };
     let fits_two = serde_json::to_vec(&two_newest).unwrap().len();
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
     };
     assert_eq!(seed.cap_bytes(fits_two), 1);
     assert_eq!(seed.items, two_newest.items);
     assert_eq!(serde_json::to_vec(&seed).unwrap().len(), fits_two);
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
     };
     assert_eq!(seed.cap_bytes(fits_two - 1), 2);
     assert_eq!(seed.items, vec![item("b0x3")]);
     assert!(serde_json::to_vec(&seed).unwrap().len() < fits_two);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The note (#21 §2.2): fields, the fold's keeping them, field-wise resolution, and the cap.
+// ---------------------------------------------------------------------------------------------
+
+fn sample_note(written_at_ns: i64) -> Note {
+    Note {
+        doing: Some("building the cap".into()),
+        next: Some("run the gate".into()),
+        promised: vec!["report back by five".into()],
+        waiting: vec!["the review".into()],
+        written_at_ns,
+    }
+}
+
+#[test]
+fn an_older_seed_file_still_reads_and_absent_fields_stay_absent() {
+    // A file an older cort wrote: items only, an item with no zoneout baselines.
+    let raw = r#"{"items":[{"kind":"background","id":"b1","text":"background b1: work"}]}"#;
+    let seed: Seed = serde_json::from_str(raw).unwrap();
+    assert_eq!(seed.items.len(), 1);
+    assert_eq!(seed.items[0].zoneout_output_bytes, None);
+    assert_eq!(seed.items[0].zoneout_output_mtime_ns, None);
+    assert_eq!(seed.note, None);
+    assert_eq!(seed.zoned_out_at_ns, None);
+    assert_eq!(seed.transcript_path, None);
+    assert_eq!(seed.note_cleared_at_ns, None);
+    // And the new fields serialize nowhere when absent, so the form is unchanged.
+    assert_eq!(serde_json::to_string(&seed).unwrap(), raw);
+    assert_eq!(
+        serde_json::to_string(&Seed::default()).unwrap(),
+        r#"{"items":[]}"#
+    );
+}
+
+#[test]
+fn note_texts_come_in_order_with_their_prefixes() {
+    assert_eq!(
+        sample_note(7).texts(),
+        [
+            "doing: building the cap",
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review",
+        ]
+    );
+    // An absent field contributes nothing; repeats keep their order.
+    let note = Note {
+        doing: None,
+        next: None,
+        promised: vec!["one".into(), "two".into()],
+        waiting: vec!["three".into()],
+        written_at_ns: 8,
+    };
+    assert_eq!(
+        note.texts(),
+        ["promised: one", "promised: two", "waiting: three"]
+    );
+    assert!(Note::default().texts().is_empty());
+}
+
+#[test]
+fn apply_keeps_the_note_its_clear_stamp_and_the_capture_fields() {
+    // A note plus the capture facts survive a fold that changes the items.
+    let prev = Seed {
+        items: vec![open_task("b0old")],
+        note: Some(sample_note(42)),
+        zoned_out_at_ns: Some(111),
+        transcript_path: Some("/tmp/t.jsonl".into()),
+        note_cleared_at_ns: None,
+    };
+    let (seed, _) = apply(&prev, &Window::default(), NOW);
+    assert_eq!(seed.note, prev.note);
+    assert_eq!(seed.zoned_out_at_ns, Some(111));
+    assert_eq!(seed.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+    assert_eq!(seed.note_cleared_at_ns, None);
+
+    // A clear stamp survives too, and the database note stays hidden after it.
+    let prev = Seed {
+        items: vec![open_task("b0old")],
+        note: None,
+        zoned_out_at_ns: Some(111),
+        transcript_path: Some("/tmp/t.jsonl".into()),
+        note_cleared_at_ns: Some(222),
+    };
+    let (seed, _) = apply(&prev, &Window::default(), NOW);
+    assert_eq!(seed.note, None);
+    assert_eq!(seed.note_cleared_at_ns, Some(222));
+    assert_eq!(resolve_note(Some(&seed), Some(&sample_note(9))), None);
+}
+
+#[test]
+fn resolve_note_is_field_wise_never_file_wise() {
+    let local_note = sample_note(1);
+    let db_note = sample_note(2);
+    // 1. The local note when present, even over a different database note.
+    let local = Seed {
+        note: Some(local_note.clone()),
+        ..Seed::default()
+    };
+    assert_eq!(resolve_note(Some(&local), Some(&db_note)), Some(local_note));
+    // 2. None when the local seed carries a clear stamp, database note notwithstanding.
+    let local = Seed {
+        note_cleared_at_ns: Some(5),
+        ..Seed::default()
+    };
+    assert_eq!(resolve_note(Some(&local), Some(&db_note)), None);
+    // 3. The database note when the local file merely lacks one (no stamp).
+    let local = Seed::default();
+    assert_eq!(
+        resolve_note(Some(&local), Some(&db_note)),
+        Some(db_note.clone())
+    );
+    // No local file at all resolves to the database note as well.
+    assert_eq!(resolve_note(None, Some(&db_note)), Some(db_note));
+    assert_eq!(resolve_note(None, None), None);
+}
+
+#[test]
+fn cap_bytes_drops_items_never_the_note() {
+    let note = sample_note(3);
+    let item = |id: &str| SeedItem {
+        kind: ItemKind::Background,
+        id: id.to_string(),
+        text: "t".repeat(900),
+        fire_at_ns: None,
+        output_path: None,
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
+    };
+    let mut seed = Seed {
+        items: (0..90)
+            .map(|index| item(&format!("b0cap{index:03}")))
+            .collect(),
+        note: Some(note.clone()),
+        ..Seed::default()
+    };
+    assert!(serde_json::to_vec(&seed).unwrap().len() > MAX_SEED_BYTES);
+    let dropped = seed.cap_bytes(MAX_SEED_BYTES);
+    assert!(dropped > 0);
+    assert!(!seed.items.iter().any(|item| item.id == "b0cap000"));
+    assert_eq!(seed.items.last().unwrap().id, "b0cap089");
+    assert_eq!(seed.note, Some(note.clone()));
+    assert!(serde_json::to_vec(&seed).unwrap().len() <= MAX_SEED_BYTES);
+
+    // Even a bound the note alone exceeds drops only the items.
+    let mut seed = Seed {
+        items: vec![item("b0only")],
+        note: Some(note.clone()),
+        ..Seed::default()
+    };
+    assert_eq!(seed.cap_bytes(10), 1);
+    assert!(seed.items.is_empty());
+    assert_eq!(seed.note, Some(note));
 }
 
 #[test]

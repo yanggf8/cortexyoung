@@ -121,6 +121,7 @@ pub(crate) fn new_event(
         items: None,
         item: None,
         seed_items: None,
+        note: None,
         why: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
@@ -276,17 +277,25 @@ pub(crate) fn build_session_event(
 }
 
 /// A `seed` event for `role`: body `{session, role, items}` with the items in the db form
-/// ([`SeedDbItem`]: kind, id, text, fire_at_ns -- never a path). An empty seed (items empty)
-/// is how a cleared seed is told to the fold.
+/// ([`SeedDbItem`]: kind, id, text, fire_at_ns -- never a path), plus the seed's `note` when
+/// it carries one (#21 §2.2) -- never a path or a capture field. An empty seed (no items and
+/// no note) is how a cleared seed is told to the fold.
 pub(crate) fn build_seed_event(
     role: &str,
     session: &str,
     seed: &crate::snap_seed::Seed,
     harness: Option<String>,
 ) -> Result<HandoffEvent, LedgerError> {
+    let note_marker = seed
+        .note
+        .as_ref()
+        .map_or_else(String::new, |note| note.written_at_ns.to_string());
     let mut event = new_event(
         EventKind::Seed,
-        &format!("{role}\0{session}\0seed\0{}", seed.items.len()),
+        &format!(
+            "{role}\0{session}\0seed\0{}\0{note_marker}",
+            seed.items.len()
+        ),
         harness,
     )?;
     event.role = Some(role.to_string());
@@ -298,6 +307,7 @@ pub(crate) fn build_seed_event(
             .map(crate::handoff::SeedDbItem::from)
             .collect(),
     );
+    event.note = seed.note.clone();
     Ok(event)
 }
 

@@ -94,6 +94,8 @@ impl From<&SeedDbItem> for crate::snap_seed::SeedItem {
             text: item.text.clone(),
             fire_at_ns: item.fire_at_ns,
             output_path: None,
+            zoneout_output_bytes: None,
+            zoneout_output_mtime_ns: None,
         }
     }
 }
@@ -120,6 +122,13 @@ pub struct HandoffEvent {
     /// [`SeedDbItem`]); this field itself is skipped so the stored body has exactly one `items`.
     #[serde(default, skip_serializing)]
     pub seed_items: Option<Vec<SeedDbItem>>,
+    /// A `seed` event's note (#21 §2.2), beside `items` in the stored body: no paths and no
+    /// capture fields ever ride in it. Absent on every other kind, and in every body an older
+    /// cort wrote. Never read by the typed parse (`skip_deserializing`): only `parse_event`'s
+    /// seed re-read fills it, so a `note` key of any shape on any other kind can never fail
+    /// the typed parse of that event.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub note: Option<crate::snap_seed::Note>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     pub recorded_at: String,
@@ -195,6 +204,20 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
                     Some(items) => event.seed_items = Some(items),
                     None => event.kind = EventKind::Unknown,
                 }
+                // The note degrades the same way (#21 §2.2): present but undecodable makes the
+                // whole event `Unknown`, never a crash and never an empty seed. Absent (an
+                // older cort's body) is `None`. The typed parse never reads `note`; this re-read is the
+                // only decoder.
+                let note = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| value.get("note").cloned());
+                match note {
+                    None | Some(serde_json::Value::Null) => event.note = None,
+                    Some(raw) => match serde_json::from_value::<crate::snap_seed::Note>(raw) {
+                        Ok(note) => event.note = Some(note),
+                        Err(_) => event.kind = EventKind::Unknown,
+                    },
+                }
                 event.items = None;
             }
             return Ok(event);
@@ -220,6 +243,7 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
         items: None,
         item: text("item"),
         seed_items: None,
+        note: None,
         why: text("why"),
         recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
         recorded_machine: text("recorded_machine"),
@@ -331,14 +355,18 @@ pub struct SessionSnap {
 }
 
 /// A session's current seed as the fold sees it: its newest `seed` event (which replaces its
-/// earlier ones; an empty seed clears them, as does its sleep). Read-only in-flight lines for
-/// the role's holder -- never adoptable, never a snap item (§3.1); t4 reads it.
+/// earlier ones; a seed with neither items nor a note clears them, as does its sleep).
+/// Read-only in-flight lines for the role's holder -- never adoptable, never a snap item
+/// (§3.1); t4 reads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SessionSeed {
     pub event: String,
     pub role: String,
     pub recorded_at: String,
     pub items: Vec<SeedDbItem>,
+    /// The newest seed event's note (#21 §2.2), when it carried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<crate::snap_seed::Note>,
 }
 
 /// What the fold knows about one session.
@@ -356,7 +384,8 @@ pub struct SessionState {
     pub slept: bool,
     /// The session wrote at least one snap (in any epoch).
     pub snapped: bool,
-    /// The session's current seed (newest `seed` event, cleared by an empty seed or a sleep).
+    /// The session's current seed (newest `seed` event, cleared by a seed with neither items
+    /// nor a note, or by a sleep).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<SessionSeed>,
     /// The newest `recorded_at` among the session's events.
@@ -535,14 +564,15 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         let mut current_seed: Option<SessionSeed> = None;
         for event in &a.events {
             if event.kind == EventKind::Seed {
-                // The newest seed replaces the earlier ones; an empty seed clears them. A seed
-                // changes no other state: it never sets `slept`/`snapped`, never ends a session
-                // without sleep, and its items are never candidates (never adoptable). A seed
-                // whose items did not parse (`seed_items` `None` -- `parse_event` makes those
-                // `Unknown`, but a hand-built one can arrive here) is ignored like `Unknown`:
-                // it neither replaces nor clears the current seed.
+                // The newest seed replaces the earlier ones; it clears them only when it has
+                // neither items nor a note (#21 §2.2: a note alone keeps the current seed). A
+                // seed changes no other state: it never sets `slept`/`snapped`, never ends a
+                // session without sleep, and its items are never candidates (never adoptable).
+                // A seed whose items did not parse (`seed_items` `None` -- `parse_event` makes
+                // those `Unknown`, but a hand-built one can arrive here) is ignored like
+                // `Unknown`: it neither replaces nor clears the current seed.
                 if let Some(items) = &event.seed_items {
-                    current_seed = if items.is_empty() {
+                    current_seed = if items.is_empty() && event.note.is_none() {
                         None
                     } else {
                         Some(SessionSeed {
@@ -550,6 +580,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                             role: event.role.clone().unwrap_or_default(),
                             recorded_at: event.recorded_at.clone(),
                             items: items.clone(),
+                            note: event.note.clone(),
                         })
                     };
                 }
@@ -741,9 +772,9 @@ pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
     })
 }
 
-/// This session's current seed: the newest `seed` event's items, unless a later empty seed or
-/// its sleep cleared them. The holder's seed is read-only in-flight state for t4 (§3.1); it is
-/// never an adoptable item.
+/// This session's current seed: the newest `seed` event's items and note, unless a later seed
+/// with neither cleared them or its sleep did. The holder's seed is read-only in-flight state
+/// for t4 (§3.1); it is never an adoptable item.
 pub fn current_seed(handoffs: &Handoffs, session: &str) -> Option<SessionSeed> {
     handoffs
         .sessions

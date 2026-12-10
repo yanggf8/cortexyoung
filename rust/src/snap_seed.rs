@@ -59,6 +59,63 @@ pub struct SeedItem {
     /// The task's `backgroundOutputPath`, local file only: it never leaves the machine (§3.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
+    /// The output file's size at the zoneout stamp (§5), local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoneout_output_bytes: Option<u64>,
+    /// The output file's mtime at the zoneout stamp (§5), local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoneout_output_mtime_ns: Option<i64>,
+}
+
+/// The agent's own working-state note for a session (#21 §2): what it is doing, its next step,
+/// what it promised and whom it waits for. Each text is at most 280 bytes (enforced by
+/// `cort zoneout`, the writer); this type only carries the shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promised: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    pub written_at_ns: i64,
+}
+
+impl Note {
+    /// The note's texts in order, each with its field prefix (`doing: `, `next: `,
+    /// `promised: `, `waiting: `). The one source z2 (summary), z3 (zonein view) and z5
+    /// (hook-sleep handover) read the note's texts through.
+    pub fn texts(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        if let Some(doing) = &self.doing {
+            texts.push(format!("doing: {doing}"));
+        }
+        if let Some(next) = &self.next {
+            texts.push(format!("next: {next}"));
+        }
+        texts.extend(self.promised.iter().map(|text| format!("promised: {text}")));
+        texts.extend(self.waiting.iter().map(|text| format!("waiting: {text}")));
+        texts
+    }
+}
+
+/// Resolve a session's note field-wise (#21 §2.2), never file-wise: a local seed file can exist
+/// without the note (the settle path writes one from the transcript alone), so the local note
+/// wins when present, an explicit clear (`note_cleared_at_ns`) hides the database note, and
+/// otherwise the database seed's note stands. A local file that merely lacks a note never
+/// clears the database note.
+pub fn resolve_note(local: Option<&Seed>, db_note: Option<&Note>) -> Option<Note> {
+    if let Some(seed) = local {
+        if let Some(note) = &seed.note {
+            return Some(note.clone());
+        }
+        if seed.note_cleared_at_ns.is_some() {
+            return None;
+        }
+    }
+    db_note.cloned()
 }
 
 /// A session's seed: its open background work as the transcript shows it (§3.1). It is never an
@@ -66,6 +123,21 @@ pub struct SeedItem {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seed {
     pub items: Vec<SeedItem>,
+    /// The agent's note (#21 §2.2), local file first; for a held role it also rides in the
+    /// `seed` event body. Absent in every file an older cort wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Note>,
+    /// When the last `hook-snap` stamped this session (the hook's start instant, #21 §3.1),
+    /// local only: it never leaves the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoned_out_at_ns: Option<i64>,
+    /// The transcript path `hook-snap` saw, local only: paths stay on this machine (§2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    /// When `cort zoneout --clear` removed the note (#21 §2.2): hides the database note until
+    /// the next note is written (which removes this stamp). Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_cleared_at_ns: Option<i64>,
 }
 
 /// What one [`apply`] did. Returned, never stored (§13.6); t3 copies the numbers into the usage
@@ -470,7 +542,19 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
     if let Some(item) = wake_up_slot(prev_wakeup.as_ref(), window, now_ns, &mut counts) {
         items.push(item);
     }
-    (Seed { items }, counts)
+    // Every writer keeps the fields it does not own (#21 §2.2): the fold carries the previous
+    // note, its clear stamp, and the capture facts through unchanged; `hook-snap`'s stamp
+    // helper (z2) sets the last two on the result.
+    (
+        Seed {
+            items,
+            note: prev.note.clone(),
+            zoned_out_at_ns: prev.zoned_out_at_ns,
+            transcript_path: prev.transcript_path.clone(),
+            note_cleared_at_ns: prev.note_cleared_at_ns,
+        },
+        counts,
+    )
 }
 
 /// The seed's single wake-up slot after one window: the window's wake-up when the window decided
@@ -556,6 +640,8 @@ fn make_item(
         text,
         fire_at_ns,
         output_path,
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
     })
 }
 
@@ -581,7 +667,9 @@ impl Seed {
     }
 
     /// Drop the oldest items until the serialized local form fits `max_bytes` (the local file's
-    /// bound is [`MAX_SEED_BYTES`], §3.1), and return how many were dropped. Oldest means the
+    /// bound is [`MAX_SEED_BYTES`], §3.1), and return how many were dropped. The note is never
+    /// dropped (#21 §2.2): items go first, oldest first, and if the note alone still exceeds
+    /// `max_bytes` every item is gone and the note stands over the bound. Oldest means the
     /// front of `items`: carried items precede this window's starts, so carry age goes first
     /// and the window's starts last. The seed is serialized once and each item once; every
     /// removal subtracts the front item's bytes and the comma that joined it, instead of

@@ -732,7 +732,8 @@ fn finalize_seed(
 }
 
 /// The db seed of `session` as a [`crate::snap_seed::Seed`], from the fold: its newest `seed`
-/// event's db-form items (no output paths -- those never left the machine that wrote them).
+/// event's db-form items (no output paths -- those never left the machine that wrote them)
+/// and its note (#21 §2.2).
 fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_seed::Seed> {
     handoff::current_seed(handoffs, session).map(|seed| crate::snap_seed::Seed {
         items: seed
@@ -740,6 +741,8 @@ fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_se
             .iter()
             .map(crate::snap_seed::SeedItem::from)
             .collect(),
+        note: seed.note,
+        ..crate::snap_seed::Seed::default()
     })
 }
 
@@ -1558,10 +1561,19 @@ fn run_snap_core(
     let snap_due =
         !handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty());
     // The seed event: written when the session holds a role and the seed is non-empty, or when
-    // the previous seed had items and none remain (an empty seed clears them, §3.1).
-    let seed_due = seed_final
+    // the previous seed had items and none remain (an empty seed clears them, §3.1) -- or,
+    // additionally, when the resolved note differs from the database seed's note (#21 §2.2:
+    // a note-only session still publishes its note, and an explicit clear still clears the
+    // database's). The note is resolved field-wise against the local seed `apply` produced:
+    // a local file that merely lacks a note resolves to the database note, so it never
+    // clears it and any event written carries that note.
+    let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
+    let resolved_note = seed_final
         .as_ref()
-        .is_some_and(|f| !f.timed_out && (!f.seed.items.is_empty() || f.prev_items > 0));
+        .and_then(|f| crate::snap_seed::resolve_note(Some(&f.seed), db_note.as_ref()));
+    let seed_due = seed_final.as_ref().is_some_and(|f| {
+        !f.timed_out && (!f.seed.items.is_empty() || f.prev_items > 0 || resolved_note != db_note)
+    });
     if !snap_due && !seed_due {
         return Ok(end("noop"));
     }
@@ -1588,9 +1600,13 @@ fn run_snap_core(
     }
     let mut seed_events = Vec::new();
     if seed_due {
-        let seed = &seed_final.expect("seed_due implies a seed").seed;
+        // The event carries the resolved note, not the final seed's own: a note-less local
+        // file re-publishes the database note, and a cleared note publishes its absence.
+        let mut seed = seed_final.expect("seed_due implies a seed").seed.clone();
+        seed.note = resolved_note.clone();
         for role in &roles {
-            match handoff_store::build_seed_event(role, &session, seed, Some(harness.to_string())) {
+            match handoff_store::build_seed_event(role, &session, &seed, Some(harness.to_string()))
+            {
                 Ok(event) => seed_events.push(event),
                 Err(error) => {
                     return if joined {
@@ -2138,6 +2154,12 @@ enum HandoffView {
 struct OwnSeed {
     items: Vec<crate::snap_seed::SeedItem>,
     from_local: bool,
+    /// The session's note resolved field-wise (#21 §2.2) at construction: the local file's
+    /// note, else none after an explicit clear, else the database seed's note (the fallback
+    /// when the file is missing, and the fallback a note-less file still resolves to).
+    /// Rendered by the zonein view (z3); carried here so the brief never re-reads.
+    #[allow(dead_code)]
+    note: Option<crate::snap_seed::Note>,
 }
 
 /// Another session's current seed on the role, shown read-only (§3.1).
@@ -2468,11 +2490,19 @@ fn wake(
         let local = seed_base
             .as_ref()
             .and_then(|base| crate::seed_store::read_seed(base, &identity.session));
+        // The database note the field-wise resolution falls back to (#21 §2.2); the fallback
+        // arm below carries the same note off its own current-seed read.
+        let db_note =
+            handoff::current_seed(&handoffs, &identity.session).and_then(|seed| seed.note);
         match local {
-            Some((seed, _bytes)) => Some(OwnSeed {
-                items: seed.items,
-                from_local: true,
-            }),
+            Some((seed, _bytes)) => {
+                let note = crate::snap_seed::resolve_note(Some(&seed), db_note.as_ref());
+                Some(OwnSeed {
+                    items: seed.items,
+                    from_local: true,
+                    note,
+                })
+            }
             None => handoff::current_seed(&handoffs, &identity.session).map(|seed| OwnSeed {
                 items: seed
                     .items
@@ -2480,6 +2510,7 @@ fn wake(
                     .map(crate::snap_seed::SeedItem::from)
                     .collect(),
                 from_local: false,
+                note: seed.note,
             }),
         }
     } else {
@@ -4042,10 +4073,13 @@ mod tests {
             text: text.into(),
             fire_at_ns: None,
             output_path: None,
+            zoneout_output_bytes: None,
+            zoneout_output_mtime_ns: None,
         };
         let seed = OwnSeed {
             items: vec![bg("t1", "background t1: seeded words here")],
             from_local: true,
+            note: None,
         };
         // A bare background item (empty after stripping) is skipped for the next snap item,
         // and a wake-up prefix strips the same way; the query is cut at twelve words.

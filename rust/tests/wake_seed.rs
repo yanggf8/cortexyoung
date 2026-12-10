@@ -8,7 +8,7 @@ use cort::memory_store::{self, Ledger};
 use cort::remote::{RemoteError, SqliteTransport, Transport};
 use cort::role_store::{self, Identity};
 use cort::seed_store;
-use cort::snap_seed::{ItemKind, Seed, SeedItem, MAX_SEED_BYTES};
+use cort::snap_seed::{ItemKind, Note, Seed, SeedItem, MAX_SEED_BYTES};
 use cort::wake::{self, SeedOpts, Source};
 use serde_json::{json, Value};
 use std::fs;
@@ -32,6 +32,8 @@ fn seed_item(kind: ItemKind, id: &str, text: &str) -> SeedItem {
         text: text.into(),
         fire_at_ns: None,
         output_path: None,
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
     }
 }
 
@@ -42,6 +44,10 @@ fn bg_item(id: &str, text: &str) -> SeedItem {
 /// A `seed` event body as the database stores it, parsed the way a reader parses it.
 fn seed_event(id: &str, role: &str, session: &str, at: i128, items: &[SeedItem]) -> HandoffEvent {
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: items.to_vec(),
     };
     let items = seed
@@ -54,6 +60,37 @@ fn seed_event(id: &str, role: &str, session: &str, at: i128, items: &[SeedItem])
         "id": id, "kind": "seed", "role": role, "session": session,
         "items": items, "recorded_at": at.to_string(),
     });
+    handoff::parse_event(&body.to_string()).unwrap()
+}
+
+/// A note as `cort zoneout` would write it (#21 §2).
+fn sample_note(written_at_ns: i64) -> Note {
+    Note {
+        doing: Some("building the cap".into()),
+        next: Some("run the gate".into()),
+        promised: vec!["report back by five".into()],
+        waiting: vec!["the review".into()],
+        written_at_ns,
+    }
+}
+
+/// A `seed` event body carrying `note` beside the db-form `items` (#21 §2.2).
+fn seed_event_with_note(
+    id: &str,
+    role: &str,
+    session: &str,
+    at: i128,
+    items: &[SeedItem],
+    note: Option<&Note>,
+) -> HandoffEvent {
+    let db_items: Vec<_> = items.iter().map(handoff::SeedDbItem::from).collect();
+    let mut body = json!({
+        "id": id, "kind": "seed", "role": role, "session": session,
+        "items": db_items, "recorded_at": at.to_string(),
+    });
+    if let Some(note) = note {
+        body["note"] = serde_json::to_value(note).unwrap();
+    }
     handoff::parse_event(&body.to_string()).unwrap()
 }
 
@@ -206,6 +243,107 @@ fn seed_event_body_round_trips_through_parse_as_db_items() {
     assert!(handoff::parse_event(&bad.to_string()).is_err());
 }
 
+#[test]
+fn a_note_only_seed_event_keeps_the_current_seed() {
+    let with_items = seed_event(
+        "1111000000000001",
+        "dev",
+        "s1",
+        100,
+        &[bg_item("t1", "background t1: one")],
+    );
+    // A seed with a note and no items replaces the earlier seed but does not clear the
+    // current seed: the note alone keeps it (#21 §2.2).
+    let note_only = seed_event_with_note(
+        "2222000000000002",
+        "dev",
+        "s1",
+        200,
+        &[],
+        Some(&sample_note(200)),
+    );
+    let folded = handoff::fold(vec![with_items, note_only], 1_000);
+    let current = handoff::current_seed(&folded, "s1").expect("a note alone keeps the seed");
+    assert_eq!(current.event, "2222000000000002");
+    assert!(current.items.is_empty());
+    assert_eq!(current.note, Some(sample_note(200)));
+}
+
+#[test]
+fn an_empty_seed_event_clears_a_note_only_current_seed() {
+    let note_only = seed_event_with_note(
+        "1111000000000001",
+        "dev",
+        "s1",
+        100,
+        &[],
+        Some(&sample_note(100)),
+    );
+    // Neither items nor a note: the latest seed clears the current seed outright.
+    let empty = seed_event("2222000000000002", "dev", "s1", 200, &[]);
+    let folded = handoff::fold(vec![note_only, empty], 1_000);
+    assert!(handoff::current_seed(&folded, "s1").is_none());
+}
+
+#[test]
+fn an_older_shape_seed_body_items_only_still_decodes() {
+    // No `note` key at all, as an older cort wrote it: it decodes as a seed with no note.
+    let event = seed_event(
+        "1111000000000001",
+        "dev",
+        "s1",
+        100,
+        &[bg_item("t1", "background t1: one")],
+    );
+    assert_eq!(event.kind, EventKind::Seed);
+    assert_eq!(event.note, None);
+    let folded = handoff::fold(vec![event], 1_000);
+    let current = handoff::current_seed(&folded, "s1").expect("current seed");
+    assert_eq!(current.note, None);
+    assert_eq!(current.items.len(), 1);
+}
+
+#[test]
+fn a_seed_event_whose_note_does_not_decode_is_unknown_and_changes_nothing() {
+    let good = seed_event(
+        "1111000000000001",
+        "dev",
+        "s1",
+        100,
+        &[bg_item("t1", "background t1: one")],
+    );
+    // The items are well-formed; the note is not (`doing` must be a string).
+    let body = json!({
+        "id": "2222000000000002", "kind": "seed", "role": "dev", "session": "s1",
+        "items": [{"kind": "background", "id": "t2", "text": "background t2: two"}],
+        "note": {"doing": 123, "written_at_ns": 5},
+        "recorded_at": "200",
+    });
+    let bad = handoff::parse_event(&body.to_string()).unwrap();
+    assert_eq!(bad.kind, EventKind::Unknown);
+    // Folded after the good seed it neither replaces nor clears it -- the `Unknown` reading.
+    let folded = handoff::fold(vec![good, bad], 1_000);
+    let current = handoff::current_seed(&folded, "s1").expect("the good seed stands");
+    assert_eq!(current.event, "1111000000000001");
+    assert_eq!(current.items[0].id, "t1");
+    assert_eq!(folded.unknown_events.len(), 1);
+}
+
+#[test]
+fn a_note_key_of_any_shape_on_another_kind_never_fails_its_parse() {
+    // `note` is decoded only by the seed re-read: on a snap (or any other kind) a `note` key,
+    // whatever its shape, is ignored rather than failing the typed parse and the whole read.
+    let body = json!({
+        "id": "3333000000000003", "kind": "snap", "role": "dev", "session": "s1",
+        "items": [{"text": "one"}],
+        "note": {"doing": 123},
+        "recorded_at": "300",
+    });
+    let event = handoff::parse_event(&body.to_string()).expect("a snap with a stray note parses");
+    assert_eq!(event.kind, EventKind::Snap);
+    assert_eq!(event.note, None);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Local seed file (§3.1) and the transcript window (§3.3)
 // ---------------------------------------------------------------------------------------------
@@ -214,6 +352,10 @@ fn seed_event_body_round_trips_through_parse_as_db_items() {
 fn seed_file_modes_symlink_refusal_and_round_trip() {
     let base = tempfile::tempdir().unwrap();
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     seed.items[0].output_path = Some("/tmp/out-1".into());
@@ -298,6 +440,10 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
 
     // The 64 KiB cap drops the oldest items first and counts them.
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: (0..300)
             .map(|n| {
                 bg_item(
@@ -330,15 +476,55 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
 }
 
 #[test]
+fn seed_file_write_cap_never_drops_the_note() {
+    // Through `seed_store::write_seed` (the 64 KiB cap): items go first, oldest first, and
+    // the note rides through untouched (#21 §2.2).
+    let base = tempfile::tempdir().unwrap();
+    let note = sample_note(300);
+    let mut seed = Seed {
+        note: Some(note.clone()),
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
+        items: (0..300)
+            .map(|n| {
+                bg_item(
+                    &format!("t{n}"),
+                    &format!("background t{n}: {}", "x".repeat(280)),
+                )
+            })
+            .collect(),
+    };
+    let dropped = seed_store::write_seed(base.path(), "s1", &mut seed).unwrap();
+    assert!(dropped > 0, "the cap must drop items");
+    let (read, bytes) = seed_store::read_seed(base.path(), "s1").unwrap();
+    assert!(bytes.len() <= MAX_SEED_BYTES, "{} bytes", bytes.len());
+    assert_eq!(read.note, Some(note));
+    assert!(
+        !read.items.iter().any(|item| item.id == "t0"),
+        "oldest first"
+    );
+    assert_eq!(read.items.len() + dropped, 300);
+}
+
+#[test]
 fn remove_if_unchanged_keeps_a_newer_file() {
     let base = tempfile::tempdir().unwrap();
     let mut seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: one")],
     };
     seed_store::write_seed(base.path(), "s1", &mut seed).unwrap();
     let (_, bytes) = seed_store::read_seed(base.path(), "s1").unwrap();
     // A later write lands before the removal is attempted.
     let mut newer = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t2", "background t2: two")],
     };
     seed_store::write_seed(base.path(), "s1", &mut newer).unwrap();
@@ -625,6 +811,10 @@ fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() 
     );
     // The local file holds a carried task; the window starts a second one.
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("local1", "background local1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -713,6 +903,47 @@ fn hook_snap_without_local_file_uses_the_db_seed_as_previous() {
 }
 
 #[test]
+fn hook_snap_without_local_file_restores_the_database_note_into_the_local_seed() {
+    // `db_seed` carries the note (#21 §2.2): with no local file the window is applied to the
+    // database seed, and `apply` keeps its note in the local file the main thread writes.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let db_note = sample_note(500);
+    f.insert_handoff(
+        "aaaa000000000001",
+        &json!({
+            "id": "aaaa000000000001", "kind": "seed", "role": "dev", "session": "s1",
+            "items": [{"kind": "background", "id": "dbtask", "text": "background dbtask: db work"}],
+            "note": serde_json::to_value(&db_note).unwrap(),
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        }),
+    );
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u1", "local2", "fresh job"));
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(Some(transcript), Some("auto")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.seed.unwrap().seeded, 1);
+    let local = f
+        .local_seed("s1")
+        .expect("main thread wrote the local file");
+    assert_eq!(local.note, Some(db_note));
+    assert_eq!(
+        local
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["dbtask", "local2"]
+    );
+}
+
+#[test]
 fn hook_snap_role_less_writes_no_event_but_writes_local_file() {
     let f = Fixture::new();
     let transcript = f.write_transcript("t.jsonl", &bg_pair("u1", "task1", "worker job"));
@@ -740,6 +971,10 @@ fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("task1", "background task1: doomed")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -799,6 +1034,10 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("task1", "background task1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -817,6 +1056,181 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
     // The carried seed is re-published as an event for the role.
     let folded = handoff::fold(f.events(), now_ns());
     assert!(handoff::current_seed(&folded, "s1").is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// hook-snap and the note (#21 §2.2): note-only, cleared, and field-wise fallback.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn hook_snap_note_only_seed_writes_its_event() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // No items at all, only a note: the resolved note differs from the (absent) database
+    // note, so the seed event is due and carries the note.
+    let note = sample_note(1_000);
+    let mut prev = Seed {
+        items: vec![],
+        note: Some(note.clone()),
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(None, Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "noop", "only the seed landed");
+    let events = f.events();
+    let seed_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Seed)
+        .collect();
+    assert_eq!(seed_events.len(), 1);
+    assert_eq!(seed_events[0].note, Some(note.clone()));
+    let folded = handoff::fold(events, now_ns());
+    let current = handoff::current_seed(&folded, "s1").expect("note-only seed stands");
+    assert!(current.items.is_empty());
+    assert_eq!(current.note, Some(note));
+    // The stored body carries the note and neither a path nor a capture field.
+    let bodies = f.sql("SELECT body FROM project_handoffs WHERE body LIKE '%\"seed\"%'");
+    let body = bodies[0][0]["value"].as_str().unwrap();
+    assert!(body.contains("\"note\""), "{body}");
+    assert!(!body.contains("transcript_path"), "{body}");
+    assert!(!body.contains("zoned_out_at_ns"), "{body}");
+    assert!(!body.contains("output_path"), "{body}");
+}
+
+#[test]
+fn hook_snap_cleared_note_writes_the_clearing_event() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // The database seed carries a note (and an item) from an earlier compact.
+    let db_note = sample_note(500);
+    f.insert_handoff(
+        "aaaa000000000001",
+        &json!({
+            "id": "aaaa000000000001", "kind": "seed", "role": "dev", "session": "s1",
+            "items": [{"kind": "background", "id": "dbtask", "text": "background dbtask: db"}],
+            "note": serde_json::to_value(&db_note).unwrap(),
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        }),
+    );
+    // The local file was explicitly cleared (`cort zoneout --clear`): no note, a clear
+    // stamp, and no items. The resolved note (none) differs from the database note, so the
+    // seed event is due even though items and the previous local seed are both empty.
+    let mut prev = Seed {
+        items: vec![],
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: Some(900),
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(None, Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "noop", "only the seed landed");
+    let events = f.events();
+    let seed_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Seed)
+        .collect();
+    assert_eq!(
+        seed_events.len(),
+        2,
+        "the inserted seed plus the clearing seed"
+    );
+    // The event this hook wrote (the inserted one's id is known) carries no note.
+    let written = seed_events
+        .iter()
+        .find(|e| e.id != "aaaa000000000001")
+        .expect("the clearing seed event");
+    assert_eq!(written.note, None, "the clearing event carries no note");
+    // Neither items nor a note in the newest seed: the fold's current seed is cleared.
+    let folded = handoff::fold(events, now_ns());
+    assert!(
+        handoff::current_seed(&folded, "s1").is_none(),
+        "the database note is cleared"
+    );
+    // `apply` kept the clear stamp in the rewritten local file, so the database note stays
+    // hidden on every later read.
+    let local = f.local_seed("s1").expect("local seed");
+    assert_eq!(local.note, None);
+    assert_eq!(local.note_cleared_at_ns, Some(900));
+    assert_eq!(
+        cort::snap_seed::resolve_note(Some(&local), Some(&db_note)),
+        None
+    );
+}
+
+#[test]
+fn hook_snap_noteless_local_file_neither_clears_nor_drops_the_database_note() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let db_note = sample_note(500);
+    f.insert_handoff(
+        "aaaa000000000001",
+        &json!({
+            "id": "aaaa000000000001", "kind": "seed", "role": "dev", "session": "s1",
+            "items": [{"kind": "background", "id": "dbtask", "text": "background dbtask: db"}],
+            "note": serde_json::to_value(&db_note).unwrap(),
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        }),
+    );
+    // The local file merely lacks a note (no note, no clear stamp -- the settle path writes
+    // such a file) and holds one carried item, so a seed event is due for the item. It must
+    // not clear the database note: the event carries the resolved (database) note.
+    let mut prev = Seed {
+        items: vec![bg_item("local1", "background local1: carried")],
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(None, Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "noop", "only the seed landed");
+    let events = f.events();
+    let seed_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Seed)
+        .collect();
+    assert_eq!(
+        seed_events.len(),
+        2,
+        "the inserted seed plus this hook's seed"
+    );
+    // The event this hook wrote (the inserted one's id is known) carries the database note.
+    let written = seed_events
+        .iter()
+        .find(|e| e.id != "aaaa000000000001")
+        .expect("this hook's seed event");
+    assert_eq!(
+        written.note,
+        Some(db_note.clone()),
+        "the event carries the database note, it does not clear it"
+    );
+    let folded = handoff::fold(events, now_ns());
+    let current = handoff::current_seed(&folded, "s1").expect("current seed");
+    assert_eq!(current.note, Some(db_note));
+    assert_eq!(current.items.len(), 1);
+    assert_eq!(current.items[0].id, "local1");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -856,6 +1270,10 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
     )
     .unwrap();
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![
             bg_item("t1", "background t1: shared"),
             bg_item("t2", "background t2: seeded"),
@@ -928,6 +1346,10 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap one", "snap two"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: (0..25)
             .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: seeded {n}")))
             .collect(),
@@ -965,6 +1387,10 @@ fn hook_sleep_seed_goes_only_to_roles_still_held() {
     // A snap on a role this session does not hold (lost or never taken).
     f.snap("ops", "s1", &["ops snap work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1016,6 +1442,10 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
     // differs from the bytes read, so if the thread wrote the file it would survive the
     // compare-before-remove -- it must not write (§13.8).
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t0", "background t0: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1057,6 +1487,10 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
 
     // A role-less session with a local file: noop, and the file is still removed (§13.8).
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t9", "background t9: worker")],
     };
     seed_store::write_seed(&f.seed_base, "s-none", &mut prev).unwrap();
@@ -1114,6 +1548,10 @@ fn alias_remove_refuses_to_separate_a_sessions_seed_from_its_snap() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["A"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1318,6 +1756,10 @@ fn symlinked_seeds_directory_is_refused_by_read_seed_and_remove_if_unchanged() {
         .to_os_string();
     let target = elsewhere.path().join(name);
     let seed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     let bytes = serde_json::to_vec(&seed).unwrap();
@@ -1415,6 +1857,10 @@ fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1452,6 +1898,10 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1512,6 +1962,10 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap only work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
@@ -1574,6 +2028,10 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
@@ -1610,6 +2068,10 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: handed")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1638,6 +2100,10 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         None,
     );
     let mut resumed = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![
             bg_item("t1", "background t1: handed"),
             bg_item("t2", "background t2: resumed fresh"),
@@ -1687,6 +2153,10 @@ fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1722,6 +2192,10 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        note: None,
+        zoned_out_at_ns: None,
+        transcript_path: None,
+        note_cleared_at_ns: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();

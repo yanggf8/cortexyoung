@@ -33,6 +33,8 @@ fn bg_item(id: &str, text: &str) -> SeedItem {
         text: text.into(),
         fire_at_ns: None,
         output_path: None,
+        zoneout_output_bytes: None,
+        zoneout_output_mtime_ns: None,
     }
 }
 
@@ -189,7 +191,10 @@ impl Fixture {
     }
 
     fn write_local_seed(&self, session: &str, items: Vec<SeedItem>) {
-        let mut seed = Seed { items };
+        let mut seed = Seed {
+            items,
+            ..Seed::default()
+        };
         seed_store::write_seed(&self.seed_base, session, &mut seed).unwrap();
     }
 
