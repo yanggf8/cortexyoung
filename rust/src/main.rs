@@ -87,8 +87,8 @@ fn usage_value() -> Value {
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
-            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: writes a zero-item snap for each role this session holds and outputs {}; not a verb to type)",
-            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items if not already slept, releases held leases, and outputs {}; not a verb to type)",
+            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and outputs {}; not a verb to type)",
+            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items and seeded items for roles still held, releases held leases, and outputs {}; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
             "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
             "internal-shim": "cort internal-shim --cort-home <dir>  (installer-invoked: renders the $BIN_DIR/cort shim for a CORT_HOME; not a verb to type)",
@@ -1541,6 +1541,8 @@ enum RoleAction {
         format: Option<String>,
     },
     /// Record where a role should live; needs the live coordinator lease or --as human.
+    /// `--as agent-proposal` takes its own path instead: own host only, with the session
+    /// holding the role's live lease.
     Assign {
         role: String,
         #[arg(long)]
@@ -2654,8 +2656,10 @@ fn parse_hook_stdin(
     (parsed, harness, differs, model, session_id, root)
 }
 
-/// `PreCompact` (`hook-snap`): write a zero-item snap for each held role when this session has
-/// active snap items to carry forward, silent `{}` and exit 0 on every path.
+/// `PreCompact` (`hook-snap`): seed the session's open background work into the local seed
+/// file (and, for a held role, a `seed` event in the shared database), write a zero-item snap
+/// for each held role when this session has active snap items to carry forward, silent `{}` and
+/// exit 0 on every path.
 fn cmd_hook_snap(
     args: &[String],
     usage: &mut UsageEvent,
@@ -2716,9 +2720,10 @@ fn cmd_hook_snap(
 }
 
 /// `SessionEnd` (`hook-sleep`): if the session's last handoff event is not already a sleep, write
-/// a sleep with its last snap's items marked `unhandled` (leaving out items another session already
-/// adopted or dropped), and release every lease the session holds, all in one pipeline. No empty
-/// sleep is written when the session never snapped or has nothing left to hand over.
+/// a sleep with its last snap's items marked `unhandled` plus its seeded items for each role it
+/// still holds (leaving out items another session already adopted or dropped), and release every
+/// lease the session holds, all in one pipeline. No empty sleep is written when the session never
+/// snapped, has no seed items to hand over, or has nothing left to hand over.
 fn cmd_hook_sleep(
     args: &[String],
     usage: &mut UsageEvent,
