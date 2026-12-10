@@ -275,25 +275,22 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
     fs::write(&fresh_tmp, "live").unwrap();
     let old_seed = dir.join("0".repeat(64) + ".json");
     fs::write(&old_seed, "{}").unwrap();
-    #[cfg(unix)]
     {
         // Eight days ago: past the 7-day cleanup. The two `.tmp` leftovers are aged 120 s:
-        // past the 60 s `.tmp` cleanup age (a watchdog leftover), unlike the fresh one.
-        let eight_days_ago = (now_ns() / 1_000_000_000 - 8 * 86_400) as i64;
-        let status = Command::new("touch")
-            .args(["-d", &format!("@{eight_days_ago}")])
-            .arg(&old_seed)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let two_minutes_ago = (now_ns() / 1_000_000_000 - 120) as i64;
-        for tmp in [dir.join(".tmp.4242.7.tmp"), dir.join("stale.tmp")] {
-            let status = Command::new("touch")
-                .args(["-d", &format!("@{two_minutes_ago}"), "-m"])
-                .arg(&tmp)
-                .status()
+        // past the 60 s `.tmp` cleanup age (a watchdog leftover), unlike the fresh one. Set
+        // through std, not `touch -d @<epoch>`, which BSD touch (macOS) does not accept.
+        let age = |path: &std::path::Path, secs: u64| {
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
                 .unwrap();
-            assert!(status.success());
+        };
+        age(&old_seed, 8 * 86_400);
+        for tmp in [dir.join(".tmp.4242.7.tmp"), dir.join("stale.tmp")] {
+            age(&tmp, 120);
         }
     }
     let fresh_seed = dir.join("1".repeat(64) + ".json");
