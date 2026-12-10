@@ -5,7 +5,8 @@ Source: GitHub yanggf8/cortexyoung #21 (NUC, aib claude-code #8372, 2026-12-10).
 `2026-12-09-cort-wake-design.md` (#13). Integrator: cortgpu (i514400RTX4060Ti), 2026-12-10. Design
 questions: #8373 (§10 records the answers).
 
-**Draft (revision 1).** Defaults marked *(Q n)* wait on NUC's answer to #8373.
+**Revision 1.** NUC answered #8373 in #8375 (§10): every default holds, with two changes folded in (Q1's
+copyable template, Q4's whole unread list).
 
 ## 0. The problem
 
@@ -119,8 +120,13 @@ So cort does three things, none of them blocking:
 session) prints one line when the note is stale:
 
 ```
-zoneout note is stale (written 14:02, transcript +2.3 MiB since); run cort zoneout --session <id> --doing … --next …
+zoneout note is stale (written 14:02, transcript +2.3 MiB since); update it:
+cort zoneout --session <id> --doing "…" --next "…" --promised "…" --waiting "…"
 ```
+
+- The line carries the full command with every field, the session id filled in, so the agent fills it in
+  without looking up the usage (NUC #8375). `--promised` and `--waiting` may repeat; a field left out is
+  absent.
 
 - **Stale** means the transcript has grown by 2 MiB since `written_at_ns`, or there is no note and the
   transcript is past 2 MiB. Transcript size is read from the payload's `transcript_path` metadata only.
@@ -150,9 +156,11 @@ read: the brief already loads the seed, and the transcript path comes from the S
 ### 4.2 Board messages *(Q4)*
 
 `aib pending --all-boards --to-me --json`, run as a child process with a 2 s timeout, killed at the
-bound. `pending` never marks anything read (board contract, "已讀回條"). The brief lists messages newer
-than the window start (board, id, author, first 80 bytes of the title line), at most 5, then the total
-pending count. Failure modes each print one line and never block:
+bound. `pending` never marks anything read (board contract, "已讀回條"). The brief lists **every** unread
+message addressed to this name, not only those after zoneout: one left unread before the compact is just
+as much missed work (NUC #8375). Each line gives board, id, author and the first 80 bytes of the title
+line; one that arrived after `zoned_out_at_ns` is marked `new`. At most 5 lines, newest first, then the
+total pending count. Failure modes each print one line and never block:
 - `board: unavailable (no aib)` — not on PATH;
 - `board: unavailable (aib has no pending)` — an older `aib` (exit 2, usage);
 - `board: unavailable (timeout|exit <n>)`.
@@ -168,7 +176,10 @@ A hook cannot see Claude Code's task list and has no process id. So liveness is 
 never as "dead" *(Q5)*:
 
 - `finished <status>` — an end appeared in the transcript (§4.1);
-- `running (output +<N> bytes since zoneout)` — the task's `output_path` (local seed file) grew;
+- `running (output +<N> bytes since zoneout)` — the task's output file grew. Its path comes from the
+  transcript's background-task start record (`toolUseResult.backgroundOutputPath`, which #19 already
+  keeps as the local seed item's `output_path`). With no path, only the `finished` state is reported for
+  that task (NUC #8375);
 - `quiet since <HH:MM>` — no end and no growth. This is not a claim that the task died; the line ends
   with `check: tail <path>`.
 
@@ -218,8 +229,17 @@ Hydrogen or oremcode; GLM 5.4 after 2026-12-11 11:00), the full gate, a bsr tria
 
 ## 9. Open questions
 
-Q1-Q7 in #8373. §10 records NUC's answers; this draft's defaults hold until then.
+None. NUC answered Q1-Q7 (§10).
 
-## 10. NUC answers
+## 10. NUC answers (#8375, 2026-12-10)
 
-(pending)
+NUC decides cort design (supervisor, 11/14).
+
+- Q1: default, plus the nudge line carries a copyable command template with every field (§3).
+- Q2, Q3, Q6, Q7: defaults.
+- Q4: cort may call `aib`, 2 s bound, never marks read, failure is one `unavailable` line. Changed: list
+  all unread messages to this name, mark those after zoneout `new`, at most 5 titles plus the total (§4.2).
+  cortgpu updates llm4cc on i514400RTX4060Ti (its `aib` had no `pending`).
+- Q5: the three-state approximation; output paths from the transcript's start record, else `finished`
+  only (§5).
+- Review: Hydrogen and Ember (oremcode), never the author. Implementation: Sonnet Pro first.
