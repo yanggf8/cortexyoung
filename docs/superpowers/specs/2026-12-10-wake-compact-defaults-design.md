@@ -3,9 +3,10 @@
 Source: GitHub yanggf8/cortexyoung #19 (webfunction-tpm, 2026-12-10), UC1-UC6 and Asks 1-5. Builds on
 `2026-12-09-cort-wake-design.md` (#13, Revision 5 governs there; its §11 "As landed" is the baseline here).
 Integrator: cortgpu (i514400RTX4060Ti), 2026-12-10. Dispatched by NUC (aib claude-code #8240). Design
-questions: #8242, answered in #8245 (§10). **Revision 2** follows GLM 5.4's block review of revision 1:
-the seed is its own event kind and never enters a snap's `items`, its window is incremental, and the
-role proposal also guards on placement. §11 maps each finding to the section that answers it.
+questions: #8242, answered in #8245 (§10).
+
+**Revision 3.** Revision 1 was blocked by GLM 5.4. Revision 2 was blocked by agy Hydrogen (GLM 5.4 paused
+until 2026-12-11 11:00, NUC #8295). §11 and §12 map each finding to the section that answers it.
 
 ## 0. The problem
 
@@ -17,9 +18,12 @@ outside its own brief.
 
 ## 1. Scope and non-goals
 
-In scope: the `hook-wake` brief (Claude Code and Codex share it), `hook-snap` (PreCompact), `hook-sleep`
-(SessionEnd), a new handoff event kind `seed`, `--as agent-proposal`, the usage rows of these hooks, and
-the docs and skill.
+In scope:
+- the `hook-wake` brief (Claude Code and Codex share it);
+- `hook-snap` (PreCompact) and `hook-sleep` (SessionEnd);
+- a new handoff event kind, `seed`;
+- `--as agent-proposal` on `role define`, `role assign` and `role claim`;
+- the usage rows of these hooks, the docs and the skill.
 
 Not in scope:
 - `hook-recall` is untouched. Targeted recall lives in `hook-wake` (§5).
@@ -27,60 +31,68 @@ Not in scope:
   own data only (§2).
 - **No PreToolUse nudge.** PreToolUse records a row and kicks collection, and speaks only through a
   configured gate's deny. That has been the rule since 2026-10-25 (T5/T6). UC3 is met by seeding (§3).
-- **No memory tiers, tags or trees** (#11 2b). Targeted recall calls the existing
-  `memory_store::search_with`, which owns visibility. When 2b lands, tags may become one more way to aim
-  it. #19 does not wait for 2b.
-- **Not seeded:** `TaskCreate`, `TaskUpdate`, `TodoWrite`, `CronCreate` and `Monitor`. None of them occurs
-  in this machine's 1,335 transcripts (2.3 GB), so their shapes are unverified, and the repo wires only
-  shapes it has seen. A later ticket adds each one from a captured transcript.
-- Codex: it gets §2 and §5 through the shared brief. It gets no seeding, because there is no Codex
-  PreCompact/SessionEnd payload. Kimi: no change.
+- **No memory tiers, tags or trees** (#11 2b). Targeted recall reuses recall's own search-and-view path
+  (§5). When 2b lands, tags may become one more way to aim it. #19 does not wait for 2b.
+- **Not seeded:** `TaskCreate`, `TaskUpdate`, `TodoWrite`, `CronCreate`, `Monitor`. None of them occurs in
+  this machine's 1,335 transcripts (2.3 GB), so their shapes are unverified, and the repo wires only shapes
+  it has seen. A later ticket adds each one from a captured transcript.
+- **Codex** gets §5 through the shared brief. It gets no seeding and **no accept line** (§2): it has no
+  SessionEnd hook, so a role it took could never be released on exit. Kimi: no change.
 
 ## 2. Role resolution proposes a default (UC2, Ask 1, Ask 4)
 
 Today `Resolution::Unknown` prints `role: unknown`, the roles assigned to this host, and "ask the human".
-The new brief keeps the first two. In place of the third, it prints a **proposal** and the **one line**
-that accepts it. A role is **blocked** when it has an unreleased lease (live or stale) or a placement on
-another host.
+The new brief keeps the first two. In place of the third, it prints a **proposal** and, under the
+conditions below, the **one line** that accepts it. A role is **blocked** when it has an unreleased lease
+(live or stale), or a placement on another host.
 
 | state | brief says | proposal |
 |---|---|---|
 | no role defined in the project | `no roles are defined in this project yet` | `coordinator`, unless blocked |
-| roles defined, none assigned to this host | `no role is assigned to this host (<host>)` | the unblocked defined role, ordered by lowest `--priority`, then first-define time, then name (#13 §7) |
+| roles defined, none assigned to this host | `no role is assigned to this host (<host>)` | the unblocked defined role first by lowest `--priority`, then by first-define time, then by name (#13 §7) |
 | roles defined, none assigned here, every one blocked | `no role is free for this host; run cort role who` | none |
 | roles assigned here, all held by others | (unchanged list of holders) | none |
-| this session never claims (headless, `CORT_WAKE_CLAIM=0`) | the proposal as information | no accept line |
+| session never claims (headless, `CORT_WAKE_CLAIM=0`) or harness is not claude-code | the proposal as information | no accept line |
 
-The accept line is one shell line. **Its order is claim first, then place:**
-`accept: cort role define coordinator --as agent-proposal && cort wake --role coordinator --claim --session <session> && cort role assign coordinator --host <host> --as agent-proposal`.
-`define` is left out when the role is already defined. Two sessions accepting at once:
-- An agent-proposal `define` refuses when the card already exists, so the loser's chain stops at `define`.
-- When the card already existed, both chains reach the claim. #13 §4's claim rule lets the earliest live
-  claim win, and the loser releases. Because `assign` comes after the claim, the loser never leaves a
-  placement behind.
+The accept line runs three commands in order: define (only when the card is missing), then claim, then
+place. Claim comes before place so that a session which loses the race never leaves a placement behind.
+Every step takes `--as agent-proposal`, and the claim and assign carry the session:
+
+`accept: cort role define coordinator --as agent-proposal && cort role claim coordinator --session <session> --as agent-proposal && cort role assign coordinator --host <host> --session <session> --as agent-proposal`
 
 The proposal is a pure function over the folded cast, unit-tested without a network.
 
-**Guards (NUC #8245):**
-- **(a) No second coordinator.** A blocked role is never proposed. With a holder, the brief prints the
-  holder (session, host, last seen, state) and no accept line. This covers a `coordinator` placed on
-  another host (the reviewer's I2) as well as one held by a lease. NUC had two coordinators on 2026-12-09,
-  and the supervisor corrected it.
-- **(b) Provenance.** An agent-run accept is recorded as `as: "agent-proposal"`, never `as: "human"`.
-  `role show`, `role who` and the wake card print `(agent proposal)` beside such a definition or
-  placement.
-- **Permission.** The permission to run the accept line without asking covers that line only. A takeover
-  (`take over with cort wake --role R --claim`) still needs a human, as in #13 §11. The skill text says so.
+**Guards (NUC #8245, tightened by both reviews).**
+- **(a) No second coordinator.**
+  - A blocked role is never proposed. With a holder, the brief prints the holder (session, host, last seen,
+    state) and no accept line. This covers a coordinator placed on another host as well as one held by a
+    lease. NUC had two coordinators on 2026-12-09, and the supervisor corrected it.
+  - `role claim --as agent-proposal` refuses **any** existing unreleased lease. A stale one is never taken
+    over, because a takeover still needs a human (#13 §11). The refusal is `role_proposal_refused`, exits
+    non-zero and names the holder, so the `&&` chain stops there. The skill says the same: the accept line
+    may be run without asking; a takeover may not.
+- **(b) Provenance.**
+  - An agent-run accept is recorded as `as: "agent-proposal"` on the define, claim and assign events. It
+    is never recorded as `as: "human"`.
+  - The fold keeps that provenance beside each definition and placement, in a separate map keyed by
+    `(role, host)`, so `Placement`'s ordering and dedup key are unchanged.
+  - `role show`, `role who` and the wake card print `(agent proposal)` beside such a definition or
+    placement. `who` grows a `placements` field for this.
 
-`--as agent-proposal` is a new value of the existing `--as` field (older binaries check only for
-`human`, so they treat it as no authority). The store re-checks it against its own read:
-- `assign`: allowed only for this machine's hostname, only when the role is not blocked apart from this
-  session's own live claim, and only when this session holds that role's live lease. Otherwise
-  `role_proposal_refused`, naming the blocker.
-- `define`: allowed only when the role is not yet defined. `define` gains `--as` for this; the value is
-  recorded on the card. Known limit, stated in the docs: a plain `define` without `--as` still replaces a
-  card, as today.
-- `unassign`, releasing another session's lease, and `undefine`: refused (`role_not_permitted`).
+**Store re-checks**, against the store's own read and after its own write:
+- `define --as agent-proposal`:
+  - Allowed only when the role is not yet defined.
+  - In the fold, an agent-proposal `define` is **ignored** when the role already has a definition at that
+    point, so a race with a human's define can never overwrite the human's card.
+  - Known limit, stated in the docs: a plain `define` without `--as` still replaces a card, as today.
+- `claim --as agent-proposal`: refused by guard (a) above.
+- `assign --as agent-proposal`:
+  - The host must be this machine's hostname.
+  - The given session must hold the role's live lease.
+  - No other unreleased lease, and no placement on another host.
+  - Otherwise the result is `role_proposal_refused`, naming the blocker.
+- `unassign`, releasing another session's lease, and `undefine`: refused for `agent-proposal`
+  (`role_not_permitted`).
 
 When the role is known and this session has neither snap items nor a seed (§3), the brief says so
 (Ask 4): `snap: none for this session yet; run cort snap --item "<text>" for work the transcript cannot
@@ -88,109 +100,169 @@ show`.
 
 ## 3. The seed: PreCompact captures the working set (UC3, Ask 2)
 
-### 3.1 What a seed is
+### 3.1 What a seed is, and where it lives
 
-A **seed** is the session's open background work as the transcript shows it. It is never part of a
-snap's `items`, so a snap's item ids and the adopt/drop fold are untouched (reviewer B2). A seed is
-written in two places:
-1. **Always, first: a local file**, `seeds/<session>.json` under the memory data directory. It is written
-   atomically (temp file then rename), mode 0600, and holds at most 64 KiB. It may hold the background
-   task's output path, which never leaves the machine.
-2. **Only when the session holds a role: a `seed` event** in `project_handoffs`, carrying `session`,
-   `role` and `items` (text only, with no output paths). `seed` is a new kind. An older binary reads it as
-   `EventKind::Unknown` and changes nothing, which `rust/src/handoff.rs` already guarantees and a test
-   pins (reviewer B1). The newest `seed` of a session replaces its earlier ones in the fold.
+A **seed** is the session's open background work, as the transcript shows it. It is **never** an
+adoptable item and never part of a snap's `items`, so snap item ids and the adopt/drop fold are untouched.
+The one way a seed's work becomes adoptable is the sleep at session end (§6), where each item is copied
+once into the sleep's own items and gets a stable id there.
 
-A role-less session (UC5 workers) therefore writes nothing to the shared database. Its seed lives in the
-local file alone and serves only that same session after compact on the same machine.
+A seed is written in two places:
+
+1. **The local file, always and first.** `seeds/<sha256(session) hex>.json` under the memory data
+   directory. The session id is hashed, as `wake-renew` and the reminder snapshot already do, so it never
+   becomes a path component.
+   - The directory is mode 0700 and the file 0600. Before writing, the code refuses a symlink and anything
+     that is not a regular file, as `memory_store`'s token file does. Writes go to a temp file, then a
+     rename.
+   - The file holds at most 64 KiB. Past that, the oldest items are dropped first and the drop is counted.
+   - It may hold a background task's output path, which never leaves the machine.
+   - Cleanup:
+     - Every write removes `.tmp` leftovers, and seed files more than 7 days old.
+     - `hook-sleep` removes the session's file after its sleep is written, or at once for a role-less
+       session. It removes the file only when the bytes are still the ones it read, so a later write is
+       never lost.
+2. **A `seed` event in `project_handoffs`, only when the session holds a role.** The body carries
+   `session`, `role` and `items`.
+   - Items are text only: no paths, and control characters are stripped the way `handoff` already strips
+     item text.
+   - An older binary reads the new kind as `EventKind::Unknown` and changes nothing. `rust/src/handoff.rs`
+     guarantees that today, and t3 adds a test pinning it.
+   - Fold rules:
+     - The newest `seed` of a session replaces its earlier ones. An **empty** `seed` is written when the
+       previous one had items and none remain, so it clears them. A zero-item snap carries its items
+       forward; an empty seed does the opposite.
+     - The session's `sleep` clears its seed.
+     - A seed never sets `ended_without_sleep`.
+   - Who sees it:
+     - The same session, after compact or resume on the same machine, reads the local file first and the
+       event only when the file is missing.
+     - Another session on the role sees the holder's current seed as **read-only in-flight lines**, beside
+       the holder's in-flight snap items, while that holder's lease is unreleased.
+
+A role-less session (UC5 workers) writes nothing to the shared database. Its seed lives only in the local
+file.
 
 ### 3.2 Which transcript lines count (verified shapes)
 
-The shapes below were read from this machine's transcripts (reviewer M1) and from the t0 capture (§9).
+These shapes were read from this machine's transcripts and from the t0 capture (§9). t2's fixtures are
+built from them.
 
 | kind | starts | ends | item text (≤ 300 bytes) |
 |---|---|---|---|
-| background task | `assistant` `tool_use` with `input.run_in_background == true`, whose `tool_result` is not `is_error` and whose `toolUseResult.backgroundTaskId` gives the id | a `user` line whose `<task-notification>` carries that `<task-id>` with a status of completed, failed, killed or stopped; or a `TaskStop` for that id | `background <id>: <description>`, or `background <id> (no description)` (5.8% have none) |
-| scheduled wake-up | `ScheduleWakeup` `tool_use` (`delaySeconds`, `reason`) | its fire time (`tool_use` timestamp + `delaySeconds`) has passed, a later `ScheduleWakeup` replaces it, or `stop: true` | `wake-up at <local HH:MM>: <reason>` |
+| background task | an `assistant` line whose `tool_use` has `input.run_in_background == true`, answered by a `tool_result` that is not `is_error` and whose line carries `toolUseResult.backgroundTaskId` | a system notification line (below) carrying that `<task-id>` with a status of completed, failed, killed or stopped; or a `TaskStop` `tool_use` for that id | `background <id>: <description>`. With no description (5.8% of calls), `background <id>` |
+| scheduled wake-up | a `ScheduleWakeup` `tool_use` (`delaySeconds`, `reason`) whose result is not `is_error` | its fire time (the line's `timestamp` + `delaySeconds`) has passed; or a later `ScheduleWakeup` replaces it; or one with `stop: true` | `wake-up at <local HH:MM>: <reason>` |
 
-- A notification counts only on a `type: user` line whose message text is the notification. Copies
-  inside `queue-operation`, `attachment` or `api-request-blob` lines are skipped, and so is a substring
-  inside command or pasted text.
-- A notification line with no status ends nothing.
+- **A system notification line** is a `type: user` line whose `origin.kind` is `task-notification`, whose
+  `promptSource` is `system`, and whose `message.content` string starts with `<task-notification>`.
+  - A human's pasted text has neither `origin.kind` nor `promptSource: system`, so it never counts.
+  - Copies of the notification inside `queue-operation`, `attachment` and `api-request-blob` lines are
+    skipped.
+  - A notification with no status ends nothing.
+- In the local file, each background item also records `backgroundOutputPath` from the same line, for §4's
+  output line.
 
-### 3.3 The window is incremental (reviewer B3)
+### 3.3 The window is incremental
 
-The seed is: the **previous seed's open items** (from the local file, or from the latest `seed` event
-when the file is absent), **minus** those whose end appears in the window, **plus** starts found in the
-window that have no end there.
+The seed is: the **previous seed's open items** (from the local file, or from the latest `seed` event when
+the file is missing), **minus** those whose end appears in the window, **plus** starts in the window that
+have no end there.
 
-The window is the **last 16 MiB of the transcript file**, read line by line from the first complete line.
-It is not "since the last boundary", so work started before an earlier compact is still carried. A
-background task started before the window and never seen ending stays open until its end appears. A
-wake-up stays open only until its fire time.
+The window is the **last 16 MiB of the transcript**, read line by line from the first complete line. It
+is not "since the last boundary", so work started before an earlier compact is still carried.
 
-### 3.4 Privacy (reviewer M3)
+The transcript path comes from the payload, and must be a regular file (not a symlink, FIFO or device).
+Otherwise there is no window: the previous seed carries forward unchanged, and the usage row says
+`seed_no_transcript`.
 
-- Only the fields named above are stored: never a command, a prompt, a tool result, or (in the database)
-  a path.
+### 3.4 Privacy
+
+- The database copy of a seed stores only the fields named above. It never stores a command, a prompt, a
+  tool result or a path.
 - Each text is screened **whole, before truncation**, by `notes::looks_secret`. That screen is a coarse
-  test for credential-looking text, not a proof of privacy. An item that trips it is dropped, and the
-  drop is counted.
-- `description` and `reason` are free text the model wrote. The skill tells agents to keep them
-  short and plain.
+  test for text that looks like a credential, not a proof of privacy. An item that trips it is dropped,
+  and the drop is counted.
+- `description` and `reason` are free text the model wrote. The skill tells agents to keep them short and
+  plain.
 
-### 3.5 Time (reviewer I4)
+### 3.5 Time
 
-- `hook-snap` has the 5 s PreCompact limit, a 4 s network deadline (`HOOK_END_DEADLINE`) and a 4.5 s
-  watchdog.
-- The transcript read runs on its own thread, alongside the network read of the handoff tables. The read
-  gives up at 1500 ms after process start and keeps what it has, counted as `seed_read_gave_up`.
-- The local file is written as soon as the seed is computed, before any network write, so a cold database
-  cannot lose it. The `seed` event (role sessions only) is written in the same pipeline as the existing
-  zero-item snap.
-- Reading: a full `jq` parse took about 60 ms for 4 MiB and 205-225 ms for 16 MiB, on i514400RTX4060Ti
-  (WSL2, warm cache, GLM 5.4's review). t2 measures cort's own parser on the same file sizes and on the
-  macOS host, and writes the readings into this section before the bound is final.
+`hook-snap` runs under the 5 s PreCompact limit, with a 4 s network deadline (`HOOK_END_DEADLINE`) and a
+4.5 s watchdog.
+
+- **A seed thread starts at process start, before any network call.** It:
+  1. reads the local file (the previous seed),
+  2. reads the transcript window,
+  3. computes the seed,
+  4. **writes the local file**.
+
+  The transcript read gives up at 1500 ms after process start and keeps what it has, counted as
+  `seed_read_gave_up`.
+- **The main thread does the network work at the same time.** It reads the handoff tables (for the role,
+  and for the previous `seed` event when the local file was missing). Then it joins the seed thread and
+  writes the `seed` event in the same pipeline as the existing zero-item snap.
+- **A failed or slow network read never stops the seed thread.** The local seed survives a cold database.
+- **Readings:** a full `jq` parse took about 60 ms for 4 MiB and 205-225 ms for 16 MiB on
+  i514400RTX4060Ti (WSL2, warm cache, GLM 5.4's review). After t2 lands, the integrator measures cort's
+  own parser on the same sizes, here and on MacBook-Pro.local, and records the readings here before the
+  1500 ms bound is final.
 
 ### 3.6 Usage row
 
-The row gains counts only: `seeded`, `seed_dropped_secret`, `seed_text_truncated`, `seed_read_gave_up`
-and `trigger` (manual or auto). It never carries text.
+The row gains counts only: `seeded`, `seed_dropped_secret`, `seed_dropped_size`, `seed_text_truncated`,
+`seed_read_gave_up`, `seed_no_transcript`, and the `trigger` (manual or auto). It never carries text.
 
 ## 4. Sessions with no role, background jobs, workers (UC4, UC5)
 
-- **Background job (UC4).** A `claude --bg` session reports `CLAUDE_CODE_ENTRYPOINT=cli`, captured in t0
-  (§9). It is therefore an interactive session for the claim rule: it gets §2's proposal and may claim.
-  No rule changes. A dispatch wrapper that starts one still sets `CORT_WAKE_CLAIM=0`.
+- **Background job (UC4).** A `claude --bg` session reports `CLAUDE_CODE_ENTRYPOINT=cli` (t0, §9), so the
+  claim rule already treats it as interactive: it gets §2's proposal and may claim. No rule changes. A
+  dispatch wrapper that starts one still sets `CORT_WAKE_CLAIM=0`.
 - **Worker (UC5)** (`CORT_WAKE_CLAIM=0`, or a headless entrypoint such as `-p`):
   - It never claims.
-  - PreCompact writes its seed to the local file only (§3.1).
-  - After compact, its brief shows `continuing (no role)`, followed by the seeded items from the local
-    file.
-  - Nothing of it is adoptable, nothing goes to the database, and `hook-sleep` writes nothing for it.
+  - PreCompact writes its seed to the local file only.
+  - After compact, its brief shows `continuing (no role)` and then the seeded items.
+  - Nothing of it is adoptable or written to the database, and `hook-sleep` writes nothing for it.
+- **The output line.** On the same machine and in the same session, each seeded background task gets one
+  more line: `output: <path> (<N> bytes, modified <HH:MM>)`. The size and time are read from the file's
+  metadata, and its content is never read. This line is the log path in UC1.
 - **A session that loses its role** (taken over while it was away) keeps its local seed. Its role-scoped
-  `seed` event stays under the role it held, where the new holder sees it as the previous session's work
-  (reviewer M2). Nothing moves between roles.
+  `seed` event stays under the role it held. The new holder does not see it as in-flight, because the
+  lease is released or taken over. Nothing moves between roles. Its sleep hands over seed items only for
+  roles it still holds when it ends (§6).
 
 ## 5. Targeted recall in the wake brief (UC1, Ask 3)
 
-On `source` compact or resume, the brief gains the section `related memory (from your in-flight
+On `source` compact or resume, the brief ends with the section `related memory (from your in-flight
 items)` when this session has snap items or a seed. On startup or clear, the same section is built from
 the items offered for adoption.
 
-- **Query:** one `memory_store::search_with` call, which owns visibility, as recall does. Its query is the
-  text of the newest item: the agent-written snap item first, else the newest seeded item, with the kind
-  prefix and task id stripped. Today's search ANDs every word of a query, so mixing several items would
-  match almost nothing (reviewer M4). At most 5 hits and 1200 bytes; each line gives the key, the claim's
-  first 120 bytes and the evidence label.
-- **Budget:** the search starts only when at least 3500 ms of the 8 s wake deadline remain. 3500 ms is
-  the response-phase cap recall read on cold reads (AGENTS.md time-budget paragraph). It runs after the
-  main read and before the probes; the probe budget is then recomputed as today.
-- **Failure:** any error from the search (transport, timeout, SQL) drops this section with one line,
-  `related memory: unavailable (<kind>); run cort memory recall "<query>"`. It never replaces the brief
-  (reviewer I3).
-- **Brief limits:** this section is **last**, so it degrades first (the brief degrades from the end).
-  Seeded items show at most 8 lines, then a count plus `cort handoff list`.
+- **Query:**
+  - The newest usable item: an agent-written snap item first, else the newest seeded item.
+  - Before searching, strip the `background <id>: ` and `wake-up at <HH:MM>: ` prefixes.
+  - An item that is empty after stripping (a background task with no description) is skipped for the next
+    one. With no usable item, the section is omitted.
+  - One query only: today's search ANDs every word, so mixing items would match almost nothing.
+- **One path for visibility.** t4 extracts from `memory_store::recall_each` a function that runs
+  `search_with`, then `memory::recall_ledger_view_in`, and returns the hits. `recall_each` calls it too, so
+  recall and the brief share one decision.
+  - In the hook, a `SearchOutcome::Suspect` is **not** escalated to the whole-ledger read
+    (`whole_searched`). It ends the section as `unavailable (suspect)`.
+  - The CLI `cort wake` keeps recall's behaviour, escalation included.
+- **Output:** at most 5 hits and 1200 bytes. Each line gives the key, the claim's first 120 bytes, and the
+  evidence label.
+- **Budget and order:**
+  - In `hook-wake`, the search runs after the main read and before the probes. It starts only when at
+    least 3500 ms of the 8 s wake deadline remain; 3500 ms is the response-phase cap recall read on cold
+    reads (AGENTS.md time-budget paragraph).
+  - Below that, the section says
+    `related memory: skipped (budget); run cort memory recall "<query>"`.
+  - The probe budget is then recomputed as today (`min(5 s, watchdog - elapsed - 700 ms)`). A slow search
+    may leave the probes `skipped`. That is accepted, because the brief says so per probe.
+  - The CLI `cort wake` has no watchdog and always runs the search, under recall's own timeout.
+- **Failure:** any error from the search (transport, timeout, SQL) ends this section with one line,
+  `related memory: unavailable (<kind>); run cort memory recall "<query>"`. It never replaces the brief.
+- **Brief limits:** this section is last, so it degrades first. Seeded items show at most 8 lines, then a
+  count plus `cort handoff list`.
 
 ## 6. Compact, `/compact`, `clear` and exit (UC6)
 
@@ -198,92 +270,119 @@ Captured in t0 (§9):
 
 | event | payload | what cort does |
 |---|---|---|
-| `/compact` and auto-compact | PreCompact (`trigger: manual\|auto`, `transcript_path`), then SessionStart `source: compact`, same `session_id`. No SessionEnd. | Seed (§3), then the brief continues: same session, its snap items plus its seed, then §5 |
-| `/clear` | SessionEnd `reason: clear` with the old session id, then SessionStart `source: clear` with a **new** session id and **no `model`** | `hook-sleep` recomputes the seed from the transcript (§3.3, same parser) and hands over its open items as `unhandled` sleep items, beside the snap items (role sessions). The new session claims as on startup and is offered them. |
+| `/compact` and auto-compact | PreCompact (`trigger: manual\|auto`, `transcript_path`), then SessionStart `source: compact` with the same `session_id`. No SessionEnd. | seed (§3); the brief continues the same session with its snap items, its seed and §5 |
+| `/clear` | SessionEnd `reason: clear` with the old session id and `transcript_path`, then SessionStart `source: clear` with a **new** session id and **no `model`** | `hook-sleep` hands over (below); the new session claims as on startup and is offered the items |
 | exit, `claude stop` | SessionEnd `reason: prompt_input_exit` / `other` | as `clear` |
 | resume | SessionStart `source: resume` | as compact, without a new seed |
-| fork | SessionStart `source: fork` (documented, not yet captured) | read as startup, as today; recorded in the usage row's `source` |
+| fork | SessionStart `source: fork` (documented, not yet captured) | read as startup, as today; the usage row records `source` |
 
-Points that follow from the table:
+**`hook-sleep` hand-over:**
+1. It recomputes the seed with §3.5's thread layout: the local file and the transcript window in
+   parallel with the network read.
+2. For each role the session **still holds**, it adds the seed's open items to the sleep as `unhandled`,
+   beside the snap items (deduplicated by text). The sleep's items get stable ids at that moment.
+3. It writes the sleep and the release in one pipeline, as today.
+4. It removes the local file (§3.1).
+
+Rules around the hand-over:
+- With no transcript, no local file and no seed event, there is nothing extra to hand over. **The
+  existing sleep and release are never delayed or skipped because of the seed.**
+- A session that never compacted still hands over its open work.
 - A role-less session's local seed does not survive `clear`: the new session has a new id, and the
-  handoff tables carry no `cwd` to link the two (reviewer L1). The new brief says nothing about it.
-- At SessionEnd, the seed's open items are work in flight, so they are handed over. A session that
-  never compacted still hands over its open work, because `hook-sleep` recomputes the seed rather than
-  relying on a PreCompact having run (reviewer I1).
-- The recompute shares §3.5's thread and 1500 ms read bound inside `hook-sleep`'s 4 s deadline.
+  handoff tables carry no `cwd` to link the two. The new brief says nothing about it.
 
 ## 7. Docs, skill, measurement (Ask 5)
 
-- `docs/memory.md` "Session wake":
-  - Gains UC1-UC6 as a table: before compact, what the next brief shows, and the command for each gap.
-  - Gains the seed and `--as agent-proposal`, with its limits.
-  - Its sentences that become false are rewritten, including the ones saying that hook-snap writes only
-    zero-item snaps and that no role means "ask the human" (reviewer M5).
-- `AGENTS.md`: the three-wake-events paragraph gains a sentence on the seed (it is local first, and
-  written to the database only for role sessions).
-- `skills/cort/SKILL.md`: the accept line may be run without asking; a takeover may not; keep
-  `description`/`reason` short and plain.
-- **Measurement:** the hook-wake usage row gains `source` and `proposal` (`none`, `coordinator`,
-  `role`, or `blocked`). hook-snap and hook-sleep gain §3.6's counts. A wake section in
-  `cort measure report` stays deferred, as in #13 §9.
+- **`docs/memory.md`, "Session wake":**
+  - add UC1-UC6 as a table: what happens before compact, what the next brief shows, and the command for
+    each gap;
+  - add the seed (local first; database only for role sessions; display-only until sleep), and
+    `--as agent-proposal` with its limits;
+  - rewrite the sentences that become false (hook-snap writes only zero-item snaps; no role means "ask the
+    human").
+- **`AGENTS.md`:** one sentence on the seed in the three-wake-events paragraph.
+- **`skills/cort/SKILL.md`:** the accept line may be run without asking, but a takeover may not; keep
+  `description` and `reason` short and plain.
+- **`main.rs` help strings** for `hook-snap` and `hook-sleep` are updated.
+- **Measurement:**
+  - The hook-wake usage row gains `source` and `proposal` (`none`, `coordinator`, `role` or `blocked`).
+    The `accepted` count comes from `role` events whose `as` is `agent-proposal`.
+  - hook-snap and hook-sleep gain §3.6's counts.
+  - A wake section in `cort measure report` stays deferred, as in #13 §9.
 
 ## 8. Tickets
 
 | ticket | what | files | depends |
 |---|---|---|---|
 | t0 | intercept payloads (done by the integrator, §9) | — | — |
-| t1 | role proposal with blocked rule, guards (a)(b), accept order, `--as agent-proposal` on define/assign with store re-check, `(agent proposal)` in show/who/card, "no snap" line, usage `proposal` | `wake.rs`, `role_store.rs`, `role.rs`, `main.rs` | — |
-| t2 | seed parser, pure: `seed(prev, window_text, now) -> Seed` over §3.2/§3.3 with fixture transcripts built from the verified shapes; secret screen; parser timings on 4/16 MiB (here and macOS) | new `snap_seed.rs`, tests | — |
-| t3 | seed storage and hooks: local file, `seed` event kind (fold, old-binary test that `seed` is `Unknown`), hook-snap threaded read + pipeline, hook-sleep recompute + hand-over, usage counts | `handoff.rs`, `handoff_store.rs`, `wake.rs`, `main.rs` | t2 |
-| t4 | brief: `continuing (no role)`, seeded items (≤ 8 lines), related-memory section (§5), usage `source` | `wake.rs` | t3 |
-| t5 | docs, AGENTS.md sentence, skill text | `docs/memory.md`, `AGENTS.md`, `skills/cort/SKILL.md` | t1, t4 |
+| t1 | §2 complete: proposal and blocked rule, the accept line, `--as agent-proposal` on define/claim/assign with store re-checks and the fold rule, provenance map, `(agent proposal)` in show/who/card, `who.placements`, "no snap" line, Codex gets no accept line, usage `proposal` | `wake.rs`, `role_store.rs`, `role.rs`, `main.rs`, tests | — |
+| t2 | seed parser, pure: `seed(prev, window_lines, now) -> Seed` per §3.2/§3.3, secret screen, truncation, 64 KiB cap; fixtures built from §3.2's shapes (the ticket includes redacted example lines) | new `snap_seed.rs`, `lib.rs`, tests | — |
+| t3 | seed storage and hooks: local file (§3.1 safety and cleanup), `seed` event kind and fold rules, old-binary `Unknown` test, `alias_remove_with` covering `seed`, hook-snap thread layout (§3.5), hook-sleep hand-over (§6), payload `transcript_path`/`trigger`, usage counts | `handoff.rs`, `handoff_store.rs`, `memory_store.rs`, `wake.rs`, `main.rs`, tests | t1 (merged first: both change `wake.rs`/`main.rs`), t2 |
+| t4 | brief: `continuing (no role)`, seeded lines (≤ 8) with the output line, holder's seed as read-only in-flight lines, the related-memory section and the extracted recall function, usage `source` | `wake.rs`, `memory_store.rs`, tests | t1, t3 |
+| t5 | docs, AGENTS.md, skill, help strings | `docs/memory.md`, `AGENTS.md`, `skills/cort/SKILL.md`, `main.rs` | t1, t4 |
 
-- t1 and t2 run in parallel.
-- Implementers get one ticket each, and use no subagents.
-- Each ticket is reviewed by someone other than its author (GLM 5.4 or Hydrogen), runs the full gate, and
-  is trialled in bsr before it is called done.
+- t1 and t2 run in parallel; t3, t4 and t5 follow in order.
+- Implementers get one ticket each and use no subagents.
+- Each ticket is reviewed by someone other than its author: agy Hydrogen or oremcode while GLM 5.4 is
+  paused, GLM 5.4 after that.
+- Each ticket runs the full gate and is trialled in bsr before it is called done.
+- The macOS parser timing (§3.5) is measured by the integrator after t2 lands. It is not part of t2.
 
 ## 9. t0 captures (cortgpu, 2026-12-10, i514400RTX4060Ti, Claude Code 2.1.341)
 
-The probe was a `--settings` file whose hooks wrote the environment and the payload's shape (strings cut
-to 20 characters) to a scratch file. It ran from a private tmux session and from `claude --bg`, and both
+The probe was a `--settings` file whose hooks wrote the environment and the payload's shape (strings cut to
+20 characters) to a scratch file. It ran in a private tmux session and as a `claude --bg` job. Both
 sessions were removed afterwards.
 
-- **`claude --bg`:**
-  - SessionStart `source: startup`, `model` present.
-  - `CLAUDE_CODE_ENTRYPOINT=cli`, `CORT_WAKE_CLAIM` unset.
-  - `claude stop` gave SessionEnd `reason: other`.
-- **Interactive, `/compact`:**
+- **`claude --bg`:** SessionStart `source: startup` with `model`. `CLAUDE_CODE_ENTRYPOINT=cli`, and
+  `CORT_WAKE_CLAIM` unset. `claude stop` gave SessionEnd `reason: other` (with `transcript_path`).
+- **Interactive `/compact`:**
   - PreCompact keys: `session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `prompt_id`,
     `hook_event_name`, `trigger: manual`, `custom_instructions: null`.
-  - Then SessionStart `source: compact`, same session id, `model` present. No SessionEnd.
-- **`/clear`:**
-  - SessionEnd `reason: clear` (old id).
-  - Then SessionStart `source: clear`, new id, **no `model` key**.
+  - Then SessionStart `source: compact`, with the same id and `model`. No SessionEnd.
+- **`/clear`:** SessionEnd `reason: clear` (old id, `transcript_path` present), then SessionStart
+  `source: clear` with a new id and **no `model` key**.
 - **`/exit`:** SessionEnd `reason: prompt_input_exit`.
+- **Transcript fields (this machine):**
+  - Notification lines carry `origin.kind: "task-notification"` and `promptSource: "system"`.
+  - Background `tool_result` lines carry `toolUseResult.backgroundTaskId` and `backgroundOutputPath`.
 
 ## 10. NUC answers (#8242 → #8245, 2026-12-10)
 
-- Q2-Q7: the defaults, as revised by §11 (the seed replaced the role-less snap of Q3).
+- Q2-Q7: the defaults as proposed, then revised by §11 and §12 (the seed replaced the role-less snap of Q3).
 - Q1: an agent may run the accept line without asking, with two guards: (a) coordinator only when there is
-  no coordinator lease (live or stale), and with any holder print the state and do not run; (b) record it
-  as an agent proposal, not `--as human`. §2 carries both and adds placement to (a).
+  no coordinator lease, live or stale, and with any holder it prints the state and does not run; (b) the
+  accept is recorded as an agent proposal, not `--as human`. §2 carries both, and adds the placement block
+  and the no-takeover claim.
 - cort does not call claudecat: agreed.
 
-## 11. Review of revision 1 (GLM 5.4, block) and where each finding went
+## 11. Review of revision 1 (GLM 5.4, block)
 
 | finding | answer |
 |---|---|
-| B1 role-less snap breaks older binaries | §3.1: new `seed` kind, read as `Unknown`; role-less sessions write only locally |
-| B2 merged snap renumbers item ids | §3.1: the seed never enters `items` |
-| B3 window loses work across compacts | §3.3: incremental seed over the last 16 MiB |
-| I1 hand-over of seeded items | §6: hook-sleep recomputes and hands over open items |
-| I2 guard (a) misses placement; race leaves placements | §2: blocked includes placement elsewhere; claim before assign; proposal define refuses an existing card |
-| I3 search failure replaces the brief | §5: any search error drops only the section; 3500 ms threshold from a reading |
-| I4 PreCompact budget | §3.5: threaded read, local file first, readings recorded, t2 measures |
-| M1 transcript facts | §3.2 verified shapes; unseen tools out of scope (§1) |
-| M2 items move with a lost role | §4: nothing moves between roles |
+| B1 a role-less snap breaks older binaries | §3.1: the new `seed` kind reads as `Unknown`; role-less sessions write only locally |
+| B2 a merged snap renumbers item ids | §3.1: the seed is never an item; it is copied once into a sleep |
+| B3 the window loses work across compacts | §3.3: incremental, over the last 16 MiB |
+| I1 hand-over of seeded items | §6 |
+| I2 guard (a) misses placement, and a race leaves placements behind | §2 |
+| I3 a search failure replaces the brief | §5 |
+| I4 PreCompact budget | §3.5 |
+| M1 transcript facts | §3.2, §1 |
+| M2 items move with a lost role | §4 |
 | M3 privacy wording | §3.4 |
-| M4 query semantics and second decision | §5: one `search_with` call on one item |
+| M4 query semantics, and a second decision | §5 |
 | M5 tickets, Codex, measurement, skill, stale docs | §1, §7, §8 |
 | L1-L5 | §6, §5, §3.6, §2 table, §2 define limit |
+
+## 12. Review of revision 2 (agy Hydrogen, block)
+
+| finding | answer |
+|---|---|
+| 1 the accept line's assign has no `--session` | §2: claim and assign carry `--session` |
+| 2 seed lifecycle in the fold, and what a taker sees | §3.1 fold rules: newest replaces, an empty seed clears, sleep clears, never adoptable; others see it read-only while the holder's lease is unreleased |
+| 3 local file: path, permissions, cleanup, concurrency | §3.1: hashed name, 0700/0600, symlink and regular-file checks, size cap, cleanup, compare-before-remove |
+| 4 hook-snap order and the hook-sleep budget | §3.5: the seed thread writes locally without waiting for the network; §6: the seed never delays the sleep or release |
+| 5 a define race overwrites a human card; the accept line can take over a stale lease | §2: the fold ignores an agent-proposal define over an existing card; the agent-proposal claim refuses any unreleased lease |
+| 6 search return type, `Suspect`, an empty query, the threshold and the order | §5 |
+| 7 output path P, telling notifications from pastes, transcript file checks, control characters, provenance storage, Codex leases | §4 output line; §3.2; §3.3; §3.1; §2 provenance map; §1 and §2: Codex gets no accept line |
+| 8 tickets | §8: t3 depends on t1 and t2, t4 on t1 and t3; macOS timing moved to the integrator; `alias_remove_with` and the help strings are listed |
