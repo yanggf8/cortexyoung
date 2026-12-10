@@ -2193,3 +2193,93 @@ fn later_human_events_clear_provenance_in_the_store_view() {
     assert_eq!(show["role"]["duties"], "the human card", "{show}");
     assert!(show["role"].get("as").is_none(), "{show}");
 }
+
+#[test]
+fn single_role_lean_assigned_line_marks_an_agent_proposal_host() {
+    // #19 r2 (finding 2): the single-role lean `assigned` line carries ` (agent proposal)`
+    // beside the host, like the list form; JSON keeps `assigned_hosts` a plain string array
+    // and puts provenance on the top-level `placements` entries.
+    let f = Fixture::new();
+    let host = own_host(&f);
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    assign_as(&f, "dev", &host, "s1", Some(AP)).unwrap();
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(
+        show["role"]["assigned_hosts"],
+        json!([host.clone()]),
+        "{show}"
+    );
+    assert!(show["role"]["assigned_hosts"][0].is_string(), "{show}");
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host, "as": AP}]),
+        "{show}"
+    );
+    let lean = role_store::render_lean("show", &show);
+    assert!(
+        lean.contains(&format!("assigned\t{host} (agent proposal)\n")),
+        "{lean}"
+    );
+    // A human placement on the single-role form is unmarked.
+    let g = Fixture::with_origin("roles-single-lean-human");
+    let host = own_host(&g);
+    g.assign("dev", &host, "human", Some("human")).unwrap();
+    let show = role_store::show_with(g.root(), Some("dev"), &g.ledger).unwrap();
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host}]),
+        "{show}"
+    );
+    let lean = role_store::render_lean("show", &show);
+    assert!(lean.contains(&format!("assigned\t{host}\n")), "{lean}");
+    assert!(!lean.contains("(agent proposal)"), "{lean}");
+}
+
+#[test]
+fn an_agent_proposal_claim_while_holding_a_live_role_is_refused_before_writing() {
+    // #19 r2 (finding 3): the pre-write second-role check under `--as agent-proposal` returns
+    // `role_proposal_refused`, matching `settle_claim` — and, like the plain refusal, writes
+    // nothing.
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let before = f.kinds();
+    let (code, detail) = refused(claim_as(&f, "ops", "session-a", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["held"], "dev", "{detail}");
+    assert_eq!(detail["role"], "ops", "{detail}");
+    assert_eq!(f.kinds(), before, "{:?}", f.events());
+}
+
+#[test]
+fn an_agent_proposal_claim_that_races_a_second_live_role_is_withdrawn_and_refused() {
+    // #19 r2 (finding 3): `settle_claim`'s branch — this session's own concurrent claim of
+    // `ops` lands between the dev claim's read and re-read; the dev claim is withdrawn with a
+    // `lost_claim` release and refused as a proposal, naming the held role.
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a4e00000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal", "as": AP,
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    let (code, detail) = refused(claim_as(&f, "dev", "session-a", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["held"], "ops", "{detail}");
+    assert_eq!(detail["role"], "dev", "{detail}");
+    // Withdrawn: the loser's dev claim and its lost_claim release both landed.
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["role"], "dev", "{release:?}");
+    assert_eq!(release["session"], "session-a", "{release:?}");
+    assert_eq!(release["why"], "lost_claim", "{release:?}");
+    let who = f.who();
+    let holders = who["holders"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{who}");
+    assert_eq!(holders[0]["role"], "ops", "{who}");
+}

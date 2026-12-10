@@ -1222,3 +1222,120 @@ fn an_agent_proposal_assign_stands_only_for_a_live_lease_without_a_foreign_place
     assert!(cast.placements.contains(&placement));
     assert!(cast.proposed_placements.is_empty());
 }
+
+fn stale_define(id: &str, at: i128, name: &str, stale_after: u32) -> RoleEvent {
+    let mut event = define(id, at, name);
+    event.stale_after = Some(stale_after);
+    event
+}
+
+// #19 r2 (finding 1): the fold is one pass — every assign guard and lease step reads the
+// `stale_after` of the definition standing at that event, never the final one; only
+// `finish()` judges live/stale at `now` under the final definition.
+#[test]
+fn an_agent_assign_valid_at_its_instant_stands_after_a_later_shorter_define() {
+    // (a) stale_after 60 at the assign (minute 45); a later human define shortens it to 15.
+    // Reading the final card would retroactively drop the placement; the standing card keeps it.
+    let t0 = NOW - 100 * MIN;
+    let cast = fold(
+        vec![
+            stale_define("a000000000000001", t0, "dev", 60),
+            claim("a000000000000002", t0, "dev", "s1"),
+            ap(assign_by(
+                "a000000000000003",
+                t0 + 45 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+            stale_define("a000000000000004", t0 + 50 * MIN, "dev", 15),
+        ],
+        NOW,
+    );
+    let placement = role::Placement {
+        role: "dev".into(),
+        host: "nuc".into(),
+    };
+    assert!(
+        cast.placements.contains(&placement),
+        "{:?}",
+        cast.placements
+    );
+    assert!(cast.proposed_placements.contains(&placement));
+    assert_eq!(cast.definitions["dev"].stale_after, 15);
+}
+
+#[test]
+fn an_agent_assign_invalid_at_its_instant_never_stands_after_a_later_longer_define() {
+    // (b) stale_after 5 at the assign (minute 10, already stale); a later define lengthens it
+    // to 60. Reading the final card would retroactively accept the proposal; it never stands.
+    let t0 = NOW - 100 * MIN;
+    let cast = fold(
+        vec![
+            stale_define("a000000000000001", t0, "dev", 5),
+            claim("a000000000000002", t0, "dev", "s1"),
+            ap(assign_by(
+                "a000000000000003",
+                t0 + 10 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+            stale_define("a000000000000004", t0 + 20 * MIN, "dev", 60),
+        ],
+        NOW,
+    );
+    assert!(cast.placements.is_empty(), "{:?}", cast.placements);
+    assert!(cast.proposed_placements.is_empty());
+    assert_eq!(cast.definitions["dev"].stale_after, 60);
+}
+
+#[test]
+fn a_stale_takeover_is_judged_under_the_card_standing_at_the_claim() {
+    // (c) stale_after 5 when s2 claims at minute 10: s1 is stale, the takeover stands. A later
+    // define lengthening stale_after to 60 does not undo it.
+    let t0 = NOW - 100 * MIN;
+    let cast = fold(
+        vec![
+            stale_define("a000000000000001", t0, "dev", 5),
+            claim("a000000000000002", t0, "dev", "s1"),
+            claim("a000000000000003", t0 + 10 * MIN, "dev", "s2"),
+            stale_define("a000000000000004", t0 + 20 * MIN, "dev", 60),
+        ],
+        NOW,
+    );
+    let lease = &cast.leases["dev"];
+    assert_eq!(lease.session, "s2");
+    assert_eq!(lease.claimed_at, (t0 + 10 * MIN).to_string());
+    // `finish()` still judges at `now` under the final definition: 90 minutes past s2's claim
+    // is stale even at 60.
+    assert_eq!(lease.state, LeaseState::Stale);
+}
+
+#[test]
+fn an_agent_define_after_an_undefine_is_accepted() {
+    // (d) The agent-define guard reads the card standing at the event: after an undefine there
+    // is none, so the later agent define stands, marked. (Before the undefine it was ignored.)
+    let t0 = NOW - 100 * MIN;
+    let mut human = define("a000000000000001", t0, "dev");
+    human.duties = Some("the human card".into());
+    let mut ignored = ap(define("a000000000000002", t0 + 10 * MIN, "dev"));
+    ignored.duties = Some("the ignored agent card".into());
+    let mut accepted = ap(define("a000000000000004", t0 + 30 * MIN, "dev"));
+    accepted.duties = Some("the accepted agent card".into());
+    let cast = fold(
+        vec![
+            human,
+            ignored,
+            undefine("a000000000000003", t0 + 20 * MIN, "dev"),
+            accepted,
+        ],
+        NOW,
+    );
+    assert_eq!(
+        cast.definitions["dev"].duties.as_deref(),
+        Some("the accepted agent card")
+    );
+    assert!(cast.proposed_definitions.contains("dev"));
+    assert_eq!(cast.first_defined_at["dev"], (t0 + 30 * MIN).to_string());
+}

@@ -512,6 +512,24 @@ pub fn undefine_with(
     Ok(json!({"outcome": "undefined", "role": role_name, "event": event.id}))
 }
 
+/// The `placements` array `show` carries: one entry per standing placement, optionally
+/// filtered to one role. #19 §13.3: an agent-proposal placement says so on its own entry, so
+/// `assigned_hosts` stays the pinned string array it always was.
+fn placements_json(cast: &Cast, only_role: Option<&str>) -> Value {
+    json!(cast
+        .placements
+        .iter()
+        .filter(|p| only_role.is_none_or(|role| p.role == role))
+        .map(|p| {
+            let mut entry = json!({"role": p.role, "host": p.host});
+            if cast.proposed_placements.contains(p) {
+                entry["as"] = json!(role::AGENT_PROPOSAL);
+            }
+            entry
+        })
+        .collect::<Vec<_>>())
+}
+
 pub fn show(root: &Path, role_name: Option<&str>) -> Result<Value, LedgerError> {
     show_with(root, role_name, &Ledger::open()?)
 }
@@ -528,7 +546,14 @@ pub fn show_with(
     let project = project(root)?;
     let (cast, _) = load(ledger, &project)?;
     match role_name {
-        Some(name) => Ok(json!({"project_id": project, "role": role_json(&cast, name)})),
+        // #19 r2: the single-role form carries the same top-level `placements` array as the
+        // list form (filtered to this role), so the lean `assigned` line can mark an
+        // agent-proposal host; `assigned_hosts` stays the pinned plain string array.
+        Some(name) => Ok(json!({
+            "project_id": project,
+            "role": role_json(&cast, name),
+            "placements": placements_json(&cast, Some(name)),
+        })),
         None => {
             // The cast list covers every named role: defined, placed, or held (live or stale). A
             // released lease holds nobody, so it names no role here.
@@ -545,15 +570,7 @@ pub fn show_with(
             Ok(json!({
                 "project_id": project,
                 "roles": names.iter().map(|n| role_json(&cast, n)).collect::<Vec<_>>(),
-                "placements": cast.placements.iter().map(|p| {
-                    // #19 §13.3: an agent-proposal placement says so on its own entry, so
-                    // `assigned_hosts` stays the pinned string array it always was.
-                    let mut entry = json!({"role": p.role, "host": p.host});
-                    if cast.proposed_placements.contains(p) {
-                        entry["as"] = json!(role::AGENT_PROPOSAL);
-                    }
-                    entry
-                }).collect::<Vec<_>>(),
+                "placements": placements_json(&cast, None),
             }))
         }
     }
@@ -984,7 +1001,19 @@ pub fn claim_with(
         .filter(|l| l.role != role_name)
         .collect();
     if let Some(live) = others.iter().find(|l| l.state == LeaseState::Live) {
-        return Err(second_role_refusal(identity, role_name, &live.role));
+        // #19 r2: under `--as agent-proposal` this pre-write refusal carries the proposal code,
+        // matching `settle_claim`'s concurrent-race branch.
+        return Err(if as_human == Some(role::AGENT_PROPOSAL) {
+            proposal_refused(
+                format!(
+                    "session {} already holds the live {} lease; an agent proposal may not also claim {role_name}",
+                    identity.session, live.role
+                ),
+                json!({"role": role_name, "held": live.role}),
+            )
+        } else {
+            second_role_refusal(identity, role_name, &live.role)
+        });
     }
     // #19 §2 guard (a) and §13.2: an agent-proposal claim refuses any unreleased lease of another
     // session — a stale one is never taken over, because a takeover still needs a human — and is
@@ -1523,10 +1552,12 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                         lean_field(&role["priority"].as_u64().unwrap_or(0).to_string())
                     ));
                 }
-                lines.push(format!(
-                    "assigned\t{}",
-                    lean_field(
-                        &role["assigned_hosts"]
+                // #19 r2: per-host provenance rides the `placements` entries (as in the list
+                // form), so an agent-proposal host is marked here too; a payload without
+                // `placements` falls back to the plain `assigned_hosts` array.
+                let assigned = payload["placements"].as_array().map_or_else(
+                    || {
+                        role["assigned_hosts"]
                             .as_array()
                             .map(|hosts| {
                                 hosts
@@ -1536,8 +1567,23 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                                     .join(",")
                             })
                             .unwrap_or_default()
-                    )
-                ));
+                    },
+                    |placements| {
+                        placements
+                            .iter()
+                            .filter(|p| p["role"] == role["role"])
+                            .map(|p| {
+                                format!(
+                                    "{}{}",
+                                    lean_field(p["host"].as_str().unwrap_or("")),
+                                    suffix(p)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    },
+                );
+                lines.push(format!("assigned\t{}", lean_field(&assigned)));
                 if let Some(lease) = role.get("lease") {
                     lines.push(format!(
                         "lease_session\t{}",

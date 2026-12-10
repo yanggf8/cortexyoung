@@ -506,7 +506,9 @@ struct LastEnd<'a> {
 /// * Placements: every (role, host) whose latest event is an `assign` — except an agent-proposal
 ///   `assign`, which the fold ignores unless, at that event, its `session` holds the role's live
 ///   lease and no other host carries the role (#19 §13.1). The lease state is advanced in the
-///   same time-ordered pass, so the guard asks who held the lease *then*.
+///   same time-ordered pass, so the guard asks who held the lease *then*, judged under the
+///   `stale_after` of the definition standing at that event — as is every lease step; only
+///   `finish()` judges live/stale at `now` under the final definition.
 /// * Leases: a chronological state machine per role, see [`LeaseMachine::step`].
 /// * Provenance: which definitions and placements came from an agent proposal, in the two §13.3
 ///   maps; a later event without `agent-proposal`, an `undefine` or an `unassign` clears an entry.
@@ -514,6 +516,11 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
     let mut events = events;
     events.sort_by(order);
     let mut cast = Cast::default();
+    let mut leases: BTreeMap<String, LeaseMachine> = BTreeMap::new();
+    // One pass in (recorded_at, id) order (#19 r2): a define/undefine updates the standing
+    // definition at its place in the order, and every assign guard and lease step below reads
+    // the `stale_after` of the definition standing at that event (default when none), never
+    // the final one. `finish()` still judges live/stale at `now` with the final definition.
     for event in &events {
         match event.kind {
             RoleEventKind::Undefine => {
@@ -522,11 +529,13 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
                     cast.first_defined_at.remove(role);
                     cast.proposed_definitions.remove(role);
                 }
+                continue;
             }
             RoleEventKind::Define => {
                 if let Some(role) = &event.role {
                     // Sorted ascending, so a later define replaces the earlier one wholesale, while
-                    // the first define ever recorded keeps its instant for resolution ties.
+                    // the first define ever recorded keeps its instant for resolution ties. The
+                    // agent-proposal guard reads the card standing at this event.
                     if is_agent_proposal(event) && cast.definitions.contains_key(role) {
                         continue;
                     }
@@ -541,12 +550,10 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
                         cast.proposed_definitions.remove(role);
                     }
                 }
+                continue;
             }
             _ => {}
         }
-    }
-    let mut leases: BTreeMap<String, LeaseMachine> = BTreeMap::new();
-    for event in &events {
         let Some(role) = &event.role else {
             continue;
         };
