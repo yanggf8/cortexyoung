@@ -39,16 +39,38 @@ accepts it:
 
 | state | brief says | proposal |
 |---|---|---|
-| no role defined in the project | `no roles are defined in this project yet` | `coordinator` |
-| roles defined, none assigned to this host | `no role is assigned to this host (<host>)` | the defined role with no live holder, lowest `--priority`, then first-define time, then name (§7 of #13) |
+| no role defined in the project | `no roles are defined in this project yet` | `coordinator`, under guard (a) |
+| roles defined, none assigned to this host | `no role is assigned to this host (<host>)` | the defined role with no unreleased lease, lowest `--priority`, then first-define time, then name (§7 of #13) |
 | roles assigned here, all held live by others | (unchanged list of holders) | none: `all roles assigned to this host are held; run cort role who` |
-| a proposal exists but this session never claims (headless, `CORT_WAKE_CLAIM=0`) | the proposal line | the command is printed without `--claim` (read-only) |
+| a proposal exists but this session never claims (headless, `CORT_WAKE_CLAIM=0`) | the proposal line | no accept line (see below) |
 
-The accept line is one shell line the agent can run as is, for example:
-`accept: cort role define coordinator && cort role assign coordinator --host <host> --as human && cort wake --role coordinator --claim --session <session>`.
-`define` is left out when the role is already defined. `--as human` is recorded, as #7996 requires.
-Whether an agent may run that line without asking is §9 Q1. The proposal is computed by a pure function over
+The accept line is one shell line the agent may run without asking (NUC #8245), for example:
+`accept: cort role define coordinator --as agent-proposal && cort role assign coordinator --host <host> --as agent-proposal && cort wake --role coordinator --claim --session <session>`.
+`define` is left out when the role is already defined. The proposal is computed by a pure function over
 the folded cast, so it is unit-tested without a network.
+
+**Two guards (NUC #8245).**
+- **(a) No second coordinator.** `coordinator` is proposed, and the accept line printed, only when the
+  project has **no unreleased `coordinator` lease at all**, neither live nor stale. With any holder, the
+  brief prints the holder (session, host, last seen, state) and no accept line. NUC had two coordinators
+  on 2026-12-09, and the supervisor corrected it. The same holds for any proposed role: a role with an
+  unreleased lease is never proposed.
+- **(b) Provenance.** An agent-run accept is recorded as `as: "agent-proposal"`, never `as: "human"`,
+  so a human can tell later that no person assigned it. `role show`, `role who` and the wake card print
+  `(agent proposal)` beside such a placement or definition.
+
+`--as agent-proposal` is a new value of the existing `--as` field. Its authority is narrower than
+`--as human`, and the store re-checks it after its own read, not only the brief:
+- `assign`: allowed only for the caller's own host (`--host` equals this machine's hostname), and only
+  when the role has no unreleased lease (for `coordinator` that is guard (a)). Two sessions accepting at
+  once are settled by the claim rule of #13 §4: the earliest live claim wins and the loser releases. Otherwise the store refuses with `role_proposal_refused`, naming the blocker.
+- `define`: allowed only when the role is not yet defined. It never replaces a card.
+- `unassign`, `release` of another session's lease, and `undefine`: refused for `agent-proposal`
+  (`role_not_permitted`).
+
+When this session never claims (headless, `CORT_WAKE_CLAIM=0`), no accept line is printed at all. The
+brief shows the proposal as information only, because the session that runs the line would be a worker,
+not the one the role is for.
 
 The brief also gains one explicit line when the role is known but this session has no snap items (Ask 4):
 `snap: none for this session yet; the PreCompact hook will seed one, or run cort snap --item "<text>"`.
@@ -142,7 +164,7 @@ the snap is seeded from the transcript, and role-less sessions keep a session-sc
 | ticket | what | files | depends |
 |---|---|---|---|
 | t0 | intercept: background job entrypoint and SessionStart/PreCompact payloads; one `clear` SessionEnd/SessionStart pair; record values in this spec §9 | none (evidence) | — |
-| t1 | role proposal + explicit "no snap" line | `wake.rs` (resolution, brief), tests | — |
+| t1 | role proposal with guards (a)(b), `--as agent-proposal` authority, `(agent proposal)` in show/who/card, explicit "no snap" line | `wake.rs` (resolution, brief), `role_store.rs` (authority), `role.rs` (as value), `main.rs` (help), tests | — |
 | t2 | transcript seeding: pure parser `seed_items(&str) -> Seeded` in `transcript.rs` or a new `snap_seed.rs`; `hook-snap` wiring, merge, secret screen, usage counts | `snap_seed.rs`, `wake.rs::run_snap`, `handoff.rs` (`seeded` field), tests with fixture transcripts | — |
 | t3 | role-less session snap: fold, brief section, `handoff list`, `hook-sleep` skip | `handoff.rs`, `handoff_store.rs`, `wake.rs`, tests | t2 (shared snap writer) |
 | t4 | targeted recall section | `wake.rs`, `memory_search.rs` (reuse only), tests | t3 (items of either kind) |
@@ -151,9 +173,10 @@ the snap is seeded from the transcript, and role-less sessions keep a session-sc
 Implementers get one ticket each, with no subagents. Each ticket is reviewed by someone other than its
 author (GLM 5.4 or Hydrogen), runs the full gate, and is trialled in bsr before it is called done.
 
-## 9. NUC answers (#8242)
+## 9. NUC answers (#8242 → #8245, 2026-12-10)
 
-Pending. Questions as posted: (1) the role-proposal source (cort only, no claudecat), and whether an
-agent may run the accept line without asking; (2) the claim rule for background jobs; (3) session-scoped
-snaps for role-less sessions; (4) what gets seeded, and that there is no PreToolUse nudge; (5) targeted
-recall in hook-wake; (6) `clear`; (7) the #11 2b boundary.
+- Q2-Q7: the defaults as written (§3-§6, §1 for the #11 2b boundary).
+- Q1: an agent may run the accept line without asking, with two guards: (a) coordinator only when the project has no
+  coordinator lease, live or stale; any holder means print the state and do not run; (b) record it as an agent
+  proposal, not `--as human`. §2 carries both.
+- cort does not call claudecat: agreed.
