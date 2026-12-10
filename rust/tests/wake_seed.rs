@@ -5,7 +5,7 @@
 
 use cort::handoff::{self, EventKind, HandoffEvent};
 use cort::memory_store::{self, Ledger};
-use cort::remote::{SqliteTransport, Transport};
+use cort::remote::{RemoteError, SqliteTransport, Transport};
 use cort::role_store::{self, Identity};
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Seed, SeedItem, MAX_SEED_BYTES};
@@ -268,11 +268,17 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(".tmp.4242.7.tmp"), "leftover").unwrap();
     fs::write(dir.join("stale.tmp"), "leftover").unwrap();
+    // A fresh `.tmp` may be a live writer's temp file (not yet renamed): a write must keep
+    // it. Only `.tmp` files older than 60 s are cleaned (see the old-tmp assertions below,
+    // aged before the write).
+    let fresh_tmp = dir.join(".tmp.7777.8.tmp");
+    fs::write(&fresh_tmp, "live").unwrap();
     let old_seed = dir.join("0".repeat(64) + ".json");
     fs::write(&old_seed, "{}").unwrap();
     #[cfg(unix)]
     {
-        // Eight days ago: past the 7-day cleanup.
+        // Eight days ago: past the 7-day cleanup. The two `.tmp` leftovers are aged 120 s:
+        // past the 60 s `.tmp` cleanup age (a watchdog leftover), unlike the fresh one.
         let eight_days_ago = (now_ns() / 1_000_000_000 - 8 * 86_400) as i64;
         let status = Command::new("touch")
             .args(["-d", &format!("@{eight_days_ago}")])
@@ -280,6 +286,15 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
             .status()
             .unwrap();
         assert!(status.success());
+        let two_minutes_ago = (now_ns() / 1_000_000_000 - 120) as i64;
+        for tmp in [dir.join(".tmp.4242.7.tmp"), dir.join("stale.tmp")] {
+            let status = Command::new("touch")
+                .args(["-d", &format!("@{two_minutes_ago}"), "-m"])
+                .arg(&tmp)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
     }
     let fresh_seed = dir.join("1".repeat(64) + ".json");
     fs::write(&fresh_seed, "{}").unwrap();
@@ -301,9 +316,14 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
     assert!(bytes.len() <= MAX_SEED_BYTES, "{} bytes", bytes.len());
     assert_eq!(seed.items.len() + dropped, 300);
 
-    // The write removed the leftovers and the old seed file, kept the fresh other seed.
+    // The write removed the aged leftovers and the old seed file, kept the fresh other seed
+    // -- and kept the fresh `.tmp`, which may be a live writer's temp.
     assert!(!dir.join(".tmp.4242.7.tmp").exists());
     assert!(!dir.join("stale.tmp").exists());
+    assert!(
+        fresh_tmp.exists(),
+        "a fresh .tmp is a live writer's temp: kept"
+    );
     #[cfg(unix)]
     assert!(
         !old_seed.exists(),
@@ -810,9 +830,34 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
 fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
     let f = Fixture::new();
     f.claim("dev", "s1");
-    f.snap("dev", "s1", &["background t1: shared", "snap only"]);
-    // The snap item that equals a seed item keeps its probe: give the shared one a probe by
-    // rewriting the snap through the store with one.
+    // The snap item that equals a seed item (below) keeps its probe/until: the seed copy is
+    // dropped by text, so the handed-over item must be the snap's, probe and all.
+    cort::handoff_store::snap_with(
+        f.root(),
+        cort::handoff_store::SnapArgs {
+            role: "dev".into(),
+            session: "s1".into(),
+            items: vec![
+                cort::handoff::HandoffItem {
+                    text: "background t1: shared".into(),
+                    probe: Some("test -f /tmp/seed-probe-sentinel".into()),
+                    until: Some("2999-01-01".into()),
+                    status: None,
+                    why: None,
+                },
+                cort::handoff::HandoffItem {
+                    text: "snap only".into(),
+                    probe: None,
+                    until: None,
+                    status: None,
+                    why: None,
+                },
+            ],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
     let mut prev = Seed {
         items: vec![
             bg_item("t1", "background t1: shared"),
@@ -859,6 +904,16 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
         .unwrap()
         .iter()
         .all(|i| i.status.as_deref() == Some("unhandled")));
+    // The shared item kept on the sleep is the snap item: its probe/until survive, and the
+    // seed-only item carries neither.
+    let kept = &sleeps[0].items.as_ref().unwrap()[0];
+    assert_eq!(
+        kept.probe.as_deref(),
+        Some("test -f /tmp/seed-probe-sentinel")
+    );
+    assert_eq!(kept.until.as_deref(), Some("2999-01-01"));
+    let seeded_only = &sleeps[0].items.as_ref().unwrap()[2];
+    assert!(seeded_only.probe.is_none() && seeded_only.until.is_none());
     // The local file was removed (bytes unchanged).
     assert!(f.local_seed("s1").is_none());
     // The lease was released in the same pipeline.
@@ -1211,4 +1266,529 @@ fn binary_hook_snap_joins_the_seed_thread_on_an_early_return_and_counts_the_give
         seed_store::read_seed(&bin.data, "s-bin").is_none(),
         "removed on every path"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rework r2: join exactly once, the 2500 ms join deadline, window alignment, an
+// already-slept resumed session, and the local-file details
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn window_start_exactly_on_a_line_start_keeps_that_line() {
+    // The other alignment is `window_reads_last_lines_skips_partial_and_refuses_non_regular`
+    // above (the seek lands mid-line and the partial line is skipped). Here the window
+    // start (`len - 16 MiB`) lands exactly on a line start: that line is complete and must
+    // be kept, not discarded as a "partial first line".
+    let base = tempfile::tempdir().unwrap();
+    let transcript = base.path().join("t.jsonl");
+    let pair = bg_pair("u1", "task1", "aligned job");
+    let filler_len = seed_store::WINDOW_BYTES as usize - pair.len() - 1;
+    let mut body = String::from("first\n");
+    body.push_str(&pair);
+    body.push_str(&"y".repeat(filler_len));
+    body.push('\n');
+    assert_eq!(
+        body.len() as u64 - seed_store::WINDOW_BYTES,
+        6,
+        "the window starts at the bg start line"
+    );
+    fs::write(&transcript, body).unwrap();
+    let read = seed_store::read_window(
+        Some(transcript.to_str().unwrap()),
+        Instant::now(),
+        Duration::from_secs(30),
+    );
+    assert!(!read.no_transcript && !read.gave_up);
+    assert_eq!(read.lines.len(), 3, "{:?}", read.lines.first());
+    assert!(
+        read.lines[0].contains("aligned job"),
+        "the line at the window start is kept: {}",
+        read.lines[0]
+    );
+    assert!(read.lines[1].contains("task1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_seeds_directory_is_refused_by_read_seed_and_remove_if_unchanged() {
+    let base = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), seed_store::seed_dir(base.path())).unwrap();
+    // A real seed file sitting in the directory the symlink points at.
+    let name = seed_store::seed_path(base.path(), "s1")
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    let target = elsewhere.path().join(name);
+    let seed = Seed {
+        items: vec![bg_item("t1", "background t1: work")],
+    };
+    let bytes = serde_json::to_vec(&seed).unwrap();
+    fs::write(&target, &bytes).unwrap();
+
+    assert!(
+        seed_store::read_seed(base.path(), "s1").is_none(),
+        "a symlinked seeds/ directory reads as no local file"
+    );
+    assert!(
+        !seed_store::remove_if_unchanged(base.path(), "s1", &bytes),
+        "a symlinked seeds/ directory is never removed through"
+    );
+    assert!(target.exists(), "the file behind the symlink is untouched");
+}
+
+#[test]
+fn seed_event_with_unparseable_items_is_ignored_by_the_fold_not_read_as_empty() {
+    let valid = seed_event(
+        "1111000000000001",
+        "dev",
+        "s1",
+        100,
+        &[bg_item("t1", "background t1: work")],
+    );
+    // An item without the seed fields (`kind`/`id`) does not parse as a seed item, though
+    // it parses as a snap item (only `text` survives that reading).
+    let body = json!({
+        "id": "2222000000000002", "kind": "seed", "role": "dev", "session": "s1",
+        "items": [{"text": "no seed fields"}], "recorded_at": "200",
+    });
+    let parsed = handoff::parse_event(&body.to_string()).unwrap();
+    assert_eq!(
+        parsed.kind,
+        EventKind::Unknown,
+        "unparseable items: as if Unknown"
+    );
+    let folded = handoff::fold(vec![valid.clone(), parsed], 1_000);
+    let current = handoff::current_seed(&folded, "s1").expect("the valid seed stands");
+    assert_eq!(current.event, "1111000000000001");
+    assert_eq!(current.items[0].id, "t1");
+
+    // The same at the fold itself: a hand-built seed event whose items never parsed
+    // (`seed_items` `None`) neither replaces nor clears -- unlike a valid empty seed,
+    // which clears (covered by `seed_fold_replaces_...`).
+    let mut hand = seed_event(
+        "3333000000000003",
+        "dev",
+        "s1",
+        300,
+        &[bg_item("t2", "background t2: other")],
+    );
+    hand.seed_items = None;
+    let folded = handoff::fold(vec![valid, hand], 1_000);
+    let current = handoff::current_seed(&folded, "s1").expect("still the valid seed");
+    assert_eq!(current.event, "1111000000000001");
+}
+
+/// Forwards reads to the in-memory remote but refuses every write pipeline (`INSERT OR
+/// IGNORE`) with a 403 the write cannot settle as outcome-unknown (the `fail_next_status`
+/// pattern from `wake.rs`'s partial-transport tests).
+struct FailWrites {
+    inner: Arc<SqliteTransport>,
+}
+
+impl Transport for FailWrites {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("INSERT OR IGNORE") {
+            let refused = SqliteTransport::new().unwrap();
+            refused.fail_next_status(403);
+            return refused.post(url, body, headers);
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+fn fail_writes_ledger(f: &Fixture) -> Ledger {
+    Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(FailWrites {
+            inner: f.inner.clone(),
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: carried")],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
+    let ledger = fail_writes_ledger(&f);
+    let res = wake::run_snap_with_seed(
+        &ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(Some(transcript), Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "remote_unreachable");
+    let counts = res.seed.expect("the joined counts");
+    assert_eq!(counts.seeded, 1, "the real count, not zeroed by a re-join");
+    assert!(!counts.seed_read_gave_up);
+    assert!(!counts.seed_join_timed_out);
+    assert_eq!(counts.row_fields()["seeded"], 1);
+    assert_eq!(counts.row_fields()["seed_read_gave_up"], 0);
+    // The local file was written once by the thread, before the failed pipeline.
+    let local = f.local_seed("s1").expect("local seed");
+    let ids: Vec<&str> = local.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["t1", "t2"]);
+    assert!(
+        f.events().iter().all(|e| e.kind != EventKind::Seed),
+        "the refused write landed nothing"
+    );
+}
+
+#[test]
+fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes_once() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.snap("dev", "s1", &["snap work"]);
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: carried")],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
+    let ledger = fail_writes_ledger(&f);
+    let res = wake::run_sleep_with_seed(
+        &ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        &f.opts(Some(transcript), None),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "remote_unreachable");
+    let counts = res.seed.expect("the joined counts");
+    assert_eq!(counts.seeded, 1, "the real count, not zeroed by a re-join");
+    assert!(!counts.seed_read_gave_up);
+    assert!(!counts.seed_join_timed_out);
+    assert_eq!(counts.row_fields()["seeded"], 1);
+    assert_eq!(counts.row_fields()["seed_read_gave_up"], 0);
+    // Compared and removed exactly once on this path; the refused write landed nothing, so
+    // the lease is still held and no sleep stands.
+    assert!(f.local_seed("s1").is_none(), "the local file was removed");
+    assert!(f.events().iter().all(|e| e.kind != EventKind::Sleep));
+    assert_eq!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// The two join-timeout tests serialize on this lock: the delay env var is process-global,
+/// and each test's session-scoped value must not be overwritten by the other while it runs.
+/// (Other seed tests are unaffected either way: the knob only delays its named session.)
+static SEED_DELAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_seed_delay(session: &str, ms: u64, run: impl FnOnce()) {
+    let _guard = SEED_DELAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("CORT_TEST_SEED_DELAY_MS").ok();
+    std::env::set_var("CORT_TEST_SEED_DELAY_MS", format!("{session}:{ms}"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    match prev {
+        Some(value) => std::env::set_var("CORT_TEST_SEED_DELAY_MS", value),
+        None => std::env::remove_var("CORT_TEST_SEED_DELAY_MS"),
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
+    let f = Fixture::new();
+    f.claim("dev", "s-timeout");
+    f.snap("dev", "s-timeout", &["snap only work"]);
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: seeded")],
+    };
+    seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
+    // The thread sleeps 4 s before reading anything: past the 2500 ms join deadline, so
+    // the run must go on without the seed -- and must not wait for the thread.
+    let (res, took) = {
+        let mut out = None;
+        let started = Instant::now();
+        with_seed_delay("s-timeout", 4_000, || {
+            out = Some(wake::run_sleep_with_seed(
+                &f.ledger,
+                f.root(),
+                "s-timeout",
+                None,
+                "claude-code",
+                &f.opts(None, None),
+                started,
+            ));
+        });
+        (out.unwrap().unwrap(), started.elapsed())
+    };
+    assert!(
+        took < Duration::from_millis(3_800),
+        "never awaited past the join deadline: {took:?}"
+    );
+    assert_eq!(res.outcome, "slept");
+    let counts = res.seed.expect("seed counts");
+    assert!(counts.seed_join_timed_out);
+    assert_eq!(counts.row_fields()["seed_join_timed_out"], 1);
+    assert_eq!(counts.seeded, 0);
+    // The existing sleep (snap items only, no seed item) and the release both landed.
+    let sleeps: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Sleep)
+        .collect();
+    assert_eq!(sleeps.len(), 1);
+    let texts: Vec<&str> = sleeps[0]
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(texts, ["snap only work"]);
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the release landed"
+    );
+    // The thread never read the local file, so no bytes were compared and nothing removed.
+    assert!(f.local_seed("s-timeout").is_some());
+}
+
+#[test]
+fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
+    let f = Fixture::new();
+    f.claim("dev", "s-timeout");
+    f.snap("dev", "s-timeout", &["snap work"]);
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: seeded")],
+    };
+    seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
+    let (res, took) = {
+        let mut out = None;
+        let started = Instant::now();
+        with_seed_delay("s-timeout", 4_000, || {
+            out = Some(wake::run_snap_with_seed(
+                &f.ledger,
+                f.root(),
+                "s-timeout",
+                "claude-code",
+                &f.opts(Some(transcript), Some("auto")),
+                started,
+            ));
+        });
+        (out.unwrap().unwrap(), started.elapsed())
+    };
+    assert!(took < Duration::from_millis(3_800), "took {took:?}");
+    assert_eq!(res.outcome, "snapped", "the snap itself landed");
+    let counts = res.seed.expect("seed counts");
+    assert!(counts.seed_join_timed_out);
+    assert_eq!(counts.row_fields()["seed_join_timed_out"], 1);
+    assert!(
+        f.events().iter().all(|e| e.kind != EventKind::Seed),
+        "no seed event without the seed"
+    );
+}
+
+#[test]
+fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_items() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.snap("dev", "s1", &["snap work"]);
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: handed")],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let first = wake::run_sleep_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(first.outcome, "slept");
+
+    // The same session id resumes (a fresh claim on the startup wake) and accumulates seed
+    // items again -- one whose text the first sleep already handed over, one new. Its snap
+    // items do not come back (snap behaviour unchanged by the sleep).
+    wake::run_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+    );
+    let mut resumed = Seed {
+        items: vec![
+            bg_item("t1", "background t1: handed"),
+            bg_item("t2", "background t2: resumed fresh"),
+        ],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut resumed).unwrap();
+    let second = wake::run_sleep_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(second.outcome, "slept");
+    let mut sleeps: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Sleep)
+        .collect();
+    sleeps.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+    assert_eq!(sleeps.len(), 2, "{sleeps:?}");
+    let second_texts: Vec<&str> = sleeps[1]
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(
+        second_texts,
+        ["background t2: resumed fresh"],
+        "only the new seed item: no duplicate of the first sleep, no resurrected snap item"
+    );
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: carried")],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
+    // The payload session carries surrounding whitespace: the thread must read and write
+    // the same (normalized) file the core writes, or the carried item is lost.
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        " s1 ",
+        "claude-code",
+        &f.opts(Some(transcript), Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.seed.unwrap().seeded, 1);
+    let local = f.local_seed("s1").expect("the normalized session's file");
+    let ids: Vec<&str> = local.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["t1", "t2"],
+        "the carried item survived the whitespace"
+    );
+    assert!(
+        seed_store::read_seed(&f.seed_base, " s1 ").is_none(),
+        "no second file for the raw string"
+    );
+}
+
+#[test]
+fn hook_snap_and_seed_event_ride_in_one_pipeline() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.snap("dev", "s1", &["snap work"]);
+    let mut prev = Seed {
+        items: vec![bg_item("t1", "background t1: carried")],
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
+    let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
+
+    struct Recording {
+        inner: Arc<SqliteTransport>,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Transport for Recording {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, RemoteError> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(body).into_owned());
+            self.inner.post(url, body, headers)
+        }
+    }
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Recording {
+            inner: f.inner.clone(),
+            bodies: bodies.clone(),
+        }),
+    )
+    .unwrap();
+    let res = wake::run_snap_with_seed(
+        &ledger,
+        f.root(),
+        "s1",
+        "claude-code",
+        &f.opts(Some(transcript), Some("manual")),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "snapped");
+    let recorded = bodies.lock().unwrap();
+    let write_posts: Vec<&String> = recorded
+        .iter()
+        .filter(|b| b.contains("INSERT OR IGNORE"))
+        .collect();
+    assert_eq!(write_posts.len(), 1, "one write pipeline: {write_posts:?}");
+    let payload: Value = serde_json::from_str(write_posts[0]).unwrap();
+    let statements: Vec<&str> = payload["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["stmt"]["sql"].as_str())
+        .collect();
+    assert_eq!(
+        statements.len(),
+        2,
+        "the snap and the seed event in that one pipeline: {statements:?}"
+    );
+    assert!(statements.iter().all(|s| s.starts_with("INSERT OR IGNORE")));
+    // And both events are in the database: the snap the hook wrote carries no items of its
+    // own (zero-item snap), the seed stands beside it.
+    let events = f.events();
+    assert!(events.iter().any(|e| e.kind == EventKind::Seed));
 }

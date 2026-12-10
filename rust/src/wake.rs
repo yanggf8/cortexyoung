@@ -287,9 +287,13 @@ pub struct CliWake {
 
 /// The transcript read gives up this long after process start, keeping what it has (§3.5).
 pub const SEED_READ_BOUND: Duration = Duration::from_millis(1_500);
-/// Joining the seed thread waits no later than this long after process start (§13.7): inside
-/// the 4.5 s watchdog (`HOOK_END_WATCHDOG`).
-pub const SEED_JOIN_DEADLINE: Duration = Duration::from_millis(4_300);
+/// Joining the seed thread waits no later than this long after process start: the 1500 ms
+/// read bound ([`SEED_READ_BOUND`]) plus about 500 ms of measured 16 MiB parse plus margin.
+/// Past it both hooks go on without the seed -- `hook-sleep` still writes its sleep (snap
+/// items only) and release, `hook-snap` its snap without a seed event -- so the seed can
+/// never delay or skip the existing writes, and the thread is never awaited past this bound
+/// on any path. The usage row says so with `seed_join_timed_out`.
+pub const SEED_JOIN_DEADLINE: Duration = Duration::from_millis(2_500);
 
 /// Seed counts for a `hook-snap` / `hook-sleep` usage row (§3.6): counts only, never text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -301,6 +305,9 @@ pub struct SeedCounts {
     pub seed_text_truncated: usize,
     pub seed_read_gave_up: bool,
     pub seed_no_transcript: bool,
+    /// The seed thread had not answered by [`SEED_JOIN_DEADLINE`]: this run went on without
+    /// the seed (no seed event, no seed items handed over).
+    pub seed_join_timed_out: bool,
     /// The PreCompact `trigger` (`manual|auto`), absent on hook-sleep and on unknown values.
     pub trigger: Option<String>,
     /// Sleep only: seed/snap items left out by the `MAX_ITEMS` cap (§13.9).
@@ -328,6 +335,10 @@ impl SeedCounts {
         fields.insert(
             "seed_no_transcript".into(),
             json!(usize::from(self.seed_no_transcript)),
+        );
+        fields.insert(
+            "seed_join_timed_out".into(),
+            json!(usize::from(self.seed_join_timed_out)),
         );
         if let Some(trigger) = &self.trigger {
             fields.insert("trigger".into(), json!(trigger));
@@ -363,6 +374,24 @@ fn seed_read_bound() -> Duration {
         }
     }
     SEED_READ_BOUND
+}
+
+/// How long the seed thread sleeps before doing anything, for tests: the debug-only
+/// `CORT_TEST_SEED_DELAY_MS` knob (the same pattern as [`seed_read_bound`]), as
+/// `<session>:<ms>` so only the one session a test means is delayed while other seed runs
+/// in the same test process are not. Release builds never read it.
+fn seed_thread_delay(session: &str) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("CORT_TEST_SEED_DELAY_MS") {
+        if let Some((delay_session, ms)) = raw.rsplit_once(':') {
+            if delay_session == session {
+                if let Ok(ms) = ms.parse::<u64>() {
+                    return Duration::from_millis(ms);
+                }
+            }
+        }
+    }
+    Duration::ZERO
 }
 
 /// The clock as the seed parser wants it: ns since the epoch in an `i64`.
@@ -417,10 +446,17 @@ fn spawn_seed(
     write_local: bool,
 ) -> mpsc::Receiver<SeedMsg> {
     let (tx, rx) = mpsc::channel();
-    let session = session.to_string();
+    // Every seed-file path (read here, write/remove on the main thread) uses this same
+    // normalized session string, so surrounding whitespace cannot split them.
+    let session = handoff::normalize_identity("session", session)
+        .unwrap_or_else(|_| session.trim().to_string());
     let opts = opts.clone();
     let bound = seed_read_bound();
+    let delay = seed_thread_delay(&session);
     std::thread::spawn(move || {
+        if delay > Duration::ZERO {
+            std::thread::sleep(delay);
+        }
         let local = crate::seed_store::read_seed(&opts.base_dir, &session);
         let read = crate::seed_store::read_window(opts.transcript_path.as_deref(), started, bound);
         let window = crate::snap_seed::scan(read.lines.iter().map(String::as_str), now_ns_i64());
@@ -472,6 +508,7 @@ fn counts_from_parts(
         seed_text_truncated: counts.text_truncated,
         seed_read_gave_up: gave_up,
         seed_no_transcript: no_transcript,
+        seed_join_timed_out: false,
         trigger: trigger.map(str::to_string),
         seed_left_out: 0,
     }
@@ -515,8 +552,10 @@ fn settle_seed_error(
     remove: bool,
 ) -> SeedCounts {
     let Some(msg) = join_seed(rx, started) else {
+        // The thread had not answered by `SEED_JOIN_DEADLINE`: never awaited past it, and
+        // nothing is applied, written or removed without its result.
         return SeedCounts {
-            seed_read_gave_up: true,
+            seed_join_timed_out: true,
             trigger: opts.trigger.clone(),
             ..SeedCounts::default()
         };
@@ -551,6 +590,9 @@ fn settle_seed_error(
 struct SeedFinal {
     seed: crate::snap_seed::Seed,
     counts: SeedCounts,
+    /// The join itself timed out: the run proceeds without the seed (an empty seed that
+    /// clears nothing, and -- for `hook-snap` -- no seed event at all).
+    timed_out: bool,
     /// Items the previous seed (file or event) held: an empty seed event is written only when
     /// this was non-zero and none remain (§3.1).
     prev_items: usize,
@@ -582,6 +624,7 @@ fn finalize_seed(
                 no_transcript,
                 opts.trigger.as_deref(),
             ),
+            timed_out: false,
             seed,
             prev_items,
             expected_bytes: Some(bytes),
@@ -606,22 +649,25 @@ fn finalize_seed(
                     no_transcript,
                     opts.trigger.as_deref(),
                 ),
+                timed_out: false,
                 seed,
                 prev_items,
                 expected_bytes: None,
             }
         }
         None => {
-            let seed = db_prev.unwrap_or_default();
-            let prev_items = seed.items.len();
+            // Join timed out: go on without the seed. The db seed is NOT used as the
+            // previous seed here -- `hook-snap` writes no seed event (not even an empty
+            // clearing one) and `hook-sleep` hands over no seed items.
             SeedFinal {
                 counts: SeedCounts {
-                    seed_read_gave_up: true,
+                    seed_join_timed_out: true,
                     trigger: opts.trigger.clone(),
                     ..SeedCounts::default()
                 },
-                seed,
-                prev_items,
+                timed_out: true,
+                seed: crate::snap_seed::Seed::default(),
+                prev_items: 0,
                 expected_bytes: None,
             }
         }
@@ -1157,16 +1203,21 @@ pub fn run_snap(
     let Some(session) = session else {
         return hook_end("no_session_id");
     };
+    // One normalized session string for every seed-file path (thread read/write, settle,
+    // core): the thread hashes the session id into a filename, so a raw string here and a
+    // trimmed one there would address two different files.
+    let session = handoff::normalize_identity("session", session)
+        .unwrap_or_else(|_| session.trim().to_string());
     let opts = SeedOpts {
         transcript_path: transcript_path.map(str::to_string),
         trigger: trigger.map(str::to_string),
         base_dir: crate::data_dir::data_dir(),
     };
     // The seed thread starts at process start, before any network call (§3.5).
-    let rx = spawn_seed(session, &opts, started, true);
+    let rx = spawn_seed(&session, &opts, started, true);
     let settle = |outcome: &'static str| HookEndResult {
         outcome,
-        seed: Some(settle_seed_error(&rx, started, &opts, session, false)),
+        seed: Some(settle_seed_error(&rx, started, &opts, &session, false)),
     };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
@@ -1192,11 +1243,19 @@ pub fn run_snap(
             return settle(outcome);
         }
     };
-    match run_snap_core(&ledger, root, session, harness, Some((&rx, &opts, started))) {
+    match run_snap_core(
+        &ledger,
+        root,
+        &session,
+        harness,
+        Some((&rx, &opts, started)),
+    ) {
         Ok(result) => result,
         Err(error) => {
-            // Before the join (a read failure): settle joins and writes the local seed from an
-            // empty previous seed. After the join the core reports its own outcome.
+            // Only a failure before the join (a read failure) reaches here: settle joins
+            // (exactly once -- the core joined nothing yet) and writes the local seed from an
+            // empty previous seed. After the join the core converts its failures into an
+            // outcome carrying the joined counts, so this arm can never re-join or zero them.
             let outcome = failure_outcome(&error);
             settle(outcome)
         }
@@ -1277,6 +1336,12 @@ fn run_snap_core(
         outcome,
         seed: seed_counts.clone(),
     };
+    // The seed thread has been joined -- exactly once, above. From here a failure must not
+    // escape as `Err` when a seed ran: the caller would settle (re-join a drained channel)
+    // and report zeroed counts over a local file already written. With a seed, post-join
+    // failures become an outcome carrying the joined counts; without one (the test seam)
+    // they stay `Err` as before.
+    let joined = seed_ctx.is_some();
 
     if roles.is_empty() {
         // A role-less session writes nothing to the database; its seed lives only locally
@@ -1290,39 +1355,61 @@ fn run_snap_core(
     // the previous seed had items and none remain (an empty seed clears them, §3.1).
     let seed_due = seed_final
         .as_ref()
-        .is_some_and(|f| !f.seed.items.is_empty() || f.prev_items > 0);
+        .is_some_and(|f| !f.timed_out && (!f.seed.items.is_empty() || f.prev_items > 0));
     if !snap_due && !seed_due {
         return Ok(end("noop"));
     }
     let mut snap_events = Vec::new();
     if snap_due {
         for role in &roles {
-            snap_events.push(handoff_store::build_session_event(
+            match handoff_store::build_session_event(
                 EventKind::Snap,
                 role,
                 &session,
                 Vec::new(),
                 Some(harness.to_string()),
-            )?);
+            ) {
+                Ok(event) => snap_events.push(event),
+                Err(error) => {
+                    return if joined {
+                        Ok(end(failure_outcome(&error)))
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
         }
     }
     let mut seed_events = Vec::new();
     if seed_due {
         let seed = &seed_final.expect("seed_due implies a seed").seed;
         for role in &roles {
-            seed_events.push(handoff_store::build_seed_event(
-                role,
-                &session,
-                seed,
-                Some(harness.to_string()),
-            )?);
+            match handoff_store::build_seed_event(role, &session, seed, Some(harness.to_string())) {
+                Ok(event) => seed_events.push(event),
+                Err(error) => {
+                    return if joined {
+                        Ok(end(failure_outcome(&error)))
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
         }
     }
     // The seed events ride in the same pipeline as the zero-item snaps (§3.5).
     let snap_count = snap_events.len();
     let mut ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
     ops.extend(seed_events.iter().map(EndWrite::Handoff));
-    let (landed, first_err) = write_end_pipeline(ledger, &project, &ops)?;
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return if joined {
+                Ok(end(failure_outcome(&error)))
+            } else {
+                Err(error)
+            }
+        }
+    };
     if landed[..snap_count].contains(&Some(true)) {
         Ok(end("snapped"))
     } else if landed.contains(&Some(true)) {
@@ -1360,15 +1447,18 @@ pub fn run_sleep(
     let Some(session) = session else {
         return hook_end("no_session_id");
     };
+    // One normalized session string for every seed-file path, as in `run_snap`.
+    let session = handoff::normalize_identity("session", session)
+        .unwrap_or_else(|_| session.trim().to_string());
     let opts = SeedOpts {
         transcript_path: transcript_path.map(str::to_string),
         trigger: None,
         base_dir: crate::data_dir::data_dir(),
     };
-    let rx = spawn_seed(session, &opts, started, false);
+    let rx = spawn_seed(&session, &opts, started, false);
     let settle = |outcome: &'static str| HookEndResult {
         outcome,
-        seed: Some(settle_seed_error(&rx, started, &opts, session, true)),
+        seed: Some(settle_seed_error(&rx, started, &opts, &session, true)),
     };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
@@ -1397,13 +1487,16 @@ pub fn run_sleep(
     match run_sleep_core(
         &ledger,
         root,
-        session,
+        &session,
         model,
         harness,
         Some((&rx, &opts, started)),
     ) {
         Ok(result) => result,
         Err(error) => {
+            // Only a failure before the join reaches here (see `run_snap`): after the join
+            // the core reports its own outcome with the joined counts and this arm never runs,
+            // so the thread is joined -- and the local file compared/removed -- exactly once.
             let outcome = failure_outcome(&error);
             settle(outcome)
         }
@@ -1500,14 +1593,58 @@ fn run_sleep_core(
         }
     };
     let mut seed_counts = seed_final.as_ref().map(|f| f.counts.clone());
-    let seed_items: Vec<crate::snap_seed::SeedItem> = if already_slept {
-        Vec::new()
+    // As in `run_snap_core`: joined exactly once above, so post-join failures with a seed
+    // become an outcome carrying the joined counts (and the one compare-and-remove below),
+    // never an `Err` the caller would settle on.
+    let joined = seed_ctx.is_some();
+    // A session that already slept and then resumed under the same id hands its seed over
+    // again on this SessionEnd, as a new sleep -- minus any item whose text is already in
+    // that session's latest sleep, so what was handed over before is not duplicated. (Its
+    // snap behaviour is unchanged: no snap items are resurrected below.) A join timeout
+    // finalizes to an empty seed, so this is empty then too.
+    let latest_sleep_texts: Vec<&str> = if already_slept {
+        let latest = handoffs
+            .items
+            .iter()
+            .filter(|i| i.session == session && i.from_sleep)
+            .max_by(|a, b| {
+                a.recorded_at
+                    .cmp(&b.recorded_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        match latest {
+            Some(item) => {
+                let event = item
+                    .id
+                    .rsplit_once(':')
+                    .map_or(item.id.as_str(), |(e, _)| e);
+                handoffs
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.session == session
+                            && i.from_sleep
+                            && i.id.rsplit_once(':').map_or(i.id.as_str(), |(e, _)| e) == event
+                    })
+                    .map(|i| i.text.as_str())
+                    .collect()
+            }
+            None => Vec::new(),
+        }
     } else {
-        seed_final
-            .as_ref()
-            .map(|f| f.seed.items.clone())
-            .unwrap_or_default()
+        Vec::new()
     };
+    let seed_items: Vec<crate::snap_seed::SeedItem> = seed_final
+        .as_ref()
+        .map(|f| {
+            f.seed
+                .items
+                .iter()
+                .filter(|item| !latest_sleep_texts.contains(&item.text.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Do not write an empty sleep for a session that never snapped (or has no items in its
     // current epoch): the release's `why: sleep` already marks a clean end.
@@ -1607,7 +1744,14 @@ fn run_sleep_core(
             Ok(event) => event,
             Err(error) => {
                 remove_seed_file();
-                return Err(error);
+                return if joined {
+                    Ok(HookEndResult {
+                        outcome: failure_outcome(&error),
+                        seed: seed_counts,
+                    })
+                } else {
+                    Err(error)
+                };
             }
         };
         if left_out > 0 {
@@ -1625,7 +1769,14 @@ fn run_sleep_core(
             Ok(event) => release_events.push(event),
             Err(error) => {
                 remove_seed_file();
-                return Err(error);
+                return if joined {
+                    Ok(HookEndResult {
+                        outcome: failure_outcome(&error),
+                        seed: seed_counts,
+                    })
+                } else {
+                    Err(error)
+                };
             }
         }
     }

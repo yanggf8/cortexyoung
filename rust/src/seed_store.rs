@@ -20,6 +20,17 @@ use std::time::{Duration, Instant, SystemTime};
 pub const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 /// Seed files older than this are removed by every write (§3.1).
 pub const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A `.tmp` leftover is removed by a write only once it is older than this: a younger temp
+/// file may belong to a live writer on this machine that has not renamed it yet, while a
+/// watchdog leftover is older by the time any later write runs.
+pub const TMP_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Whether `base`'s `seeds/` directory itself is a symlink: reading or removing through a
+/// symlinked directory would act on another directory's files, so both refuse it (writing
+/// already does).
+fn seeds_dir_is_symlink(base: &Path) -> bool {
+    fs::symlink_metadata(seed_dir(base)).is_ok_and(|m| m.file_type().is_symlink())
+}
 
 /// The seeds directory under the memory data directory `base`.
 pub fn seed_dir(base: &Path) -> PathBuf {
@@ -50,6 +61,9 @@ fn refuse_non_regular(path: &Path) -> Result<(), String> {
 /// `hook-sleep` compares before removing the file, §3.1). `None` when the file is missing, a
 /// symlink, not a regular file, or does not parse: all read as "no local file".
 pub fn read_seed(base: &Path, session: &str) -> Option<(Seed, Vec<u8>)> {
+    if seeds_dir_is_symlink(base) {
+        return None;
+    }
     let path = seed_path(base, session);
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -60,9 +74,10 @@ pub fn read_seed(base: &Path, session: &str) -> Option<(Seed, Vec<u8>)> {
     Some((seed, bytes))
 }
 
-/// Remove `.tmp` leftovers and seed files older than [`SEED_MAX_AGE`] in the seeds directory.
-/// A `.tmp` left by a watchdog exit is removed by the next write (§13.7); errors are ignored,
-/// as the reminder snapshot's pruning ignores them.
+/// Remove `.tmp` leftovers older than [`TMP_MAX_AGE`] and seed files older than
+/// [`SEED_MAX_AGE`] in the seeds directory. A `.tmp` left by a watchdog exit is removed by a
+/// later write once it is that old (§13.7); a younger one may be a live writer's temp and
+/// survives. Errors are ignored, as the reminder snapshot's pruning ignores them.
 fn cleanup(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -78,14 +93,14 @@ fn cleanup(dir: &Path) {
         if !is_tmp && !is_seed {
             continue;
         }
-        let old = is_seed
-            && entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age > SEED_MAX_AGE);
-        if (is_tmp || old) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        let old_tmp = is_tmp && age.is_some_and(|age| age > TMP_MAX_AGE);
+        let old = is_seed && age.is_some_and(|age| age > SEED_MAX_AGE);
+        if (old_tmp || old) && entry.file_type().is_ok_and(|t| t.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -145,6 +160,9 @@ pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), 
 /// Remove the session's local file only when its bytes are still `expected` -- the bytes
 /// `hook-sleep` read -- so a later write is never lost (§3.1). Returns whether it removed.
 pub fn remove_if_unchanged(base: &Path, session: &str, expected: &[u8]) -> bool {
+    if seeds_dir_is_symlink(base) {
+        return false;
+    }
     let path = seed_path(base, session);
     if fs::symlink_metadata(&path)
         .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
@@ -196,13 +214,16 @@ pub fn read_window(transcript: Option<&str>, started: Instant, bound: Duration) 
         }
     };
     let start = meta.len().saturating_sub(WINDOW_BYTES);
-    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+    if start > 0 && file.seek(SeekFrom::Start(start - 1)).is_err() {
         read.no_transcript = true;
         return read;
     }
     let mut reader = BufReader::new(file);
     if start > 0 {
-        // Skip the partial first line: the window begins at the first complete line.
+        // Discard through the first `\n` at or after `start - 1`: when the byte before the
+        // window is itself `\n` that discards only that newline and the line beginning
+        // exactly at `start` is kept; otherwise it discards the partial first line, so the
+        // window still begins at the first complete line.
         if read_line(&mut reader).is_none() {
             return read;
         }

@@ -183,11 +183,18 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
             check_event(&event)?;
             if event.kind == EventKind::Seed {
                 // The typed parse read the db-form `items` as snap items (only `text` survives
-                // that); re-read them as seed items and drop the snap reading.
-                event.seed_items = serde_json::from_str::<serde_json::Value>(body)
+                // that); re-read them as seed items and drop the snap reading. Items that do
+                // not parse as seed items make the whole event `Unknown` -- the fold then
+                // ignores it (it neither replaces nor clears the current seed), instead of
+                // reading it as an empty seed.
+                let seed_items = serde_json::from_str::<serde_json::Value>(body)
                     .ok()
                     .and_then(|value| value.get("items").cloned())
                     .and_then(|items| serde_json::from_value(items).ok());
+                match seed_items {
+                    Some(items) => event.seed_items = Some(items),
+                    None => event.kind = EventKind::Unknown,
+                }
                 event.items = None;
             }
             return Ok(event);
@@ -197,7 +204,10 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("snap" | "sleep" | "adopt" | "drop" | "seed") | None => return Err(error),
+        // A `seed` whose items do not parse falls through to the `Unknown` reading below, so
+        // the fold ignores it rather than failing the whole read or clearing the seed.
+        Some("seed") => {}
+        Some("snap" | "sleep" | "adopt" | "drop") | None => return Err(error),
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
@@ -527,17 +537,22 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
             if event.kind == EventKind::Seed {
                 // The newest seed replaces the earlier ones; an empty seed clears them. A seed
                 // changes no other state: it never sets `slept`/`snapped`, never ends a session
-                // without sleep, and its items are never candidates (never adoptable).
-                current_seed = event
-                    .seed_items
-                    .clone()
-                    .filter(|items| !items.is_empty())
-                    .map(|items| SessionSeed {
-                        event: event.id.clone(),
-                        role: event.role.clone().unwrap_or_default(),
-                        recorded_at: event.recorded_at.clone(),
-                        items,
-                    });
+                // without sleep, and its items are never candidates (never adoptable). A seed
+                // whose items did not parse (`seed_items` `None` -- `parse_event` makes those
+                // `Unknown`, but a hand-built one can arrive here) is ignored like `Unknown`:
+                // it neither replaces nor clears the current seed.
+                if let Some(items) = &event.seed_items {
+                    current_seed = if items.is_empty() {
+                        None
+                    } else {
+                        Some(SessionSeed {
+                            event: event.id.clone(),
+                            role: event.role.clone().unwrap_or_default(),
+                            recorded_at: event.recorded_at.clone(),
+                            items: items.clone(),
+                        })
+                    };
+                }
                 continue;
             }
             last_role = event.role.clone();
