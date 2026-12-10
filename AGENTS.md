@@ -245,7 +245,14 @@ Claude Code also has a `UserPromptSubmit` entry (`cort hook-remind`) that shows,
 reminders from a local snapshot (written by session-start recall and by `cort remind` commands; it
 reads no config and makes no network call) that entered their window since they were last shown; Kimi's
 later prompts do the same through `hook-recall`, and Codex runs `hook-remind` too, since 2026-12-09
-(`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`).
+(`docs/superpowers/specs/2026-11-14-remind-live-session-design.md`). On Claude Code only, `hook-remind`
+also carries the stale-note nudge (#21): two lines ending in a copyable `cort zoneout --session <id> ...`
+template when the transcript has grown 2 MiB since the note's baseline (with no note the count starts
+at 0, so a transcript already past 2 MiB nudges at once; a prompt whose note differs from the one the
+marker recorded restarts the count at the current size), decided apart from the reminders and printed
+after them. It stays network-free and config-free -- the local seed file and a per-session marker under
+the memory data directory only -- and leaves the marker alone when the payload names no usable
+transcript file.
 
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
 (`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it claims
@@ -256,11 +263,40 @@ probe group before exit). It claims only a post nobody holds: a stale holder is 
 `CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. `Snap` (`PreCompact`, `hook-snap`, 5 s)
 carries forward active snap items for each held role (writing nothing to the database when no role is
 held; with a held role it may still write a `seed` event even when there are no snap items to carry
-forward), and `Sleep` (`SessionEnd`, `hook-sleep`, 5 s) writes an `unhandled` sleep for unslept
-snapped items and the seed's open items and releases the session's leases in one pipeline (writing no
-empty sleep when a session has neither); both run under a 4 s network deadline and 4.5 s watchdog
-(derived from the 5 s limit; to be measured on the fleet later), print `{}`, exit 0, and record a
-`v: 1` usage row.
+forward, and does when the resolved note differs from the database seed's), and `Sleep` (`SessionEnd`,
+`hook-sleep`, 5 s) writes an `unhandled` sleep for unslept snapped items, then the note's texts and the
+seed's open items (note and seed only for roles still held, deduped by text), and releases the session's
+leases in one pipeline (writing no empty sleep when a session has no snap items, note texts or seed
+items); both run under a 4 s network deadline and 4.5 s watchdog (derived from the 5 s limit; to be
+measured on the fleet later), exit 0, and record a `v: 1` usage row. Their stdout differs:
+`hook-sleep` prints `{}`; `hook-snap` prints summary instructions for the compaction summary -- a fixed
+header, the note lines when the local file carries a note, and at most 8 open-background-work texts
+within 4000 bytes -- and prints nothing when there is no note and no open work, or no parsed payload
+or session. The summary reads only the local file, so a note that lives only in the database is not in
+it; the brief after compact shows that note instead.
+On compact the brief carries the note back. Under the zonein gate -- claude-code, or no harness for a
+hand-run `cort wake --source compact` or `cort zonein`, never Codex or Kimi -- a `note` section sits
+between `lease` and `handoff` on compact and resume (with no note, compact
+says `note: none written before this compact` and resume nothing), and on compact only, with a zoneout
+stamp, the `seeded` section becomes a `zonein` view: each item once
+as `finished <status>`, `running (...)`, `quiet since <HH:MM>` with its `check: tail` line, or `open`
+(wake-ups keep their own line), then board messages from `aib pending --all-boards --to-me --json`
+under a 2 s bound -- at most 5 titles plus the total, `new` for messages after the stamp, or a
+`board: unavailable (<reason>)` line when the call is absent, fails, returns bad JSON or times out
+(exit 3 still lists what it returned, in place of the total). Without a stamp the seeded form stays,
+the brief says `during compact: unknown (no zoneout stamp)`, and the board still shows with no `new`
+marks. When the database cannot be read the brief still prints the local note alone, headed `(from the
+local file; database unreadable)`; no local note means no lines, and whether the database holds one is
+unknown.
+Recall and `Wake` also print the supervisor-AFK line first in their blocks when the shared presence
+record says AFK: `supervisor AFK since HH:MM (until HH:MM | overdue | no time given): file questions
+with cort question add, do not open a questionnaire, do not stop and wait.` It is one more optional
+statement in the same pipeline -- dropped alone on its SQL error, an undecodable presence read
+printing `supervisor: unknown (<reason>)` instead -- and the wake brief keeps it first under its caps.
+Every successful presence read and every successful `cort afk` verb refreshes the local
+`afk-snapshot.json` (session-start recall, wake, `cort afk on|off|status`, and the 5-minute
+`role renew --background` kick); it is a local trigger only, never the truth, and every reader that
+prints the state reads the database.
 `Snap` also captures a local-first seed of the session's open background work (a `seed` event in the
 shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
 and `Wake` proposes a default role with one `accept:` line instead of asking the human — an

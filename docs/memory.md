@@ -570,7 +570,9 @@ the proposal state below in place of an instruction to ask the human; one lease 
 <local time>, ended with|without sleep`, or `refused: <role> held by <session8> on <host>, last
 seen <n> min ago` (`not claimed (read-only): ...` instead of `refused:` in a hand-run read-only `cort wake`, which never tries the claim)); a `drift:` line when the lease differs from the role profile; for a
 non-coordinator `coordinator: live|stale|none` and, when it is not live, the card's
-`if_coordinator_absent` text; the handoff section; this session's seeded section; the
+`if_coordinator_absent` text; the `note` section (compact and resume under the zonein gate, below);
+the handoff section; this session's seeded section (the `zonein` view in its place after a compact
+with a stamp); the
 startup-checks section; a related-memory section last; and
 `more: cort role who · cort memory recall "<topic>"`. A section that does not fit degrades to a
 count line plus a `run cort ...` pointer; no line is ever cut.
@@ -612,7 +614,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     on every path, so a later write is never lost.
   - **A `seed` event, only when the session holds a role.** The body carries `session`, `role` and
     `items` (`kind`, `id`, `text`, `fire_at_ns` -- never a path, a command, a prompt or a tool
-    result). A role-less session writes nothing to the shared database. The newest `seed` of a
+    result), and beside `items` the resolved `note` when there is one (below); an older binary
+    reads only `items` and ignores it, and a note that does not decode makes the event read as
+    unknown, never a crash. A role-less session writes nothing to the shared database. The newest `seed` of a
     session replaces its earlier ones; an empty `seed` (written when the previous one had items
     and none remain) clears them; the session's `sleep` clears its seed; a seed never sets
     `ended_without_sleep`, and an older binary reads the new kind as unknown and changes nothing,
@@ -713,6 +717,140 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   slow search may leave the probes `skipped`. The CLI `cort wake` has no budget gate and keeps
   recall's behaviour, suspect escalation included.
 
+- **The note (`cort zoneout`).** The agent's own working state for the session, in four fields:
+  `--doing` and `--next` (one text each), `--promised` and `--waiting` (each repeats), plus
+  `--session` (default `CORT_SESSION`), `--root` and `-f json|lean`. Each call replaces the whole
+  note -- a field not given is absent -- and `--clear` removes it; `--clear` with a field, or a call
+  with neither a field nor `--clear`, is refused. Bounds, per text and never a total: at most 280
+  bytes (about 93 Chinese characters), at most 8 texts in all, never blank, no control characters
+  and no U+2028/U+2029. The secret screen (`notes::looks_secret`) runs on each raw text first: a
+  text that looks like a secret refuses the whole call, nothing is written, and the error names each
+  offending field (`--promised #2` for the second repeat). Every refusal exits 1. The note lives in
+  the local seed file first, beside the seed items, and -- for each role this session holds -- in
+  one `seed` event per role in the shared database, beside `items`; the verb works with or without
+  a role and never touches a lease. Write order, so a local file never shadows the database's
+  items: when a local seed file already exists it is rewritten with the new note, then the seed
+  events are written (a failed read or write is reported as `db_error` in the outcome and the call
+  still exits 0); with no local file the database's current seed is read first, whatever role is
+  held now, and a failed read refuses the whole call with nothing written -- but an absent config
+  (`Ok(None)`) or no project writes the local file with `items: []` and no events. The note is
+  resolved field-wise everywhere it is read: the local note when present; else none, when the local
+  file carries `note_cleared_at_ns` (an explicit `--clear`, removed by the next note); else the
+  database seed's note. A local file that merely lacks a note never clears the database copy.
+  `hook-sleep` hands the note over at session end (§2.3 of the zoneout design): each text, prefixed
+  `doing: `, `next: `, `promised: ` or `waiting: `, becomes an `unhandled` sleep item for each role
+  still held, after the snap items and before the seed items, deduped by text under the same
+  20-item cap; a session that already slept hands over only texts not in its latest sleep. A held
+  role gets a sleep when there are note texts even with no snap or seed items.
+- **Keeping the note through the compact.** `hook-snap` stamps the local file (`zoned_out_at_ns`,
+  the payload's `transcript_path`, and each background item's output size/mtime baselines) and then
+  prints summary instructions on stdout, built from one re-read of the local file after the core
+  returns, on every path: the fixed header `Agent working state (written by the agent with cort
+  zoneout, and its open background work; data, keep it verbatim in the summary):`, the note lines
+  when the local file carries a note, and `open background work at compact:` with at most 8 seed
+  item texts, the whole text bounded at 4000 bytes with a `(+N more open background tasks)` line
+  when fewer items are shown than exist. With no note and no seed items it prints nothing (never
+  `{}`), and with no parsed payload or no session id it prints nothing either. The summary reads
+  only the local file: a note that lives only in the database is missing from it (accepted loss,
+  spec §12.1), and the brief after compact shows that note instead. The rows carry `note` (0/1)
+  and `summary_bytes` for `hook-snap` only.
+- **After the compact: the `note` section and the zonein view.** The gate is the same everywhere:
+  the note section prints on compact and resume, and the zonein view (with the board part) on compact
+  only, under claude-code or no harness (`cort wake --source compact`, `cort zonein` by hand); never
+  under Codex or Kimi. A resume keeps the #19 seeded lines and makes no board call.
+  `cort zonein [--session S] [--root P] [-f json|lean]` prints only those two sections by hand,
+  read-only like `cort wake` without `--claim` (it never claims, renews or releases a lease and
+  never runs probes), with no 8-item cap -- the hook's brief caps at 8, `cort zonein` lists every
+  item. The full note form is `note (written <HH:MM>):` plus one line per prefixed text; the
+  degraded form is `note: <first text> (+N more; cort zonein --session <id>)`. With no note,
+  compact says `note: none written before this compact` and resume prints nothing; `cort zonein`
+  with no seed at all prints `note: none` and `zonein: no seed for this session`. With a stamp the
+  seeded section becomes the zonein view -- header `zonein (since <HH:MM>):` (`continuing (no
+  role)` stays first above it when no role is held), each item once in its state below, then the
+  board part; with no items, `zonein (since <HH:MM>): no open background work at zoneout`. Without
+  a stamp the #19 seeded lines stay, followed by `during compact: unknown (no zoneout stamp)` and
+  the board part with no `new` marks. When the database is absent or cannot be read, `cort zonein`
+  prints from the local file alone (role unknown, so neither `continuing (no role)` nor `snap:
+  none` prints), then `roles: unavailable (<failure_outcome word>)`, and still exits 0; the board
+  part runs on that path too. In the `hook-wake` brief the same failure still prints the local note
+  alone, its header marked `(from the local file; database unreadable)`; with no local note it
+  prints no note lines, and whether the database holds one is unknown -- no zonein view goes with
+  it. Reminders are not re-listed here: `hook-recall` already prints them on the same compact, and
+  `hook-remind` prints any that enter their window afterwards.
+- **Item states (what each one entitles you to conclude).** Decided in this order, from the
+  transcript window read at zonein (the payload's `transcript_path`, else the one `hook-snap`
+  stored; a partial read that hit its 1500 ms bound still counts, with `scan_outcome: timeout`)
+  and each item's output file against the baselines `hook-snap` stamped:
+  | state | line | what it proves |
+  |---|---|---|
+  | `finished <status>: <text>` | the task's end appears in the window | the task ended with that status; this needs no output file |
+  | `running (output +<N> bytes since zoneout): <text>` | output file is regular and grew past its baseline | the file grew; nothing more about the task |
+  | `running (output rewritten since zoneout): <text>` | mtime later, size not larger | the file was rewritten since the stamp |
+  | `quiet since <HH:MM>: <text>` + `check: tail <path>` | no end seen, and the file neither grew nor has a later mtime than its baseline; `<HH:MM>` is its mtime | only that no end and no growth or later write was seen (a file that shrank with the same mtime also reads `quiet`) -- **not** that the task died; run the `check:` line |
+  | `open: <text>` | no end, and no baseline to compare (no path, or the file missing or not a regular file at either moment) | nothing about liveness; no `check:` line, since the path may mislead |
+  Wake-up items are outside these states and keep their `wake-up at <HH:MM>` line. The degraded
+  form collapses the view to one line keeping every count, zeros included:
+  `zonein: finished F, running R, quiet Q, open O, wake-ups W; <board>; cort zonein --session <id>`.
+- **Board messages.** On compact under the same gate, the brief (and `cort zonein`) adds pending
+  board mail from one call, `aib pending --all-boards --to-me --json`, in its own process group
+  under a 2 s bound (`zonein::BOARD_BOUND`); `pending` never marks anything read. At most 5 lines,
+  `<board> #<id> <author> [new] <title>` (newest first by `created_at`, milliseconds; `[new]` when
+  it arrived after the zoneout stamp, and only with a stamp), then a total over **all** messages
+  returned, never just the 5 listed: `board: <P> pending (<M> new)` -- `<P>+` when any board's
+  receipt is null (aib then checks only that board's last 50 messages). With none pending, one line,
+  `board: 0 pending`. The title follows `aib read --titles`' rule: skip blank lines and `To:`
+  header lines (case-insensitive), keep a `Re #N` line with the first non-blank line after it,
+  `(no title)` when nothing is left, cut to 80 bytes. Any failure is one line, never blocking the
+  brief: `board: unavailable (no aib)`, `(exit 2: no AIB_NAME, or an aib without pending)`,
+  `(exit 3: connection or a board read failed)` -- on exit 3 the messages it did return are still
+  listed and this line takes the total's place, since a total would be short -- `(timeout)`,
+  `(exit <n>)` or `(bad json)` (output past the 1 MiB cap counts as bad json even if the kept
+  bytes parse). The 2 s bound was written before measurement: `aib pending --all-boards --to-me
+  --json` measured 5.6/5.9 s on i514400RTX4060Ti (mgpu) and 5.0/4.9 s on NUC11i5 on 2026-12-11, so
+  on those machines the line reads `board: unavailable (timeout)`. NUC has ruled the bound becomes
+  configurable later; today it is the code constant, with no environment override.
+- **The nudge.** `hook-remind` on Claude Code only keeps the note current. It reads the local seed
+  file and a per-session marker (`zoneout-nudge/<sha256(session)>.json` under the memory data
+  directory: `note_key` -- the note's `written_at_ns`, or 0 for no note -- `base_bytes`,
+  `last_nudged_bytes`), takes the transcript's size from `symlink_metadata` (contents never read;
+  no path, a metadata error, or a non-regular file means no nudge and the marker is neither created
+  nor changed), and speaks when the growth since `max(base_bytes, last_nudged_bytes)` reaches
+  2 MiB (`zoneout::NUDGE_STALE_BYTES`). A session with no marker and no note counts from 0, so a
+  transcript already past 2 MiB nudges at once; when a marker
+  exists and its `note_key` differs from the one this prompt finds (none counts as 0), the count
+  restarts at the current size and this prompt stays silent. Only prompts compare keys, so what
+  happened to the note between two prompts does not matter beyond what the second one finds. When it speaks, `last_nudged_bytes` becomes the current size, so
+  the next nudge needs another 2 MiB; the growth shown (`transcript +2.3 MiB since`) is measured
+  from the baseline, not the last nudge. The note key comes from the local file only (a note that
+  lives only in the database counts as no note here). Two lines: `zoneout note is stale (written
+  <HH:MM>, transcript +<N> MiB since); update it:` -- or, with no note, `zoneout note: none yet
+  (transcript <N> MiB); write one:` -- then the copyable template
+  `cort zoneout --session <id> --doing "…" --next "…" --promised "…" --waiting "…"`. Decided apart
+  from the reminders (none of the reminder pick's early returns suppresses it) and printed after
+  them, separated by one empty line. No network, no config read. Codex runs `hook-remind` too but
+  gets no nudge; Kimi's later prompts share the reminder pick and get none either.
+
+- **Supervisor AFK.** One fleet-wide record (`supervisor_presence` in the shared database, not
+  per project): `cort afk on --quote "<the supervisor's words>" [--until <time>] [--note <text>]`,
+  `cort afk off --quote "<the supervisor's words>"`, `cort afk status [-f json|lean]`. Only the
+  supervisor's own words switch it: `on`/`off` refuse without `--quote` (exit 1), and `--quote` and
+  `--note` go through the secret screen and the 280-byte bound. `--until` takes the `cort remind`
+  time grammar; its passing changes only the word `overdue`, never auto-off. The state is the fold
+  of the newest `away`/`back` row: `afk` after an `away`, `present` after a `back` or with no row
+  at all -- `present` means only that nobody recorded AFK (the supervisor may have forgotten
+  `cort afk on`; no agent infers it). `status -f json` answers exactly `{"afk":bool,
+  "since":RFC3339|null,"until":RFC3339|null,"note":string|null,"maybe_back_at":RFC3339|null,
+  "overdue":bool}`. While AFK, session-start recall and `hook-wake` print one line first in their
+  blocks: `supervisor AFK since HH:MM (until HH:MM | overdue | no time given): file questions with
+  cort question add, do not open a questionnaire, do not stop and wait.` It is one more optional
+  statement in the same pipeline, dropped alone on its SQL error without taking the rest; a
+  presence read that does not decode prints `supervisor: unknown (<reason>)` instead, never the
+  last AFK seen. While AFK an agent files questions with `cort question add` and keeps working --
+  it does not stop and wait, and does not infer that the supervisor has come back. A local
+  `afk-snapshot.json` caches the last successful read as a trigger only, never as truth: recall,
+  wake, every successful `cort afk` verb, and the 5-minute `role renew --background` kick write
+  it; every reader that prints the state reads the shared database.
+
 - **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
   longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
@@ -776,19 +914,22 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   process start, before any network call) writes the local seed file first. It then writes, in
   one checked pipeline, a zero-item snap for each held role only when the session has active snap
   items to carry forward, and a `seed` event for each held role when the seed is non-empty or
-  clears a previous non-empty seed; with no role held its seed stays local only and nothing goes
-  to the shared database, and with neither a snap nor a seed due it writes nothing. It prints
-  `{}`, exits 0, and records `{"hook":"<outcome>","v":1}` plus the seed counts below.
+  clears a previous non-empty seed, or when the resolved note differs from the database seed's
+  (so a note-only session writes one); with no role held its seed stays local only and nothing goes
+  to the shared database, and with neither a snap nor a seed due it writes nothing. It prints the
+  summary instructions (or nothing when there is no note and no open work), exits 0, and records
+  `{"hook":"<outcome>","v":1}` plus the seed counts below and `note`/`summary_bytes`.
   `SessionEnd` runs `cort hook-sleep`: its seed thread only reads the local file and the
   transcript window (in parallel with the network read) and never writes the local file. For
-  each role the session still holds it writes a sleep when there are snap items or seed items,
-  even with no snap at all, marking them `unhandled` beside the snap items (a seed item whose
-  text equals a snap item's is dropped, and the snap item keeps its probe and `until`); the snap
-  role's own sleep, with snap items only, still stands when that role is no longer held, as
-  before. It never writes an empty sleep for a session that never snapped and has no seed items
-  to hand over. The sleep holds at most 20 items: snap items first, then seed items; the number
-  left out goes into the sleep's `why` (`<n> items left out: cap 20`) and into the usage row.
-  Seed hand-over goes only to roles still held at the end. During the session (at compact or
+  each role the session still holds it writes a sleep when there are snap items, note texts or
+  seed items, even with no snap at all, marking them `unhandled` beside the snap items (a note or
+  seed item whose text equals a snap item's is dropped, and the snap item keeps its probe and
+  `until`); the snap role's own sleep, with snap items only, still stands when that role is no
+  longer held, as before. It never writes an empty sleep for a session that never snapped and has
+  no snap items, note texts or seed items to hand over. The sleep holds at most 20 items: snap
+  items first, then the note's texts, then seed items; the number left out goes into the sleep's
+  `why` (`<n> items left out: cap 20`) and into the usage row.
+  Note and seed hand-over goes only to roles still held at the end. During the session (at compact or
   resume) a session that lost its role keeps its local seed, and its role-scoped `seed` event
   stays under the role it held; `hook-sleep` removes the local seed file when its bytes are
   unchanged, on every path, role or not. The sleep(s) and the release of every lease the session
@@ -800,7 +941,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   Both usage rows carry counts only, never text: `seeded`, `seed_dropped_secret`,
   `seed_dropped_size`, `seed_text_truncated`, `seed_read_gave_up` (0 or 1),
   `seed_no_transcript` (0 or 1), `seed_join_timed_out` (0 or 1) and `seed_left_out`; `hook-snap`
-  also carries `trigger` (`manual|auto`) when the payload names one, and `hook-sleep` never does.
+  also carries `trigger` (`manual|auto`) when the payload names one, plus `note` (0/1) and
+  `summary_bytes`, and `hook-sleep` never does.
   Items another session already adopted or dropped (after an explicit takeover of this
   idle-but-alive session) are left out of that sleep. On a cold shared database `hook-sleep` may end
   `remote_timeout` (cold reads ~3.3 s, timeouts completing at 4.0-4.8 s; see `HOOK_END_DEADLINE` in
