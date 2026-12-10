@@ -808,7 +808,7 @@ fn the_usage_row_fields_carry_no_role_text_session_or_card() {
     let fields = wake::row_fields(&result);
     assert_eq!(
         fields,
-        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none", "source": "startup"})
+        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none", "source": "startup", "afk_line": "present"})
     );
     let serialized = fields.to_string();
     for private in ["secret", "session-secret-id", "duties"] {
@@ -3251,5 +3251,197 @@ fn an_end_pipeline_that_never_left_reports_the_error_with_no_read_back() {
             before + 2,
             "sleeping={sleeping}"
         );
+    }
+}
+
+// ---- a2: the supervisor-presence line and snapshot in the wake brief ----
+
+fn seed_presence_away(f: &Fixture, at_ns: i128, until: Option<&str>) {
+    let until_sql = until.unwrap_or("NULL");
+    f.sql(&format!(
+        "INSERT INTO supervisor_presence VALUES ('away000000000001', 'away', {at_ns}, {until_sql}, NULL, 'gone', 'host', 'sess', 'claude-code', NULL)"
+    ));
+}
+
+const WAKE_AFK_SUFFIX: &str =
+    ": file questions with cort question add, do not open a questionnaire, do not stop and wait.";
+
+#[test]
+fn afk_line_is_first_in_the_brief_in_all_three_until_forms() {
+    let at = now_ns() - 60_000_000_000;
+    for (until, form) in [
+        (Some((now_ns() + 3_600_000_000_000).to_string()), " (until "),
+        (
+            Some((now_ns() - 3_600_000_000_000).to_string()),
+            " (overdue)",
+        ),
+        (None, " (no time given)"),
+    ] {
+        let f = Fixture::new();
+        seed_presence_away(&f, at, until.as_deref());
+        let result = f.wake("s", Source::Startup, None);
+        let t = text(&result);
+        let first = t.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("supervisor AFK since ") && first.ends_with(WAKE_AFK_SUFFIX),
+            "until={until:?} first line: {first}"
+        );
+        assert!(first.contains(form), "until={until:?}: {first}");
+        assert_eq!(result.afk_line, Some("afk"), "{result:?}");
+        assert_eq!(wake::row_fields(&result)["afk_line"], json!("afk"));
+    }
+}
+
+#[test]
+fn present_presence_prints_no_line_in_the_brief() {
+    let f = Fixture::new();
+    let result = f.wake("s", Source::Startup, None);
+    let t = text(&result);
+    assert!(!t.contains("supervisor"), "{t}");
+    assert_eq!(result.afk_line, Some("present"));
+    assert_eq!(wake::row_fields(&result)["afk_line"], json!("present"));
+}
+
+#[test]
+fn afk_sql_error_drops_the_line_alone_and_the_brief_still_prints() {
+    let f = Fixture::new();
+    f.sql("DROP TABLE supervisor_presence");
+    let result = f.wake("s", Source::Startup, None);
+    assert_eq!(result.outcome, "injected", "{result:?}");
+    let t = text(&result);
+    assert!(!t.contains("supervisor"), "{t}");
+    assert!(t.contains("\nsession: s\n"), "{t}");
+    assert_eq!(result.afk_line, Some("dropped"));
+    assert_eq!(wake::row_fields(&result)["afk_line"], json!("dropped"));
+}
+
+#[test]
+fn afk_invalid_row_prints_the_unknown_line_first() {
+    let f = Fixture::new();
+    f.sql(
+        "INSERT INTO supervisor_presence VALUES ('bad0000000000001', 'away', 'not-a-number', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    );
+    let result = f.wake("s", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.starts_with("supervisor: unknown (invalid presence row)"),
+        "{t}"
+    );
+    assert_eq!(result.afk_line, Some("unknown"));
+}
+
+#[test]
+fn wake_writes_the_snapshot_only_from_a_successful_presence_read() {
+    let sides = || {
+        cort::zonein::SideReads::Provided(
+            cort::zonein::ScanInput::default(),
+            cort::zonein::BoardView::skipped(),
+        )
+    };
+    // Successful read: the snapshot lands under the seed base.
+    let f = Fixture::new();
+    seed_presence_away(&f, now_ns() - 60_000_000_000, None);
+    let base = tempfile::tempdir().unwrap();
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        base.path(),
+        sides(),
+    );
+    assert_eq!(result.afk_line, Some("afk"), "{result:?}");
+    match cort::afk_snapshot::read(base.path(), now_ns()) {
+        cort::afk_snapshot::Read::Known(s) => {
+            assert!(s.afk, "{s:?}");
+            assert_eq!(s.away_id.as_deref(), Some("away000000000001"));
+        }
+        other => panic!("expected a known snapshot, got {other:?}"),
+    }
+
+    // Dropped read: no snapshot is written.
+    let f = Fixture::new();
+    f.sql("DROP TABLE supervisor_presence");
+    let base = tempfile::tempdir().unwrap();
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        base.path(),
+        sides(),
+    );
+    assert_eq!(result.afk_line, Some("dropped"), "{result:?}");
+    assert!(
+        !base.path().join("afk-snapshot.json").exists(),
+        "a dropped presence read wrote a snapshot"
+    );
+}
+
+/// `afk on` lands locally while wake's read is in flight: wake read the table before it, so
+/// wake's `present` is the older answer and must not replace the snapshot.
+#[test]
+fn a_wake_read_in_flight_never_replaces_the_snapshot_an_afk_on_wrote_meanwhile() {
+    struct AfkOnDuringRead {
+        inner: Arc<SqliteTransport>,
+        snapshot: std::path::PathBuf,
+    }
+    impl Transport for AfkOnDuringRead {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            let answer = self.inner.post(url, body, headers);
+            if !self.snapshot.exists() {
+                std::thread::sleep(Duration::from_millis(2));
+                let at = now_ns();
+                std::fs::write(
+                    &self.snapshot,
+                    json!({"afk": true, "since": at, "until": null, "away_id": "away000000000002",
+                           "maybe_back_at": null, "read_at_ns": at})
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            answer
+        }
+    }
+    let f = Fixture::new();
+    let base = tempfile::tempdir().unwrap();
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(AfkOnDuringRead {
+            inner: f.inner.clone(),
+            snapshot: base.path().join("afk-snapshot.json"),
+        }),
+    )
+    .unwrap();
+    let result = wake::run_with_seed(
+        &ledger,
+        f.root(),
+        "s",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        base.path(),
+        cort::zonein::SideReads::Provided(
+            cort::zonein::ScanInput::default(),
+            cort::zonein::BoardView::skipped(),
+        ),
+    );
+    assert_eq!(result.afk_line, Some("present"), "{result:?}");
+    match cort::afk_snapshot::read(base.path(), now_ns()) {
+        cort::afk_snapshot::Read::Known(s) => assert!(s.afk, "{s:?}"),
+        other => panic!("expected the afk snapshot, got {other:?}"),
     }
 }

@@ -1,4 +1,5 @@
 pub mod afk;
+pub mod afk_snapshot;
 pub mod afk_store;
 pub mod ast_grep;
 pub mod chunker;

@@ -1108,3 +1108,258 @@ fn cli_help_says_present_only_means_nobody_recorded_afk() {
     assert!(payload["commands"]["on"].is_string(), "{payload}");
     assert!(payload["commands"]["status"].is_null(), "{payload}");
 }
+
+// ---- a2: hook line, presence read tags, snapshot ----
+
+const HOUR_NS: i128 = 3_600_000_000_000;
+
+fn away_status(at_ns: i128, until_ns: Option<i128>, now_ns: i128) -> Status {
+    let mut away = event("away000000000001", EventKind::Away, at_ns);
+    away.until_ns = until_ns;
+    afk::fold(vec![away], now_ns)
+}
+
+#[test]
+fn hook_line_prints_only_while_afk_in_all_three_until_forms() {
+    let at = 1_700_000_000_000_000_000;
+    let suffix = ": file questions with cort question add, do not open a questionnaire, do not stop and wait.";
+    // Present: nothing prints.
+    assert_eq!(afk::fold(vec![], at).hook_line(), None);
+    // Until in the future.
+    let line = away_status(at, Some(at + HOUR_NS), at + 60)
+        .hook_line()
+        .unwrap();
+    assert!(line.starts_with("supervisor AFK since "), "{line}");
+    assert!(line.contains(" (until "), "{line}");
+    assert!(!line.contains("overdue"), "{line}");
+    assert!(line.ends_with(suffix), "{line}");
+    // Until in the past: overdue, and the clock time is not printed.
+    let line = away_status(at, Some(at - HOUR_NS), at + 60)
+        .hook_line()
+        .unwrap();
+    assert!(line.contains(" (overdue)"), "{line}");
+    assert!(line.ends_with(suffix), "{line}");
+    // No until given.
+    let line = away_status(at, None, at + 60).hook_line().unwrap();
+    assert!(line.contains(" (no time given)"), "{line}");
+    assert!(line.ends_with(suffix), "{line}");
+}
+
+#[test]
+fn presence_read_tags_and_lines_cover_dropped_and_unknown() {
+    let at = 1_700_000_000_000_000_000;
+    let afk_read = afk::PresenceRead::Known(away_status(at, None, at));
+    assert_eq!(afk_read.tag(), "afk");
+    assert!(afk_read
+        .line()
+        .unwrap()
+        .starts_with("supervisor AFK since "));
+
+    let present = afk::PresenceRead::Known(afk::fold(vec![], at));
+    assert_eq!(present.tag(), "present");
+    assert_eq!(present.line(), None);
+
+    let dropped = afk::PresenceRead::Dropped;
+    assert_eq!(dropped.tag(), "dropped");
+    assert_eq!(dropped.line(), None);
+
+    let unknown = afk::PresenceRead::Unknown("invalid presence row");
+    assert_eq!(unknown.tag(), "unknown");
+    assert_eq!(
+        unknown.line().as_deref(),
+        Some("supervisor: unknown (invalid presence row)")
+    );
+
+    // An undecodable stored row is unknown, never the last state seen.
+    let bad = afk::PresenceRead::from_rows(&[vec![cort::remote::Cell::Null]], at);
+    assert_eq!(bad, unknown);
+}
+
+#[test]
+fn snapshot_write_read_round_trip_and_reader_rules() {
+    use cort::afk_snapshot::{self, Read};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let at = 1_700_000_000_000_000_000;
+
+    // Missing is unknown.
+    assert_eq!(afk_snapshot::read(&dir, at), Read::Unknown);
+
+    let status = away_status(at, Some(at + HOUR_NS), at);
+    afk_snapshot::write(&dir, &status, at).unwrap();
+    let known = match afk_snapshot::read(&dir, at + 60) {
+        Read::Known(snapshot) => snapshot,
+        other => panic!("expected known snapshot, got {other:?}"),
+    };
+    assert!(known.afk);
+    assert_eq!(known.since, Some(at));
+    assert_eq!(known.until, Some(at + HOUR_NS));
+    assert_eq!(known.away_id.as_deref(), Some("away000000000001"));
+    assert_eq!(known.maybe_back_at, None);
+    assert_eq!(known.read_at_ns, at);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = fs::metadata(dir.join("afk-snapshot.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o777, 0o600, "snapshot file mode");
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "snapshot dir mode");
+    }
+
+    // Older than ten minutes is stale; exactly at the bound is not.
+    assert_eq!(afk_snapshot::STALE_AFTER_NS, 600_000_000_000);
+    assert_eq!(
+        afk_snapshot::read(&dir, at + 600_000_000_000),
+        Read::Known(known.clone())
+    );
+    assert_eq!(afk_snapshot::read(&dir, at + 600_000_000_001), Read::Stale);
+    // A read timestamp in the future is stale too, never trusted.
+    assert_eq!(afk_snapshot::read(&dir, at - 1), Read::Stale);
+
+    // Undecodable bytes are unknown, not stale and not the last state seen.
+    fs::write(dir.join("afk-snapshot.json"), b"not json").unwrap();
+    assert_eq!(afk_snapshot::read(&dir, at), Read::Unknown);
+
+    // An AFK snapshot without its away id cannot be deduped by a3: unknown.
+    fs::write(
+        dir.join("afk-snapshot.json"),
+        json!({"afk":true,"since":at,"until":null,"away_id":null,"maybe_back_at":null,"read_at_ns":at})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(afk_snapshot::read(&dir, at), Read::Unknown);
+}
+
+#[test]
+fn failed_presence_reads_never_write_a_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    afk::PresenceRead::Dropped.persist(&dir, 1_700_000_000_000_000_000);
+    afk::PresenceRead::Unknown("invalid presence row").persist(&dir, 1_700_000_000_000_000_000);
+    assert!(
+        !dir.join("afk-snapshot.json").exists(),
+        "a dropped or unknown read wrote a snapshot"
+    );
+    // A known present read writes one: afk=false, no away id.
+    afk::PresenceRead::Known(afk::fold(vec![], 0)).persist(&dir, 1_700_000_000_000_000_000);
+    match cort::afk_snapshot::read(&dir, 1_700_000_000_000_000_000) {
+        cort::afk_snapshot::Read::Known(snapshot) => {
+            assert!(!snapshot.afk);
+            assert_eq!(snapshot.away_id, None);
+        }
+        other => panic!("expected known present snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_afk_verbs_write_the_snapshot_and_a_failed_verb_does_not() {
+    use cort::afk_snapshot::{self, Read};
+    let bin = Bin::new(true);
+    let snapshot = bin.data.join("afk-snapshot.json");
+
+    // A refused verb writes nothing.
+    bin.err_json(&["afk", "on"], true);
+    assert!(!snapshot.exists(), "failed verb wrote a snapshot");
+
+    bin.ok_json(&["afk", "on", "--quote", "gone to lunch"]);
+    match afk_snapshot::read(&bin.data, now_ns()) {
+        Read::Known(s) => {
+            assert!(s.afk, "{s:?}");
+            assert!(s.away_id.is_some(), "{s:?}");
+        }
+        other => panic!("after afk on: {other:?}"),
+    }
+
+    bin.ok_json(&["afk", "off", "--quote", "back now"]);
+    match afk_snapshot::read(&bin.data, now_ns()) {
+        Read::Known(s) => assert!(!s.afk, "{s:?}"),
+        other => panic!("after afk off: {other:?}"),
+    }
+
+    // The status read is a writer too.
+    fs::remove_file(&snapshot).unwrap();
+    bin.ok_json(&["afk", "status"]);
+    assert!(snapshot.exists(), "afk status wrote no snapshot");
+}
+
+#[test]
+fn renew_background_kick_refreshes_the_snapshot_and_stays_silent() {
+    use cort::afk_snapshot::{self, Read};
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    let snapshot = bin.data.join("afk-snapshot.json");
+    fs::remove_file(&snapshot).unwrap();
+    let out = bin.run(&["role", "renew", "--background"], true);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "background renew printed"
+    );
+    match afk_snapshot::read(&bin.data, now_ns()) {
+        Read::Known(s) => assert!(s.afk, "{s:?}"),
+        other => panic!("after renew --background: {other:?}"),
+    }
+}
+
+#[test]
+fn renew_background_with_no_readable_presence_writes_no_snapshot() {
+    let bin = Bin::new(false);
+    let out = bin.run(&["role", "renew", "--background"], false);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(
+        !bin.data.join("afk-snapshot.json").exists(),
+        "a failed presence read wrote a snapshot"
+    );
+}
+
+#[test]
+fn a_slower_earlier_read_never_replaces_a_newer_snapshot() {
+    use cort::afk_snapshot::{self, Read};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let now = now_ns();
+    afk_snapshot::write(
+        &dir,
+        &away_status(now - 2_000_000, None, now),
+        now - 1_000_000,
+    )
+    .unwrap();
+
+    // A present read that started before the away landed arrives last.
+    afk_snapshot::write(&dir, &afk::fold(vec![], now), now - 5_000_000).unwrap();
+    match afk_snapshot::read(&dir, now_ns()) {
+        Read::Known(s) => {
+            assert!(s.afk, "the older read replaced the newer one: {s:?}");
+            assert_eq!(s.read_at_ns, now - 1_000_000);
+        }
+        other => panic!("expected the newer snapshot, got {other:?}"),
+    }
+
+    // A read that is newer still replaces it.
+    afk_snapshot::write(&dir, &afk::fold(vec![], now), now).unwrap();
+    assert!(matches!(afk_snapshot::read(&dir, now_ns()), Read::Known(s) if !s.afk));
+}
+
+#[test]
+fn a_snapshot_stamped_in_the_future_never_blocks_a_write() {
+    use cort::afk_snapshot::{self, Read};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let now = now_ns();
+    afk_snapshot::write(&dir, &away_status(now, None, now), now + HOUR_NS).unwrap();
+    afk_snapshot::write(&dir, &afk::fold(vec![], now), now).unwrap();
+    match afk_snapshot::read(&dir, now_ns()) {
+        Read::Known(s) => assert!(!s.afk && s.read_at_ns == now, "{s:?}"),
+        other => panic!("expected the write to land, got {other:?}"),
+    }
+}

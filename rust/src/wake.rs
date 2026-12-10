@@ -334,6 +334,9 @@ pub struct WakeResult {
     /// The §7 zonein fields on a compact under the zonein gate (the note flag and age, the
     /// item state counts, the board and scan outcomes). Absent on every other run.
     pub zonein: Option<crate::zonein::ZoneinCounts>,
+    /// The supervisor-presence read's tag for the usage row (`afk|present|unknown|dropped`):
+    /// counts and closed vocabulary only, never presence text.
+    pub afk_line: Option<&'static str>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -900,6 +903,9 @@ pub fn row_fields(result: &WakeResult) -> Value {
             serde_json::to_value(probes).unwrap_or(Value::Null),
         );
     }
+    if let Some(afk_line) = result.afk_line {
+        fields.insert("afk_line".into(), Value::from(afk_line));
+    }
     if let Some(proposal) = result.proposal {
         fields.insert("proposal".into(), Value::from(proposal));
     }
@@ -940,6 +946,7 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         related_hits: 0,
         related_outcome: None,
         zonein: None,
+        afk_line: Some("unknown"),
     }
 }
 
@@ -1058,6 +1065,7 @@ pub fn run(
                 related_hits: 0,
                 related_outcome: None,
                 zonein: None,
+                afk_line: Some("unknown"),
             }
         }
         Err(SessionProjectError::Failed(_)) => return with_source(unavailable("failed"), source),
@@ -2640,21 +2648,65 @@ fn wake(
             (handle, None, crate::zonein::BoardView::skipped())
         }
     };
+    // The presence read rides in the same pipeline (§3): its own statement, its own result.
+    // A missing table among the three required reads provisions once and retries, exactly as
+    // `pipeline_provisioned` did; the presence read alone never provisions -- an SQL error
+    // there drops that read alone and the brief still prints.
     let stmts = [
         role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
         wake_check_store::read_stmt(&project),
+        crate::afk_store::read_stmt(),
     ];
-    let results =
-        pipeline_provisioned(ledger.db(), &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != 3 {
+    let mut as_of_ns = crate::remind_store::now_ns()?;
+    let mut results = ledger
+        .db()
+        .pipeline_each(&stmts)
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    if results.len() != 4 {
         return Err(LedgerError::Message("missing remote wake result".into()));
     }
-    let role_events = role_store::parse_rows(&results[0].rows)?;
-    let handoff_events = handoff_store::parse_rows(&results[1].rows)?;
-    let check_events = wake_check_store::parse_rows(&results[2].rows)?;
+    if results
+        .iter()
+        .take(3)
+        .any(|r| r.as_ref().is_err_and(crate::memory_store::missing_table))
+    {
+        ledger
+            .db()
+            .pipeline(&crate::memory_store::schema_stmts())
+            .map_err(|e| LedgerError::Remote(e.kind))?;
+        as_of_ns = crate::remind_store::now_ns()?;
+        results = ledger
+            .db()
+            .pipeline_each(&stmts)
+            .map_err(|e| LedgerError::Remote(e.kind))?;
+        if results.len() != 4 {
+            return Err(LedgerError::Message("missing remote wake result".into()));
+        }
+    }
+    let mut required = Vec::with_capacity(3);
+    for result in results.iter().take(3) {
+        match result {
+            Ok(stmt) => required.push(stmt),
+            Err(error) => return Err(LedgerError::Remote(error.kind)),
+        }
+    }
+    let role_events = role_store::parse_rows(&required[0].rows)?;
+    let handoff_events = handoff_store::parse_rows(&required[1].rows)?;
+    let check_events = wake_check_store::parse_rows(&required[2].rows)?;
 
     let now = crate::remind_store::now_ns()?;
+    let afk = match &results[3] {
+        Ok(stmt) => crate::afk::PresenceRead::from_rows(&stmt.rows, now),
+        Err(error) if error.kind == ErrorKind::Sql => crate::afk::PresenceRead::Dropped,
+        Err(error) => crate::afk::PresenceRead::Unknown(error.kind.as_str()),
+    };
+    // A successful presence read refreshes the local snapshot (§4) under the same base the
+    // seed file uses; a seam without one (`run_with*`) writes nothing to the host.
+    if let Some(base) = &seed_base {
+        afk.persist(base, as_of_ns);
+    }
+
     let cast = role::fold(role_events, now);
     let handoffs = handoff::fold(handoff_events, now);
     let checks_folded = wake_check::fold(check_events);
@@ -3004,6 +3056,7 @@ fn wake(
         board: &board,
         item_states: item_states.as_deref(),
         zonein_cmd: zonein_only,
+        afk_line: afk.line(),
     };
     let brief = render(&view);
     let json = build_json(&view, source, read_only, &brief);
@@ -3043,6 +3096,7 @@ fn wake(
         related_hits: related.as_ref().map_or(0, |r| r.hits),
         related_outcome: related.as_ref().map(|r| r.outcome),
         zonein,
+        afk_line: Some(afk.tag()),
     };
     Ok(CliWake { json, result })
 }
@@ -3430,6 +3484,8 @@ struct View<'a> {
     item_states: Option<&'a [crate::zonein::ItemState]>,
     /// A `cort zonein` run: only the note and seeded sections print, uncapped (§6).
     zonein_cmd: bool,
+    /// The supervisor-presence line (§3), first in the brief when it prints.
+    afk_line: Option<String>,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -3723,12 +3779,22 @@ fn assemble(head: Vec<String>, sections: Vec<Section>, tail: Vec<String>) -> Str
     }
     out.extend(tail);
     if !fits(size(&out)) {
+        let session_line = out
+            .iter()
+            .find(|line| line.starts_with("session: "))
+            .cloned()
+            .unwrap_or_default();
+        // The presence line heads the brief when it prints, and it is an instruction: keep it.
+        let presence = out.first().filter(|line| line.as_str() != HEADER).cloned();
         out = vec![
             HEADER.to_string(),
-            out.get(1).cloned().unwrap_or_default(),
+            session_line,
             "wake: the brief did not fit; run cort role who".to_string(),
             POINTER.to_string(),
         ];
+        if let Some(line) = presence {
+            out.insert(0, line);
+        }
     }
     out.join("\n")
 }
@@ -3746,11 +3812,13 @@ fn render(view: &View) -> String {
         lines.extend(seeded_section(view).full);
         return lines.join("\n");
     }
-    let head = vec![
-        HEADER.to_string(),
-        format!("session: {}", clean(view.session)),
-        format!("host: {}", clean(view.host)),
-    ];
+    let mut head = Vec::with_capacity(4);
+    if let Some(line) = &view.afk_line {
+        head.push(line.clone());
+    }
+    head.push(HEADER.to_string());
+    head.push(format!("session: {}", clean(view.session)));
+    head.push(format!("host: {}", clean(view.host)));
     let definition = view.role.and_then(|r| view.cast.definitions.get(r));
     let mut sections = vec![
         role_section(view, definition),
@@ -4521,6 +4589,30 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_that_does_not_fit_keeps_the_presence_line_first() {
+        let huge = || vec![Section::fixed(vec!["x".repeat(MAX_BYTES)])];
+        let head = |afk: Option<&str>| {
+            let mut lines: Vec<String> = afk.iter().map(|l| l.to_string()).collect();
+            lines.extend([HEADER.into(), "session: s".into(), "host: h".into()]);
+            lines
+        };
+        let out = assemble(
+            head(Some("supervisor AFK since 01:43")),
+            huge(),
+            vec![POINTER.into()],
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[..3],
+            ["supervisor AFK since 01:43", HEADER, "session: s"]
+        );
+        assert!(lines[3].starts_with("wake: the brief did not fit"), "{out}");
+
+        let out = assemble(head(None), huge(), vec![POINTER.into()]);
+        assert!(out.starts_with(&format!("{HEADER}\nsession: s\n")), "{out}");
+    }
+
+    #[test]
     fn the_last_related_section_is_dropped_first_under_the_caps() {
         // Fill the brief to just under the byte cap with an earlier section, then put the
         // related section last with a hit line that no longer fits: it degrades to nothing
@@ -4734,6 +4826,7 @@ mod tests {
             board: &board,
             item_states: None,
             zonein_cmd: false,
+            afk_line: None,
         };
         let section = related_section(&view);
         assert_eq!(section.full, related.lines);

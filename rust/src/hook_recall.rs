@@ -240,6 +240,7 @@ const DROPPED_REMINDERS: &str = "\nreminders could not be read: cort remind list
 /// project still produces context, and a dropped reminders read says so in one line where the
 /// block would have sat.
 pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> {
+    let afk_line = s.afk.line();
     // The line's bytes come out of the ledger's own budget, and only when it will print, so
     // every other session cuts exactly as it always did.
     let weekend = weekend_review_line(s, now_ns);
@@ -253,7 +254,7 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     let notes = render_notes(&s.notes, s.notes_total);
     let reminders_dropped = s.reminders.is_none();
     let others = reminders.is_some() || questions.is_some() || notes.is_some() || reminders_dropped;
-    if ledger.is_none() && !others && weekend.is_none() {
+    if ledger.is_none() && !others && weekend.is_none() && afk_line.is_none() {
         return None;
     }
     let (mut text, entries) = match ledger {
@@ -290,6 +291,13 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     if let Some((section, shown)) = notes {
         out.text.push_str(&section);
         out.notes = shown;
+    }
+    if let Some(line) = afk_line {
+        out.text = if out.text.is_empty() {
+            line
+        } else {
+            format!("{line}\n{}", out.text)
+        };
     }
     Some(out)
 }
@@ -368,6 +376,7 @@ pub fn session_usage_fields(
     rendered: Option<&SessionRender>,
 ) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
+        ("afk_line", Value::from(s.afk.tag())),
         questions_usage(s),
         reminders_usage(s),
         ("lifecycle", lifecycle_usage(s)),

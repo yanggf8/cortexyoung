@@ -204,7 +204,7 @@ fn pipeline_reads_ledger_and_other_machine_notes_without_writes() {
     assert!(rendered.text.contains("[nohost]"));
     assert!(rendered.text.contains("[host-one]"));
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap()[0].len(), 6);
+    assert_eq!(requests.lock().unwrap()[0].len(), 7);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn missing_notes_schema_retries_ledger_and_creates_nothing() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6, 2]
+        vec![7, 2]
     );
     assert!(requests.lock().unwrap()[1][0].contains("project IN (WITH RECURSIVE"));
     read_only.store(false, Ordering::SeqCst);
@@ -287,7 +287,7 @@ fn missing_host_table_keeps_ledger_and_does_not_create_host_table() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6, 2]
+        vec![7, 2]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -327,7 +327,7 @@ fn missing_alias_table_retries_full_pipeline_and_keeps_notes() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![6, 5]
+        vec![7, 6]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -362,7 +362,7 @@ fn missing_alias_and_notes_tables_retries_unaliased_ledger_only() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![6, 5, 2]
+        vec![7, 6, 2]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -528,7 +528,7 @@ fn notes_failure_without_budget_for_retry_is_timeout() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
 }
 fn config(data: &Path, url: &str) {
@@ -1404,6 +1404,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         lifecycle_hint: None,
     };
     let session = cort::memory_store::SessionRecall {
+        afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall,
         omitted: 0,
         notes,
@@ -1520,6 +1521,7 @@ fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
         .collect();
     let folded = cort::question::fold(events, now_ns(), 14);
     cort::memory_store::SessionRecall {
+        afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall: empty_recall(),
         omitted: 0,
         notes: Vec::new(),
@@ -1540,6 +1542,7 @@ fn folded_reminders(events: Vec<Value>) -> Vec<cort::remind::Reminder> {
 }
 fn remind_session(reminders: Vec<cort::remind::Reminder>) -> cort::memory_store::SessionRecall {
     cort::memory_store::SessionRecall {
+        afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall: empty_recall(),
         omitted: 0,
         notes: Vec::new(),
@@ -1586,7 +1589,7 @@ fn questions_block_follows_ledger_and_precedes_notes() {
     ), "{text}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 6);
+    assert_eq!(requests[0].len(), 7);
     assert!(requests[0][3].contains("project_questions WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -1628,7 +1631,7 @@ fn questions_only_project_still_injects() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6, 2]
+        vec![7, 2]
     );
 }
 
@@ -1664,7 +1667,7 @@ fn missing_questions_table_keeps_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -1699,7 +1702,7 @@ fn notes_failure_keeps_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![6, 2]
+        vec![7, 2]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -1896,7 +1899,7 @@ fn notes_then_questions_failure_keeps_the_ledger() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![6, 1]
+        vec![7, 1]
     );
     assert!(requests[1][0].contains("project_memory"));
 }
@@ -2010,7 +2013,7 @@ fn reminders_read_with_pinned_now() {
     assert_eq!(reminders[2].label, "in 3d");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 6);
+    assert_eq!(requests[0].len(), 7);
     assert!(requests[0][4].contains("project_reminders WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -2045,7 +2048,7 @@ fn reminders_failing_alone_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
 }
 
@@ -2080,7 +2083,7 @@ fn questions_and_reminders_failing_together_keep_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
 }
 
@@ -2112,7 +2115,7 @@ fn notes_and_reminders_failing_together_keep_ledger_and_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![6, 2]
+        vec![7, 2]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -2148,7 +2151,7 @@ fn missing_reminders_table_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -2205,7 +2208,7 @@ fn undecodable_reminder_row_drops_block_not_ledger() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![6]
+        vec![7]
     );
 }
 
@@ -2493,6 +2496,7 @@ fn every_block_full_stays_within_9500_bytes() {
         })
         .collect();
     let session = cort::memory_store::SessionRecall {
+        afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall: MemoryRecall {
             ledger_status: "present".into(),
             sync_status: None,
@@ -3098,7 +3102,7 @@ fn lifecycle_sql_error_drops_only_that_read_and_prints_nothing() {
     assert_eq!(session.notes.len(), 15);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![6]);
+    assert_eq!(request_sizes(&requests), vec![7]);
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(!rendered.text.contains("lifecycle"));
     assert!(!rendered.text.contains("await review"));
@@ -3129,7 +3133,7 @@ fn notes_and_lifecycle_fail_together() {
     assert_eq!(session.recall.hits.len(), 20);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![6, 3]);
+    assert_eq!(request_sizes(&requests), vec![7, 3]);
 }
 
 #[test]
@@ -3146,7 +3150,7 @@ fn notes_failing_alone_keeps_a_lifecycle_that_read() {
     read_only.store(true, Ordering::SeqCst);
     let session = read_session(&db, SAT_NOON);
     assert!(session.lifecycle.as_ref().unwrap().enabled);
-    assert_eq!(request_sizes(&requests), vec![6, 4]);
+    assert_eq!(request_sizes(&requests), vec![7, 4]);
 }
 
 #[test]
@@ -4047,4 +4051,210 @@ fn timed_block_with_the_longest_tail_stays_within_its_budget() {
             .unwrap_or_else(|| panic!("{block}"));
         assert!(text.trim_end_matches('…').len() >= 24, "{line}");
     }
+}
+
+// ---- a2: the supervisor-presence read in the session pipeline ----
+
+fn seed_presence(db: &RemoteDb) {
+    db.execute(
+        "CREATE TABLE supervisor_presence (id TEXT, kind TEXT, at_ns TEXT, until_ns TEXT, note TEXT, quote TEXT, host TEXT, session TEXT, harness TEXT, prompt_sha256 TEXT)",
+        vec![],
+    )
+    .unwrap();
+}
+
+fn seed_presence_away(db: &RemoteDb, at_ns: i128, until_ns: Option<i128>) {
+    seed_presence(db);
+    let until = until_ns.map_or("NULL".to_string(), |n| n.to_string());
+    db.execute(
+        &format!(
+            "INSERT INTO supervisor_presence VALUES ('away000000000001', 'away', '{at_ns}', {until}, NULL, 'gone', 'host', 'sess', 'claude-code', NULL)"
+        ),
+        vec![],
+    )
+    .unwrap();
+}
+
+fn read_presence_session(db: &RemoteDb) -> cort::memory_store::SessionRecall {
+    let temp = tempfile::tempdir().unwrap();
+    cort::memory_store::session_recall_with(
+        temp.path(),
+        db,
+        "self",
+        ("ledger", "origin"),
+        Instant::now(),
+        now_ns(),
+    )
+    .unwrap()
+}
+
+const AFK_SUFFIX: &str =
+    ": file questions with cort question add, do not open a questionnaire, do not stop and wait.";
+
+#[test]
+fn afk_presence_prints_first_in_the_recall_block_and_tags_the_row() {
+    let (db, read_only, requests) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_notes(&db);
+    seed_presence_away(
+        &db,
+        now_ns() - 60_000_000_000,
+        Some(now_ns() + 3_600_000_000_000),
+    );
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    assert_eq!(session.afk.tag(), "afk");
+    // One pipeline request, seven statements: the presence read rides along.
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![7]
+    );
+    let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
+    assert!(
+        rendered.text.starts_with("supervisor AFK since "),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.text.contains(" (until "), "{}", rendered.text);
+    assert!(rendered.text.contains(AFK_SUFFIX), "{}", rendered.text);
+    assert!(rendered.text.contains("[id-24]"), "{}", rendered.text);
+    let fields = cort::hook_recall::session_usage_fields(&session, Some(&rendered));
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| *k == "afk_line" && v == &json!("afk")),
+        "{fields:?}"
+    );
+}
+
+#[test]
+fn afk_presence_present_prints_nothing() {
+    let (db, read_only, _) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_presence(&db);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    assert_eq!(session.afk.tag(), "present");
+    let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
+    assert!(!rendered.text.contains("supervisor"), "{}", rendered.text);
+    let fields = cort::hook_recall::session_usage_fields(&session, Some(&rendered));
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| *k == "afk_line" && v == &json!("present")),
+        "{fields:?}"
+    );
+}
+
+#[test]
+fn afk_presence_sql_error_drops_alone_and_keeps_the_ledger() {
+    let (db, read_only, requests) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_notes(&db);
+    // No supervisor_presence table: the presence statement fails SQL on its own.
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    assert_eq!(session.afk.tag(), "dropped");
+    assert_eq!(session.afk.line(), None);
+    // No retry was spent on it, and the ledger still read.
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![7]
+    );
+    let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
+    assert!(rendered.text.contains("[id-24]"), "{}", rendered.text);
+    assert!(
+        !rendered.text.contains("supervisor AFK"),
+        "{}",
+        rendered.text
+    );
+    assert_eq!(rendered.entries, 20);
+}
+
+#[test]
+fn afk_presence_invalid_row_is_the_unknown_line_not_the_last_state() {
+    let (db, read_only, _) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_presence(&db);
+    db.execute(
+        "INSERT INTO supervisor_presence VALUES ('bad0000000000001', 'away', 'not-a-number', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    assert_eq!(session.afk.tag(), "unknown");
+    let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
+    assert!(
+        rendered
+            .text
+            .starts_with("supervisor: unknown (invalid presence row)"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.text.contains("[id-24]"), "{}", rendered.text);
+}
+
+#[test]
+fn recall_persist_writes_the_snapshot_only_from_a_successful_read() {
+    // Known read: the snapshot lands.
+    let (db, read_only, _) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_presence_away(&db, now_ns() - 60_000_000_000, None);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    let dir = tempfile::tempdir().unwrap();
+    cort::memory_store::persist_recall_reminders(
+        dir.path(),
+        Some("ledger"),
+        None,
+        false,
+        Some(&session),
+        &[],
+        now_ns(),
+    );
+    match cort::afk_snapshot::read(dir.path(), now_ns()) {
+        cort::afk_snapshot::Read::Known(s) => {
+            assert!(s.afk, "{s:?}");
+            assert_eq!(s.away_id.as_deref(), Some("away000000000001"));
+        }
+        other => panic!("expected a known snapshot, got {other:?}"),
+    }
+
+    // Dropped read (no table): nothing is written, the old snapshot would age out.
+    let (db, read_only, _) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_presence_session(&db);
+    assert_eq!(session.afk.tag(), "dropped");
+    let dir = tempfile::tempdir().unwrap();
+    cort::memory_store::persist_recall_reminders(
+        dir.path(),
+        Some("ledger"),
+        None,
+        false,
+        Some(&session),
+        &[],
+        now_ns(),
+    );
+    assert!(
+        !dir.path().join("afk-snapshot.json").exists(),
+        "a dropped presence read wrote a snapshot"
+    );
 }

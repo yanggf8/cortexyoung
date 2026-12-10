@@ -899,6 +899,7 @@ const SESSION_NOTES_COUNT: &str =
 /// reminder fold.
 #[derive(Clone, Debug)]
 pub struct SessionRecall {
+    pub afk: crate::afk::PresenceRead,
     pub recall: MemoryRecall,
     pub omitted: usize,
     pub notes: Vec<notes_upload::NoteBrief>,
@@ -948,6 +949,7 @@ pub fn session_recall_with(
     let mut with_questions = true;
     let mut with_reminders = true;
     let mut with_lifecycle = true;
+    let mut with_afk = true;
     let mut retried_alias = false;
     let result = loop {
         if crate::remote::RECALL_DEADLINE.saturating_sub(started.elapsed())
@@ -1000,6 +1002,11 @@ pub fn session_recall_with(
             ));
             at
         });
+        let afk_step = with_afk.then(|| {
+            let at = statements.len();
+            statements.push(crate::afk_store::read_stmt());
+            at
+        });
         let results = db.pipeline_each(&statements).map_err(|error| error.kind)?;
         // A non-SQL error in any statement is a whole-recall error, even when an earlier
         // optional statement failed with an SQL error this loop would have answered by
@@ -1020,6 +1027,7 @@ pub fn session_recall_with(
         let questions_sql_failed = sql_failed(questions_step);
         let reminders_sql_failed = sql_failed(reminders_step);
         let lifecycle_sql_failed = sql_failed(lifecycle_step);
+        let afk_sql_failed = sql_failed(afk_step);
         // Only SQL failures remain, so the first one's step decides what the loop does about it.
         let Some(step) = results
             .iter()
@@ -1031,6 +1039,7 @@ pub fn session_recall_with(
                 questions_step,
                 reminders_step,
                 lifecycle_step,
+                afk_step,
             );
         };
         match step {
@@ -1046,6 +1055,9 @@ pub fn session_recall_with(
                 if reminders_sql_failed {
                     with_reminders = false;
                 }
+                if afk_sql_failed {
+                    with_afk = false;
+                }
                 if lifecycle_sql_failed {
                     with_lifecycle = false;
                 }
@@ -1055,7 +1067,8 @@ pub fn session_recall_with(
             // none of them retries.
             step if questions_step.is_some_and(|at| at == step)
                 || reminders_step.is_some_and(|at| at == step)
-                || lifecycle_step.is_some_and(|at| at == step) =>
+                || lifecycle_step.is_some_and(|at| at == step)
+                || afk_step.is_some_and(|at| at == step) =>
             {
                 break (
                     results,
@@ -1063,12 +1076,13 @@ pub fn session_recall_with(
                     questions_step,
                     reminders_step,
                     lifecycle_step,
+                    afk_step,
                 );
             }
             _ => return Err(ErrorKind::Sql.into()),
         }
     };
-    let (results, notes_steps, questions_step, reminders_step, lifecycle_step) = result;
+    let (results, notes_steps, questions_step, reminders_step, lifecycle_step, afk_step) = result;
     // The ledger read is required: every failure path for it was taken inside the loop, so
     // here it is the result every other read rests on.
     let rows = match results.first() {
@@ -1176,7 +1190,14 @@ pub fn session_recall_with(
             .collect::<Option<Vec<_>>>()?;
         Some(crate::remind::fold(events, now_ns).reminders)
     });
+    let afk = afk_step
+        .and_then(|at| results.get(at))
+        .and_then(|r| r.as_ref().ok())
+        .map_or(crate::afk::PresenceRead::Dropped, |r| {
+            crate::afk::PresenceRead::from_rows(&r.rows, now_ns)
+        });
     Ok(SessionRecall {
+        afk,
         recall,
         omitted,
         notes: briefs,
@@ -1207,6 +1228,10 @@ pub fn persist_recall_reminders(
     printed: &[crate::remind_snapshot::ShownKey],
     read_at_ns: i128,
 ) {
+    if let Some(session) = session {
+        session.afk.persist(dir, read_at_ns);
+    }
+
     if let (Some(project), Some(session)) = (project, session) {
         if let (Some(reminders), true) = (&session.reminders, session.reminders_full_scope) {
             let snapshot = crate::remind_snapshot::Snapshot::new(
