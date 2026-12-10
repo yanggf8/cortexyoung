@@ -19,6 +19,15 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The default side reads every pre-zonein caller passes: an empty scan and the skipped
+/// board (§6: seams never spawn).
+fn skipped_sides() -> cort::zonein::SideReads {
+    cort::zonein::SideReads::Provided(
+        cort::zonein::ScanInput::default(),
+        cort::zonein::BoardView::skipped(),
+    )
+}
+
 fn now_ns() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,6 +173,7 @@ impl Fixture {
             None,
             no_claim,
             &self.seed_base,
+            skipped_sides(),
         )
     }
 
@@ -401,6 +411,7 @@ fn holder_seed_is_read_only_in_flight_and_gone_once_the_lease_is_released() {
         Duration::from_secs(2),
         Duration::from_secs(5),
         &f.seed_base,
+        skipped_sides(),
     )
     .unwrap();
     let t = text(&cli.result);
@@ -442,6 +453,7 @@ fn holder_seed_is_read_only_in_flight_and_gone_once_the_lease_is_released() {
         Duration::from_secs(2),
         Duration::from_secs(5),
         &f.seed_base,
+        skipped_sides(),
     )
     .unwrap();
     assert!(
@@ -636,6 +648,7 @@ fn a_suspect_screen_ends_the_hook_section_but_the_cli_escalates_to_the_whole_rea
         Duration::from_secs(2),
         Duration::from_secs(5),
         &f.seed_base,
+        skipped_sides(),
     )
     .unwrap();
     let t = text(&cli.result);
@@ -690,6 +703,7 @@ fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
         None,
         None,
         &f.seed_base,
+        skipped_sides(),
     );
     let t = text(&result);
     assert_eq!(result.outcome, "injected");
@@ -941,7 +955,159 @@ fn related_query_skips_a_bare_wake_up_item_for_the_next_snap_item() {
     assert!(!t.contains("none for \"wake-up"), "{t}");
 }
 
+/// The fit test (#21 §4): pressure enough that the note, the handoff and the seeded
+/// sections all degrade, with a card big enough that the role section's full form is the
+/// only thing standing between it and its degraded line. Every section is asserted by a
+/// line only its degraded or its full form can produce, and the brief never falls to
+/// `wake: the brief did not fit`.
+#[test]
+fn brief_at_the_cap_keeps_every_sections_degraded_line() {
+    let f = Fixture::new();
+    // A card at the 600-character field bound: the role section's full form (four long
+    // field lines) is ~2.5 KB, so under the pressure below it still fits whole -- its
+    // degraded `card: N fields set` line must not appear -- while the lease section keeps
+    // its full `if coordinator absent: <text>` line instead of the degraded pointer.
+    let field = |marker: &str| format!("{marker} {}", "x".repeat(600 - marker.len() - 1));
+    f.define("dev", |a| {
+        a.duties = Some(field("duties-marker"));
+        a.keeps = Some(field("keeps-marker"));
+        a.may = Some(field("may-marker"));
+        a.must_not = Some(field("mustnot-marker"));
+        a.answers_to = Some("coordinator".into());
+        a.if_coordinator_absent = Some(field("absent-marker"));
+    });
+    f.claim("dev", "s1");
+    // Twenty snap items at the 300-character bound: the continuation's full form alone
+    // overflows the brief, so it must degrade to its one-line count.
+    let snap_texts: Vec<String> = (0..20)
+        .map(|i| format!("snap work item {i} {}", "s".repeat(280)))
+        .collect();
+    let snap_refs: Vec<&str> = snap_texts.iter().map(String::as_str).collect();
+    f.snap("dev", "s1", &snap_refs);
+    f.add_check();
+    let mut items = Vec::new();
+    for i in 0..8 {
+        let path = f.root().join(format!("fitout{i}.log"));
+        fs::write(&path, "x").unwrap();
+        let mtime = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        items.push(SeedItem {
+            kind: ItemKind::Background,
+            id: format!("q{i}"),
+            text: format!("background q{i}: quiet work {i} {}", "q".repeat(260)),
+            fire_at_ns: None,
+            output_path: Some(path.display().to_string()),
+            zoneout_output_bytes: Some(1),
+            zoneout_output_mtime_ns: Some(mtime),
+        });
+    }
+    let mut seed = Seed {
+        items,
+        // Twelve promised texts at ~300 bytes: the note's full form overflows what the
+        // role and lease sections already spent, so it degrades to its first text plus
+        // count.
+        note: Some(cort::snap_seed::Note {
+            doing: Some("doing the fit work".into()),
+            next: Some("next the fit work".into()),
+            promised: (0..12)
+                .map(|i| format!("promised {i} {}", "p".repeat(290)))
+                .collect(),
+            waiting: vec!["w1".into(), "w2".into()],
+            written_at_ns: now_ns() as i64,
+        }),
+        zoned_out_at_ns: Some(now_ns() as i64),
+        transcript_path: None,
+        note_cleared_at_ns: None,
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut seed).unwrap();
+    let board = cort::zonein::BoardView {
+        outcome: "ok",
+        reason: None,
+        pending: 9,
+        new: 4,
+        plus: false,
+        messages: (0..5)
+            .map(|i| cort::zonein::BoardMessage {
+                board: "ops".into(),
+                id: format!("{i}"),
+                author: "alice".into(),
+                title: format!("board title {i}"),
+                is_new: i == 0,
+            })
+            .collect(),
+    };
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        Source::Compact,
+        Some("glm-5.3"),
+        None,
+        None,
+        &f.seed_base,
+        cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
+    );
+    let t = text(&result);
+    assert!(!t.contains("wake: the brief did not fit"), "{t}");
+    assert!(t.lines().count() <= 60, "{} lines:\n{t}", t.lines().count());
+    assert!(t.len() <= 6000, "{} bytes", t.len());
+    // Every section by a line only one of its forms can produce. Role and lease keep
+    // their full forms (a field line; the absent text itself), and their degraded-only
+    // lines are absent.
+    assert!(t.contains("duties: duties-marker "), "{t}");
+    assert!(!t.contains("card: 5 fields set"), "{t}");
+    assert!(!t.contains("fields set; run cort role show"), "{t}");
+    assert!(t.contains("if coordinator absent: absent-marker "), "{t}");
+    assert!(
+        !t.contains("if coordinator absent: run cort role show"),
+        "{t}"
+    );
+    // Note degraded: first text with its (+15 more; …) parenthesis (16 texts in all);
+    // the full form's `note (written …):` header is gone.
+    assert!(
+        t.contains("note: doing: doing the fit work (+15 more; cort zonein --session s1)"),
+        "{t}"
+    );
+    assert!(!t.contains("note (written "), "{t}");
+    // Handoff degraded: the one-line count, not the full form's `continuation (snap …)`.
+    assert!(
+        t.contains("handoff: continuation (20 items); run cort handoff list"),
+        "{t}"
+    );
+    assert!(!t.contains("handoff: continuation (snap "), "{t}");
+    // Seeded degraded: the counts line (with the board segment inside it); the full
+    // form's header and per-item lines are gone.
+    assert!(
+        t.contains(
+            "zonein: finished 0, running 0, quiet 8, open 0, wake-ups 0; board 9 pending (4 new); cort zonein --session s1"
+        ),
+        "{t}"
+    );
+    assert!(!t.contains("zonein (since "), "{t}");
+    // Checks full: the untrusted line with its `(not run)` wording; the degraded form's
+    // counted repeat is absent.
+    assert!(
+        t.contains("checks: 1 untrusted (not run); run cort wake check list"),
+        "{t}"
+    );
+    assert!(!t.contains("checks: 1 untrusted (1 untrusted)"), "{t}");
+}
+
 impl Fixture {
+    fn define(&self, role: &str, edit: impl FnOnce(&mut cort::role::DefineArgs)) {
+        let mut args = cort::role::DefineArgs {
+            role: role.into(),
+            ..Default::default()
+        };
+        edit(&mut args);
+        role_store::define_with(self.root(), args, None, &self.ledger).unwrap();
+    }
+
     /// One untrusted check, so the brief carries a checks section for the related
     /// section's ordering assertion.
     fn add_check(&self) {

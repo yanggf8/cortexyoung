@@ -331,6 +331,9 @@ pub struct WakeResult {
     /// unavailable|skipped`): counts and a closed vocabulary only, never the query or a hit.
     pub related_hits: usize,
     pub related_outcome: Option<&'static str>,
+    /// The §7 zonein fields on a compact under the zonein gate (the note flag and age, the
+    /// item state counts, the board and scan outcomes). Absent on every other run.
+    pub zonein: Option<crate::zonein::ZoneinCounts>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -913,6 +916,13 @@ pub fn row_fields(result: &WakeResult) -> Value {
         fields.insert("related_outcome".into(), Value::from(outcome));
         fields.insert("related_hits".into(), json!(result.related_hits));
     }
+    if let Some(zonein) = &result.zonein {
+        if let Some(zonein_fields) = zonein.to_value().as_object() {
+            for (key, value) in zonein_fields {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
     Value::Object(fields)
 }
 
@@ -929,6 +939,7 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         seeded_lines: 0,
         related_hits: 0,
         related_outcome: None,
+        zonein: None,
     }
 }
 
@@ -941,7 +952,7 @@ fn with_source(mut result: WakeResult, source: Source) -> WakeResult {
 }
 
 /// The outcome a ledger failure records. Anything that is not a transport kind is `failed`.
-fn failure_outcome(error: &LedgerError) -> &'static str {
+pub(crate) fn failure_outcome(error: &LedgerError) -> &'static str {
     let kind = match error {
         LedgerError::Remote(kind)
         | LedgerError::NotRecorded { kind }
@@ -1010,7 +1021,9 @@ fn clamp_probe_reserve(raw: Option<&str>, watchdog: Duration) -> Duration {
 
 /// The whole hook after the payload is read: configuration, project, one network pipeline, the
 /// lease action, probes, the brief. Every failure is a one-line [`WakeResult`], never an error,
-/// because the hook must never block a session.
+/// because the hook must never block a session. `transcript_path` is the payload's, when it
+/// carries one: the zonein scan's first choice, ahead of the path `hook-snap` stored (§4.1).
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     root: &Path,
     session: Option<&str>,
@@ -1018,6 +1031,7 @@ pub fn run(
     model: Option<&str>,
     harness: &str,
     started: Instant,
+    transcript_path: Option<&str>,
 ) -> WakeResult {
     let Some(session) = session else {
         return with_source(unavailable("no_session_id"), source);
@@ -1043,6 +1057,7 @@ pub fn run(
                 seeded_lines: 0,
                 related_hits: 0,
                 related_outcome: None,
+                zonein: None,
             }
         }
         Err(SessionProjectError::Failed(_)) => return with_source(unavailable("failed"), source),
@@ -1120,6 +1135,9 @@ pub fn run(
         // directory the seed hooks wrote it under.
         Some(crate::data_dir::data_dir()),
         RelatedMode::Hook,
+        crate::zonein::SideReads::Live,
+        transcript_path,
+        false,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
@@ -1152,6 +1170,13 @@ pub fn run_with(
     )
 }
 
+fn skipped_sides() -> crate::zonein::SideReads {
+    crate::zonein::SideReads::Provided(
+        crate::zonein::ScanInput::default(),
+        crate::zonein::BoardView::skipped(),
+    )
+}
+
 /// [`run_with`] with an explicit local [`Trust`] list and probe budgets (test seam).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
@@ -1168,15 +1193,28 @@ pub fn run_with_trust(
     total: Duration,
 ) -> WakeResult {
     run_with_options(
-        ledger, root, session, source, model, explicit, no_claim, None, trust, per_probe, total,
-        None, None,
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        None,
+        trust,
+        per_probe,
+        total,
+        None,
+        None,
+        skipped_sides(),
     )
 }
 
 /// [`run_with`] reading this session's local seed file under `seed_base` (test seam, #19 t4):
 /// the in-memory remote holds the seed event, the file holds the machine-local form, and the
 /// brief must prefer the file. Without a seam the `run_with*` family reads no local file, so
-/// a test can never observe the host's real seeds.
+/// a test can never observe the host's real seeds. `sides` carries the zonein scan and board
+/// results as inputs (§6: a seam never spawns either read).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn run_with_seed(
@@ -1188,6 +1226,7 @@ pub fn run_with_seed(
     explicit: Option<&str>,
     no_claim: Option<&'static str>,
     seed_base: &Path,
+    sides: crate::zonein::SideReads,
 ) -> WakeResult {
     run_with_options(
         ledger,
@@ -1203,6 +1242,42 @@ pub fn run_with_seed(
         probe::TOTAL,
         None,
         Some(seed_base.to_path_buf()),
+        sides,
+    )
+}
+
+/// [`run_with_seed`] naming the harness the hook declared (test seam): the zonein view and
+/// the note section print only for claude-code (or no harness), so this is how a test proves
+/// another harness gets neither (#21 §1, §4).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_seed_harness(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    seed_base: &Path,
+    harness: Option<&str>,
+    sides: crate::zonein::SideReads,
+) -> WakeResult {
+    run_with_options(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        harness,
+        &Trust::empty(),
+        probe::PER_PROBE,
+        probe::TOTAL,
+        None,
+        Some(seed_base.to_path_buf()),
+        sides,
     )
 }
 
@@ -1233,6 +1308,7 @@ pub fn run_with_harness(
         probe::TOTAL,
         None,
         None,
+        skipped_sides(),
     )
 }
 
@@ -1253,6 +1329,7 @@ fn run_with_options(
     total: Duration,
     watchdog: Option<(Instant, Duration)>,
     seed_base: Option<PathBuf>,
+    sides: crate::zonein::SideReads,
 ) -> WakeResult {
     match wake(
         ledger,
@@ -1271,6 +1348,9 @@ fn run_with_options(
         watchdog,
         seed_base,
         RelatedMode::Hook,
+        sides,
+        None,
+        false,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
@@ -1312,6 +1392,9 @@ pub fn run_with_watchdog(
         Some((started, watchdog)),
         None,
         RelatedMode::Hook,
+        skipped_sides(),
+        None,
+        false,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
@@ -1346,6 +1429,9 @@ pub fn run_cli(
         probe::TOTAL,
         // A hand-run brief on this machine reads this session's local seed file too (§3.1).
         Some(crate::data_dir::data_dir()),
+        crate::zonein::SideReads::Live,
+        None,
+        false,
     )
 }
 
@@ -1376,11 +1462,15 @@ pub fn run_cli_with(
         per_probe,
         total,
         None,
+        skipped_sides(),
+        None,
+        false,
     )
 }
 
 /// [`run_cli_with`] reading this session's local seed file under `seed_base` (test seam, #19
-/// t4), so a test never observes the host's real seed files.
+/// t4), so a test never observes the host's real seed files. `sides` carries the zonein scan
+/// and board results as inputs (§6: a seam never spawns either read).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn run_cli_with_seed(
@@ -1395,6 +1485,7 @@ pub fn run_cli_with_seed(
     per_probe: Duration,
     total: Duration,
     seed_base: &Path,
+    sides: crate::zonein::SideReads,
 ) -> Result<CliWake, LedgerError> {
     run_cli_inner(
         ledger,
@@ -1408,6 +1499,68 @@ pub fn run_cli_with_seed(
         per_probe,
         total,
         Some(seed_base.to_path_buf()),
+        sides,
+        None,
+        false,
+    )
+}
+
+/// `cort zonein` against a given ledger (§6): `cort wake --source compact` reduced to the
+/// note and seeded sections, read-only, with the live side reads. The caller
+/// ([`crate::zonein::run`]) degrades a failed read to the local file alone.
+pub fn run_cli_zonein_with(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    seed_base: Option<PathBuf>,
+) -> Result<CliWake, LedgerError> {
+    // The real local trust list, as `cort wake` loads it: the zonein-only guard in `wake`
+    // is what keeps a trusted check or handoff probe from running here (§12.7), and a test
+    // with a trusted sentinel probe proves the guard, not an empty trust list, does it.
+    let (trust, trust_invalid) = load_trust();
+    run_cli_inner(
+        ledger,
+        root,
+        session,
+        None,
+        false,
+        Source::Compact,
+        &trust,
+        trust_invalid.as_deref(),
+        probe::PER_PROBE,
+        probe::TOTAL,
+        seed_base,
+        crate::zonein::SideReads::Live,
+        None,
+        true,
+    )
+}
+
+/// [`run_cli_zonein_with`] with the side reads as inputs (test seam, §6).
+#[doc(hidden)]
+pub fn run_cli_zonein_with_seed(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    seed_base: &Path,
+    sides: crate::zonein::SideReads,
+) -> Result<CliWake, LedgerError> {
+    let trust = Trust::empty();
+    run_cli_inner(
+        ledger,
+        root,
+        session,
+        None,
+        false,
+        Source::Compact,
+        &trust,
+        None,
+        probe::PER_PROBE,
+        probe::TOTAL,
+        Some(seed_base.to_path_buf()),
+        sides,
+        None,
+        true,
     )
 }
 
@@ -1424,11 +1577,14 @@ fn run_cli_inner(
     per_probe: Duration,
     total: Duration,
     seed_base: Option<PathBuf>,
+    sides: crate::zonein::SideReads,
+    transcript_path: Option<&str>,
+    zonein_only: bool,
 ) -> Result<CliWake, LedgerError> {
     if let Some(role) = role {
         role::check_role_name(role)?;
     }
-    let read_only = !(role.is_some() && claim);
+    let read_only = zonein_only || !(role.is_some() && claim);
     // A hand-run `cort wake` has no harness filter: its reader is a human or the agent the brief
     // is for, so the accept line prints for it too (#19 §13.5).
     wake(
@@ -1448,6 +1604,9 @@ fn run_cli_inner(
         None,
         seed_base,
         RelatedMode::Cli,
+        sides,
+        transcript_path,
+        zonein_only,
     )
 }
 
@@ -2296,8 +2455,10 @@ struct OwnSeed {
     /// note, else none after an explicit clear, else the database seed's note (the fallback
     /// when the file is missing, and the fallback a note-less file still resolves to).
     /// Rendered by the zonein view (z3); carried here so the brief never re-reads.
-    #[allow(dead_code)]
     note: Option<crate::snap_seed::Note>,
+    /// The local file's zoneout stamp (§4.1, §5); `None` on a seed that came from the
+    /// database, whose stamp never left the machine that wrote it.
+    zoned_out_at_ns: Option<i64>,
 }
 
 /// Another session's current seed on the role, shown read-only (§3.1).
@@ -2444,6 +2605,9 @@ fn wake(
     watchdog: Option<(Instant, Duration)>,
     seed_base: Option<PathBuf>,
     related_mode: RelatedMode,
+    sides: crate::zonein::SideReads,
+    transcript_path: Option<&str>,
+    zonein_only: bool,
 ) -> Result<CliWake, LedgerError> {
     // Process-start estimate for the related-memory budget when the caller carries no
     // watchdog (the `run_with*` seams): the search then has the whole wake deadline left.
@@ -2453,6 +2617,29 @@ fn wake(
     // The trimmed identity session is the canonical one every lookup below uses
     // (the local seed file and the db seed event included), never the raw argument.
     let session = identity.session.as_str();
+    // The zonein side reads (§6): `Live` starts the transcript scan thread here -- after the
+    // project and identity, before the main network read -- only on compact under the
+    // zonein gate, so the read overlaps the pipeline instead of following it. The board part
+    // is `skipped` in z3 on every live path; `Provided` spawns nothing.
+    let (mut live_scan, mut provided_scan, board) = match sides {
+        crate::zonein::SideReads::Provided(scan, board) => (None, Some(scan), board),
+        crate::zonein::SideReads::Live => {
+            let handle = (source == Source::Compact && zonein_gate(source, harness)).then(|| {
+                let stored = seed_base.as_ref().and_then(|base| {
+                    crate::seed_store::read_seed(base, session)
+                        .and_then(|(seed, _bytes)| seed.transcript_path)
+                });
+                let path = transcript_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map(str::to_string)
+                    .or(stored);
+                let started = Instant::now();
+                let rx = crate::zonein::spawn_scan(path, started);
+                (started, rx)
+            });
+            (handle, None, crate::zonein::BoardView::skipped())
+        }
+    };
     let stmts = [
         role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
@@ -2636,12 +2823,14 @@ fn wake(
             Some((seed, _bytes)) => {
                 let note = crate::snap_seed::resolve_note(Some(&seed), db_note.as_ref());
                 Some(OwnSeed {
+                    zoned_out_at_ns: seed.zoned_out_at_ns,
                     items: seed.items,
                     from_local: true,
                     note,
                 })
             }
             None => handoff::current_seed(&handoffs, &identity.session).map(|seed| OwnSeed {
+                zoned_out_at_ns: None,
                 items: seed
                     .items
                     .iter()
@@ -2655,9 +2844,24 @@ fn wake(
         None
     };
 
+    // The scan thread has overlapped the main read; join it now, before rendering (§6): up
+    // to 2500 ms from its start, after which it counts as no lines with a `timeout` outcome.
+    let scan = match live_scan.take() {
+        Some((started, rx)) => {
+            crate::zonein::join_scan(&rx, started, crate::zonein::SCAN_JOIN_BOUND)
+        }
+        None => provided_scan.take().unwrap_or_default(),
+    };
+
     // Targeted recall runs after the main read (and the lease step its adoption view depends
     // on) and before the probes (§5); the probe budget is then recomputed exactly as before.
-    let related = related_query(source, &handoff_view, own_seed.as_ref()).map(|query| {
+    // `cort zonein` prints only the note and seeded sections, so neither recall nor probes run.
+    let related = if zonein_only {
+        None
+    } else {
+        related_query(source, &handoff_view, own_seed.as_ref())
+    }
+    .map(|query| {
         run_related(
             ledger,
             root,
@@ -2700,7 +2904,7 @@ fn wake(
             expect: c.expect.clone(),
         })
         .collect();
-    let check_results = if check_specs.is_empty() {
+    let check_results = if zonein_only || check_specs.is_empty() {
         Vec::new()
     } else {
         probe::run_probes(root, &check_specs, trust, per_probe, probe_total)
@@ -2734,7 +2938,7 @@ fn wake(
             })
             .collect(),
     };
-    let handoff_probe_results = if handoff_probes.is_empty() {
+    let handoff_probe_results = if zonein_only || handoff_probes.is_empty() {
         Vec::new()
     } else {
         probe::run_probes(root, &handoff_probes, trust, per_probe, remaining)
@@ -2758,6 +2962,23 @@ fn wake(
     }
     let probes = (counts.total() > 0).then_some(counts);
 
+    // Classify this session's stamped seed items once (§5): the zonein lines and the §7
+    // counts below share the result, so each output file is statted once per brief.
+    let item_states: Option<Vec<crate::zonein::ItemState>> =
+        if source == Source::Compact && zonein_gate(source, harness) {
+            own_seed
+                .as_ref()
+                .filter(|seed| seed.zoned_out_at_ns.is_some())
+                .map(|seed| {
+                    seed.items
+                        .iter()
+                        .map(|item| crate::zonein::classify(item, &scan.ends))
+                        .collect()
+                })
+        } else {
+            None
+        };
+
     let view = View {
         session,
         host: &identity.host,
@@ -2778,9 +2999,29 @@ fn wake(
         source,
         own_seed: own_seed.as_ref(),
         related: related.as_ref(),
+        harness,
+        scan: &scan,
+        board: &board,
+        item_states: item_states.as_deref(),
+        zonein_cmd: zonein_only,
     };
     let brief = render(&view);
     let json = build_json(&view, source, read_only, &brief);
+    // The §7 zonein fields (§12.11): on compact under the gate only. The item state counts
+    // and `scan_outcome` ride along only with a stamped seed -- no stamp, no seed, or a
+    // non-compact source means no scan was attempted for the record.
+    let zonein = (source == Source::Compact && zonein_gate(source, harness)).then(|| {
+        let stamped = own_seed
+            .as_ref()
+            .is_some_and(|seed| seed.zoned_out_at_ns.is_some());
+        crate::zonein::build_counts_with_states(
+            own_seed.as_ref().and_then(|seed| seed.note.as_ref()),
+            item_states.as_deref(),
+            &board,
+            stamped.then_some(scan.outcome),
+            now,
+        )
+    });
     // Seeded items the brief's full forms show (at most `MAX_SEEDED_LINES` per seed block):
     // a degraded section shows fewer, as probe counts already do.
     let seeded_lines = own_seed
@@ -2801,6 +3042,7 @@ fn wake(
         seeded_lines,
         related_hits: related.as_ref().map_or(0, |r| r.hits),
         related_outcome: related.as_ref().map(|r| r.outcome),
+        zonein,
     };
     Ok(CliWake { json, result })
 }
@@ -3021,7 +3263,62 @@ fn run_related(
 /// (a directory, a symlink -- metadata is read with `symlink_metadata`, never followed)
 /// says `unavailable` rather than no line: the seed recorded a path, and the reader should
 /// see that no regular file backs it instead of wondering whether one was looked for.
-fn output_line(path: &str) -> String {
+/// #19's seeded section lines (full and degraded), the one rendering shared by the brief's
+/// seeded section and the zonein view's no-stamp branch (§4). Empty items yield only the
+/// `snap: none` line when `show_snap_none`; a background item from the local file gets its
+/// `output:` line; the hook's brief caps at [`MAX_SEEDED_LINES`] unless `uncapped`.
+pub(crate) fn seeded_items_lines(
+    items: &[crate::snap_seed::SeedItem],
+    from_local: bool,
+    continuing_no_role: bool,
+    show_snap_none: bool,
+    uncapped: bool,
+) -> (Vec<String>, Vec<String>) {
+    if items.is_empty() {
+        let lines: Vec<String> = if show_snap_none {
+            vec![crate::zonein::SNAP_NONE_LINE.to_string()]
+        } else {
+            Vec::new()
+        };
+        return (lines.clone(), lines);
+    }
+    let cap = if uncapped {
+        usize::MAX
+    } else {
+        MAX_SEEDED_LINES
+    };
+    let mut full = vec![if continuing_no_role {
+        "continuing (no role)".to_string()
+    } else {
+        "seeded:".to_string()
+    }];
+    for item in items.iter().take(cap) {
+        full.push(format!("- {}", clean(&item.text)));
+        if from_local && item.kind == crate::snap_seed::ItemKind::Background {
+            if let Some(path) = item.output_path.as_ref().filter(|p| !p.trim().is_empty()) {
+                full.push(output_line(path));
+            }
+        }
+    }
+    if items.len() > cap {
+        full.push(format!(
+            "seeded: {} of {} shown; run cort handoff list",
+            MAX_SEEDED_LINES,
+            items.len()
+        ));
+    }
+    let mut degraded = Vec::new();
+    if continuing_no_role {
+        degraded.push("continuing (no role)".to_string());
+    }
+    degraded.push(format!(
+        "seeded: {} items; run cort handoff list",
+        items.len()
+    ));
+    (full, degraded)
+}
+
+pub(crate) fn output_line(path: &str) -> String {
     match output_meta(path) {
         Some((bytes, hhmm)) => format!("output: {} ({bytes} bytes, modified {hhmm})", clean(path)),
         None => format!("output: {} (unavailable)", clean(path)),
@@ -3122,6 +3419,17 @@ struct View<'a> {
     own_seed: Option<&'a OwnSeed>,
     /// The related-memory section; `None` when no item could form its query.
     related: Option<&'a Related>,
+    /// The harness the hook declared (`None` for a hand-run CLI brief): the zonein view and
+    /// the note section print only for claude-code or no harness (§4).
+    harness: Option<&'a str>,
+    /// The zonein scan and board inputs (§6), joined before rendering.
+    scan: &'a crate::zonein::ScanInput,
+    board: &'a crate::zonein::BoardView,
+    /// This session's seed items classified once (§5): the zonein lines and the §7 counts
+    /// share it, so each output file is statted once per brief.
+    item_states: Option<&'a [crate::zonein::ItemState]>,
+    /// A `cort zonein` run: only the note and seeded sections print, uncapped (§6).
+    zonein_cmd: bool,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -3279,7 +3587,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
 
 /// One value out of the shared database, safe to print on one line: control characters (and the
 /// two Unicode line separators) become spaces.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
@@ -3329,7 +3637,7 @@ fn accept_command(role: &str, session: &str, host: &str, card_missing: bool) -> 
 /// `--flag value` for display. A value `clean` would alter (a control or line-separator character)
 /// cannot be printed as itself, so the placeholder stands in; a value starting with `-` is joined
 /// as `--flag=value` so clap does not read it as an option.
-fn flag_arg(flag: &str, value: &str, placeholder: &str) -> String {
+pub(crate) fn flag_arg(flag: &str, value: &str, placeholder: &str) -> String {
     if clean(value) != value {
         format!("{flag} {placeholder}")
     } else if value.starts_with('-') {
@@ -3425,7 +3733,19 @@ fn assemble(head: Vec<String>, sections: Vec<Section>, tail: Vec<String>) -> Str
     out.join("\n")
 }
 
+/// The zonein gate (§4): the note section and the zonein view print on compact/resume only
+/// under claude-code, or no harness (`cort wake`/`cort zonein` by hand). Never codex/kimi.
+fn zonein_gate(source: Source, harness: Option<&str>) -> bool {
+    source.continues() && harness.is_none_or(|h| h == "claude-code")
+}
+
 fn render(view: &View) -> String {
+    // `cort zonein` (§6): only the note and seeded sections, in their full forms, uncapped.
+    if view.zonein_cmd {
+        let mut lines = note_section(view).full;
+        lines.extend(seeded_section(view).full);
+        return lines.join("\n");
+    }
     let head = vec![
         HEADER.to_string(),
         format!("session: {}", clean(view.session)),
@@ -3435,6 +3755,7 @@ fn render(view: &View) -> String {
     let mut sections = vec![
         role_section(view, definition),
         lease_section(view, definition),
+        note_section(view),
         handoff_section(view),
         seeded_section(view),
         checks_section(view),
@@ -3443,6 +3764,25 @@ fn render(view: &View) -> String {
     ];
     sections.retain(|s| !s.full.is_empty());
     assemble(head, sections, vec![POINTER.to_string()])
+}
+
+/// The `note` section (§4), between `lease` and `handoff`: on compact and resume under the
+/// zonein gate, never on startup/clear. With no note, compact says so plainly and resume
+/// prints nothing; `cort zonein` with no seed at all reads `note: none` (§6).
+fn note_section(view: &View) -> Section {
+    if !zonein_gate(view.source, view.harness) {
+        return Section::fixed(Vec::new());
+    }
+    let no_note_line = if view.zonein_cmd && view.own_seed.is_none() {
+        Some("note: none")
+    } else if view.source == Source::Compact {
+        Some("note: none written before this compact")
+    } else {
+        None
+    };
+    let note = view.own_seed.and_then(|seed| seed.note.as_ref());
+    let (full, degraded) = crate::zonein::render_note_section(note, view.session, no_note_line);
+    Section { full, degraded }
 }
 
 fn handoff_section(view: &View) -> Section {
@@ -3602,57 +3942,66 @@ fn handoff_section(view: &View) -> Section {
 /// neither snap items nor a seed of its own, a role this session holds gets the §2
 /// `snap: none` line (§13.5: compact/resume only) -- other sessions' adoptable items
 /// offered in the handoff section do not suppress it.
+///
+/// On compact under the zonein gate the section is the zonein view instead (#21 §4): with a
+/// stamp, each item in its liveness state plus the board part; without one, these #19 lines
+/// with the `during compact: unknown` tail. Resume and a non-claude-code harness keep #19's
+/// lines (resume still gets the note section). `snap: none` never prints when a note exists
+/// under the gate, nor in the stamped zonein view; it still prints on a compact without a
+/// stamp and without a note, and on resume.
 fn seeded_section(view: &View) -> Section {
+    let gate = zonein_gate(view.source, view.harness);
+    let note_shown =
+        gate && crate::zonein::has_note(view.own_seed.and_then(|seed| seed.note.as_ref()));
+    // `cort zonein` with no seed anywhere (§6): the board part still prints.
+    if view.zonein_cmd && view.own_seed.is_none() {
+        let mut full = vec!["zonein: no seed for this session".to_string()];
+        full.extend(crate::zonein::board_lines(view.board, false));
+        return Section::fixed(full);
+    }
+    let own_snap_empty = match view.handoff {
+        HandoffView::Continuation { snap, .. } => snap.items.is_empty(),
+        HandoffView::Adoption { .. } | HandoffView::None => true,
+    };
+    if gate && view.source == Source::Compact {
+        let show_snap_none = view.role.is_some()
+            && own_snap_empty
+            && view.own_seed.is_none_or(|seed| seed.items.is_empty())
+            && !note_shown;
+        let (full, degraded) = crate::zonein::seeded_section_lines(&crate::zonein::SeededRender {
+            items: view.own_seed.map_or(&[][..], |seed| seed.items.as_slice()),
+            from_local: view.own_seed.is_some_and(|seed| seed.from_local),
+            stamp_ns: view.own_seed.and_then(|seed| seed.zoned_out_at_ns),
+            ends: &view.scan.ends,
+            states: view.item_states,
+            board: view.board,
+            session: view.session,
+            continuing_no_role: view.role.is_none(),
+            show_snap_none,
+            uncapped: view.zonein_cmd,
+        });
+        return Section { full, degraded };
+    }
     let own = view.own_seed.filter(|seed| !seed.items.is_empty());
     let Some(seed) = own else {
         // Only this session's own snap counts here: an adoption view is other
         // sessions' (or a slept earlier epoch's) items, never this session's snap.
-        let own_snap_empty = match view.handoff {
-            HandoffView::Continuation { snap, .. } => snap.items.is_empty(),
-            HandoffView::Adoption { .. } | HandoffView::None => true,
-        };
         let show_snap_none = view.source.continues()
             && view.role.is_some()
             && own_snap_empty
-            && view.own_seed.is_none_or(|seed| seed.items.is_empty());
-        return Section::fixed(if show_snap_none {
-            vec![
-                "snap: none for this session yet; run cort snap --item \"<text>\" for work the transcript cannot show"
-                    .to_string(),
-            ]
-        } else {
-            Vec::new()
-        });
+            && view.own_seed.is_none_or(|seed| seed.items.is_empty())
+            && !note_shown;
+        let (full, _) = seeded_items_lines(&[], false, false, show_snap_none, false);
+        return Section::fixed(full);
     };
     let continuing_no_role = view.source.continues() && view.role.is_none();
-    let mut full = vec![if continuing_no_role {
-        "continuing (no role)".to_string()
-    } else {
-        "seeded:".to_string()
-    }];
-    for item in seed.items.iter().take(MAX_SEEDED_LINES) {
-        full.push(format!("- {}", clean(&item.text)));
-        if seed.from_local && item.kind == crate::snap_seed::ItemKind::Background {
-            if let Some(path) = item.output_path.as_ref().filter(|p| !p.trim().is_empty()) {
-                full.push(output_line(path));
-            }
-        }
-    }
-    if seed.items.len() > MAX_SEEDED_LINES {
-        full.push(format!(
-            "seeded: {} of {} shown; run cort handoff list",
-            MAX_SEEDED_LINES,
-            seed.items.len()
-        ));
-    }
-    let mut degraded = Vec::new();
-    if continuing_no_role {
-        degraded.push("continuing (no role)".to_string());
-    }
-    degraded.push(format!(
-        "seeded: {} items; run cort handoff list",
-        seed.items.len()
-    ));
+    let (full, degraded) = seeded_items_lines(
+        &seed.items,
+        seed.from_local,
+        continuing_no_role,
+        false,
+        false,
+    );
     Section { full, degraded }
 }
 
@@ -4218,6 +4567,7 @@ mod tests {
             items: vec![bg("t1", "background t1: seeded words here")],
             from_local: true,
             note: None,
+            zoned_out_at_ns: None,
         };
         // A bare background item (empty after stripping) is skipped for the next snap item,
         // and a wake-up prefix strips the same way; the query is cut at twelve words.
@@ -4357,6 +4707,8 @@ mod tests {
             hits: 1,
             outcome: "hits",
         };
+        let scan = crate::zonein::ScanInput::default();
+        let board = crate::zonein::BoardView::skipped();
         let view = View {
             session: "s",
             host: "h",
@@ -4377,6 +4729,11 @@ mod tests {
             source: Source::Compact,
             own_seed: None,
             related: Some(&related),
+            harness: None,
+            scan: &scan,
+            board: &board,
+            item_states: None,
+            zonein_cmd: false,
         };
         let section = related_section(&view);
         assert_eq!(section.full, related.lines);
