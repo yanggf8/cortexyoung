@@ -254,11 +254,13 @@ own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row
 probe group before exit). It claims only a post nobody holds: a stale holder is reported, never taken
 (and its in-flight snap items stay with it until an explicit takeover), and headless sessions or
 `CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. `Snap` (`PreCompact`, `hook-snap`, 5 s)
-carries forward active snap items for each held role (writing nothing to the database when none are
-held or there is nothing to carry forward), and `Sleep` (`SessionEnd`, `hook-sleep`, 5 s) writes an
-`unhandled` sleep for unslept snapped items and the seed's open items and releases the session's
-leases in one pipeline (writing no empty sleep when a session has neither); both run under a 4 s network deadline
-and 4.5 s watchdog (derived from the 5 s limit; to be measured on the fleet later), print `{}`, exit 0, and record a `v: 1` usage row.
+carries forward active snap items for each held role (writing nothing to the database when no role is
+held; with a held role it may still write a `seed` event even when there are no snap items to carry
+forward), and `Sleep` (`SessionEnd`, `hook-sleep`, 5 s) writes an `unhandled` sleep for unslept
+snapped items and the seed's open items and releases the session's leases in one pipeline (writing no
+empty sleep when a session has neither); both run under a 4 s network deadline and 4.5 s watchdog
+(derived from the 5 s limit; to be measured on the fleet later), print `{}`, exit 0, and record a
+`v: 1` usage row.
 `Snap` also captures a local-first seed of the session's open background work (a `seed` event in the
 shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
 and `Wake` proposes a default role with one `accept:` line instead of asking the human — an

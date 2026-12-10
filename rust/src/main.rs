@@ -143,7 +143,7 @@ fn role_usage_value() -> Value {
     verbs_usage_value(
         RoleArgs::command(),
         "cort role",
-        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale and undefine removes it (only when no host is assigned and no lease is held); the coordinator lease belongs only to the role named exactly `coordinator` (the exact name is the only way it is recognised); --answers-to takes a role name (same pattern as role names), not a person; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign, undefine and releasing another session's lease need the live coordinator lease or --as human. --as also takes agent-proposal on define, claim, assign, unassign, undefine and release: an agent proposal may define a role with no card, claim a role nobody holds and assign it to its own host, and may never unassign, undefine or release another session's lease.",
+        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale and undefine removes it (only when no host is assigned and no lease is held); the coordinator lease belongs only to the role named exactly `coordinator` (the exact name is the only way it is recognised); --answers-to takes a role name (same pattern as role names), not a person; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign (without `--as agent-proposal`), unassign, undefine and releasing another session's lease need the live coordinator lease or --as human. --as also takes agent-proposal on define, claim, assign, unassign, undefine and release: an agent proposal may define a role with no card or claim a role nobody holds; assign with `--as agent-proposal` takes its own path instead (own host only, with the session holding the role's live lease). An agent proposal may never unassign, undefine or release another session's lease.",
     )
 }
 
@@ -2719,11 +2719,13 @@ fn cmd_hook_snap(
     })
 }
 
-/// `SessionEnd` (`hook-sleep`): if the session's last handoff event is not already a sleep, write
-/// a sleep with its last snap's items marked `unhandled` plus its seeded items for each role it
-/// still holds (leaving out items another session already adopted or dropped), and release every
-/// lease the session holds, all in one pipeline. No empty sleep is written when the session never
-/// snapped, has no seed items to hand over, or has nothing left to hand over.
+/// `SessionEnd` (`hook-sleep`): write a sleep with its last snap's items marked `unhandled`
+/// only when its last handoff event is not already a sleep, plus its seeded items not already
+/// in the session's latest sleep for each role it still holds — seeded items are slept even
+/// when the last handoff event is already a sleep (leaving out items another session already
+/// adopted or dropped) — and release every lease the session holds, all in one pipeline. No
+/// empty sleep is written when the session never snapped, has no seed items to hand over, or
+/// has nothing left to hand over.
 fn cmd_hook_sleep(
     args: &[String],
     usage: &mut UsageEvent,

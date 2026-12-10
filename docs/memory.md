@@ -484,20 +484,23 @@ machine on an older cort never shows reminders, so upgrade every machine that sh
 where each role should live, and one lease per role. Events are append-only rows in
 `project_roles` in the ledger database, scoped to the project id and its aliases and written
 through the same checked-write path as reminders (`outcome_unknown` on a lost response). A
-`define` replaces the previous card of that role wholesale — a field not given is absent, not
-inherited. Role names are `[a-z0-9][a-z0-9-]{0,39}`; `coordinator` is an ordinary role name the
+plain `define` replaces the previous card of that role wholesale — a field not given is absent, not
+inherited; an `--as agent-proposal` define is refused when a card already stands (Session wake below).
+Role names are `[a-z0-9][a-z0-9-]{0,39}`; `coordinator` is an ordinary role name the
 authority rules hang on. `--priority` is an integer that defaults to 100: when several placed
 roles could resolve for one host, lower priority sorts first, ties break by the role's first
 define time and then by name, and a placement with no definition sorts last.
 
 ```sh
 cort role define dev --duties "ship the CLI" --model glm-5.3 --account yanggf [--stale-after 30]
-                      [--priority 100]
+                      [--priority 100] [--as human|agent-proposal]
 cort role show [dev]                  # the cast list, or one role card
-cort role assign dev --host nuc       # needs the live coordinator lease or --as human
+cort role assign dev --host nuc [--as human|agent-proposal]
+                                      # needs the live coordinator lease or --as human;
+                                      # --as agent-proposal takes its own path (Authority below)
 cort role unassign dev --host nuc
 cort role undefine dev                 # card removed; refused while a host is assigned or a lease is held
-cort role claim dev [--session S] [--model M] [--account A]
+cort role claim dev [--session S] [--model M] [--account A] [--as human|agent-proposal]
 cort role release dev [--session S] [--why T] [--holder S]
 cort role renew [--session S] [--background]   # one renew per role this session still holds
 cort role who                          # role, session, host, model, account, live|stale, drift
@@ -512,14 +515,18 @@ cort role who                          # role, session, host, model, account, li
   while `now - last_seen < stale_after` minutes (`--stale-after` on the define, default 30),
   stale after, released by a `release` (or a sleep, which the handoff verbs write). A claim on a
   live lease held by another session is refused (`role_held` with the holder, its host and last
-  seen); a claim on a stale one succeeds and is reported as a takeover. Concurrency: a claim
+  seen); a claim on a stale one succeeds and is reported as a takeover. An `--as agent-proposal`
+  claim is narrower: it refuses any unreleased lease of another session, live or stale
+  (`role_proposal_refused`; a takeover still needs a human), and is refused before writing when
+  another host carries the role. Concurrency: a claim
   writes, re-reads and folds the role's events in `(recorded_at, id)` order as one state machine:
   a claim takes the lease when there is no holder, the claimant already holds it, or the holder
   is stale at the claim's instant (a takeover ends the previous tenure); a claim against a live
   holder is rejected, and its writer releases it and reports `role_held`. A renew or release by a
   session that is not the holder is ignored. Order is each writer's own wall clock, so a lagging
   machine's events sort earlier. A session never holds two roles: a **live** lease on another role
-  refuses a claim (`role_not_permitted`), a stale one is released first (`superseded_by_claim`).
+  refuses a claim (`role_not_permitted`, or `role_proposal_refused` under `--as agent-proposal`),
+  a stale one is released first (`superseded_by_claim`).
   If a loser's release cannot be written the error says its claim IS written and names
   `cort role release <role> --session <s>`. `--stale-after` is 1..=1440 minutes and `--priority`
   0..=1000000. A renew is
@@ -527,11 +534,14 @@ cort role who                          # role, session, host, model, account, li
   `stale-after` with nobody taking over; a lease another session took over is never renewed.
 - **Drift.** A live lease whose model or account differs from the role's profile, when the
   profile names the field. Shown in `who`, never enforced.
-- **Undefine.** `undefine <role>` writes an `undefine` event (same authority as assign) that removes the card; it is refused with `role_not_defined` for a role without a card and with `role_undefine_blocked` while any host is assigned or any lease is live or stale, listing every blocker. A later `define` creates the card afresh. A cort older than this reads the event as unknown and still shows the card. The coordinator lease belongs only to the role named exactly `coordinator`; `define` of a name that merely contains it succeeds with a `hint`.
-- **Authority.** Assign, unassign, undefine and releasing another session's lease (via `--holder`) are
-  refused unless the acting session holds the live `coordinator` lease or `--as human` is given
-  (recorded on the event, not verified). Releasing one's own lease needs no authority; a lease
-  nobody holds refuses a release with `role_not_held`.
+- **Undefine.** `undefine <role>` writes an `undefine` event (the assign authority without `--as agent-proposal`: the live coordinator lease or `--as human`; an agent proposal may never undefine) that removes the card; it is refused with `role_not_defined` for a role without a card and with `role_undefine_blocked` while any host is assigned or any lease is live or stale, listing every blocker. A later `define` creates the card afresh. A cort older than this reads the event as unknown and still shows the card. The coordinator lease belongs only to the role named exactly `coordinator`; `define` of a name that merely contains it succeeds with a `hint`.
+- **Authority.** Assign (without `--as agent-proposal`), unassign, undefine and releasing another
+  session's lease (via `--holder`) are refused unless the acting session holds the live
+  `coordinator` lease or `--as human` is given (recorded on the event, not verified).
+  `assign --as agent-proposal` takes its own path instead — own host only, the given session
+  holding the role's live lease, and no other host carrying the role — and never authorizes
+  unassign, undefine or releasing another session's lease. Releasing one's own lease needs no
+  authority; a lease nobody holds refuses a release with `role_not_held`.
 - `renew --background` prints nothing and exits 0 on every path (a hook kicks it).
   `cort role --help` lists every verb with its options, rendered from the parser.
 
@@ -778,11 +788,12 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   before. It never writes an empty sleep for a session that never snapped and has no seed items
   to hand over. The sleep holds at most 20 items: snap items first, then seed items; the number
   left out goes into the sleep's `why` (`<n> items left out: cap 20`) and into the usage row.
-  Seed hand-over goes only to roles still held at the end; a session that lost its role while
-  away keeps its local seed, and its role-scoped `seed` event stays under the role it held. The
-  sleep(s) and the release of every lease the session holds (`why: "sleep"`) go out in one
-  checked pipeline (reporting `partial` when a sleep landed and a release did not); the local
-  seed file is then removed when its bytes are unchanged, on every path. With no transcript, no
+  Seed hand-over goes only to roles still held at the end. During the session (at compact or
+  resume) a session that lost its role keeps its local seed, and its role-scoped `seed` event
+  stays under the role it held; `hook-sleep` removes the local seed file when its bytes are
+  unchanged, on every path, role or not. The sleep(s) and the release of every lease the session
+  holds (`why: "sleep"`) go out in one checked pipeline (reporting `partial` when a sleep landed
+  and a release did not). With no transcript, no
   local file and no seed event there is nothing extra to hand over, and the existing sleep and
   release are never delayed or skipped because of the seed. It prints `{}`, exits 0, and records
   `{"hook":"<outcome>","v":1}` plus the seed counts below.
