@@ -60,40 +60,51 @@ fn cell_text(row: &[Cell], index: usize) -> Option<String> {
     }
 }
 
-fn cell_ns(row: &[Cell], index: usize) -> Option<i128> {
+fn invalid_row() -> LedgerError {
+    LedgerError::Message("invalid remote supervisor_presence row".into())
+}
+
+/// A required nanosecond column: an integer, or decimal text that parses.
+/// Anything else (a null, a missing cell, unparseable text) is invalid.
+fn cell_ns(row: &[Cell], index: usize) -> Result<i128, LedgerError> {
     match row.get(index) {
-        Some(Cell::Int(n)) => Some(i128::from(*n)),
-        Some(Cell::Text(text)) => text.parse().ok(),
-        _ => None,
+        Some(Cell::Int(n)) => Ok(i128::from(*n)),
+        Some(Cell::Text(text)) => text.parse().map_err(|_| invalid_row()),
+        _ => Err(invalid_row()),
     }
 }
 
-/// One optional text column: a null is absent; a non-text cell reads as absent
-/// too, so one malformed optional column cannot fail the whole read.
-fn cell_opt_text(row: &[Cell], index: usize) -> Option<String> {
-    cell_text(row, index)
+/// An optional nanosecond column: a null is absent, but stored text that does
+/// not parse is an error, exactly as for `at_ns` — never silently "no time
+/// given" (which would also make `overdue` forever false).
+fn cell_opt_ns(row: &[Cell], index: usize) -> Result<Option<i128>, LedgerError> {
+    match row.get(index) {
+        Some(Cell::Null) => Ok(None),
+        Some(Cell::Int(n)) => Ok(Some(i128::from(*n))),
+        Some(Cell::Text(text)) => text.parse().map(Some).map_err(|_| invalid_row()),
+        None => Err(invalid_row()),
+    }
 }
 
 fn parse_row(row: &[Cell]) -> Result<PresenceEvent, LedgerError> {
-    let invalid = || LedgerError::Message("invalid remote supervisor_presence row".into());
     let id = cell_text(row, 0)
         .filter(|id| !id.is_empty())
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid_row)?;
     let kind = cell_text(row, 1)
         .map(|raw| afk::parse_kind(&raw))
-        .ok_or_else(invalid)?;
-    let at_ns = cell_ns(row, 2).ok_or_else(invalid)?;
+        .ok_or_else(invalid_row)?;
+    let at_ns = cell_ns(row, 2)?;
     Ok(PresenceEvent {
         id,
         kind,
         at_ns,
-        until_ns: cell_ns(row, 3),
-        note: cell_opt_text(row, 4),
-        quote: cell_opt_text(row, 5),
-        host: cell_opt_text(row, 6),
-        session: cell_opt_text(row, 7),
-        harness: cell_opt_text(row, 8),
-        prompt_sha256: cell_opt_text(row, 9),
+        until_ns: cell_opt_ns(row, 3)?,
+        note: cell_text(row, 4),
+        quote: cell_text(row, 5),
+        host: cell_text(row, 6),
+        session: cell_text(row, 7),
+        harness: cell_text(row, 8),
+        prompt_sha256: cell_text(row, 9),
     })
 }
 
@@ -152,6 +163,69 @@ fn new_event(
     }
 }
 
+/// How far ahead of this machine's clock the newest state event may sit and
+/// still floor a new stamp (NUC #8653): past it, the writer's clock is taken
+/// to be the wrong one, the new event is stamped `now`, and a warning names it.
+const SKEW_CAP_NS: i128 = 10 * 60 * 1_000_000_000;
+
+/// A prior writer whose stamp is more than `SKEW_CAP_NS` ahead of now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClockAhead {
+    host: Option<String>,
+    ahead_ns: i128,
+}
+
+/// The stamp for a new event: `max(now, newest state event at_ns + 1)` over
+/// the `prior` the caller already read. A machine whose clock runs behind a
+/// prior writer's cannot stamp a `back` (or an `away`, or a `maybe_back`)
+/// before that prior `away`: without the floor the later command folds as
+/// older than the state it replaces and silently does nothing, while still
+/// reporting success. A newest event more than `SKEW_CAP_NS` ahead is not
+/// followed (it would push every later stamp forward): the stamp is `now` and
+/// the offender is returned for a warning.
+fn write_at_ns(prior: &[PresenceEvent], now_ns: i128) -> (i128, Option<ClockAhead>) {
+    let newest_state = prior
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Away | EventKind::Back))
+        .max_by_key(|e| e.at_ns);
+    match newest_state {
+        Some(newest) if newest.at_ns - now_ns > SKEW_CAP_NS => (
+            now_ns,
+            Some(ClockAhead {
+                host: newest.host.clone(),
+                ahead_ns: newest.at_ns - now_ns,
+            }),
+        ),
+        Some(newest) => (now_ns.max(newest.at_ns + 1), None),
+        None => (now_ns, None),
+    }
+}
+
+/// Stamp a write, warning on stderr (never stdout: `status -f json` keeps its
+/// exact shape) when the newest event's clock is too far ahead to follow.
+fn stamp(prior: &[PresenceEvent]) -> Result<i128, LedgerError> {
+    let (at_ns, ahead) = write_at_ns(prior, crate::remind_store::now_ns()?);
+    if let Some(ahead) = ahead {
+        eprintln!(
+            "cort afk: warning: the newest presence event was written by {} with a clock {}s ahead of this machine; stamped with this machine's clock instead",
+            ahead.host.as_deref().unwrap_or("an unnamed host"),
+            ahead.ahead_ns / 1_000_000_000
+        );
+    }
+    Ok(at_ns)
+}
+
+/// The `maybe_back` event id for one AFK period, derived from the newest
+/// `away`'s id alone (§4): two concurrent writers after the same `away`
+/// derive the same id — whatever their prompt hash, clock or machine — so
+/// their `INSERT OR IGNORE`s collide in the database and only one row lands.
+fn maybe_back_id(away_id: &str) -> String {
+    let digest = crate::memory::hash(
+        format!("{}\0{away_id}", afk::kind_name(EventKind::MaybeBack)).as_bytes(),
+    );
+    digest[..16].to_string()
+}
+
 fn opt_cell(text: &Option<String>) -> Cell {
     text.as_ref().map_or(Cell::Null, |t| Cell::Text(t.clone()))
 }
@@ -164,8 +238,15 @@ fn ns_cell(ns: Option<i128>) -> Cell {
 
 /// Insert one event by id. A lost response is settled by reading the id back:
 /// found means it landed, absent means it did not, and an unreadable answer is
-/// `OutcomeUnknown` with the id.
-fn write_event(ledger: &Ledger, event: &PresenceEvent) -> Result<(), LedgerError> {
+/// `OutcomeUnknown` with the id. `duplicate_is_success` is the `maybe_back`
+/// dedupe (§4): an `INSERT OR IGNORE` that lands nothing because the
+/// deterministic id is already there means another writer won the race —
+/// the one allowed row exists, so the write has succeeded.
+fn write_event(
+    ledger: &Ledger,
+    event: &PresenceEvent,
+    duplicate_is_success: bool,
+) -> Result<(), LedgerError> {
     let args = vec![
         Cell::Text(event.id.clone()),
         Cell::Text(afk::kind_name(event.kind).to_string()),
@@ -180,6 +261,7 @@ fn write_event(ledger: &Ledger, event: &PresenceEvent) -> Result<(), LedgerError
     ];
     match execute_provisioned(ledger.db(), INSERT, args) {
         Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 && duplicate_is_success => Ok(()),
         Ok(result) if result.affected_row_count == 0 => Err(LedgerError::Message(format!(
             "presence event {} already exists; nothing was written",
             event.id
@@ -225,7 +307,7 @@ pub fn on_with(
         afk::validate_field("--note", note).map_err(refused)?;
     }
     let (_, prior) = load(ledger).map_err(not_recorded)?;
-    let at_ns = crate::remind_store::now_ns()?;
+    let at_ns = stamp(&prior)?;
     let mut event = new_event(
         EventKind::Away,
         quote,
@@ -236,7 +318,7 @@ pub fn on_with(
     event.quote = Some(quote.to_string());
     event.note = note.map(str::to_string);
     event.until_ns = until_ns;
-    write_event(ledger, &event)?;
+    write_event(ledger, &event, false)?;
     let mut events = prior;
     events.push(event);
     Ok(afk::fold(events, crate::remind_store::now_ns()?))
@@ -262,7 +344,7 @@ pub fn off_with(
 ) -> Result<Status, LedgerError> {
     afk::validate_field("--quote", quote).map_err(refused)?;
     let (_, prior) = load(ledger).map_err(not_recorded)?;
-    let at_ns = crate::remind_store::now_ns()?;
+    let at_ns = stamp(&prior)?;
     let mut event = new_event(
         EventKind::Back,
         quote,
@@ -271,7 +353,7 @@ pub fn off_with(
         harness.map(str::to_string),
     );
     event.quote = Some(quote.to_string());
-    write_event(ledger, &event)?;
+    write_event(ledger, &event, false)?;
     let mut events = prior;
     events.push(event);
     Ok(afk::fold(events, crate::remind_store::now_ns()?))
@@ -288,7 +370,8 @@ pub fn off(
 /// Record a `maybe_back` (§4, written by the hook in a later ticket): the
 /// prompt's sha256, never its text. Once per AFK period — when the folded
 /// status already carries a `maybe_back_at` for the current `away`, nothing is
-/// written and that status is returned.
+/// written and that status is returned; a writer that raced that read is
+/// deduped in the database by the away-derived event id (see `maybe_back_id`).
 pub fn maybe_back_with(
     ledger: &Ledger,
     session: Option<&str>,
@@ -300,7 +383,12 @@ pub fn maybe_back_with(
     if !current.afk || current.maybe_back_at.is_some() {
         return Ok(current);
     }
-    let at_ns = crate::remind_store::now_ns()?;
+    // AFK implies the fold named the away; without its id there is nothing to
+    // dedupe against, so report the folded state rather than writing.
+    let Some(away_id) = current.away_id.as_deref() else {
+        return Ok(current);
+    };
+    let at_ns = stamp(&prior)?;
     let mut event = new_event(
         EventKind::MaybeBack,
         prompt_sha256,
@@ -308,8 +396,12 @@ pub fn maybe_back_with(
         clean_session(session),
         harness.map(str::to_string),
     );
+    // §4 dedupe in the database: the id comes from the away alone, so a
+    // concurrent writer's row — landed after this read, with another prompt
+    // hash or clock — collides on INSERT OR IGNORE and affected 0 is success.
+    event.id = maybe_back_id(away_id);
     event.prompt_sha256 = Some(prompt_sha256.to_string());
-    write_event(ledger, &event)?;
+    write_event(ledger, &event, true)?;
     let mut events = prior;
     events.push(event);
     Ok(afk::fold(events, crate::remind_store::now_ns()?))
@@ -321,4 +413,47 @@ pub fn maybe_back(
     prompt_sha256: &str,
 ) -> Result<Status, LedgerError> {
     maybe_back_with(&open_ledger()?, session, harness, prompt_sha256)
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    fn state(kind: EventKind, at_ns: i128, host: &str) -> PresenceEvent {
+        let mut e = new_event(kind, "q", at_ns, None, None);
+        e.host = Some(host.to_string());
+        e
+    }
+
+    #[test]
+    fn a_prior_within_the_cap_floors_the_stamp() {
+        let now = 1_000 * 1_000_000_000;
+        let prior = [state(EventKind::Away, now + SKEW_CAP_NS, "fast")];
+        assert_eq!(write_at_ns(&prior, now), (now + SKEW_CAP_NS + 1, None));
+    }
+
+    #[test]
+    fn a_prior_past_the_cap_is_not_followed_and_names_its_host() {
+        let now = 1_000 * 1_000_000_000;
+        let prior = [
+            state(EventKind::Back, now - 5, "slow"),
+            state(EventKind::Away, now + SKEW_CAP_NS + 1, "fast"),
+        ];
+        assert_eq!(
+            write_at_ns(&prior, now),
+            (
+                now,
+                Some(ClockAhead {
+                    host: Some("fast".to_string()),
+                    ahead_ns: SKEW_CAP_NS + 1
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn no_prior_state_stamps_now() {
+        let prior = [state(EventKind::MaybeBack, 9_999, "x")];
+        assert_eq!(write_at_ns(&prior, 5), (5, None));
+    }
 }

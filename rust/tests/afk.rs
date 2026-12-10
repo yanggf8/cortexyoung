@@ -5,14 +5,21 @@
 use cort::afk::{self, EventKind, PresenceEvent, Status};
 use cort::afk_store;
 use cort::memory_store::{Ledger, LedgerError};
-use cort::remote::{RemoteError, SqliteTransport, Transport};
+use cort::remote::{ErrorKind, RemoteError, SqliteTransport, Transport};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 2100-01-01T00:00:00Z as ns since the epoch (clearly future).
+fn now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i128
+}
+
 const FUTURE_NS: i128 = 4_102_444_800_000_000_000;
 /// 2000-01-01 as ns (clearly past).
 const PAST_NS: i128 = 946_684_800_000_000_000;
@@ -159,6 +166,63 @@ fn fold_ignores_an_unknown_kind_newer_than_everything() {
 }
 
 #[test]
+fn fold_newest_state_is_by_time_not_by_row_order() {
+    // The newest away sits FIRST in the vector, an older back LAST: taking the
+    // last row instead of the newest by time would read present.
+    let status = afk::fold(
+        vec![
+            event("a2", EventKind::Away, 200),
+            event("b1", EventKind::Back, 100),
+        ],
+        300,
+    );
+    assert!(status.afk, "{status:?}");
+    assert_eq!(status.since, Some(200));
+
+    // And the mirror: the newest back first, an older away last.
+    let status = afk::fold(
+        vec![
+            event("b2", EventKind::Back, 300),
+            event("a1", EventKind::Away, 100),
+        ],
+        400,
+    );
+    assert!(!status.afk, "{status:?}");
+}
+
+#[test]
+fn fold_maybe_back_before_the_newest_away_is_ignored() {
+    // away -> maybe_back -> away again: the maybe_back belongs to the first
+    // AFK period, so the second away starts with no maybe_back_at. ("After
+    // any away" instead of "after the newest away" would report 150.)
+    let mut newest = event("a2", EventKind::Away, 200);
+    newest.until_ns = Some(1_000);
+    let status = afk::fold(
+        vec![
+            event("a1", EventKind::Away, 100),
+            event("m1", EventKind::MaybeBack, 150),
+            newest,
+        ],
+        300,
+    );
+    assert!(status.afk);
+    assert_eq!(status.since, Some(200));
+    assert_eq!(status.maybe_back_at, None);
+
+    // A maybe_back after that newest away counts again.
+    let status = afk::fold(
+        vec![
+            event("a1", EventKind::Away, 100),
+            event("m1", EventKind::MaybeBack, 150),
+            event("a2", EventKind::Away, 200),
+            event("m2", EventKind::MaybeBack, 250),
+        ],
+        300,
+    );
+    assert_eq!(status.maybe_back_at, Some(250));
+}
+
+#[test]
 fn fold_payload_times_are_rfc3339_and_present_lean_is_exact() {
     let status = Status {
         afk: true,
@@ -185,8 +249,33 @@ fn fold_payload_times_are_rfc3339_and_present_lean_is_exact() {
 
 // ---- store (sqlite seam) ----
 
+#[derive(Clone)]
+enum Action {
+    /// Forward the post (so it commits), then lose the answer as a timeout.
+    ForwardThenTimeout,
+    /// Lose the answer as a timeout without forwarding: nothing lands.
+    TimeoutOnly,
+    /// A connect failure: the request never left.
+    NeverSent,
+}
+
+#[derive(Default)]
+struct Control {
+    posts: usize,
+    next: Vec<(usize, Action)>,
+}
+
 struct Wrapped {
     inner: Arc<SqliteTransport>,
+    control: Arc<Mutex<Control>>,
+}
+
+impl Wrapped {
+    fn failed(&self, status: u16, url: &str, body: &[u8], headers: &[(&str, &str)]) -> RemoteError {
+        let transport = SqliteTransport::new().unwrap();
+        transport.fail_next_status(status);
+        transport.post(url, body, headers).unwrap_err()
+    }
 }
 
 impl Transport for Wrapped {
@@ -196,7 +285,28 @@ impl Transport for Wrapped {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<Vec<u8>, RemoteError> {
-        self.inner.post(url, body, headers)
+        let action = {
+            let mut control = self.control.lock().unwrap();
+            control.posts += 1;
+            control
+                .next
+                .iter()
+                .position(|(n, _)| *n == control.posts)
+                .map(|index| control.next.remove(index).1)
+        };
+        match action {
+            Some(Action::ForwardThenTimeout) => {
+                self.inner.post(url, body, headers)?;
+                Err(self.failed(504, url, body, headers))
+            }
+            Some(Action::TimeoutOnly) => Err(self.failed(504, url, body, headers)),
+            Some(Action::NeverSent) => {
+                let transport = SqliteTransport::new().unwrap();
+                transport.fail_next_never_sent();
+                Err(transport.post(url, body, headers).unwrap_err())
+            }
+            None => self.inner.post(url, body, headers),
+        }
     }
 }
 
@@ -204,16 +314,19 @@ struct Fixture {
     _temp: tempfile::TempDir,
     ledger: Ledger,
     inner: Arc<SqliteTransport>,
+    control: Arc<Mutex<Control>>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let inner = Arc::new(SqliteTransport::new().unwrap());
+        let control = Arc::new(Mutex::new(Control::default()));
         let ledger = Ledger::with_transport(
             "https://example.test",
             "test",
             Box::new(Wrapped {
                 inner: inner.clone(),
+                control: control.clone(),
             }),
         )
         .unwrap();
@@ -221,7 +334,19 @@ impl Fixture {
             _temp: tempfile::tempdir().unwrap(),
             ledger,
             inner,
+            control,
         }
+    }
+
+    /// Fail the `offset`-th ledger post from now (1 = the next one).
+    fn arm(&self, offset: usize, action: Action) {
+        let mut control = self.control.lock().unwrap();
+        let post = control.posts + offset;
+        control.next.push((post, action));
+    }
+
+    fn posts(&self) -> usize {
+        self.control.lock().unwrap().posts
     }
 
     fn query(&self, sql: &str) -> Vec<Value> {
@@ -353,14 +478,204 @@ fn store_maybe_back_while_present_writes_nothing() {
 #[test]
 fn store_unknown_kind_row_is_ignored_by_status() {
     let fx = Fixture::new();
-    afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
-    fx.insert_row(
-        "future99",
-        "written_by_newer_cort",
-        PAST_NS + 9_999_000_000_000,
-    );
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    // Newer than the away by construction (2100, not a 2000-era stamp): if the
+    // unknown word mapped to `back` this read would be present, and if it
+    // mapped to anything stateful `since`/`maybe_back_at` would move.
+    fx.insert_row("future99", "written_by_newer_cort", FUTURE_NS);
     let status = afk_store::status_with(&fx.ledger).unwrap();
     assert!(status.afk, "{status:?}");
+    assert_eq!(status.since, on.since, "{status:?}");
+    assert_eq!(status.maybe_back_at, None, "{status:?}");
+}
+
+#[test]
+fn store_newest_state_is_by_time_not_by_insertion_order() {
+    // Inserted away-first, older back second: the back is the last row read
+    // back but the away is newest by time, so the state is AFK. (Rows have no
+    // ORDER BY; the fold must order them.)
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    fx.insert_row("a-future", "away", FUTURE_NS);
+    fx.insert_row("b-past", "back", PAST_NS);
+    let status = afk_store::status_with(&fx.ledger).unwrap();
+    assert!(status.afk, "{status:?}");
+    assert_eq!(status.since, Some(FUTURE_NS));
+
+    // The mirror, on a fresh database: newer back first, older away last.
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap();
+    fx.insert_row("b-future", "back", FUTURE_NS);
+    fx.insert_row("a-past", "away", PAST_NS);
+    let status = afk_store::status_with(&fx.ledger).unwrap();
+    assert!(!status.afk, "{status:?}");
+}
+
+#[test]
+fn store_writes_after_a_future_prior_are_stamped_after_it() {
+    // Clock skew within the cap (NUC #8653): a prior row stamped 5 minutes
+    // ahead (a faster machine's clock). Every write must land strictly after
+    // the newest prior state event, or the fold keeps reporting the prior
+    // state while the verb says `ok`.
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    let ahead = now_ns() + 5 * 60 * 1_000_000_000;
+    fx.insert_row("a-ahead", "away", ahead);
+
+    let back_at = |fx: &Fixture| {
+        let rows = fx.query("SELECT at_ns FROM supervisor_presence WHERE kind = 'back'");
+        let text = rows[0][0]["value"].as_str().unwrap();
+        text.parse::<i128>().unwrap()
+    };
+
+    // `off`: back at ahead+1, and the fold really goes present.
+    let status = afk_store::off_with(&fx.ledger, "back now", None, None).unwrap();
+    assert!(!status.afk, "{status:?}");
+    assert_eq!(back_at(&fx), ahead + 1);
+
+    // `on`: away at ahead+2 (after that back), and `since` says so.
+    let status = afk_store::on_with(&fx.ledger, "out again", None, None, None, None).unwrap();
+    assert!(status.afk, "{status:?}");
+    assert_eq!(status.since, Some(ahead + 2));
+
+    // `maybe_back`: at ahead+3, after the newest away, so it counts.
+    let status =
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
+    assert!(status.afk, "{status:?}");
+    assert_eq!(status.maybe_back_at, Some(ahead + 3));
+}
+
+#[test]
+fn store_a_prior_past_the_skew_cap_is_not_followed() {
+    // NUC #8653: a newest event more than 10 minutes ahead is not followed,
+    // or one bad clock pushes every later stamp into its future.
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap();
+    fx.insert_row("a-future", "away", FUTURE_NS);
+    let before = now_ns();
+    afk_store::off_with(&fx.ledger, "back now", None, None).unwrap();
+    let rows = fx.query("SELECT at_ns FROM supervisor_presence WHERE kind = 'back'");
+    let back = rows[0][0]["value"]
+        .as_str()
+        .unwrap()
+        .parse::<i128>()
+        .unwrap();
+    assert!(
+        back >= before && back < before + 60 * 1_000_000_000,
+        "{back}"
+    );
+}
+
+#[test]
+fn store_maybe_back_dedupes_in_the_database_by_the_away_id() {
+    // Two concurrent hooks both read "AFK, no maybe_back yet" and both write.
+    // Simulated deterministically: after the first writer's row lands, its
+    // stamp is moved before the away, which is what the loser saw at read
+    // time (no maybe_back) — while the row itself is already in the database
+    // for the loser's INSERT to collide with. The loser's stamp is still
+    // floored after the away, so only the away-derived id can dedupe it: an
+    // id that also mixed in the prompt hash or the stamp would land a 2nd row.
+    let fx = Fixture::new();
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_at = on.since.unwrap();
+    afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
+    assert_eq!(fx.count("maybe_back"), 1);
+    fx.query(&format!(
+        "UPDATE supervisor_presence SET at_ns = {} WHERE kind = 'maybe_back'",
+        away_at - 1
+    ));
+
+    let status =
+        afk_store::maybe_back_with(&fx.ledger, Some("s2"), Some("claude-code"), "def456").unwrap();
+    assert!(status.afk, "{status:?}");
+    assert_eq!(fx.count("maybe_back"), 1, "the loser wrote nothing");
+    // The winner's row is under the away now, so the rewritten stamp is the
+    // one the fold reports — the call still answers from the folded state.
+    assert!(status.maybe_back_at.is_some(), "{status:?}");
+}
+
+#[test]
+fn store_corrupt_until_ns_is_an_error_not_no_time_given() {
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    fx.query(
+        "INSERT INTO supervisor_presence VALUES \
+         ('a1', 'away', 100, 'not-a-time', NULL, NULL, NULL, NULL, NULL, NULL)",
+    );
+    let error = afk_store::status_with(&fx.ledger).unwrap_err();
+    match &error {
+        LedgerError::Message(message) => {
+            assert!(message.contains("invalid"), "{message}");
+        }
+        other => panic!("expected an invalid-row Message, got {other:?}"),
+    }
+}
+
+#[test]
+fn store_status_read_failure_is_an_error_not_present() {
+    // Through Wrapped: the next post (the SELECT) is lost as a timeout.
+    // status_with must Err — the variant `cmd_afk` maps to exit 1 error JSON —
+    // never a folded "present" from an unread database (spec §3/§8).
+    let fx = Fixture::new();
+    assert_present(&afk_store::status_with(&fx.ledger).unwrap().payload());
+    fx.arm(1, Action::TimeoutOnly);
+    let error = afk_store::status_with(&fx.ledger).unwrap_err();
+    assert!(
+        matches!(error, LedgerError::Remote(ErrorKind::Timeout)),
+        "{error:?}"
+    );
+    // The failure was the transport's, not the data's: the next read answers.
+    assert_present(&afk_store::status_with(&fx.ledger).unwrap().payload());
+}
+
+#[test]
+fn store_write_never_sent_is_not_recorded_and_writes_nothing() {
+    // Read (post 1) succeeds; the insert (post 2) never leaves the process.
+    // No read-back settles it: the answer is NotRecorded, the variant
+    // `afk_error` maps to `memory_not_recorded`, and no row lands.
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    let before = fx.posts();
+    fx.arm(2, Action::NeverSent);
+    let error = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LedgerError::NotRecorded {
+                kind: ErrorKind::Unreachable
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fx.posts(), before + 2, "read + insert, no read-back");
+    assert_eq!(fx.count("away"), 0);
+}
+
+#[test]
+fn store_write_lost_answer_and_lost_read_back_is_outcome_unknown() {
+    // The insert (post 2) lands but its answer is lost as a timeout; the
+    // read-back (post 3) settling it is lost too. The client cannot know, so
+    // the answer is OutcomeUnknown — the variant `afk_error` maps to
+    // `memory_outcome_unknown` — with the event id, never NotRecorded.
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    let before = fx.posts();
+    fx.arm(2, Action::ForwardThenTimeout);
+    fx.arm(3, Action::TimeoutOnly);
+    let error = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap_err();
+    match &error {
+        LedgerError::OutcomeUnknown { id, kind, .. } => {
+            assert!(!id.is_empty(), "{error:?}");
+            assert_eq!(*kind, ErrorKind::Timeout);
+        }
+        other => panic!("expected OutcomeUnknown, got {other:?}"),
+    }
+    assert_eq!(fx.posts(), before + 3, "read + insert + read-back");
+    assert_eq!(
+        fx.count("away"),
+        1,
+        "the insert did land; only its answer was lost"
+    );
 }
 
 #[test]
