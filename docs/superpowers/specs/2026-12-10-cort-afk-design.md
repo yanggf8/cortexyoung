@@ -1,4 +1,4 @@
-# cort afk: the supervisor is away, and comes back (design, revision 2)
+# cort afk: the supervisor is away, and comes back (design, revision 3)
 
 Requested by NUC (aib claude-code #8542, rulings #8552; reader side catgpu #8550/#8556/#8557). One page; a
 reviewer reads §1-§7, the rest is the test list.
@@ -110,3 +110,24 @@ tests, land, fleet upgrade, then catgpu lands its reader.
 4. When the state cannot be read (§3's read fails, or the hook's snapshot is missing or older than 10 minutes), the
    line says `supervisor: unknown (<reason>)`, never the last AFK seen. The hook treats `unknown` like `present`
    for `maybe_back` (it never spawns on it) and records `afk_state: unknown|stale`.
+
+## 11. a0 findings and rulings (cortgpu #8579, NUC #8580)
+
+Intercepted on 2026-12-10 in a dedicated `claude --settings` session (Claude Code v2.1.341, haiku): a tmux-typed
+prompt, a background task notification, a `ScheduleWakeup` firing and a cron firing all fire `UserPromptSubmit` with
+the same eight keys (`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `prompt_id`, `permission_mode`,
+`hook_event_name`, `prompt`); only the text differs. The task notification started `<task-notification>`; a
+`ScheduleWakeup` firing replays its `/loop …` line verbatim; a cron firing is the bare stored prompt.
+
+1. **Not a return** (each with a test whose text is an intercepted one): a `WAKE_PREFIXES` entry; a prompt whose
+   text starts `<task-notification>`, or starts `[SYSTEM NOTIFICATION` (NUC's session receives the notification
+   wrapped that way, with `<task-notification>` later in the text); a prompt starting `/loop` (a `ScheduleWakeup`
+   replay; the supervisor typing `/loop` is excluded too, a small cost); Stop hook feedback (the automatic wake after
+   compact); a cross-session `SendMessage` message. The last two are intercepted in a3's first step; a kind that
+   cannot be intercepted is listed below as a known false positive instead of guessed.
+2. **Known false positives:** a cron firing (no mark at all); anything a3 could not intercept.
+3. **Typing and Remote Control are not tested with the supervisor:** typed and tmux-typed keys are identical, and a
+   phone message outside the exclusion list is "may be back", which is the right answer either way. The first real
+   phone return is checked from its record afterwards.
+4. **A false positive costs one question:** in one AFK period the coordinator asks "are you back?" at most once
+   (keyed by the newest `away` id); no answer keeps AFK and nothing asks again.
