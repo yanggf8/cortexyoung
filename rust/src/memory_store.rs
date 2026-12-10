@@ -26,12 +26,13 @@ pub(crate) const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS project_roles 
 pub(crate) const CREATE_HANDOFFS: &str = "CREATE TABLE IF NOT EXISTS project_handoffs (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_WAKE_CHECKS: &str = "CREATE TABLE IF NOT EXISTS project_wake_checks (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
+pub(crate) const CREATE_PRESENCE: &str = "CREATE TABLE IF NOT EXISTS supervisor_presence (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, at_ns TEXT NOT NULL, until_ns TEXT, note TEXT, quote TEXT, host TEXT, session TEXT, harness TEXT, prompt_sha256 TEXT)";
 
-/// Every table the ledger, questions, reminders, roles, handoffs, wake checks, lifecycle and
-/// aliases commands read or write. Sent only when a statement meets a missing table
-/// (`pipeline_provisioned`): a `CREATE TABLE IF NOT EXISTS` is a write to the server, and a read
-/// that carries one waits behind any open writer.
-pub(crate) const SCHEMA: [&str; 8] = [
+/// Every table the ledger, questions, reminders, roles, handoffs, wake checks, lifecycle,
+/// supervisor presence and aliases commands read or write. Sent only when a statement meets a
+/// missing table (`pipeline_provisioned`): a `CREATE TABLE IF NOT EXISTS` is a write to the
+/// server, and a read that carries one waits behind any open writer.
+pub(crate) const SCHEMA: [&str; 9] = [
     CREATE_TABLE,
     CREATE_ALIASES,
     CREATE_QUESTIONS,
@@ -40,6 +41,7 @@ pub(crate) const SCHEMA: [&str; 8] = [
     CREATE_HANDOFFS,
     CREATE_WAKE_CHECKS,
     CREATE_LIFECYCLE,
+    CREATE_PRESENCE,
 ];
 
 /// The error a statement gets from a table that does not exist. SQLite says `no such table: x`;

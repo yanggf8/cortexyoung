@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 28] = [
+const KNOWN_COMMANDS: [&str; 29] = [
     "index",
     "status",
     "projects",
@@ -43,6 +43,7 @@ const KNOWN_COMMANDS: [&str; 28] = [
     "memory",
     "question",
     "remind",
+    "afk",
     "role",
     "snap",
     "zoneout",
@@ -83,6 +84,7 @@ fn usage_value() -> Value {
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
+            "afk": "cort afk <on|off|status> [options]  (whether the supervisor is away, one fleet-wide record in the memory database, not per project; cort afk --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
@@ -137,6 +139,15 @@ fn remind_usage_value() -> Value {
             cort::remind::BLOCKS_LIMIT_CHARS,
             cort::remind::NOTE_LIMIT_CHARS,
         ),
+    )
+}
+
+/// `cort afk --help`, rendered from `AfkArgs` as the remind usage is from `RemindArgs`.
+fn afk_usage_value() -> Value {
+    verbs_usage_value(
+        AfkArgs::command(),
+        "cort afk",
+        "`present` only means nobody recorded AFK: the supervisor may have forgotten `cort afk on`, and no agent infers it. AFK is one fleet-wide record in the shared memory database, not per project. `on` and `off` need --quote with the supervisor's own words (at most 280 bytes, never blank, no control characters, refused when it looks like a secret); --until takes the cort remind time grammar (YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM). status -f json answers {\"afk\":bool,\"since\":RFC3339|null,\"until\":RFC3339|null,\"note\":string|null,\"maybe_back_at\":RFC3339|null,\"overdue\":bool}.",
     )
 }
 
@@ -280,7 +291,7 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question`, `remind`, `role`, `handoff` or `wake`.
+/// `question`, `remind`, `afk`, `role`, `handoff` or `wake`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
@@ -289,6 +300,7 @@ fn wants_help(args: &[String]) -> bool {
         || ((at(0, "memory")
             || at(0, "question")
             || at(0, "remind")
+            || at(0, "afk")
             || at(0, "role")
             || at(0, "handoff")
             || at(0, "wake"))
@@ -557,6 +569,12 @@ fn render_emit(emit: &Emit) -> String {
     } else if emit.render_command == Some("zoneout-lean") {
         // The lean line is built in `zoneout` from the outcome (it knows whether the
         // database was absent, which the JSON payload deliberately does not say).
+        emit.payload
+            .get("lean")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else if emit.render_command == Some("afk-lean") {
         emit.payload
             .get("lean")
             .and_then(Value::as_str)
@@ -1337,6 +1355,55 @@ enum QuestionAction {
     disable_help_flag = true,
     disable_version_flag = true
 )]
+struct AfkArgs {
+    #[command(subcommand)]
+    action: AfkAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum AfkAction {
+    /// Record that the supervisor is away, in their own words.
+    On {
+        /// The supervisor's own words; at most 280 bytes.
+        #[arg(long)]
+        quote: Option<String>,
+        /// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM` (this machine's local zone), each also with `±HH:MM`.
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Record that the supervisor is back, in their own words.
+    Off {
+        /// The supervisor's own words; at most 280 bytes.
+        #[arg(long)]
+        quote: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The folded presence state. `present` only means nobody recorded AFK.
+    Status {
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
 struct RemindArgs {
     #[command(subcommand)]
     action: RemindAction,
@@ -2095,6 +2162,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
+        Some("afk") => cmd_afk(&args[1..], usage),
         Some("role") => cmd_role(&args[1..], usage),
         Some("snap") => cmd_snap(&args[1..], usage),
         Some("zoneout") => cmd_zoneout(&args[1..], usage),
@@ -5622,6 +5690,125 @@ fn cmd_wake_with_ledger(
     })
 }
 
+/// Write failures keep the memory vocabulary but name `cort afk status` as the way to
+/// settle an unknown outcome. A `Refused` (a `--quote`/`--note` bound) keeps its own code.
+fn afk_error(error: cort::memory_store::LedgerError) -> CortError {
+    use cort::memory_store::LedgerError;
+    match error {
+        LedgerError::Remote(kind) => memory_read_error(LedgerError::Remote(kind)),
+        LedgerError::NotRecorded { kind } => CortError::new(
+            "memory_not_recorded",
+            json!({"kind":kind.as_str(),
+                "message":format!("not recorded: {}; nothing was written; re-run the same command when the database is reachable",kind.as_str())}),
+        ),
+        LedgerError::OutcomeUnknown { id, kind, .. } => CortError::new(
+            "memory_outcome_unknown",
+            json!({"id":id,"kind":kind.as_str(),
+                "message":format!("outcome unknown: {}; presence event {id} may or may not have been written; run `cort afk status` before re-running",kind.as_str())}),
+        ),
+        other => memory_ledger_error(other),
+    }
+}
+
+fn afk_refusal(error: cort::afk::Refusal) -> CortError {
+    CortError::new(
+        error.code,
+        json!({"message": error.message, "field": error.field}),
+    )
+}
+
+fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let a = AfkArgs::try_parse_from(args.iter())
+        .map_err(|e| clap_fail("afk", args, &AfkArgs::command(), e))?;
+    // The row is set before any validation runs, so a refusal still records it: §6 fields
+    // only (v, verb, quoted, until_set, outcome) -- the quote, note, session and harness
+    // are the supervisor's words or identity and never enter usage.db. `outcome` starts
+    // at `error` and becomes `ok` only on a completed call.
+    let (verb, quoted, until_set, format_raw) = match &a.action {
+        AfkAction::On {
+            quote,
+            until,
+            format,
+            ..
+        } => ("on", quote.is_some(), until.is_some(), format.as_deref()),
+        AfkAction::Off { quote, format, .. } => ("off", quote.is_some(), false, format.as_deref()),
+        AfkAction::Status { format } => ("status", false, false, format.as_deref()),
+    };
+    usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "error").to_string();
+    let format = resolve_fmt(format_raw)?;
+    // Bounds and the --until parse need no network, so they are refused here, before the
+    // store opens the ledger: an unconfigured machine answers them as itself.
+    let session_default;
+    let status = match a.action {
+        AfkAction::On {
+            quote,
+            until,
+            note,
+            session,
+            harness,
+            format: _,
+        } => {
+            // Missing is `quote_required`; present-but-blank is the field's own refusal
+            // from validate_field below.
+            let quote_text = quote
+                .as_deref()
+                .ok_or_else(|| afk_refusal(cort::afk::quote_required()))?;
+            cort::afk::validate_field("--quote", quote_text).map_err(afk_refusal)?;
+            if let Some(note) = note.as_deref() {
+                cort::afk::validate_field("--note", note).map_err(afk_refusal)?;
+            }
+            let until_ns = until
+                .as_deref()
+                .map(cort::remind::parse_on)
+                .transpose()
+                .map_err(memory_error)?
+                .map(|due| due.due_at);
+            session_default = session
+                .or_else(|| std::env::var("CORT_SESSION").ok())
+                .unwrap_or_default();
+            cort::afk_store::on(
+                quote_text,
+                until_ns,
+                note.as_deref(),
+                Some(&session_default),
+                harness.as_deref(),
+            )
+            .map_err(afk_error)?
+        }
+        AfkAction::Off {
+            quote,
+            session,
+            harness,
+            format: _,
+        } => {
+            let quote = quote
+                .as_deref()
+                .ok_or_else(|| afk_refusal(cort::afk::quote_required()))?;
+            cort::afk::validate_field("--quote", quote).map_err(afk_refusal)?;
+            session_default = session
+                .or_else(|| std::env::var("CORT_SESSION").ok())
+                .unwrap_or_default();
+            cort::afk_store::off(quote, Some(&session_default), harness.as_deref())
+                .map_err(afk_error)?
+        }
+        AfkAction::Status { format: _ } => cort::afk_store::status().map_err(memory_read_error)?,
+    };
+    usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "ok").to_string();
+    if format == Format::Lean {
+        Ok(Emit {
+            render_command: Some("afk-lean"),
+            format,
+            payload: json!({"lean": status.render_lean()}),
+        })
+    } else {
+        Ok(Emit {
+            render_command: Some("afk-status"),
+            format,
+            payload: status.payload(),
+        })
+    }
+}
+
 fn cmd_question(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     use cort::question_store::{self, AddArgs, CloseReason, ListFilter};
     let a = QuestionArgs::try_parse_from(args.iter())
@@ -6616,6 +6803,8 @@ fn main() {
             narrow_usage(question_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "remind") {
             narrow_usage(remind_usage_value(), &args[1..])
+        } else if args.first().is_some_and(|a| a == "afk") {
+            narrow_usage(afk_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "role") {
             narrow_usage(role_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "handoff") {

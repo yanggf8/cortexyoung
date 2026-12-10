@@ -237,40 +237,13 @@ fn validate(input: &Input) -> Result<Option<Note>, ZoneoutError> {
         });
     }
     for (label, text) in &texts {
-        let refuse = |code: &str, message: String| ZoneoutError {
-            code: code.to_string(),
-            message,
-            fields: vec![label.clone()],
-            ..base.clone()
-        };
-        if text.trim().is_empty() {
-            return Err(refuse(
-                "zoneout_text_empty",
-                format!("{label} must not be blank"),
-            ));
-        }
-        if text.chars().any(char::is_control) {
-            return Err(refuse(
-                "zoneout_control_chars",
-                format!("{label} contains a control character"),
-            ));
-        }
-        // `char::is_control` does not cover the two line separators; they get their own
-        // check (#21 §2.1, the same reason `wake::clean` tests them separately).
-        if let Some(sep) = text.chars().find(|c| *c == '\u{2028}' || *c == '\u{2029}') {
-            return Err(refuse(
-                "zoneout_line_separator",
-                format!("{label} contains U+{:04X}, a line separator", sep as u32),
-            ));
-        }
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(refuse(
-                "zoneout_text_too_long",
-                format!(
-                    "{label} is {} bytes; the limit is {MAX_TEXT_BYTES} bytes per text",
-                    text.len()
-                ),
-            ));
+        if let Err((suffix, message)) = check_text(label, text) {
+            return Err(ZoneoutError {
+                code: format!("zoneout_{suffix}"),
+                message,
+                fields: vec![label.clone()],
+                ..base.clone()
+            });
         }
     }
     if texts.len() > MAX_TEXTS {
@@ -294,6 +267,40 @@ fn validate(input: &Input) -> Result<Option<Note>, ZoneoutError> {
         waiting: input.waiting.clone(),
         written_at_ns: now_ns(),
     }))
+}
+
+/// The text rules one note text or one `cort afk` quote meets (#21 §2.1): never blank, no
+/// control character, no U+2028/U+2029 (`char::is_control` does not cover them, the same reason
+/// `wake::clean` tests them separately), at most [`MAX_TEXT_BYTES`]. The secret screen is the
+/// caller's, because it runs first. On a refusal returns the code suffix each caller prefixes
+/// (`text_empty`, `control_chars`, `line_separator`, `text_too_long`) and the message, which
+/// names `label` and never echoes the text.
+pub(crate) fn check_text(label: &str, text: &str) -> Result<(), (&'static str, String)> {
+    if text.trim().is_empty() {
+        return Err(("text_empty", format!("{label} must not be blank")));
+    }
+    if text.chars().any(char::is_control) {
+        return Err((
+            "control_chars",
+            format!("{label} contains a control character"),
+        ));
+    }
+    if let Some(sep) = text.chars().find(|c| *c == '\u{2028}' || *c == '\u{2029}') {
+        return Err((
+            "line_separator",
+            format!("{label} contains U+{:04X}, a line separator", sep as u32),
+        ));
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err((
+            "text_too_long",
+            format!(
+                "{label} is {} bytes; the limit is {MAX_TEXT_BYTES} bytes per text",
+                text.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The database side of one call, read in one pipeline: the held roles and the

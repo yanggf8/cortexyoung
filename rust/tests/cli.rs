@@ -346,6 +346,8 @@ fn help_for_one_command_answers_with_that_command_alone() {
     );
     assert_eq!(keys(&["impact", "--symbol", "x", "--help"]), ["impact"]);
     assert_eq!(keys(&["zoneout", "--help"]), ["zoneout"]);
+    assert_eq!(keys(&["afk", "on", "--help"]), ["on"]);
+    assert_eq!(keys(&["afk", "--help"]), ["off", "on", "status"]);
     assert!(keys(&["memory", "nonsense", "--help"]).len() > 5);
     assert!(keys(&["--help"]).len() > 5);
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
@@ -374,6 +376,29 @@ fn zoneout_help_lists_its_fields() {
     }
     let all = payload(&run_cort(&["--help"], &cwd, &cache));
     assert_eq!(all["commands"]["zoneout"], line);
+}
+
+/// `cort afk --help` says `present` only means nobody recorded AFK (§10.3 of the afk design).
+#[test]
+fn afk_help_says_present_only_means_nobody_recorded_afk() {
+    let (_p, cwd, _c, cache) = sandbox();
+    let help = payload(&run_cort(&["afk", "--help"], &cwd, &cache));
+    assert!(
+        help["note"]
+            .as_str()
+            .unwrap()
+            .contains("nobody recorded AFK"),
+        "{help}"
+    );
+    let line = help["commands"]["on"].as_str().unwrap();
+    for needle in ["cort afk on", "--quote", "--until", "--note"] {
+        assert!(line.contains(needle), "{needle} missing from {line}");
+    }
+    let all = payload(&run_cort(&["--help"], &cwd, &cache));
+    assert!(all["commands"]["afk"]
+        .as_str()
+        .unwrap()
+        .contains("cort afk"));
 }
 
 /// `memory` has its own verbs and options, none of which fit on the one line the top-level
