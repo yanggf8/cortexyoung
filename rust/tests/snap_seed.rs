@@ -166,6 +166,57 @@ fn bg_result_line(
     .to_string()
 }
 
+/// A user line whose content holds several `tool_result`s (parallel tool calls answered in one
+/// message), sharing the one line-level `toolUseResult` -- the shape that cannot say which
+/// result it answers. `entries` are `(tool_use_id, is_error)` pairs. Constructed for the r2
+/// rules, on the bg-result shape's structure.
+fn multi_result_line(entries: &[(&str, bool)], task_id: &str, ts: &str) -> String {
+    json!({
+        "parentUuid": "d1e2f3a4-1111-4222-8333-00000000000a",
+        "isSidechain": false,
+        "promptId": "promp_02",
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": entries
+                .iter()
+                .map(|(tool_use_id, is_error)| {
+                    json!({
+                        "tool_use_id": tool_use_id,
+                        "type": "tool_result",
+                        "content": "done",
+                        "is_error": is_error
+                    })
+                })
+                .collect::<Vec<_>>()
+        },
+        "uuid": "b2222222-1111-4222-8333-0000000000b3",
+        "timestamp": ts,
+        "toolUseResult": {
+            "stdout": "started",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+            "backgroundTaskId": task_id,
+            "backgroundOutputPath": format!("/tmp/out/{task_id}.log"),
+            "backgroundCwdHint": "/home/user/proj"
+        },
+        "sandboxed": false,
+        "sourceToolAssistantUUID": "a1111111-1111-4222-8333-0000000000a1",
+        "toolResultScreened": false,
+        "session_id": SESSION,
+        "userType": "external",
+        "entrypoint": "cli",
+        "cwd": "/home/user/proj",
+        "sessionId": SESSION,
+        "version": "2.1.341",
+        "gitBranch": "i19-t2-seed-parser",
+        "dataFlowOn": true
+    })
+    .to_string()
+}
+
 /// The `notification` shape; `status: None` omits the `<status>` line entirely.
 fn notification_line(task_id: &str, status: Option<&str>, ts: &str) -> String {
     let mut content = format!(
@@ -489,7 +540,8 @@ fn start_and_result_leave_the_task_open() {
             seeded: 1,
             dropped_secret: 0,
             text_truncated: 0,
-            lines_unparsed: 0
+            lines_unparsed: 0,
+            lines_ambiguous: 0
         }
     );
     let item = &seed.items[0];
@@ -638,6 +690,76 @@ fn a_start_in_both_prev_and_window_appears_once() {
     let (seed3, counts3) = apply(&seed2, &scan(lines_str(&window2), NOW), NOW);
     assert_eq!(seed3, seed2);
     assert_eq!(counts3.seeded, 0);
+}
+
+#[test]
+fn new_items_keep_transcript_order_not_task_id_order() {
+    // The task ids sort opposite to the transcript: the start lines name b0alpha's tool_use
+    // first, but the pairing result lines open b0zulu first (the order a start became open is
+    // its result line's, not its start line's). t4 reads the newest seeded item -- the last --
+    // as its recall query, so the seed must say which one that is.
+    let lines = [
+        bg_start_line("toolu_02B", "cargo test", Some("test b"), TS),
+        bg_start_line("toolu_01A", "cargo build", Some("build a"), TS),
+        bg_result_line("toolu_01A", "b0zulu", "/tmp/out/b0zulu.log", false, TS),
+        bg_result_line("toolu_02B", "b0alpha", "/tmp/out/b0alpha.log", false, TS),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert_eq!(window.bg_open_order, ["b0zulu", "b0alpha"]);
+    let (seed, counts) = apply(&Seed::default(), &window, NOW);
+    assert_eq!(counts.seeded, 2);
+    let ids: Vec<&str> = seed.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["b0zulu", "b0alpha"]);
+    // The newest is last, not first (a task-id sort would put b0alpha first).
+    assert_eq!(seed.items.last().unwrap().id, "b0alpha");
+}
+
+#[test]
+fn a_line_with_several_pending_background_results_opens_none_of_them() {
+    // One user line answers both pending starts and a wake-up. The line-level `toolUseResult`
+    // cannot say which result its `backgroundTaskId` names, so neither start opens and the line
+    // is counted; the wake-up pairs by its own tool_use_id and still activates.
+    let lines = [
+        bg_start_line("toolu_01A", "cargo build", Some("build a"), TS),
+        bg_start_line("toolu_02B", "cargo test", Some("test b"), TS),
+        wakeup_line("call_w1", json!(1500), Some("check CI"), false, TS),
+        multi_result_line(
+            &[
+                ("toolu_01A", false),
+                ("toolu_02B", false),
+                ("call_w1", false),
+            ],
+            "b0amb",
+            TS,
+        ),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert!(window.bg_starts.is_empty());
+    assert_eq!(window.lines_ambiguous, 1);
+    assert_eq!(window.wakeup.as_ref().unwrap().id, "call_w1");
+    let (seed, counts) = apply(&Seed::default(), &window, NOW);
+    assert_eq!(counts.seeded, 1);
+    assert_eq!(counts.lines_ambiguous, 1);
+    assert_eq!(seed.items.len(), 1);
+    assert_eq!(seed.items[0].kind, ItemKind::Wakeup);
+}
+
+#[test]
+fn a_line_with_one_pending_background_result_still_pairs_alongside_another() {
+    // toolu_X has no start in the window (an ordinary foreground result): the line holds exactly
+    // one tool_result for a pending background start, so the line-level field still pairs it.
+    let lines = [
+        bg_start_line("toolu_01A", "cargo build", Some("build a"), TS),
+        multi_result_line(&[("toolu_X", false), ("toolu_01A", false)], "b0one", TS),
+    ];
+    let window = scan(lines_str(&lines), NOW);
+    assert_eq!(window.lines_ambiguous, 0);
+    let (seed, counts) = apply(&Seed::default(), &window, NOW);
+    assert_eq!(counts.seeded, 1);
+    assert_eq!(counts.lines_ambiguous, 0);
+    assert_eq!(seed.items.len(), 1);
+    assert_eq!(seed.items[0].id, "b0one");
+    assert_eq!(seed.items[0].text, "background b0one: build a");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -817,6 +939,44 @@ fn fire_at_is_the_line_timestamp_plus_the_delay() {
     assert_eq!(window.wakeup.as_ref().unwrap().fire_at_ns, 40_000_000_000);
 }
 
+#[test]
+fn a_day_past_the_month_length_never_fires() {
+    // A timestamp whose day is past the month's length is not a timestamp: such a start never
+    // becomes pending. 2026-02-31 is the r2 ticket's example; 2026-02-29 is a non-leap February;
+    // 2026-04-31 a 30-day month; 1900-02-29 a century not divisible by 400 (not a leap year).
+    for bad in [
+        "2026-02-31T00:00:00Z",
+        "2026-02-29T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+    ] {
+        let lines = [
+            wakeup_line("call_bad", json!(10), Some("bad date"), false, bad),
+            wakeup_result_line("call_bad", false, bad),
+        ];
+        let window = scan(lines_str(&lines), 0);
+        assert!(window.wakeup.is_none(), "{bad}");
+    }
+    // Leap years land right: 2024 and 2000 take Feb 29 (2000 is divisible by 400), and 2026
+    // stops at Feb 28. `now` is 0, before every fire time.
+    for (good, midnight_secs) in [
+        ("2024-02-29T00:00:00Z", 1_709_164_800i64),
+        ("2000-02-29T00:00:00Z", 951_782_400),
+        ("2026-02-28T00:00:00Z", 1_772_236_800),
+    ] {
+        let lines = [
+            wakeup_line("call_good", json!(10), Some("good date"), false, good),
+            wakeup_result_line("call_good", false, good),
+        ];
+        let window = scan(lines_str(&lines), 0);
+        assert_eq!(
+            window.wakeup.as_ref().unwrap().fire_at_ns,
+            (midnight_secs + 10) * 1_000_000_000,
+            "{good}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Text work: secret screen, control characters, truncation.
 // ---------------------------------------------------------------------------------------------
@@ -851,6 +1011,27 @@ fn control_characters_are_stripped() {
     assert_eq!(seed.items[0].text, "background b0ctl: alphabetagammadelta");
     assert!(!seed.items[0].text.chars().any(char::is_control));
     assert_eq!(counts.text_truncated, 0);
+}
+
+#[test]
+fn a_description_of_only_control_characters_takes_the_bare_form() {
+    // Stripping runs before the empty check, so a description with nothing readable left --
+    // here only control characters, none of them whitespace -- leaves the bare form, not
+    // `background <id>: ` with an empty tail.
+    let lines = [
+        bg_start_line("toolu_01V", "printf", Some("\u{1}\u{7}\u{f}"), TS),
+        bg_result_line(
+            "toolu_01V",
+            "b0onlyctl",
+            "/tmp/out/b0onlyctl.log",
+            false,
+            TS,
+        ),
+    ];
+    let (seed, counts) = apply(&Seed::default(), &scan(lines_str(&lines), NOW), NOW);
+    assert_eq!(seed.items[0].text, "background b0onlyctl");
+    assert_eq!(counts.seeded, 1);
+    assert_eq!(counts.dropped_secret, 0);
 }
 
 #[test]
@@ -932,6 +1113,38 @@ fn cap_bytes_drops_the_oldest_items_until_it_fits() {
     // Already fitting: nothing more goes.
     assert_eq!(seed.cap_bytes(MAX_SEED_BYTES), 0);
     assert_eq!(seed.items.len(), 90 - dropped);
+}
+
+#[test]
+fn cap_bytes_subtraction_is_exact_at_the_boundary() {
+    // The size arithmetic must reproduce the serializer's exactly, commas included. The bound is
+    // set to the two-newest seed's serialized length, then to one byte less: exactly one item
+    // goes at the first, two at the second. A comma mis-counted drifts the computed size one
+    // byte per drop, and at an adjacent-boundary pair like this it can only land on the wrong
+    // side -- one byte under drops an item too many, one byte over stops a drop too early.
+    let item = |id: &str| SeedItem {
+        kind: ItemKind::Background,
+        id: id.to_string(),
+        text: format!("t {id}"),
+        fire_at_ns: None,
+        output_path: None,
+    };
+    let two_newest = Seed {
+        items: vec![item("b0x2"), item("b0x3")],
+    };
+    let fits_two = serde_json::to_vec(&two_newest).unwrap().len();
+    let mut seed = Seed {
+        items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
+    };
+    assert_eq!(seed.cap_bytes(fits_two), 1);
+    assert_eq!(seed.items, two_newest.items);
+    assert_eq!(serde_json::to_vec(&seed).unwrap().len(), fits_two);
+    let mut seed = Seed {
+        items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
+    };
+    assert_eq!(seed.cap_bytes(fits_two - 1), 2);
+    assert_eq!(seed.items, vec![item("b0x3")]);
+    assert!(serde_json::to_vec(&seed).unwrap().len() < fits_two);
 }
 
 #[test]

@@ -8,10 +8,15 @@
 //! What counts, per §3.2's verified shapes: a background task starts on an `assistant`
 //! `tool_use` with `input.run_in_background == true`, but opens only once the later `user`
 //! `tool_result` that is not `is_error` and carries `toolUseResult.backgroundTaskId` names the
-//! task; it ends on a system notification line (all four marks: `type: user`,
-//! `origin.kind: task-notification`, `promptSource: system`, string content starting with
-//! `<task-notification>`) whose `<status>` is one of completed, failed, killed or stopped, or on
-//! a `TaskStop` `tool_use` for that id. Ends never need a pairing result. A wake-up starts on a
+//! task -- and `toolUseResult` is a line-level field, so it pairs only when the line holds
+//! exactly one `tool_result` for a pending start; a line holding several opens none of them and
+//! is counted (`lines_ambiguous`). It ends on a system notification line (all four marks:
+//! `type: user`, `origin.kind: task-notification`, `promptSource: system`, string content
+//! starting with `<task-notification>`) whose `<status>` is one of completed, failed, killed or
+//! stopped, or on a `TaskStop` `tool_use` for that id. Ends never need a pairing result. Items
+//! new in one window keep transcript order -- the order their pairing line opened them, newest
+//! last -- because the t4 brief reads the newest seeded item as its recall query, and task ids
+//! sort arbitrarily. A wake-up starts on a
 //! `ScheduleWakeup` `tool_use` with an integer `delaySeconds >= 0` and a non-error result; a
 //! later one replaces the earlier, a `stop: true` clears the slot, and the item expires when its
 //! fire time passes. Lines of every other `type` are skipped unread. Two non-rules are
@@ -71,6 +76,9 @@ pub struct Counts {
     pub text_truncated: usize,
     /// Window lines that were not JSON and were skipped.
     pub lines_unparsed: usize,
+    /// User lines that held several `tool_result`s for pending background starts: the line-level
+    /// `toolUseResult` cannot say which one it answers, so none of them opened.
+    pub lines_ambiguous: usize,
 }
 
 /// A background task start as the window read it: the `tool_use` paired with its
@@ -96,17 +104,23 @@ pub struct WakeupStart {
 }
 
 /// What [`scan`] found in one transcript window. Background starts and ends are keyed by task
-/// id; the wake-up is one slot, because a later `ScheduleWakeup` replaces the earlier and a
-/// `stop: true` clears it. `wakeup_touched` says the window decided that slot -- a start or a
-/// stop -- so [`apply`] replaces or clears the previous seed's wake-up instead of carrying it;
-/// a wake-up whose fire time has already passed is not carried in `wakeup` at all.
+/// id; `bg_open_order` lists the started task ids in the order their pairing line opened them,
+/// which is the order [`apply`] seeds them (newest last -- the t4 brief reads the newest seeded
+/// item as its recall query); the map's own order is task-id order and carries no meaning. The
+/// wake-up is one slot, because a later `ScheduleWakeup` replaces the earlier and a `stop: true`
+/// clears it. `wakeup_touched` says the window decided that slot -- a start or a stop -- so
+/// [`apply`] replaces or clears the previous seed's wake-up instead of carrying it; a wake-up
+/// whose fire time has already passed is not carried in `wakeup` at all.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Window {
     pub bg_starts: BTreeMap<String, BgStart>,
+    /// Task ids in the order their pairing line opened them; same key set as `bg_starts`.
+    pub bg_open_order: Vec<String>,
     pub bg_ends: BTreeSet<String>,
     pub wakeup: Option<WakeupStart>,
     pub wakeup_touched: bool,
     pub lines_unparsed: usize,
+    pub lines_ambiguous: usize,
 }
 
 /// Read one transcript window, line by line, leniently: a line that is not JSON is skipped and
@@ -247,7 +261,9 @@ fn read_tool_use(
 }
 
 /// One user line: the `tool_result`s that pair with earlier `tool_use`s, and the system
-/// notification that ends a task.
+/// notification that ends a task. `toolUseResult` is a line-level field, so it can answer only
+/// one result: a line holding several `tool_result`s for pending background starts opens none of
+/// them and is counted (`lines_ambiguous`); wake-ups pair by their own `tool_use_id` either way.
 fn read_user(
     line: &serde_json::Value,
     content: Option<&serde_json::Value>,
@@ -257,6 +273,24 @@ fn read_user(
     live_wakeup: &mut Option<WakeupStart>,
 ) {
     if let Some(items) = content.and_then(|content| content.as_array()) {
+        let pending_starts = items
+            .iter()
+            .filter(|item| {
+                item.get("type").and_then(|kind| kind.as_str()) == Some("tool_result")
+                    && !item
+                        .get("is_error")
+                        .and_then(|flag| flag.as_bool())
+                        .unwrap_or(false)
+                    && item
+                        .get("tool_use_id")
+                        .and_then(|id| id.as_str())
+                        .is_some_and(|id| pending_bg.contains_key(id))
+            })
+            .count();
+        let pair_bg = pending_starts <= 1;
+        if !pair_bg {
+            window.lines_ambiguous += 1;
+        }
         for item in items {
             if item.get("type").and_then(|kind| kind.as_str()) != Some("tool_result") {
                 continue;
@@ -276,22 +310,25 @@ fn read_user(
                 // An errored result never opens what it answers (§3.2).
                 continue;
             }
-            let result = line.get("toolUseResult");
-            if let Some(task) = result
-                .and_then(|result| result.get("backgroundTaskId"))
-                .and_then(|task| task.as_str())
-            {
-                if let Some(description) = pending_bg.remove(&tool_use_id) {
-                    window.bg_starts.insert(
-                        task.to_string(),
-                        BgStart {
-                            description,
-                            output_path: result
-                                .and_then(|result| result.get("backgroundOutputPath"))
-                                .and_then(|path| path.as_str())
-                                .map(str::to_string),
-                        },
-                    );
+            if pair_bg {
+                let result = line.get("toolUseResult");
+                if let Some(task) = result
+                    .and_then(|result| result.get("backgroundTaskId"))
+                    .and_then(|task| task.as_str())
+                {
+                    if let Some(description) = pending_bg.remove(&tool_use_id) {
+                        open_bg(
+                            window,
+                            task.to_string(),
+                            BgStart {
+                                description,
+                                output_path: result
+                                    .and_then(|result| result.get("backgroundOutputPath"))
+                                    .and_then(|path| path.as_str())
+                                    .map(str::to_string),
+                            },
+                        );
+                    }
                 }
             }
             if let Some(start) = pending_wakeup.remove(&tool_use_id) {
@@ -325,6 +362,16 @@ fn read_user(
     }
 }
 
+/// Open one background task in the window, keeping the map and the open order together. The
+/// order is the pairing line's; a task a later line re-opens takes that line's place, matching
+/// the map, whose insert already keeps the latest line's data.
+fn open_bg(window: &mut Window, task: String, start: BgStart) {
+    if window.bg_starts.insert(task.clone(), start).is_some() {
+        window.bg_open_order.retain(|open| open != &task);
+    }
+    window.bg_open_order.push(task);
+}
+
 /// Fold the previous seed and one window into the next seed (§3.3): the previous open items
 /// minus those whose end appears in the window, plus the window's starts that have no end
 /// there, deduped by task id; a wake-up expires once its fire time passes. Text work on a new
@@ -336,6 +383,7 @@ fn read_user(
 pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
     let mut counts = Counts {
         lines_unparsed: window.lines_unparsed,
+        lines_ambiguous: window.lines_ambiguous,
         ..Counts::default()
     };
     // Carried items first, in their own order, so the front of the list is the longest-carried
@@ -349,7 +397,13 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
             _ => items.push(item.clone()),
         }
     }
-    for (task_id, start) in &window.bg_starts {
+    // New starts follow transcript order -- the order their pairing line opened them, newest
+    // last -- not task-id order.
+    for task_id in &window.bg_open_order {
+        let Some(start) = window.bg_starts.get(task_id) else {
+            // The map and the order list are written together; this cannot fire.
+            continue;
+        };
         if window.bg_ends.contains(task_id) {
             continue;
         }
@@ -418,7 +472,8 @@ fn wake_up_slot(
 
 /// Build one item's text (§13.6's order): the secret screen on the raw field first -- whole, so
 /// a credential that the byte cut would split is still caught -- then control characters
-/// stripped, then the truncation. `None` means the start was dropped.
+/// stripped, then the empty check (a description left with nothing readable takes the bare
+/// form), then the truncation. `None` means the start was dropped.
 fn make_item(
     kind: ItemKind,
     id: &str,
@@ -428,15 +483,22 @@ fn make_item(
     output_path: Option<String>,
     counts: &mut Counts,
 ) -> Option<SeedItem> {
-    let raw = raw.filter(|raw| !raw.trim().is_empty());
     if raw.and_then(notes::looks_secret).is_some() {
         counts.dropped_secret += 1;
         return None;
     }
-    let mut text = match raw {
-        Some(raw) => format!("{prefix}: {raw}"),
-        None => prefix,
+    // Control characters are stripped BEFORE the empty check, so a description made only of them
+    // (or of whitespace) leaves nothing and takes the bare form.
+    let stripped: String = raw
+        .map(|raw| raw.chars().filter(|c| !c.is_control()).collect())
+        .unwrap_or_default();
+    let mut text = if stripped.trim().is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {stripped}")
     };
+    // The id and the formatted local time reach the text through the prefix; the same strip
+    // applies to them (it touches nothing else: the description is already clean).
     text = text.chars().filter(|c| !c.is_control()).collect();
     if text.len() > MAX_ITEM_TEXT {
         let mut end = MAX_ITEM_TEXT - 3;
@@ -480,14 +542,29 @@ impl Seed {
     /// Drop the oldest items until the serialized local form fits `max_bytes` (the local file's
     /// bound is [`MAX_SEED_BYTES`], §3.1), and return how many were dropped. Oldest means the
     /// front of `items`: carried items precede this window's starts, so carry age goes first
-    /// and the window's starts last.
+    /// and the window's starts last. The seed is serialized once and each item once; every
+    /// removal subtracts the front item's bytes and the comma that joined it, instead of
+    /// re-serializing the whole seed per removed item.
     pub fn cap_bytes(&mut self, max_bytes: usize) -> usize {
+        let mut total = serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len());
+        let sizes: Vec<usize> = self
+            .items
+            .iter()
+            .map(|item| serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len()))
+            .collect();
         let mut dropped = 0;
-        while !self.items.is_empty()
-            && serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len()) > max_bytes
-        {
-            self.items.remove(0);
+        // Subtraction saturates, so a `usize::MAX` size (a serialization that failed, which this
+        // type cannot produce) can only end the loop, never wrap.
+        while dropped < sizes.len() && total > max_bytes {
+            // `sizes.len() - dropped` items are still in the seed; a removal also takes the comma
+            // that joined the front item whenever at least one item stays.
+            let remaining = sizes.len() - dropped;
+            total =
+                total.saturating_sub(sizes[dropped].saturating_add(usize::from(remaining >= 2)));
             dropped += 1;
+        }
+        if dropped > 0 {
+            self.items.drain(..dropped);
         }
         dropped
     }
@@ -525,6 +602,17 @@ fn digits(bytes: &[u8]) -> Option<i64> {
     Some(number)
 }
 
+/// The month's length, leap years right -- a fourth year, except a century not divisible by 400
+/// -- the same rule `remind.rs`, `handoff.rs` and `transcript.rs` each already carry.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        _ => 28,
+    }
+}
+
 /// Days from 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's `days_from_civil`,
 /// the same arithmetic `remind.rs` uses for its dates).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -558,8 +646,10 @@ fn rfc3339_ns(raw: &str) -> Option<i64> {
     let hour = digits(b.get(11..13)?)?;
     let minute = digits(b.get(14..16)?)?;
     let second = digits(b.get(17..19)?)?;
+    // The month is checked first, so `days_in_month` only ever sees 1..=12.
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
         || second > 60

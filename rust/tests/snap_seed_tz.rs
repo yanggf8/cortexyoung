@@ -103,14 +103,15 @@ fn wakeup_result_line(tool_use_id: &str, is_error: bool, ts: &str) -> String {
     .to_string()
 }
 
-/// 2026-12-10T09:07:00Z + 1500 s fires at 09:32 local; under `TZ=UTC` the item text names it.
+/// 2026-12-10T09:07:00Z + 1500 s fires at 09:32Z = 17:32 in Asia/Taipei (+08:00, no DST). The
+/// zone is pinned to a non-UTC one so a runner already in UTC cannot pass by ignoring `TZ`.
 #[test]
 fn wakeup_text_uses_the_local_zone() {
-    if !std::path::Path::new("/usr/share/zoneinfo/UTC").exists() {
+    if !std::path::Path::new("/usr/share/zoneinfo/Asia/Taipei").exists() {
         eprintln!("SKIP: no tz database on this machine");
         return;
     }
-    std::env::set_var("TZ", "UTC");
+    std::env::set_var("TZ", "Asia/Taipei");
     let lines = [
         wakeup_line(
             "call_tz1",
@@ -125,5 +126,5 @@ fn wakeup_text_uses_the_local_zone() {
     let (seed, counts) = apply(&Seed::default(), &window, fire - 1);
     assert_eq!(counts.seeded, 1);
     assert_eq!(seed.items.len(), 1);
-    assert_eq!(seed.items[0].text, "wake-up at 09:32: check CI");
+    assert_eq!(seed.items[0].text, "wake-up at 17:32: check CI");
 }
