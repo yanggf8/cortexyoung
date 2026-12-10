@@ -2,7 +2,7 @@
 //! leases, drift) and role resolution. No network, no disk; every instant is a chosen ns.
 
 use cort::role::{
-    self, fold, resolve_account, resolve_role, Cast, LeaseState, Resolution, RoleEvent,
+    self, fold, resolve_account, resolve_role, Cast, LeaseState, Proposal, Resolution, RoleEvent,
     RoleEventKind,
 };
 
@@ -902,4 +902,323 @@ fn define_undefine_define_folds_to_the_second_card_with_a_fresh_first_defined_at
     // An undefine of a role never defined changes nothing.
     let none = fold(vec![undefine("a000000000000002", 20, "dev")], NOW);
     assert!(none.definitions.is_empty());
+}
+
+// #19 t1: the proposal (pure, §2/§13.5) and the fold guards (§13.1/§13.2). `ap` marks an
+// event as written by an agent-run accept line.
+
+fn ap(mut event: RoleEvent) -> RoleEvent {
+    event.as_human = Some(role::AGENT_PROPOSAL.to_string());
+    event
+}
+
+fn prio_define(id: &str, at: i128, name: &str, priority: u32) -> RoleEvent {
+    let mut event = define(id, at, name);
+    event.priority = Some(priority);
+    event
+}
+
+fn assign_by(id: &str, at: i128, name: &str, host: &str, session: &str) -> RoleEvent {
+    let mut event = assign(id, at, name, host);
+    event.session = Some(session.to_string());
+    event
+}
+
+#[test]
+fn proposal_with_nothing_defined_is_the_coordinator_unless_it_is_blocked() {
+    // §2's first row: no card stands, so the proposal is `coordinator`.
+    assert_eq!(
+        role::propose(&fold(vec![], NOW), "nuc"),
+        Proposal::Coordinator
+    );
+    // Blocked by a placement on another host (§13.5 names the blocker in the brief).
+    let placed = fold(
+        vec![assign("a000000000000001", 1, "coordinator", "think")],
+        NOW,
+    );
+    assert_eq!(role::propose(&placed, "nuc"), Proposal::Blocked);
+    // Blocked by an unreleased lease, live or stale: a stale holder is never taken over.
+    for age in [MIN, 60 * MIN] {
+        let held = fold(
+            vec![claim("a000000000000001", NOW - age, "coordinator", "other")],
+            NOW,
+        );
+        assert_eq!(role::propose(&held, "nuc"), Proposal::Blocked, "age {age}");
+    }
+    // A released lease blocks nothing.
+    let released = fold(
+        vec![
+            claim("a000000000000001", NOW - 60 * MIN, "coordinator", "other"),
+            release("a000000000000002", NOW - 40 * MIN, "coordinator", "other"),
+        ],
+        NOW,
+    );
+    assert_eq!(role::propose(&released, "nuc"), Proposal::Coordinator);
+}
+
+#[test]
+fn proposal_picks_the_unblocked_role_by_priority_then_first_define_then_name() {
+    let base = vec![
+        prio_define("a000000000000001", NOW - 90 * MIN, "dev", 50),
+        prio_define("a000000000000002", NOW - 80 * MIN, "ops", 10),
+        prio_define("a000000000000003", NOW - 70 * MIN, "web", 10),
+        prio_define("a000000000000004", NOW - 70 * MIN, "aaa", 10),
+    ];
+    // Lowest priority first; the prio-10 tie breaks by first-define time (`ops` before the
+    // `web`/`aaa` pair), then by name (`aaa` before `web` at the same instant).
+    assert_eq!(
+        role::propose(&fold(base.clone(), NOW), "nuc"),
+        Proposal::Role("ops".into())
+    );
+    let mut events = base.clone();
+    events.push(claim("b000000000000001", NOW - MIN, "ops", "other"));
+    assert_eq!(
+        role::propose(&fold(events.clone(), NOW), "nuc"),
+        Proposal::Role("aaa".into()),
+        "a live lease blocks `ops`"
+    );
+    events.push(assign("b000000000000002", NOW - MIN, "aaa", "think"));
+    assert_eq!(
+        role::propose(&fold(events.clone(), NOW), "nuc"),
+        Proposal::Role("web".into()),
+        "a placement on another host blocks `aaa`"
+    );
+    events.push(claim("b000000000000003", NOW - 60 * MIN, "web", "other"));
+    events.push(assign("b000000000000004", NOW - MIN, "dev", "think"));
+    assert_eq!(
+        role::propose(&fold(events, NOW), "nuc"),
+        Proposal::Blocked,
+        "a stale lease blocks `web` and the foreign placement blocks `dev`: nothing is proposed"
+    );
+}
+
+#[test]
+fn proposal_is_held_when_a_role_here_is_held_by_another_session() {
+    // §2's fourth row: a placement on this host with a live holder elsewhere.
+    let cast = fold(
+        vec![
+            define("a000000000000001", NOW - 90 * MIN, "dev"),
+            assign("a000000000000002", NOW - 80 * MIN, "dev", "nuc"),
+            claim("a000000000000003", NOW - MIN, "dev", "other"),
+        ],
+        NOW,
+    );
+    assert_eq!(role::propose(&cast, "nuc"), Proposal::Held);
+}
+
+#[test]
+fn an_agent_proposal_define_is_ignored_over_a_standing_card() {
+    let mut human = define("a000000000000001", NOW - 90 * MIN, "dev");
+    human.duties = Some("the human card".into());
+    let mut agent = ap(define("a000000000000002", NOW - 80 * MIN, "dev"));
+    agent.duties = Some("the agent card".into());
+    // The race the guard exists for: the human's card stands, untouched and unmarked.
+    let cast = fold(vec![agent.clone(), human.clone()], NOW);
+    assert_eq!(
+        cast.definitions["dev"].duties.as_deref(),
+        Some("the human card")
+    );
+    assert_eq!(cast.definitions["dev"].definition_id, human.id);
+    assert!(
+        !cast.proposed_definitions.contains("dev"),
+        "an ignored proposal leaves no provenance"
+    );
+    // A second agent define over the first agent card is ignored the same way.
+    let mut agent2 = ap(define("a000000000000003", NOW - 70 * MIN, "dev"));
+    agent2.duties = Some("the later agent card".into());
+    let cast = fold(vec![agent, agent2], NOW);
+    assert_eq!(
+        cast.definitions["dev"].duties.as_deref(),
+        Some("the agent card")
+    );
+    assert!(cast.proposed_definitions.contains("dev"));
+    // Vice versa: a later human define replaces the agent's card and clears provenance (§13.1).
+    let cast = fold(
+        vec![ap(define("a000000000000001", NOW - 90 * MIN, "dev")), human],
+        NOW,
+    );
+    assert_eq!(
+        cast.definitions["dev"].duties.as_deref(),
+        Some("the human card")
+    );
+    assert!(!cast.proposed_definitions.contains("dev"));
+    // An undefine clears the card and its provenance alike.
+    let cast = fold(
+        vec![
+            ap(define("a000000000000001", NOW - 90 * MIN, "dev")),
+            undefine("a000000000000002", NOW - 80 * MIN, "dev"),
+        ],
+        NOW,
+    );
+    assert!(cast.definitions.is_empty() && cast.proposed_definitions.is_empty());
+}
+
+#[test]
+fn an_agent_proposal_claim_never_takes_an_unreleased_lease() {
+    // Skewed clocks: the holder renewed after the agent's (lagging) claim timestamp, so the
+    // holder looks stale at the claim's instant and live at `now`. The guard ignores liveness
+    // altogether — no holder, or the same session, is the only way an agent claim wins.
+    let cast = fold(
+        vec![
+            claim("a000000000000001", NOW - 90 * MIN, "dev", "a-session"),
+            ap(claim(
+                "a000000000000002",
+                NOW - 50 * MIN,
+                "dev",
+                "b-session",
+            )),
+            renew("a000000000000003", NOW - 10 * MIN, "dev", "a-session"),
+        ],
+        NOW,
+    );
+    let lease = &cast.leases["dev"];
+    assert_eq!(lease.session, "a-session");
+    assert_eq!(lease.state, LeaseState::Live);
+    // Two agent-proposal claims race: the first stands even after it goes stale, because the
+    // second is a proposal and a stale holder is never taken over by one.
+    let cast = fold(
+        vec![
+            ap(claim(
+                "a000000000000001",
+                NOW - 80 * MIN,
+                "dev",
+                "a-session",
+            )),
+            ap(claim(
+                "a000000000000002",
+                NOW - 40 * MIN,
+                "dev",
+                "b-session",
+            )),
+        ],
+        NOW,
+    );
+    let lease = &cast.leases["dev"];
+    assert_eq!(lease.session, "a-session");
+    assert_eq!(lease.state, LeaseState::Stale);
+    // No holder: the agent claim wins. After a release: it wins. Same session: it refreshes.
+    let cast = fold(
+        vec![ap(claim("a000000000000001", NOW - MIN, "dev", "a-session"))],
+        NOW,
+    );
+    assert_eq!(cast.leases["dev"].session, "a-session");
+    let cast = fold(
+        vec![
+            claim("a000000000000001", NOW - 90 * MIN, "dev", "a-session"),
+            release("a000000000000002", NOW - 80 * MIN, "dev", "a-session"),
+            ap(claim("a000000000000003", NOW - MIN, "dev", "b-session")),
+        ],
+        NOW,
+    );
+    assert_eq!(cast.leases["dev"].session, "b-session");
+    let cast = fold(
+        vec![
+            claim("a000000000000001", NOW - 90 * MIN, "dev", "a-session"),
+            ap(claim("a000000000000002", NOW - MIN, "dev", "a-session")),
+        ],
+        NOW,
+    );
+    let lease = &cast.leases["dev"];
+    assert_eq!(lease.session, "a-session");
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.claimed_at, (NOW - MIN).to_string());
+}
+
+#[test]
+fn an_agent_proposal_assign_stands_only_for_a_live_lease_without_a_foreign_placement() {
+    let card = define("a000000000000001", NOW - 100 * MIN, "dev");
+    // No lease at all: ignored, so a losing race leaves no placement to unassign (§13.1).
+    let cast = fold(
+        vec![
+            card.clone(),
+            ap(assign_by(
+                "a000000000000002",
+                NOW - 90 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+        ],
+        NOW,
+    );
+    assert!(cast.placements.is_empty(), "{:?}", cast.placements);
+    // A lease that is stale at the assign's instant: ignored.
+    let cast = fold(
+        vec![
+            card.clone(),
+            claim("a000000000000002", NOW - 90 * MIN, "dev", "s1"),
+            ap(assign_by(
+                "a000000000000003",
+                NOW - 50 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+        ],
+        NOW,
+    );
+    assert!(cast.placements.is_empty(), "{:?}", cast.placements);
+    // Another host was placed first: ignored, and the foreign placement stands alone.
+    let cast = fold(
+        vec![
+            card.clone(),
+            claim("a000000000000002", NOW - 20 * MIN, "dev", "s1"),
+            assign("a000000000000003", NOW - 15 * MIN, "dev", "think"),
+            ap(assign_by(
+                "a000000000000004",
+                NOW - 10 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+        ],
+        NOW,
+    );
+    assert_eq!(cast.placements.len(), 1);
+    assert!(cast.placements.contains(&role::Placement {
+        role: "dev".into(),
+        host: "think".into()
+    }));
+    assert!(cast.proposed_placements.is_empty());
+    // The accept line's own shape: live lease, no foreign placement — it stands, marked.
+    let placed = || {
+        vec![
+            card.clone(),
+            claim("a000000000000002", NOW - 20 * MIN, "dev", "s1"),
+            ap(assign_by(
+                "a000000000000003",
+                NOW - 10 * MIN,
+                "dev",
+                "nuc",
+                "s1",
+            )),
+        ]
+    };
+    let cast = fold(placed(), NOW);
+    let placement = role::Placement {
+        role: "dev".into(),
+        host: "nuc".into(),
+    };
+    assert!(cast.placements.contains(&placement));
+    assert!(cast.proposed_placements.contains(&placement));
+    // A later assign without the proposal clears the placement's provenance (§13.3).
+    let mut events = placed();
+    events.push(assign("a000000000000004", NOW - 5 * MIN, "dev", "nuc"));
+    let cast = fold(events.clone(), NOW);
+    assert!(cast.placements.contains(&placement));
+    assert!(cast.proposed_placements.is_empty());
+    // And an unassign clears placement and provenance together.
+    events.push(unassign("a000000000000005", NOW - 4 * MIN, "dev", "nuc"));
+    let cast = fold(events, NOW);
+    assert!(cast.placements.is_empty() && cast.proposed_placements.is_empty());
+    // A non-proposal assign keeps its old meaning: it stands with no lease at all.
+    let cast = fold(
+        vec![
+            card,
+            assign("a000000000000002", NOW - 90 * MIN, "dev", "nuc"),
+        ],
+        NOW,
+    );
+    assert!(cast.placements.contains(&placement));
+    assert!(cast.proposed_placements.is_empty());
 }

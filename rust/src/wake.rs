@@ -23,7 +23,7 @@ use crate::memory_store::{
 };
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
-use crate::role::{self, Cast, Definition, Lease, LeaseState, Resolution, RoleEvent};
+use crate::role::{self, Cast, Definition, Lease, LeaseState, Proposal, Resolution, RoleEvent};
 use crate::role_store::{self, Identity, COORDINATOR};
 use crate::wake_check::{self, Check};
 use crate::wake_check_store;
@@ -268,6 +268,13 @@ pub struct WakeResult {
     pub lease: Option<&'static str>,
     /// Non-empty probe counts across checks and handoff probes.
     pub probes: Option<ProbeCounts>,
+    /// #19 §13.5's `proposal` vocabulary: `none` (the role was resolved), `coordinator` or `role`
+    /// (a candidate was proposed), `blocked` (a candidate existed but every one was blocked) or
+    /// `held` (every role assigned here is held). Absent when no resolution was reached.
+    pub proposal: Option<&'static str>,
+    /// Present only when a candidate existed: whether the accept line was printed (`false` for a
+    /// session that never claims, or a harness that is not claude-code).
+    pub accept_line: Option<bool>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -301,6 +308,12 @@ pub fn row_fields(result: &WakeResult) -> Value {
             serde_json::to_value(probes).unwrap_or(Value::Null),
         );
     }
+    if let Some(proposal) = result.proposal {
+        fields.insert("proposal".into(), Value::from(proposal));
+    }
+    if let Some(accept_line) = result.accept_line {
+        fields.insert("accept_line".into(), Value::from(accept_line));
+    }
     Value::Object(fields)
 }
 
@@ -311,6 +324,8 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         resolution: None,
         lease: None,
         probes: None,
+        proposal: None,
+        accept_line: None,
     }
 }
 
@@ -390,6 +405,7 @@ pub fn run(
     session: Option<&str>,
     source: Source,
     model: Option<&str>,
+    harness: &str,
     started: Instant,
 ) -> WakeResult {
     let Some(session) = session else {
@@ -410,6 +426,8 @@ pub fn run(
                 resolution: None,
                 lease: None,
                 probes: None,
+                proposal: None,
+                accept_line: None,
             }
         }
         Err(SessionProjectError::Failed(_)) => return unavailable("failed"),
@@ -473,6 +491,7 @@ pub fn run(
         model,
         None,
         reason,
+        Some(harness),
         false,
         &trust,
         trust_invalid.as_deref(),
@@ -526,9 +545,61 @@ pub fn run_with_trust(
     per_probe: Duration,
     total: Duration,
 ) -> WakeResult {
+    run_with_options(
+        ledger, root, session, source, model, explicit, no_claim, None, trust, per_probe, total,
+        None,
+    )
+}
+
+/// [`run_with`] naming the harness the hook declared (test seam): the accept line is printed only
+/// for claude-code (#19 §13.5), so this is how a test proves another harness gets none.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_harness(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    no_claim: Option<&'static str>,
+    harness: Option<&str>,
+) -> WakeResult {
+    run_with_options(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        None,
+        no_claim,
+        harness,
+        &Trust::empty(),
+        probe::PER_PROBE,
+        probe::TOTAL,
+        None,
+    )
+}
+
+/// The shared body of the `run_with*` seams: [`wake`] with an optional harness, where `None` is
+/// the no-filter default every seam but [`run_with_harness`] means.
+#[allow(clippy::too_many_arguments)]
+fn run_with_options(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    harness: Option<&str>,
+    trust: &Trust,
+    per_probe: Duration,
+    total: Duration,
+    watchdog: Option<(Instant, Duration)>,
+) -> WakeResult {
     match wake(
-        ledger, root, session, source, model, explicit, no_claim, false, trust, None, per_probe,
-        total, None,
+        ledger, root, session, source, model, explicit, no_claim, harness, false, trust, None,
+        per_probe, total, watchdog,
     ) {
         Ok(cli) => cli.result,
         Err(error) => unavailable(failure_outcome(&error)),
@@ -561,6 +632,7 @@ pub fn run_with_watchdog(
         model,
         explicit,
         no_claim,
+        None,
         false,
         trust,
         None,
@@ -621,6 +693,8 @@ pub fn run_cli_with(
         role::check_role_name(role)?;
     }
     let read_only = !(role.is_some() && claim);
+    // A hand-run `cort wake` has no harness filter: its reader is a human or the agent the brief
+    // is for, so the accept line prints for it too (#19 §13.5).
     wake(
         ledger,
         root,
@@ -629,6 +703,7 @@ pub fn run_cli_with(
         None,
         role,
         read_only.then_some("read-only"),
+        None,
         read_only,
         trust,
         trust_invalid,
@@ -1198,6 +1273,7 @@ fn wake(
     model: Option<&str>,
     explicit: Option<&str>,
     no_claim: Option<&'static str>,
+    harness: Option<&str>,
     read_only: bool,
     trust: &Trust,
     trust_invalid: Option<&str>,
@@ -1249,6 +1325,26 @@ fn wake(
         (None, Resolution::Held { role }) => (Some(role.clone()), "held"),
         (None, Resolution::Assigned { role }) => (Some(role.clone()), "assigned"),
         (None, _) => (None, "unknown"),
+    };
+
+    // #19 §2: with no role of its own, the brief proposes one — a pure function over the folded
+    // cast. The accept line is printed only for a session that may claim (never headless or
+    // CORT_WAKE_CLAIM=0) on the claude-code harness; a hand-run `cort wake` has no harness
+    // filter, so it prints (§13.5).
+    let proposal = role.is_none().then(|| role::propose(&cast, &identity.host));
+    let candidate = matches!(
+        proposal,
+        Some(Proposal::Coordinator) | Some(Proposal::Role(_))
+    );
+    let accept_allowed = (no_claim.is_none() || no_claim == Some("read-only"))
+        && harness.is_none_or(|h| h == "claude-code");
+    let proposal_value = match (&proposal, role.is_some()) {
+        (_, true) => "none",
+        (Some(Proposal::Coordinator), _) => "coordinator",
+        (Some(Proposal::Role(name)), _) if name == COORDINATOR => "coordinator",
+        (Some(Proposal::Role(_)), _) => "role",
+        (Some(Proposal::Blocked), _) => "blocked",
+        (Some(Proposal::Held), _) | (None, _) => "held",
     };
 
     // startup/clear claim the resolved role; resume/compact renew what the session holds and
@@ -1440,6 +1536,8 @@ fn wake(
         trust_invalid,
         read_only,
         offer_takeover: no_claim.is_none() || no_claim == Some("read-only"),
+        proposal: proposal.as_ref(),
+        accept_allowed,
     };
     let brief = render(&view);
     let json = build_json(&view, source, read_only, &brief);
@@ -1449,6 +1547,8 @@ fn wake(
         resolution: Some(how),
         lease: Some(step.tag()),
         probes,
+        proposal: Some(proposal_value),
+        accept_line: candidate.then_some(accept_allowed),
     };
     Ok(CliWake { json, result })
 }
@@ -1463,7 +1563,7 @@ fn claim_step(
     role: &str,
     before: &Cast,
 ) -> Result<LeaseStep, LedgerError> {
-    match role_store::claim_with(root, role, identity, None, ledger) {
+    match role_store::claim_with(root, role, identity, None, None, ledger) {
         Ok(_) => {
             let previous = before
                 .leases
@@ -1520,6 +1620,11 @@ struct View<'a> {
     /// Whether the brief may print the takeover command: not for a headless session or
     /// `CORT_WAKE_CLAIM=0`, which never claim.
     offer_takeover: bool,
+    /// #19 §2's proposal, present only when the session resolved no role.
+    proposal: Option<&'a Proposal>,
+    /// Whether the accept line may print (#19 §13.5): a session that may claim, on the
+    /// claude-code harness (a hand-run CLI brief has no harness filter).
+    accept_allowed: bool,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -1695,6 +1800,32 @@ fn takeover_command(role: &str, session: &str) -> String {
         flag_arg("--role", role, "<role>"),
         flag_arg("--session", session, "<this session's id>")
     )
+}
+
+/// #19 §2's accept line: define (only when the card is missing), then claim, then place — claim
+/// before place, so a session that loses the race never leaves a placement behind. Every step
+/// takes `--as agent-proposal`; the claim and assign carry the session. Quoted with the same
+/// helpers the takeover lines use.
+fn accept_command(role: &str, session: &str, host: &str, card_missing: bool) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if card_missing {
+        parts.push(format!(
+            "cort role define {} --as agent-proposal",
+            shell_arg(role)
+        ));
+    }
+    parts.push(format!(
+        "cort role claim {} {} --as agent-proposal",
+        shell_arg(role),
+        flag_arg("--session", session, "<this session's id>")
+    ));
+    parts.push(format!(
+        "cort role assign {} {} {} --as agent-proposal",
+        shell_arg(role),
+        flag_arg("--host", host, "<host>"),
+        flag_arg("--session", session, "<this session's id>")
+    ));
+    parts.join(" && ")
 }
 
 /// `--flag value` for display. A value `clean` would alter (a control or line-separator character)
@@ -2022,12 +2153,35 @@ fn checks_section(view: &View) -> Section {
 fn role_section(view: &View, definition: Option<&Definition>) -> Section {
     match (view.role, view.resolution) {
         (Some(role), _) => {
-            let role_line = format!("role: {} ({})", clean(role), view.how);
+            // #19 §13.3: a card an agent proposed says so beside the role line.
+            let role_line = if view.cast.proposed_definitions.contains(role) {
+                format!("role: {} ({}) (agent proposal)", clean(role), view.how)
+            } else {
+                format!("role: {} ({})", clean(role), view.how)
+            };
+            // #19 §13.5: a role this session holds (a claim that stands unplaced, §13.2) with
+            // no placement on this host gets its own line — the `role:` line itself stays as
+            // it was. A role merely resolved or named, which this session does not hold, says
+            // nothing about placement.
+            let placement_line = (view
+                .cast
+                .leases
+                .get(role)
+                .is_some_and(|l| l.session == view.session && l.state != LeaseState::Released)
+                && !view
+                    .cast
+                    .placements
+                    .iter()
+                    .any(|p| p.role == role && p.host == view.host))
+            .then(|| "placement: not placed here".to_string());
             let Some(card) = definition else {
-                return Section::fixed(vec![
-                    role_line,
-                    format!("card: not defined; run cort role define {}", clean(role)),
-                ]);
+                let mut full = vec![role_line.clone()];
+                full.extend(placement_line);
+                full.push(format!(
+                    "card: not defined; run cort role define {}",
+                    clean(role)
+                ));
+                return Section::fixed(full);
             };
             let mut fields: Vec<String> = Vec::new();
             for (label, value) in [
@@ -2048,53 +2202,123 @@ fn role_section(view: &View, definition: Option<&Definition>) -> Section {
                     fields.push(format!("if coordinator absent: {}", clean(value)));
                 }
             }
-            let degraded = vec![
-                role_line.clone(),
-                format!(
-                    "card: {} fields set; run cort role show {}",
-                    fields.len(),
-                    clean(role)
-                ),
-            ];
+            let mut degraded = vec![role_line.clone()];
+            degraded.extend(placement_line.clone());
+            degraded.push(format!(
+                "card: {} fields set; run cort role show {}",
+                fields.len(),
+                clean(role)
+            ));
             let mut full = vec![role_line];
+            full.extend(placement_line);
             full.extend(fields);
             Section { full, degraded }
         }
         (None, Resolution::Unknown { assigned, holders }) => {
-            let ask = "ask the human which role this session should take".to_string();
-            let mut lines = Vec::new();
-            for name in assigned {
-                let holder = holders.iter().find(|l| &l.role == name);
-                lines.push(match holder {
-                    Some(lease) => format!(
-                        "- {}: held by {} on {}, last seen {}, {}",
-                        clean(name),
-                        session8(&lease.session),
-                        clean(lease.host.as_deref().unwrap_or("-")),
-                        local_time(&lease.last_seen),
-                        lease.state.as_str()
-                    ),
-                    None => format!("- {}: free", clean(name)),
-                });
-            }
+            // #19 §2's rows replace "ask the human": the brief says which state it is in and,
+            // where a candidate exists, proposes the role — and prints the one accept line when
+            // this session may claim on this harness (§13.5).
             let mut full = vec!["role: unknown".to_string()];
-            let degraded_middle = if assigned.is_empty() {
-                full.push("no role is assigned to this host".to_string());
-                "no role is assigned to this host".to_string()
-            } else {
-                full.push("roles assigned to this host:".to_string());
-                full.extend(lines);
-                format!(
-                    "{} roles assigned to this host ({} held); run cort role who",
-                    assigned.len(),
-                    holders.len()
-                )
+            let degraded;
+            let holder_line = |name: &str| match holders.iter().find(|l| l.role == name) {
+                Some(lease) => format!(
+                    "- {}: held by {} on {}, last seen {}, {}",
+                    clean(name),
+                    session8(&lease.session),
+                    clean(lease.host.as_deref().unwrap_or("-")),
+                    local_time(&lease.last_seen),
+                    lease.state.as_str()
+                ),
+                None => format!("- {}: free", clean(name)),
             };
-            full.push(ask.clone());
-            Section {
-                degraded: vec!["role: unknown".to_string(), degraded_middle, ask],
-                full,
+            match view.proposal {
+                Some(Proposal::Coordinator) => {
+                    // §2's first row: nothing is defined, so `coordinator` is the proposal and
+                    // its card is missing.
+                    full.push("no roles are defined in this project yet".to_string());
+                    full.push("proposal: coordinator".to_string());
+                    if view.accept_allowed {
+                        full.push(format!(
+                            "accept: {}",
+                            accept_command(COORDINATOR, view.session, view.host, true)
+                        ));
+                    }
+                    degraded = vec![
+                        "role: unknown".to_string(),
+                        "no roles are defined in this project yet".to_string(),
+                        "proposal: coordinator".to_string(),
+                    ];
+                }
+                Some(Proposal::Role(name)) => {
+                    // §2's second row: defined roles, none assigned here. The card exists, so
+                    // the accept line has no define step.
+                    let state = format!("no role is assigned to this host ({})", clean(view.host));
+                    let proposal_line = format!("proposal: {}", clean(name));
+                    full.push(state.clone());
+                    full.push(proposal_line.clone());
+                    if view.accept_allowed {
+                        full.push(format!(
+                            "accept: {}",
+                            accept_command(name, view.session, view.host, false)
+                        ));
+                    }
+                    degraded = vec!["role: unknown".to_string(), state, proposal_line];
+                }
+                Some(Proposal::Blocked) => {
+                    // §2's third row, or §13.5's: nothing defined but a blocked coordinator —
+                    // name the blocker instead of "no roles are defined". No accept line.
+                    if view.cast.definitions.is_empty() {
+                        if let Some(lease) = view
+                            .cast
+                            .leases
+                            .get(COORDINATOR)
+                            .filter(|l| l.state != LeaseState::Released)
+                        {
+                            full.push(format!(
+                                "- coordinator: held by {} on {}, last seen {}, {}",
+                                session8(&lease.session),
+                                clean(lease.host.as_deref().unwrap_or("-")),
+                                local_time(&lease.last_seen),
+                                lease.state.as_str()
+                            ));
+                        } else if let Some(placement) = view
+                            .cast
+                            .placements
+                            .iter()
+                            .find(|p| p.role == COORDINATOR && p.host != view.host)
+                        {
+                            full.push(format!(
+                                "- coordinator: placed on {}",
+                                clean(&placement.host)
+                            ));
+                        }
+                    } else {
+                        full.push("no role is free for this host; run cort role who".to_string());
+                    }
+                    degraded = full.clone();
+                }
+                Some(Proposal::Held) | None => {
+                    // §2's fourth row: the roles assigned here and their holders, unchanged.
+                    if assigned.is_empty() {
+                        full.push("no role is assigned to this host".to_string());
+                        degraded = full.clone();
+                    } else {
+                        full.push("roles assigned to this host:".to_string());
+                        for name in assigned {
+                            full.push(holder_line(name));
+                        }
+                        degraded = vec![
+                            "role: unknown".to_string(),
+                            format!(
+                                "{} roles assigned to this host ({} held); run cort role who",
+                                assigned.len(),
+                                holders.len()
+                            ),
+                        ];
+                    }
+                }
             }
+            Section { full, degraded }
         }
         (None, _) => Section::fixed(vec!["role: unknown".to_string()]),
     }

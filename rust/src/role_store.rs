@@ -7,7 +7,7 @@ use crate::memory_store::{
     COMPONENT,
 };
 use crate::remote::{Cell, Stmt};
-use crate::role::{self, kind_name, Cast, Lease, LeaseState, RoleEvent, RoleEventKind};
+use crate::role::{self, kind_name, Cast, Lease, LeaseState, Placement, RoleEvent, RoleEventKind};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -15,7 +15,8 @@ const INSERT: &str = "INSERT OR IGNORE INTO project_roles (project, id, body) VA
 const FIND: &str = "SELECT 1 FROM project_roles WHERE project = ? AND id = ?";
 
 /// `coordinator` is an ordinary role name; §3 hangs the placement and release authority on it.
-pub const COORDINATOR: &str = "coordinator";
+/// The constant itself lives in `role` now (the proposal core names it too); this is that value.
+pub const COORDINATOR: &str = role::COORDINATOR;
 
 /// Who is acting: the session (from `--session` or, later, the hook payload; `default` when
 /// neither), this machine's host, and the session profile §4's drift check reads (model from
@@ -214,6 +215,69 @@ fn authority(cast: &Cast, session: &str, as_human: Option<&str>) -> Result<(), L
     })
 }
 
+/// #19 §2's refusal for an agent-proposal write the guards turned away. It keeps its own code and
+/// exits non-zero through `role_error`, so an accept line's `&&` chain stops at the first refused
+/// step and nothing after it runs.
+fn proposal_refused(message: String, detail: Value) -> LedgerError {
+    LedgerError::Refused {
+        code: "role_proposal_refused",
+        message,
+        detail,
+    }
+}
+
+/// The §2 guard-(a) refusal, naming the holder: an agent proposal never takes over a lease, live
+/// or stale.
+fn proposal_held_refusal(role_name: &str, lease: &Lease) -> LedgerError {
+    let host = lease.host.as_deref().unwrap_or("-");
+    proposal_refused(
+        format!(
+            "role {role_name} is held {} by {} on {host} (last seen {}); an agent proposal never takes over a lease",
+            lease.state.as_str(),
+            lease.session,
+            lease.last_seen
+        ),
+        json!({
+            "role": role_name,
+            "holder": lease.session,
+            "holder_host": lease.host,
+            "last_seen": lease.last_seen,
+            "state": lease.state.as_str(),
+        }),
+    )
+}
+
+/// The hosts other than `own` that carry `role` (empty when none does).
+fn foreign_hosts(cast: &Cast, role: &str, own: &str) -> Vec<String> {
+    cast.placements
+        .iter()
+        .filter(|p| p.role == role && p.host != own)
+        .map(|p| p.host.clone())
+        .collect()
+}
+
+/// The re-read after a write failed: the event may well have landed, so it is never "not written"
+/// (#19 §13.1). The one mapping `settle_claim` has always used, kept once.
+fn committed_unverified(id: &str, error: LedgerError) -> LedgerError {
+    match error {
+        LedgerError::Remote(kind) | LedgerError::NotRecorded { kind } => {
+            LedgerError::CommittedUnverified {
+                id: id.to_string(),
+                kind,
+                detail: None,
+            }
+        }
+        other => LedgerError::CommittedUnverified {
+            id: id.to_string(),
+            kind: crate::remote::ErrorKind::Sql,
+            detail: Some(match other {
+                LedgerError::Message(message) => message,
+                other => format!("{other:?}"),
+            }),
+        },
+    }
+}
+
 fn lease_json(lease: &Lease) -> Value {
     let mut value = json!({
         "role": lease.role,
@@ -247,6 +311,9 @@ fn role_json(cast: &Cast, role: &str) -> Value {
         Some(definition) => serde_json::to_value(definition).unwrap_or(Value::Null),
         None => json!({"role": role, "defined": false}),
     };
+    if cast.proposed_definitions.contains(role) {
+        value["as"] = json!(role::AGENT_PROPOSAL);
+    }
     value["assigned_hosts"] = json!(hosts_of(cast, role));
     // A released lease holds nobody, so it is not a lease to show; `who` omits it the same way.
     if let Some(lease) = cast
@@ -275,6 +342,21 @@ pub fn define_with(
 ) -> Result<Value, LedgerError> {
     role::validate_define(&args)?;
     let project = project(root)?;
+    // #19 §2: an agent-proposal define is allowed only when the role is not yet defined, and the
+    // store re-reads after writing, as claim does (§13.1).
+    let agent = args.as_human.as_deref() == Some(role::AGENT_PROPOSAL);
+    if agent {
+        let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+        if cast.definitions.contains_key(&args.role) {
+            return Err(proposal_refused(
+                format!(
+                    "role {} is already defined; an agent proposal may define only a role with no card",
+                    args.role
+                ),
+                json!({"role": args.role}),
+            ));
+        }
+    }
     let mut event = new_event(RoleEventKind::Define, &args.role, harness)?;
     event.role = Some(args.role.clone());
     event.duties = args.duties;
@@ -290,7 +372,33 @@ pub fn define_with(
     event.stale_after = args.stale_after;
     event.priority = args.priority;
     event.quote = args.quote;
+    event.as_human = args.as_human;
     write_event(ledger, &project, &event)?;
+    if agent {
+        // A failed re-read is CommittedUnverified, never "not written"; a re-read whose winning
+        // definition is not this event means a racing define landed first and the fold ignored
+        // ours, so the answer names what stands.
+        let (cast, _) = load(ledger, &project).map_err(|e| committed_unverified(&event.id, e))?;
+        let definition = cast
+            .definitions
+            .get(&args.role)
+            .filter(|d| d.definition_id == event.id);
+        let Some(definition) = definition else {
+            return Err(proposal_refused(
+                format!(
+                    "role {} stands from a racing definition; role event {} was written and the fold ignores it",
+                    args.role, event.id
+                ),
+                json!({"role": args.role, "event": event.id}),
+            ));
+        };
+        let definition = serde_json::to_value(definition).unwrap_or(Value::Null);
+        let mut out = json!({"outcome": "defined", "definition": definition});
+        if let Some(hint) = coordinator_hint(&args.role) {
+            out["hint"] = json!(hint);
+        }
+        return Ok(out);
+    }
     // A define has no refusal logic, so the event itself is the whole truth; folding it alone
     // answers without a second network round trip.
     let now = crate::remind_store::now_ns()?;
@@ -345,6 +453,16 @@ pub fn undefine_with(
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
     role::check_role_name(role_name)?;
+    // #19 §13.4: an agent proposal may never undefine, whatever lease its session holds.
+    if as_human == Some(role::AGENT_PROPOSAL) {
+        return Err(LedgerError::Refused {
+            code: "role_not_permitted",
+            message: format!(
+                "an agent proposal may not undefine {role_name}; removing a card is the human's"
+            ),
+            detail: json!({"role": role_name}),
+        });
+    }
     let project = project(root)?;
     let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
     authority(&cast, &identity.session, as_human)?;
@@ -427,7 +545,15 @@ pub fn show_with(
             Ok(json!({
                 "project_id": project,
                 "roles": names.iter().map(|n| role_json(&cast, n)).collect::<Vec<_>>(),
-                "placements": cast.placements.iter().collect::<Vec<&crate::role::Placement>>(),
+                "placements": cast.placements.iter().map(|p| {
+                    // #19 §13.3: an agent-proposal placement says so on its own entry, so
+                    // `assigned_hosts` stays the pinned string array it always was.
+                    let mut entry = json!({"role": p.role, "host": p.host});
+                    if cast.proposed_placements.contains(p) {
+                        entry["as"] = json!(role::AGENT_PROPOSAL);
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
             }))
         }
     }
@@ -463,8 +589,22 @@ fn placement_write(
 ) -> Result<Value, LedgerError> {
     role::check_role_name(role_name)?;
     role::validate_host(host)?;
+    // #19 §13.4: an agent proposal may assign — under §2's own checks, never `authority()` —
+    // but never unassign. The refusal needs no read, so it precedes one.
+    if as_human == Some(role::AGENT_PROPOSAL) && kind == RoleEventKind::Unassign {
+        return Err(LedgerError::Refused {
+            code: "role_not_permitted",
+            message: format!(
+                "an agent proposal may not unassign {role_name} from {host}; moving a placement is the human's"
+            ),
+            detail: json!({"role": role_name, "host": host}),
+        });
+    }
     let project = project(root)?;
     let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    if as_human == Some(role::AGENT_PROPOSAL) {
+        return proposal_assign(ledger, &project, &cast, role_name, host, identity, harness);
+    }
     authority(&cast, &identity.session, as_human)?;
     let mut event = new_event(kind, &format!("{role_name}\0{host}"), harness)?;
     event.role = Some(role_name.to_string());
@@ -479,6 +619,93 @@ fn placement_write(
         _ => "unassigned",
     };
     Ok(json!({"outcome": outcome, "role": role_name, "host": host, "event": event.id}))
+}
+
+/// An agent-proposal `assign` (#19 §2, §13.1): it never goes through `authority()`. The host must
+/// be this machine's hostname, the session must hold the role's live lease, and no other host may
+/// carry the role; anything else is `role_proposal_refused`, naming the blocker. After the write
+/// the store re-reads as claim does, so a race the fold's guard ignores is reported instead of a
+/// silent "assigned", and a failed re-read is `CommittedUnverified`.
+#[allow(clippy::too_many_arguments)]
+fn proposal_assign(
+    ledger: &Ledger,
+    project: &str,
+    cast: &Cast,
+    role_name: &str,
+    host: &str,
+    identity: &Identity,
+    harness: Option<String>,
+) -> Result<Value, LedgerError> {
+    if host != identity.host {
+        return Err(proposal_refused(
+            format!(
+                "host {host} is not this machine ({}); an agent proposal assigns only its own host",
+                identity.host
+            ),
+            json!({"role": role_name, "host": host, "own_host": identity.host}),
+        ));
+    }
+    match cast
+        .leases
+        .get(role_name)
+        .filter(|l| l.state != LeaseState::Released)
+    {
+        Some(lease) if lease.state == LeaseState::Live && lease.session == identity.session => {}
+        Some(lease) if lease.session == identity.session => {
+            return Err(proposal_refused(
+                format!(
+                    "session {} holds only a stale lease on {role_name} (last seen {}); renew it before assigning",
+                    identity.session, lease.last_seen
+                ),
+                json!({"role": role_name, "state": lease.state.as_str()}),
+            ));
+        }
+        Some(lease) => return Err(proposal_held_refusal(role_name, lease)),
+        None => {
+            return Err(proposal_refused(
+                format!(
+                    "session {} does not hold a lease on {role_name}; claim it first (the accept line's claim step)",
+                    identity.session
+                ),
+                json!({"role": role_name, "session": identity.session}),
+            ));
+        }
+    }
+    let foreign = foreign_hosts(cast, role_name, &identity.host);
+    if !foreign.is_empty() {
+        return Err(proposal_refused(
+            format!(
+                "role {role_name} is carried by host {}; an agent proposal never moves another host's placement",
+                foreign.join(", ")
+            ),
+            json!({"role": role_name, "blocking_hosts": foreign}),
+        ));
+    }
+    let mut event = new_event(
+        RoleEventKind::Assign,
+        &format!("{role_name}\0{host}"),
+        harness,
+    )?;
+    event.role = Some(role_name.to_string());
+    event.host = Some(host.to_string());
+    event.session = Some(identity.session.clone());
+    event.as_human = Some(role::AGENT_PROPOSAL.to_string());
+    write_event(ledger, project, &event)?;
+    let (after, _) = load(ledger, project).map_err(|e| committed_unverified(&event.id, e))?;
+    let placement = Placement {
+        role: role_name.to_string(),
+        host: host.to_string(),
+    };
+    if !after.placements.contains(&placement) {
+        return Err(proposal_refused(
+            format!(
+                "role event {} was written but a racing placement stands instead; nothing was assigned here and nothing needs unassigning",
+                event.id
+            ),
+            json!({"role": role_name, "event": event.id}),
+        ));
+    }
+    Ok(json!({"outcome": "assigned", "role": role_name, "host": host, "event": event.id}))
 }
 
 pub fn assign(
@@ -590,9 +817,17 @@ pub fn claim(
     root: &Path,
     role_name: &str,
     identity: &Identity,
+    as_human: Option<&str>,
     harness: Option<String>,
 ) -> Result<Value, LedgerError> {
-    claim_with(root, role_name, identity, harness, &Ledger::open()?)
+    claim_with(
+        root,
+        role_name,
+        identity,
+        as_human,
+        harness,
+        &Ledger::open()?,
+    )
 }
 
 pub(crate) fn build_release_event(
@@ -734,6 +969,7 @@ pub fn claim_with(
     root: &Path,
     role_name: &str,
     identity: &Identity,
+    as_human: Option<&str>,
     harness: Option<String>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
@@ -750,20 +986,46 @@ pub fn claim_with(
     if let Some(live) = others.iter().find(|l| l.state == LeaseState::Live) {
         return Err(second_role_refusal(identity, role_name, &live.role));
     }
+    // #19 §2 guard (a) and §13.2: an agent-proposal claim refuses any unreleased lease of another
+    // session — a stale one is never taken over, because a takeover still needs a human — and is
+    // refused before writing when another host carries the role.
+    if as_human == Some(role::AGENT_PROPOSAL) {
+        if let Some(lease) = held(&cast, role_name)
+            .filter(|l| l.state != LeaseState::Released && l.session != identity.session)
+        {
+            return Err(proposal_held_refusal(role_name, lease));
+        }
+        let foreign = foreign_hosts(&cast, role_name, &identity.host);
+        if !foreign.is_empty() {
+            return Err(proposal_refused(
+                format!(
+                    "role {role_name} is carried by host {}; an agent proposal claims only a role this machine may take",
+                    foreign.join(", ")
+                ),
+                json!({"role": role_name, "blocking_hosts": foreign}),
+            ));
+        }
+    }
     // A live lease held by another session refuses the claim; a stale one is a takeover.
-    let takeover = match held(&cast, role_name) {
-        Some(lease) if lease.state == LeaseState::Live && lease.session != identity.session => {
-            return Err(role_held(role_name, lease));
+    let takeover = if as_human == Some(role::AGENT_PROPOSAL) {
+        None
+    } else {
+        match held(&cast, role_name) {
+            Some(lease) if lease.state == LeaseState::Live && lease.session != identity.session => {
+                return Err(role_held(role_name, lease));
+            }
+            Some(lease)
+                if lease.state == LeaseState::Stale && lease.session != identity.session =>
+            {
+                Some(json!({
+                    "previous_holder": lease.session,
+                    "host": lease.host,
+                    "last_seen": lease.last_seen,
+                    "ended_with_sleep": lease.ended_with_sleep,
+                }))
+            }
+            _ => None,
         }
-        Some(lease) if lease.state == LeaseState::Stale && lease.session != identity.session => {
-            Some(json!({
-                "previous_holder": lease.session,
-                "host": lease.host,
-                "last_seen": lease.last_seen,
-                "ended_with_sleep": lease.ended_with_sleep,
-            }))
-        }
-        _ => None,
     };
     let mut released: Vec<String> = Vec::new();
     for stale in &others {
@@ -788,43 +1050,35 @@ pub fn claim_with(
     event.host = Some(identity.host.clone());
     event.model = identity.model.clone();
     event.account = Some(identity.account.clone());
+    if let Some(as_human) = as_human {
+        event.as_human = Some(as_human.to_string());
+    }
     write_event(ledger, &project, &event)
         .map_err(|e| after_releases(&released, &format!("the claim of {role_name}"), e))?;
-    settle_claim(ledger, &project, role_name, identity, &event.id, takeover)
-        .map_err(|e| after_releases(&released, "the rest of the claim", e))
+    settle_claim(
+        ledger, &project, role_name, identity, as_human, &event.id, takeover,
+    )
+    .map_err(|e| after_releases(&released, "the rest of the claim", e))
 }
 
 /// Everything after the claim row is in the table. Every exit of it passes through one
 /// `after_releases` in `claim_with`, so the pre-claim releases are named once, not five times.
+#[allow(clippy::too_many_arguments)]
 fn settle_claim(
     ledger: &Ledger,
     project: &str,
     role_name: &str,
     identity: &Identity,
+    as_human: Option<&str>,
     event_id: &str,
     takeover: Option<Value>,
 ) -> Result<Value, LedgerError> {
     // Concurrency: claim writes, then re-reads and folds in event order; a claim that arrived
     // while another session's lease was live is rejected by the fold, and its writer withdraws
-    // it with a release and reports `role_held`. The write is confirmed, so a re-read that fails
-    // is a committed-but-unverified claim, never "nothing was written".
-    let (after, _) = load(ledger, project).map_err(|e| match e {
-        LedgerError::Remote(kind) | LedgerError::NotRecorded { kind } => {
-            LedgerError::CommittedUnverified {
-                id: event_id.to_string(),
-                kind,
-                detail: None,
-            }
-        }
-        other => LedgerError::CommittedUnverified {
-            id: event_id.to_string(),
-            kind: crate::remote::ErrorKind::Sql,
-            detail: Some(match other {
-                LedgerError::Message(message) => message,
-                other => format!("{other:?}"),
-            }),
-        },
-    })?;
+    // it with a release and reports `role_held` (an agent-proposal claim reports
+    // `role_proposal_refused`, #19 §13.2). The write is confirmed, so a re-read that fails is a
+    // committed-but-unverified claim, never "nothing was written".
+    let (after, _) = load(ledger, project).map_err(|e| committed_unverified(event_id, e))?;
     let winner = held(&after, role_name).filter(|l| l.state != LeaseState::Released);
     match winner {
         Some(lease) if lease.session == identity.session => {
@@ -843,7 +1097,19 @@ fn settle_claim(
                         unreleased_claim(event_id, role_name, &identity.session, &e, true)
                     })?;
                 return Err(withdrawn(
-                    second_role_refusal(identity, role_name, other),
+                    if as_human == Some(role::AGENT_PROPOSAL) {
+                        // #19 §13.2: a losing agent-proposal claim reports the proposal refusal,
+                        // whichever race it lost.
+                        proposal_refused(
+                            format!(
+                                "session {} already holds the live {other} lease; an agent proposal may not also claim {role_name}",
+                                identity.session
+                            ),
+                            json!({"role": role_name, "held": other}),
+                        )
+                    } else {
+                        second_role_refusal(identity, role_name, other)
+                    },
                     event_id,
                 ));
             }
@@ -895,11 +1161,32 @@ fn settle_claim(
                 },
             )?;
             Err(match winner {
-                Some(lease) => withdrawn(role_held(role_name, lease), event_id),
-                None => LedgerError::Message(format!(
-                    "role event {} was written but the re-read shows no lease for {role_name}; run `cort role who` before re-running",
-                    event_id
-                )),
+                Some(lease) => withdrawn(
+                    if as_human == Some(role::AGENT_PROPOSAL) {
+                        proposal_held_refusal(role_name, lease)
+                    } else {
+                        role_held(role_name, lease)
+                    },
+                    event_id,
+                ),
+                None => {
+                    if as_human == Some(role::AGENT_PROPOSAL) {
+                        withdrawn(
+                            proposal_refused(
+                                format!(
+                                    "the re-read shows no lease for {role_name}; the agent-proposal claim did not take"
+                                ),
+                                json!({"role": role_name, "event": event_id}),
+                            ),
+                            event_id,
+                        )
+                    } else {
+                        LedgerError::Message(format!(
+                            "role event {} was written but the re-read shows no lease for {role_name}; run `cort role who` before re-running",
+                            event_id
+                        ))
+                    }
+                }
             })
         }
     }
@@ -947,9 +1234,20 @@ pub fn release_with(
         .unwrap_or(&identity.session)
         .to_string();
     role::validate_session(&target)?;
+    // Releasing another session's lease needs §3's authority; one's own does not. An agent
+    // proposal never has it (#19 §13.4), whatever lease its session holds — and the refusal
+    // needs no read, so it precedes one.
+    if target != identity.session && as_human == Some(role::AGENT_PROPOSAL) {
+        return Err(LedgerError::Refused {
+            code: "role_not_permitted",
+            message: format!(
+                "an agent proposal may not release {target}'s lease on {role_name}; releasing another session's lease is the human's or the coordinator's"
+            ),
+            detail: json!({"role": role_name, "holder": target}),
+        });
+    }
     let project = project(root)?;
     let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
-    // Releasing another session's lease needs §3's authority; one's own does not.
     if target != identity.session {
         authority(&cast, &identity.session, as_human)?;
     }
@@ -1131,14 +1429,37 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
             }
         }
         "show" => {
+            // #19 §13.3: a card or host an agent proposed carries ` (agent proposal)` beside it.
+            let suffix = |value: &Value| {
+                if value["as"].as_str() == Some(role::AGENT_PROPOSAL) {
+                    " (agent proposal)"
+                } else {
+                    ""
+                }
+            };
             if let Some(roles) = payload["roles"].as_array() {
                 for role in roles {
                     let lease = &role["lease"];
-                    out.push_str(&format!(
-                        "{}\t{}\t{}\t{}\n",
-                        lean_field(role["role"].as_str().unwrap_or("")),
-                        lean_field(
-                            &role["assigned_hosts"]
+                    // Per-host provenance lives on the placements entries; assigned_hosts stays
+                    // the pinned plain string array.
+                    let hosts = payload["placements"]
+                        .as_array()
+                        .map(|placements| {
+                            placements
+                                .iter()
+                                .filter(|p| p["role"] == role["role"])
+                                .map(|p| {
+                                    format!(
+                                        "{}{}",
+                                        lean_field(p["host"].as_str().unwrap_or("")),
+                                        suffix(p)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_else(|| {
+                            role["assigned_hosts"]
                                 .as_array()
                                 .map(|hosts| {
                                     hosts
@@ -1148,7 +1469,12 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                                         .join(",")
                                 })
                                 .unwrap_or_default()
-                        ),
+                        });
+                    out.push_str(&format!(
+                        "{}{}\t{}\t{}\t{}\n",
+                        lean_field(role["role"].as_str().unwrap_or("")),
+                        suffix(role),
+                        lean_field(&hosts),
                         lean_session8(lease["session"].as_str().unwrap_or("")),
                         lean_field(lease["state"].as_str().unwrap_or("")),
                     ));
@@ -1156,8 +1482,9 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
             } else {
                 let role = &payload["role"];
                 let mut lines = vec![format!(
-                    "role\t{}",
-                    lean_field(role["role"].as_str().unwrap_or(""))
+                    "role\t{}{}",
+                    lean_field(role["role"].as_str().unwrap_or("")),
+                    suffix(role)
                 )];
                 if role.get("defined").is_some_and(Value::is_boolean) {
                     lines.push("defined\tfalse".to_string());
