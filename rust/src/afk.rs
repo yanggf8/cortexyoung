@@ -83,7 +83,56 @@ pub struct Status {
     pub away_id: Option<String>,
 }
 
+/// Independent optional read carried by recall and wake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresenceRead {
+    Known(Status),
+    Dropped,
+    Unknown(&'static str),
+}
+
+impl PresenceRead {
+    pub fn from_rows(rows: &[Vec<crate::remote::Cell>], now_ns: i128) -> Self {
+        match crate::afk_store::parse_rows(rows, now_ns) {
+            Ok(status) => Self::Known(status),
+            Err(_) => Self::Unknown("invalid presence row"),
+        }
+    }
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Known(status) if status.afk => "afk",
+            Self::Known(_) => "present",
+            Self::Dropped => "dropped",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Self::Known(status) => status.hook_line(),
+            Self::Dropped => None,
+            Self::Unknown(reason) => Some(format!("supervisor: unknown ({reason})")),
+        }
+    }
+    pub fn persist(&self, dir: &std::path::Path, read_at_ns: i128) {
+        if let Self::Known(status) = self {
+            let _ = crate::afk_snapshot::write(dir, status, read_at_ns);
+        }
+    }
+}
+
 impl Status {
+    /// Session-start instruction, absent while present. No stored note or quote is printed.
+    pub fn hook_line(&self) -> Option<String> {
+        self.afk.then(|| {
+            let since = self.since.map_or_else(|| "--:--".to_string(), hh_mm);
+            let until = match self.until {
+                Some(_) if self.overdue => "overdue".to_string(),
+                Some(ns) => format!("until {}", hh_mm(ns)),
+                None => "no time given".to_string(),
+            };
+            format!("supervisor AFK since {since} ({until}): file questions with cort question add, do not open a questionnaire, do not stop and wait.")
+        })
+    }
     fn present() -> Self {
         Status {
             afk: false,

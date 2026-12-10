@@ -3284,6 +3284,11 @@ fn cmd_hook_recall(
     };
     let mut row = hook_row(outcome, &harness, differs.as_deref(), model);
     cort::hook_recall::add_network_timings(&mut row, outcome, cort::remote::network_snapshot());
+    if !session_fields.iter().any(|(key, _)| *key == "afk_line") {
+        // No shared read reached the presence table this run: the state is unknown, and the
+        // row says so rather than omitting the field a read row always carries.
+        session_fields.push(("afk_line", json!("unknown")));
+    }
     if outcome == "injected" {
         row["entries"] = json!(count);
         row["notes"] = json!(notes_count);
@@ -5230,6 +5235,14 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             let result = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
                 .and_then(|identity| role_store::renew(&root, &identity, harness));
             if background {
+                // The kick also refreshes the local AFK snapshot (§4): one extra read of the
+                // presence table, so a session started before `afk on` learns of it within one
+                // renew interval. A failed read writes nothing and stays silent, like every
+                // other failure on this path.
+                let as_of_ns = cort::afk_snapshot::now_ns();
+                if let Ok(status) = cort::afk_store::status() {
+                    cort::afk_snapshot::persist(&status, as_of_ns);
+                }
                 // `--background` is kicked from a hook: it prints nothing and exits 0 on every
                 // path, so a failure becomes a payload, never an error exit.
                 let payload = result
@@ -5823,6 +5836,7 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     // Bounds and the --until parse need no network, so they are refused here, before the
     // store opens the ledger: an unconfigured machine answers them as itself.
     let session_default;
+    let before_ns = cort::afk_snapshot::now_ns();
     let status = match a.action {
         AfkAction::On {
             quote,
@@ -5877,6 +5891,16 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
         }
         AfkAction::Status { format: _ } => cort::afk_store::status().map_err(memory_read_error)?,
     };
+
+    // Every successful verb refreshes the local snapshot (§4): the status a write just
+    // produced, or the one a read just saw. A failed verb never reaches here.
+    // A read is as of the clock before it; a write is as of the clock after it.
+    let as_of_ns = if verb == "status" {
+        before_ns
+    } else {
+        cort::afk_snapshot::now_ns()
+    };
+    cort::afk_snapshot::persist(&status, as_of_ns);
     usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "ok").to_string();
     if format == Format::Lean {
         Ok(Emit {

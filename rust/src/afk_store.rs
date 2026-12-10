@@ -18,6 +18,19 @@ const FIND: &str = "SELECT 1 FROM supervisor_presence WHERE id = ?";
 const SELECT_ALL: &str =
     "SELECT id, kind, at_ns, until_ns, note, quote, host, session, harness, prompt_sha256 FROM supervisor_presence";
 
+/// Presence rides alongside the caller's other reads; never provisions on a hook read.
+pub fn read_stmt() -> Stmt {
+    Stmt::new(SELECT_ALL, vec![])
+}
+
+pub fn parse_rows(rows: &[Vec<Cell>], now_ns: i128) -> Result<Status, LedgerError> {
+    let events = rows
+        .iter()
+        .map(|row| parse_row(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(afk::fold(events, now_ns))
+}
+
 /// Open the shared ledger, honouring the wake tests' sqlite seam in debug
 /// builds (`CORT_TEST_WAKE_SQLITE_DB`, the same seam `hook-wake` reaches): a
 /// file-backed database stands in for the server. No config and no seam is the
