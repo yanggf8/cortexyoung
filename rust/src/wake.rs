@@ -2290,6 +2290,9 @@ fn wake(
     let entered = Instant::now();
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
     let identity = Identity::new(Some(session), model, None)?;
+    // The trimmed identity session is the canonical one every lookup below uses
+    // (the local seed file and the db seed event included), never the raw argument.
+    let session = identity.session.as_str();
     let stmts = [
         role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
@@ -2470,7 +2473,7 @@ fn wake(
                 items: seed.items,
                 from_local: true,
             }),
-            None => handoff::current_seed(&handoffs, session).map(|seed| OwnSeed {
+            None => handoff::current_seed(&handoffs, &identity.session).map(|seed| OwnSeed {
                 items: seed
                     .items
                     .iter()
@@ -2485,8 +2488,17 @@ fn wake(
 
     // Targeted recall runs after the main read (and the lease step its adoption view depends
     // on) and before the probes (§5); the probe budget is then recomputed exactly as before.
-    let related = related_query(source, &handoff_view, own_seed.as_ref())
-        .map(|query| run_related(ledger, root, &query, related_mode, watchdog, entered));
+    let related = related_query(source, &handoff_view, own_seed.as_ref()).map(|query| {
+        run_related(
+            ledger,
+            root,
+            source,
+            &query,
+            related_mode,
+            watchdog,
+            entered,
+        )
+    });
 
     // Probes share one 5 s budget, recomputed *after* the network reads/writes against the
     // remaining watchdog budget (keeping at least WAKE_PROBE_RESERVE to assemble and write), so
@@ -2660,7 +2672,10 @@ fn query_from_item(text: &str) -> Option<String> {
 /// Strip a seeded item's prefix (§5). `background <id>: <text>` loses everything through the
 /// first `: ` after the single-token id; a bare `background <id>` (one token, no description)
 /// strips to empty, so it is skipped for the next item. `wake-up at <HH:MM>: <text>` loses
-/// the eleven prefix bytes. Anything else is the item as written.
+/// the eleven prefix bytes, and a bare `wake-up at <HH:MM>` (no reason) likewise strips to
+/// empty. Anything else is the item as written. The HH:MM checks compare bytes only: the
+/// first five bytes being digits and a colon makes byte 5 a boundary, and bytes 5..7 being
+/// `: ` makes byte 7 one, so no `str` slice here can land inside a multibyte character.
 fn strip_seed_prefix(text: &str) -> &str {
     let text = text.trim_start();
     if let Some(rest) = text.strip_prefix("background ") {
@@ -2675,15 +2690,18 @@ fn strip_seed_prefix(text: &str) -> &str {
         return text;
     }
     if let Some(rest) = text.strip_prefix("wake-up at ") {
+        let rest = rest.trim_end();
         let b = rest.as_bytes();
-        let hhmm = b.len() >= 7
+        let hhmm = b.len() >= 5
             && b[0].is_ascii_digit()
             && b[1].is_ascii_digit()
             && b[2] == b':'
             && b[3].is_ascii_digit()
-            && b[4].is_ascii_digit()
-            && &rest[5..7] == ": ";
-        if hhmm {
+            && b[4].is_ascii_digit();
+        if hhmm && b.len() == 5 {
+            return "";
+        }
+        if hhmm && b.len() >= 7 && &b[5..7] == b": " {
             return &rest[7..];
         }
     }
@@ -2716,6 +2734,17 @@ fn first_bytes(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// The related section's header names where its query came from (§5): this session's own
+/// in-flight items when it is continuing (compact/resume), the items offered to it on a
+/// fresh start (startup/clear, and fork/other, which act as startup).
+fn related_header(source: Source) -> &'static str {
+    if source.continues() {
+        "related memory (from your in-flight items):"
+    } else {
+        "related memory (from items offered to you):"
+    }
+}
+
 /// Run the related-memory search and build its section (§5). In a hook it starts only when
 /// at least [`RELATED_MIN_REMAINING`] of the wake deadline remains -- the deadline is the
 /// smaller of [`WAKE_DEADLINE`] and the caller's watchdog limit, so a shortened test
@@ -2725,6 +2754,7 @@ fn first_bytes(s: &str, max: usize) -> &str {
 fn run_related(
     ledger: &Ledger,
     root: &Path,
+    source: Source,
     query: &str,
     mode: RelatedMode,
     watchdog: Option<(Instant, Duration)>,
@@ -2764,7 +2794,7 @@ fn run_related(
                     outcome: "none",
                 };
             }
-            let mut lines = vec!["related memory (from your in-flight items):".to_string()];
+            let mut lines = vec![related_header(source).to_string()];
             let mut bytes = lines[0].len() + 1;
             let mut shown_hits = 0usize;
             for hit in hits.iter().take(MAX_RELATED_HITS) {
@@ -2775,18 +2805,25 @@ fn run_related(
                     clean(&hit.evidence_status)
                 );
                 if bytes + line.len() + 1 > MAX_RELATED_BYTES {
+                    if shown_hits > 0 {
+                        break;
+                    }
+                    // The first hit alone exceeds the section budget: cut its line at a
+                    // UTF-8 boundary to fit instead of reporting `none` for real hits
+                    // (`none` above is only for zero hits). The header is far under the
+                    // cap, so the cut is never empty.
+                    let avail = MAX_RELATED_BYTES.saturating_sub(bytes + 1);
+                    let cut = first_bytes(&line, avail);
+                    if cut.is_empty() {
+                        break;
+                    }
+                    shown_hits += 1;
+                    lines.push(cut.to_string());
                     break;
                 }
                 bytes += line.len() + 1;
                 shown_hits += 1;
                 lines.push(line);
-            }
-            if shown_hits == 0 {
-                return Related {
-                    lines: vec![format!("related memory: none for {shown}")],
-                    hits: 0,
-                    outcome: "none",
-                };
             }
             Related {
                 lines,
@@ -3393,19 +3430,21 @@ fn handoff_section(view: &View) -> Section {
 /// lines, then a count plus `cort handoff list`. A background item read from the local file
 /// on this machine and this session gets its `output:` line from the file's metadata. A
 /// role-less session after compact or resume opens with `continuing (no role)`. With
-/// neither snap items nor a seed, a role this session holds gets the §2 `snap: none` line
-/// (§13.5: compact/resume only).
+/// neither snap items nor a seed of its own, a role this session holds gets the §2
+/// `snap: none` line (§13.5: compact/resume only) -- other sessions' adoptable items
+/// offered in the handoff section do not suppress it.
 fn seeded_section(view: &View) -> Section {
     let own = view.own_seed.filter(|seed| !seed.items.is_empty());
     let Some(seed) = own else {
-        let continuation_empty = match view.handoff {
+        // Only this session's own snap counts here: an adoption view is other
+        // sessions' (or a slept earlier epoch's) items, never this session's snap.
+        let own_snap_empty = match view.handoff {
             HandoffView::Continuation { snap, .. } => snap.items.is_empty(),
-            HandoffView::Adoption { adoption, .. } => adoption.items.is_empty(),
-            HandoffView::None => true,
+            HandoffView::Adoption { .. } | HandoffView::None => true,
         };
         let show_snap_none = view.source.continues()
             && view.role.is_some()
-            && continuation_empty
+            && own_snap_empty
             && view.own_seed.is_none_or(|seed| seed.items.is_empty());
         return Section::fixed(if show_snap_none {
             vec![
@@ -4048,6 +4087,85 @@ mod tests {
         );
         // Startup never reads the seed: no adoption items, no query.
         assert_eq!(related_query(Source::Startup, &empty, Some(&seed)), None);
+    }
+
+    #[test]
+    fn strip_seed_prefix_never_slices_a_multibyte_char() {
+        // No `: ` follows the HH:MM, so the item stands as written -- and none of these
+        // may panic on a byte index inside a multibyte character.
+        assert_eq!(
+            strip_seed_prefix("wake-up at 09:30—檢查"),
+            "wake-up at 09:30—檢查"
+        );
+        assert_eq!(
+            strip_seed_prefix("wake-up at 09:30測試"),
+            "wake-up at 09:30測試"
+        );
+        assert_eq!(
+            strip_seed_prefix("wake-up at 09:30😀"),
+            "wake-up at 09:30😀"
+        );
+        // A bare background item whose single-token id is multibyte strips to empty.
+        assert_eq!(strip_seed_prefix("background 測試"), "");
+        // A lone multibyte character is not a prefix and stands as written.
+        assert_eq!(strip_seed_prefix("測"), "測");
+        // A real prefix still strips, with a multibyte tail intact.
+        assert_eq!(strip_seed_prefix("wake-up at 09:30: 檢查"), "檢查");
+        assert_eq!(strip_seed_prefix("background 測試: 檢查"), "檢查");
+    }
+
+    #[test]
+    fn a_bare_wake_up_at_strips_to_empty_and_is_skipped_for_the_next_item() {
+        assert_eq!(query_from_item("wake-up at 09:30"), None);
+        let snap = SnapBrief {
+            event: "e2".into(),
+            role: "dev".into(),
+            recorded_at: "2".into(),
+            carried_from: None,
+            items: vec![
+                crate::handoff::SnapItem {
+                    id: "e2:0".into(),
+                    text: "older real words".into(),
+                    probe: None,
+                    until: None,
+                },
+                crate::handoff::SnapItem {
+                    id: "e2:1".into(),
+                    text: "wake-up at 09:30".into(),
+                    probe: None,
+                    until: None,
+                },
+            ],
+        };
+        let view = HandoffView::Continuation {
+            snap,
+            probes: BTreeMap::new(),
+        };
+        // The newest item is the bare wake-up, so the query is the item before it.
+        assert_eq!(
+            related_query(Source::Compact, &view, None).as_deref(),
+            Some("older real words")
+        );
+    }
+
+    #[test]
+    fn related_header_names_its_source_for_every_source() {
+        for source in [Source::Compact, Source::Resume] {
+            assert_eq!(
+                related_header(source),
+                "related memory (from your in-flight items):",
+                "{}",
+                source.as_str()
+            );
+        }
+        for source in [Source::Startup, Source::Clear, Source::Fork, Source::Other] {
+            assert_eq!(
+                related_header(source),
+                "related memory (from items offered to you):",
+                "{} acts as startup",
+                source.as_str()
+            );
+        }
     }
 
     #[test]

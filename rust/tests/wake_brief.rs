@@ -756,6 +756,186 @@ fn fork_and_other_sources_behave_as_startup_and_keep_their_row_word() {
     assert_eq!(wake::row_fields(&other)["source"], "other");
 }
 
+#[test]
+fn an_empty_local_seed_file_is_authoritative_over_the_db_seed_event() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.insert_seed_event(
+        "aaaa000000000004",
+        "dev",
+        "s1",
+        &[("dbt", "background dbt: from db")],
+    );
+    // A present file with no items: no fallback to the event, and (no snap either) the
+    // §2 snap: none line for a role this session holds.
+    f.write_local_seed("s1", Vec::new());
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        !t.contains("from db"),
+        "the empty file wins over the event: {t}"
+    );
+    assert!(
+        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
+        "{t}"
+    );
+    assert_eq!(result.seeded_lines, 0);
+}
+
+#[test]
+fn a_trimmed_session_reads_its_local_seed_file() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.write_local_seed(
+        "s1",
+        vec![bg_item("t1", "background t1: trimmed local work")],
+    );
+    let result = f.wake_seed("  s1  ", Source::Compact, None);
+    let t = text(&result);
+    assert!(t.contains("- background t1: trimmed local work"), "{t}");
+}
+
+#[test]
+fn a_trimmed_session_finds_its_db_seed_event_when_no_local_file_exists() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.insert_seed_event(
+        "aaaa000000000005",
+        "dev",
+        "s1",
+        &[("dbt", "background dbt: from the event")],
+    );
+    let result = f.wake_seed("  s1  ", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        t.contains("- background dbt: from the event"),
+        "the same trimmed session looks the event up: {t}"
+    );
+}
+
+#[test]
+fn snap_none_shows_on_resume_even_when_other_sessions_items_are_adoptable() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // Another session's handed-over items stand open for adoption; s1 itself has
+    // neither a snap nor a seed, so the snap: none line still shows on resume.
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "old1".into(),
+            items: vec![handoff::HandoffItem {
+                text: "adoptable work left behind".into(),
+                probe: None,
+                until: None,
+                status: Some("unhandled".into()),
+                why: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
+    let result = f.wake_seed("s1", Source::Resume, None);
+    let t = text(&result);
+    assert!(
+        t.contains("adoptable work left behind"),
+        "the adoptable items are still offered: {t}"
+    );
+    assert!(
+        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
+        "s1 has no snap and no seed of its own: {t}"
+    );
+}
+
+#[test]
+fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
+    for source in [Source::Startup, Source::Clear, Source::Fork, Source::Other] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.entry("hb01", "offered-key", "newest beta words explained");
+        cort::handoff_store::sleep_with(
+            f.root(),
+            cort::handoff_store::SleepArgs {
+                role: "dev".into(),
+                session: "old1".into(),
+                items: vec![handoff::HandoffItem {
+                    text: "newest beta words".into(),
+                    probe: None,
+                    until: None,
+                    status: Some("unhandled".into()),
+                    why: None,
+                }],
+                harness: None,
+            },
+            &f.ledger,
+        )
+        .unwrap();
+        let result = f.wake_seed("obs1", source, None);
+        let t = text(&result);
+        assert!(
+            t.contains("related memory (from items offered to you):"),
+            "{} names its source: {t}",
+            source.as_str()
+        );
+        assert!(
+            !t.contains("from your in-flight items"),
+            "{} is not a continuing brief: {t}",
+            source.as_str()
+        );
+        assert!(
+            t.contains("- offered-key: newest beta words explained (unsourced)"),
+            "{t}"
+        );
+        assert_eq!(result.related_outcome, Some("hits"));
+    }
+}
+
+#[test]
+fn a_first_hit_alone_over_the_related_cap_is_cut_instead_of_reported_none() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // The key alone blows the 1200-byte section budget; the hit is real, so its line
+    // is cut at a UTF-8 boundary to fit rather than reporting `none`.
+    f.entry(
+        "long01",
+        &format!("longkey-{}", "k".repeat(1400)),
+        "deploywidget claim words",
+    );
+    f.snap("dev", "s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    let section = t
+        .split("related memory (from your in-flight items):")
+        .nth(1)
+        .expect("the related section");
+    let section = section.split("\nmore:").next().unwrap();
+    assert!(section.len() <= 1200, "{} bytes: {section}", section.len());
+    assert!(t.contains("- longkey-"), "the first hit shows, cut: {t}");
+    assert!(!t.contains("none for"), "{t}");
+    assert_eq!(result.related_outcome, Some("hits"));
+    assert_eq!(result.related_hits, 1);
+}
+
+#[test]
+fn related_query_skips_a_bare_wake_up_item_for_the_next_snap_item() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.entry("fb02", "fallback-key", "real fallback words here explained");
+    f.snap(
+        "dev",
+        "s1",
+        &["real fallback words here", "wake-up at 09:30"],
+    );
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        t.contains("- fallback-key: real fallback words here explained (unsourced)"),
+        "the bare wake-up is skipped for the item before it: {t}"
+    );
+    assert!(!t.contains("none for \"wake-up"), "{t}");
+}
+
 impl Fixture {
     /// One untrusted check, so the brief carries a checks section for the related
     /// section's ordering assertion.
