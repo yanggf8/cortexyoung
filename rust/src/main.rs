@@ -143,7 +143,7 @@ fn role_usage_value() -> Value {
     verbs_usage_value(
         RoleArgs::command(),
         "cort role",
-        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale and undefine removes it (only when no host is assigned and no lease is held); the coordinator lease belongs only to the role named exactly `coordinator` (the exact name is the only way it is recognised); --answers-to takes a role name (same pattern as role names), not a person; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign, undefine and releasing another session's lease need the live coordinator lease or --as human.",
+        "Commands read the project at --root (default: the cwd). Role names are [a-z0-9][a-z0-9-]{0,39}; a define replaces the previous card wholesale and undefine removes it (only when no host is assigned and no lease is held); the coordinator lease belongs only to the role named exactly `coordinator` (the exact name is the only way it is recognised); --answers-to takes a role name (same pattern as role names), not a person; --stale-after is minutes and defaults to 30; --priority is an integer, defaults to 100 and lower sorts first. Session identity comes from --session (default `default`), --model and --account (else CORT_ACCOUNT, else the CLAUDE_CONFIG_DIR basename, else `default`). assign, unassign, undefine and releasing another session's lease need the live coordinator lease or --as human. --as also takes agent-proposal on define, claim, assign, unassign, undefine and release: an agent proposal may define a role with no card, claim a role nobody holds and assign it to its own host, and may never unassign, undefine or release another session's lease.",
     )
 }
 
@@ -1521,6 +1521,10 @@ enum RoleAction {
         priority: Option<u32>,
         #[arg(long)]
         quote: Option<String>,
+        /// Who is acting: `human` (recorded, not verified) or `agent-proposal` (#19 §2: allowed
+        /// only when the role is not yet defined; recorded on the event).
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
+        as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1543,7 +1547,7 @@ enum RoleAction {
         host: String,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long = "as", value_parser = ["human"])]
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
         as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
@@ -1559,7 +1563,7 @@ enum RoleAction {
         host: String,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long = "as", value_parser = ["human"])]
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
         as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
@@ -1574,7 +1578,7 @@ enum RoleAction {
         role: String,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long = "as", value_parser = ["human"])]
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
         as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
@@ -1584,7 +1588,8 @@ enum RoleAction {
         format: Option<String>,
     },
     /// Take a role's lease; refused (`role_held`) while another session holds it live, a
-    /// takeover when the previous lease is stale.
+    /// takeover when the previous lease is stale. `--as agent-proposal` refuses any unreleased
+    /// lease of another session (#19 §2: a takeover still needs a human).
     Claim {
         role: String,
         #[arg(long)]
@@ -1593,6 +1598,9 @@ enum RoleAction {
         model: Option<String>,
         #[arg(long)]
         account: Option<String>,
+        /// Who is acting: `human` (recorded, not verified) or `agent-proposal`.
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
+        as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1610,7 +1618,7 @@ enum RoleAction {
         holder: Option<String>,
         #[arg(long)]
         why: Option<String>,
-        #[arg(long = "as", value_parser = ["human"])]
+        #[arg(long = "as", value_parser = ["human", "agent-proposal"])]
         as_human: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
@@ -2573,7 +2581,16 @@ fn cmd_hook_wake(
     let result = if parsed.is_none() {
         cort::wake::unavailable("failed")
     } else {
-        cort::wake::run(&root, session_id.as_deref(), source, model, started)
+        // #19 §13.5: `wake::run` needs the harness, because the accept line is printed only for
+        // claude-code (Codex has no SessionEnd hook, so a role it took could never be released).
+        cort::wake::run(
+            &root,
+            session_id.as_deref(),
+            source,
+            model,
+            &harness,
+            started,
+        )
     };
     let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
     row["v"] = json!(1);
@@ -4836,6 +4853,7 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             stale_after,
             priority,
             quote,
+            as_human,
             harness,
             root,
             format: _,
@@ -4857,6 +4875,7 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
                 stale_after,
                 priority,
                 quote,
+                as_human,
             };
             cort::role::validate_define(&args).map_err(memory_error)?;
             (
@@ -4934,6 +4953,7 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             session,
             model,
             account,
+            as_human,
             harness,
             root,
             format: _,
@@ -4943,7 +4963,8 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
                 .map_err(role_error)?;
             (
                 "role-claim",
-                role_store::claim(&root, &role, &identity, harness).map_err(role_error)?,
+                role_store::claim(&root, &role, &identity, as_human.as_deref(), harness)
+                    .map_err(role_error)?,
             )
         }
         RoleAction::Release {

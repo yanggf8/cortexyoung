@@ -527,7 +527,7 @@ fn a_session_that_holds_another_live_role_gets_a_refusal_line_not_a_failure() {
 }
 
 #[test]
-fn unknown_role_lists_the_assigned_roles_with_their_holders_and_asks_the_human() {
+fn unknown_role_lists_the_assigned_roles_with_their_holders_and_offers_no_proposal() {
     let f = Fixture::new();
     f.assign_here("reviewer");
     f.assign_here("tester");
@@ -553,7 +553,13 @@ fn unknown_role_lists_the_assigned_roles_with_their_holders_and_asks_the_human()
             .any(|l| l.starts_with("- tester: held by test-ses on test-host")),
         "{t}"
     );
-    assert!(t.contains("\nask the human which role this session should take\n"));
+    // #19 §2's fourth row: every role assigned here is held, so there is no proposal and no
+    // accept line — the holders are listed and that is all.
+    assert!(!t.contains("ask the human"), "{t}");
+    assert!(!t.contains("\nproposal:"), "{t}");
+    assert!(!t.contains("\naccept:"), "{t}");
+    assert_eq!(result.proposal, Some("held"));
+    assert_eq!(result.accept_line, None);
     assert!(!t.contains("\nlease:"), "no lease line without a role: {t}");
     assert_eq!(
         f.count("claim"),
@@ -563,15 +569,28 @@ fn unknown_role_lists_the_assigned_roles_with_their_holders_and_asks_the_human()
 }
 
 #[test]
-fn unknown_role_with_nothing_assigned_says_so() {
+fn unknown_role_with_nothing_defined_proposes_the_coordinator() {
     let f = Fixture::new();
     let result = f.wake("session-5", Source::Startup, None);
     let t = text(&result);
+    // #19 §2's first row replaces "ask the human": no card stands, so the proposal is the
+    // coordinator and the accept line defines it first.
     assert!(
-        t.contains("\nrole: unknown\nno role is assigned to this host\n"),
+        t.contains(
+            "\nrole: unknown\nno roles are defined in this project yet\nproposal: coordinator\n"
+        ),
         "{t}"
     );
-    assert!(t.contains("ask the human which role this session should take"));
+    assert!(
+        t.contains(&format!(
+            "\naccept: cort role define coordinator --as agent-proposal && cort role claim coordinator --session session-5 --as agent-proposal && cort role assign coordinator --host {} --session session-5 --as agent-proposal\n",
+            f.host
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("ask the human"), "{t}");
+    assert_eq!(result.proposal, Some("coordinator"));
+    assert_eq!(result.accept_line, Some(true));
 }
 
 #[test]
@@ -704,7 +723,7 @@ fn the_brief_stays_inside_both_caps_and_degrades_to_counts() {
         "{t}"
     );
     assert!(!t.contains("roles assigned to this host:"), "{t}");
-    assert!(t.contains("ask the human which role this session should take"));
+    assert!(!t.contains("ask the human"), "{t}");
 
     // 70 short roles: the lines, not the bytes, are what does not fit.
     let f = Fixture::new();
@@ -786,7 +805,7 @@ fn the_usage_row_fields_carry_no_role_text_session_or_card() {
     let fields = wake::row_fields(&result);
     assert_eq!(
         fields,
-        json!({"resolution": "assigned", "lease": "claimed"})
+        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none"})
     );
     let serialized = fields.to_string();
     for private in ["secret", "session-secret-id", "duties"] {
@@ -2927,7 +2946,7 @@ fn snapped_session() -> (
     let ledger =
         Ledger::with_transport("https://example.test", "t", Box::new(Shared(refuse))).unwrap();
     let identity = Identity::new(Some("s1"), None, None).unwrap();
-    role_store::claim_with(temp.path(), "integrator", &identity, None, &ledger).unwrap();
+    role_store::claim_with(temp.path(), "integrator", &identity, None, None, &ledger).unwrap();
     cort::handoff_store::snap_with(
         temp.path(),
         cort::handoff_store::SnapArgs {
@@ -2961,6 +2980,242 @@ impl RefuseNthHandle {
             .n
             .store(post as usize, Ordering::SeqCst);
     }
+}
+
+#[test]
+fn nothing_defined_but_a_blocked_coordinator_names_the_blocker_and_offers_nothing() {
+    // Placed on another host (§13.5): the blocker line stands in place of "no roles are
+    // defined", and there is no accept line to run.
+    let f = Fixture::new();
+    let human = Identity::new(Some("human"), None, Some("a")).unwrap();
+    role_store::assign_with(
+        f.root(),
+        "coordinator",
+        "other-host",
+        &human,
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let result = f.wake("session-b1", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains("\nrole: unknown\n- coordinator: placed on other-host\n"),
+        "{t}"
+    );
+    assert!(!t.contains("no roles are defined"), "{t}");
+    assert!(!t.contains("\naccept:"), "{t}");
+    assert_eq!(result.proposal, Some("blocked"));
+    assert_eq!(result.accept_line, None);
+    // Held by a lease, live or stale: the holder is named (session, host, last seen, state)
+    // and a stale lease is still not a proposal's to take.
+    for (age, state) in [(1, "live"), (45, "stale")] {
+        let f = Fixture::new();
+        f.foreign_claim("coordinator", "coord-session", "coord-host", age);
+        let result = f.wake("session-b2", Source::Startup, None);
+        let t = text(&result);
+        let line = t
+            .lines()
+            .find(|l| l.starts_with("- coordinator: held by "))
+            .unwrap_or_else(|| panic!("no blocker line in {t}"));
+        assert!(
+            line.starts_with("- coordinator: held by coord-se on coord-host, last seen ")
+                && line.ends_with(&format!(", {state}")),
+            "{line}"
+        );
+        assert!(!t.contains("\naccept:"), "{t}");
+        assert_eq!(result.proposal, Some("blocked"));
+        assert_eq!(result.accept_line, None);
+    }
+}
+
+#[test]
+fn a_defined_unblocked_role_is_proposed_without_a_define_step() {
+    let f = Fixture::new();
+    f.define("dev", |_| {});
+    let result = f.wake("session-9", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains(&format!(
+            "\nno role is assigned to this host ({})\nproposal: dev\naccept: cort role claim dev --session session-9 --as agent-proposal && cort role assign dev --host {} --session session-9 --as agent-proposal\n",
+            f.host, f.host
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("role define dev"), "{t}");
+    assert_eq!(result.resolution, Some("unknown"));
+    assert_eq!(result.proposal, Some("role"));
+    assert_eq!(result.accept_line, Some(true));
+    // A defined coordinator is proposed as `coordinator` in the usage row, still with no
+    // define step (its card already stands).
+    let g = Fixture::new();
+    g.define("coordinator", |_| {});
+    let result = g.wake("session-10", Source::Startup, None);
+    let t = text(&result);
+    assert!(t.contains("\nproposal: coordinator\n"), "{t}");
+    assert!(!t.contains("role define coordinator"), "{t}");
+    assert_eq!(result.proposal, Some("coordinator"));
+    assert_eq!(result.accept_line, Some(true));
+}
+
+#[test]
+fn when_every_defined_role_is_blocked_the_brief_says_so_and_offers_nothing() {
+    let f = Fixture::new();
+    f.define("dev", |_| {});
+    let human = Identity::new(Some("human"), None, Some("a")).unwrap();
+    role_store::assign_with(
+        f.root(),
+        "dev",
+        "other-host",
+        &human,
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let result = f.wake("session-11", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains("\nno role is free for this host; run cort role who\n"),
+        "{t}"
+    );
+    assert!(!t.contains("\naccept:"), "{t}");
+    assert!(!t.contains("\nproposal:"), "{t}");
+    assert_eq!(result.proposal, Some("blocked"));
+    assert_eq!(result.accept_line, None);
+}
+
+#[test]
+fn a_session_that_never_claims_sees_the_proposal_without_an_accept_line() {
+    let f = Fixture::new();
+    let result = f.wake_no_claim("session-w", Source::Startup, "headless");
+    let t = text(&result);
+    assert!(t.contains("\nproposal: coordinator\n"), "{t}");
+    assert!(!t.contains("\naccept:"), "{t}");
+    assert_eq!(result.proposal, Some("coordinator"));
+    assert_eq!(result.accept_line, Some(false));
+    let fields = wake::row_fields(&result);
+    assert_eq!(fields["proposal"], "coordinator", "{fields}");
+    assert_eq!(fields["accept_line"], false, "{fields}");
+}
+
+#[test]
+fn only_the_claude_code_harness_gets_the_accept_line() {
+    // Codex has no SessionEnd hook, so a role it took could never be released (§2/§13.5):
+    // the proposal is information only there, and on Kimi as well.
+    let f = Fixture::new();
+    for harness in ["codex", "kimi"] {
+        let result = wake::run_with_harness(
+            &f.ledger,
+            f.root(),
+            "session-h",
+            Source::Startup,
+            Some("glm-5.3"),
+            None,
+            Some(harness),
+        );
+        let t = text(&result);
+        assert!(t.contains("\nproposal: coordinator\n"), "{harness}: {t}");
+        assert!(!t.contains("\naccept:"), "{harness}: {t}");
+        assert_eq!(result.proposal, Some("coordinator"), "{harness}");
+        assert_eq!(result.accept_line, Some(false), "{harness}");
+    }
+    let result = wake::run_with_harness(
+        &f.ledger,
+        f.root(),
+        "session-h",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        Some("claude-code"),
+    );
+    assert!(
+        text(&result).contains("\naccept: cort role define"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(result.accept_line, Some(true));
+}
+
+#[test]
+fn the_cli_brief_prints_the_accept_line_too() {
+    // §13.5: a hand-run `cort wake` has no harness filter — its reader is the human or the
+    // agent the brief is for.
+    let f = Fixture::new();
+    let trust = cort::probe::Trust::empty();
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "cli-s9",
+        None,
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let t = text(&cli.result);
+    assert!(
+        t.contains(&format!(
+            "\naccept: cort role define coordinator --as agent-proposal && cort role claim coordinator --session cli-s9 --as agent-proposal && cort role assign coordinator --host {} --session cli-s9 --as agent-proposal\n",
+            f.host
+        )),
+        "{t}"
+    );
+    assert_eq!(cli.result.proposal, Some("coordinator"));
+    assert_eq!(cli.result.accept_line, Some(true));
+}
+
+#[test]
+fn a_held_role_with_no_placement_here_says_so_on_its_own_line() {
+    // The accept race of §13.2, read back: this session holds `dev` (its claim stands) but
+    // nothing places `dev` here, so the brief adds the placement line without touching the
+    // pinned `role: dev (held)` line.
+    let f = Fixture::new();
+    f.define("dev", |_| {});
+    f.foreign_claim("dev", "session-held", "some-host", 1);
+    let result = f.wake("session-held", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains("\nrole: dev (held)\nplacement: not placed here\n"),
+        "{t}"
+    );
+    assert_eq!(result.proposal, Some("none"));
+    // Placed here, the line is gone and the role line is exactly as it was.
+    let g = Fixture::new();
+    g.define("dev", |_| {});
+    g.assign_here("dev");
+    g.foreign_claim("dev", "session-held", &g.host, 1);
+    let result = g.wake("session-held", Source::Startup, None);
+    let t = text(&result);
+    assert!(t.contains("\nrole: dev (held)\n"), "{t}");
+    assert!(!t.contains("placement: not placed here"), "{t}");
+}
+
+#[test]
+fn a_card_an_agent_proposed_carries_the_suffix_in_the_brief() {
+    let f = Fixture::new();
+    role_store::define_with(
+        f.root(),
+        DefineArgs {
+            role: "dev".into(),
+            as_human: Some("agent-proposal".into()),
+            ..Default::default()
+        },
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    f.assign_here("dev");
+    let result = f.wake("session-card", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains("\nrole: dev (assigned) (agent proposal)\n"),
+        "{t}"
+    );
 }
 
 #[test]

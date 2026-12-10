@@ -200,8 +200,8 @@ fn invalid_names_and_as_values_refused_before_the_config() {
     let (_, value) = f.run(&["role", "define", "dev", "--answers-to", "Human Role"]);
     let message = value["detail"]["message"].as_str().unwrap();
     assert!(message.starts_with("role_name_invalid"), "{value}");
-    // `--as` accepts only `human`, as a clap value; a host with control characters and a
-    // too-long why are refused the same pre-network way.
+    // `--as` accepts only `human` or `agent-proposal`, as a clap value; a host with control
+    // characters and a too-long why are refused the same pre-network way.
     let (_, value) = f.run(&["role", "assign", "dev", "--host", "nuc", "--as", "robot"]);
     assert_eq!(value["error"], "invalid_argument", "{value}");
     let (_, value) = f.run(&["role", "assign", "dev", "--host", "zebra\nhost"]);
@@ -422,6 +422,48 @@ fn out_of_range_bounds_and_a_robot_actor_are_refused_before_the_config() {
         let (output, out) = f.run(&args);
         assert!(!output.status.success(), "{args:?}");
         assert_eq!(out["error"], "invalid_argument", "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn the_as_flag_takes_agent_proposal_on_define_claim_assign_unassign_undefine_and_release() {
+    // #19 §13.4: every mutating verb accepts `agent-proposal` as a clap value, so each call
+    // below gets past argument parsing and stops only at the unconfigured memory database.
+    let f = Fixture::new();
+    for args in [
+        vec!["role", "define", "dev", "--as", "agent-proposal"],
+        vec!["role", "claim", "dev", "--as", "agent-proposal"],
+        vec![
+            "role",
+            "assign",
+            "dev",
+            "--host",
+            "nuc",
+            "--as",
+            "agent-proposal",
+        ],
+        vec![
+            "role",
+            "unassign",
+            "dev",
+            "--host",
+            "nuc",
+            "--as",
+            "agent-proposal",
+        ],
+        vec!["role", "undefine", "dev", "--as", "agent-proposal"],
+        vec!["role", "release", "dev", "--as", "agent-proposal"],
+    ] {
+        f.assert_unconfigured(&args);
+    }
+    // A value outside the pair is refused by clap on the two verbs that gained the flag too.
+    for args in [
+        vec!["role", "define", "dev", "--as", "robot"],
+        vec!["role", "claim", "dev", "--as", "robot"],
+    ] {
+        let (output, value) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(value["error"], "invalid_argument", "{args:?}: {value}");
     }
 }
 

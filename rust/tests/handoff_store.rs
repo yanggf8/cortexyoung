@@ -976,7 +976,7 @@ fn a_sleep_whose_lease_release_never_left_says_the_sleep_was_written() {
     use cort::role_store::{self, Identity};
     let f = Fixture::new();
     let identity = Identity::new(Some("s1"), None, None).unwrap();
-    role_store::claim_with(f.root(), "integrator", &identity, None, &f.ledger).unwrap();
+    role_store::claim_with(f.root(), "integrator", &identity, None, None, &f.ledger).unwrap();
     let before = f.control.lock().unwrap().posts;
     // Posts: 1 read, 2 the sleep insert, 3 the release's read, 4 the release insert (refused).
     f.arm(4, Action::NeverSent);

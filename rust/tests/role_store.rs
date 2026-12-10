@@ -235,6 +235,7 @@ impl Fixture {
             role,
             &self.identity(session),
             None,
+            None,
             &self.ledger,
         )
     }
@@ -592,7 +593,7 @@ fn define_show_and_drift_roundtrip() {
         model: Some("sonnet-9".into()),
         ..f.identity("session-z")
     };
-    role_store::claim_with(f.root(), "dev", &drifted, None, &f.ledger).unwrap();
+    role_store::claim_with(f.root(), "dev", &drifted, None, None, &f.ledger).unwrap();
     let who = f.who();
     let dev = who["holders"]
         .as_array()
@@ -629,7 +630,7 @@ fn drift_is_reported_where_the_profile_names_a_field() {
         model: Some("sonnet-9".into()),
         ..f.identity("session-z")
     };
-    let out = role_store::claim_with(f.root(), "dev", &drifted, None, &f.ledger).unwrap();
+    let out = role_store::claim_with(f.root(), "dev", &drifted, None, None, &f.ledger).unwrap();
     assert_eq!(out["lease"]["drift"], json!(["model"]), "{out}");
     let who = f.who();
     assert_eq!(who["holders"][0]["drift"], json!(["model"]), "{who}");
@@ -765,7 +766,7 @@ fn an_invalid_role_name_is_refused_before_any_network_round_trip() {
         .unwrap_err();
         assert!(message(error).starts_with("role_name_invalid"), "{name}");
         for result in [
-            role_store::claim_with(f.root(), name, &identity, None, &f.ledger).map(drop),
+            role_store::claim_with(f.root(), name, &identity, None, None, &f.ledger).map(drop),
             role_store::assign_with(f.root(), name, "nuc", &identity, None, None, &f.ledger)
                 .map(drop),
             role_store::release_with(f.root(), name, &identity, None, None, None, None, &f.ledger)
@@ -1755,4 +1756,530 @@ fn a_claim_that_may_have_been_sent_still_reads_back() {
         "{error:?}"
     );
     assert_eq!(f.posts(), before + 3);
+}
+
+// #19 t1: `--as agent-proposal` at the store (§2 guards, §13.1-§13.4).
+
+const AP: &str = cort::role::AGENT_PROPOSAL;
+
+fn define_as(f: &Fixture, role: &str, as_human: Option<&str>) -> Result<Value, LedgerError> {
+    role_store::define_with(
+        f.root(),
+        cort::role::DefineArgs {
+            role: role.into(),
+            as_human: as_human.map(str::to_string),
+            ..Default::default()
+        },
+        None,
+        &f.ledger,
+    )
+}
+
+fn claim_as(
+    f: &Fixture,
+    role: &str,
+    session: &str,
+    as_human: Option<&str>,
+) -> Result<Value, LedgerError> {
+    role_store::claim_with(
+        f.root(),
+        role,
+        &f.identity(session),
+        as_human,
+        None,
+        &f.ledger,
+    )
+}
+
+fn assign_as(
+    f: &Fixture,
+    role: &str,
+    host: &str,
+    session: &str,
+    as_human: Option<&str>,
+) -> Result<Value, LedgerError> {
+    f.assign(role, host, session, as_human)
+}
+
+fn own_host(f: &Fixture) -> String {
+    f.identity("probe").host
+}
+
+/// One raw claim, `age_ns` old, as another machine wrote it.
+fn raw_claim(f: &Fixture, id: &str, role: &str, session: &str, host: &str, age_ns: i128) {
+    f.insert_event(&json!({
+        "id": id, "kind": "claim", "role": role, "session": session, "host": host,
+        "model": "other-model", "account": "other-account",
+        "recorded_at": (now_ns() - age_ns).to_string(),
+    }));
+}
+
+#[test]
+fn an_agent_proposal_define_records_provenance_and_refuses_a_standing_card() {
+    let f = Fixture::new();
+    let out = define_as(&f, "dev", Some(AP)).unwrap();
+    assert_eq!(out["outcome"], "defined", "{out}");
+    assert_eq!(f.events()[0]["as"], AP, "{:?}", f.events());
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(show["role"]["as"], AP, "{show}");
+    assert_eq!(show["role"]["assigned_hosts"], json!([]));
+    let lean = role_store::render_lean("show", &show);
+    assert!(lean.contains("role\tdev (agent proposal)\n"), "{lean}");
+    // The card stands now: a second agent define is refused before writing (§13.4).
+    let (code, detail) = refused(define_as(&f, "dev", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(f.kinds(), ["define"], "{:?}", f.events());
+    // And over a human's card the same refusal leaves the human's definition standing.
+    let g = Fixture::with_origin("roles-agent-define-human");
+    let mut human = cort::role::DefineArgs {
+        role: "dev".into(),
+        duties: Some("the human card".into()),
+        ..Default::default()
+    };
+    human.as_human = Some("human".into());
+    role_store::define_with(g.root(), human, None, &g.ledger).unwrap();
+    let (code, _) = refused(define_as(&g, "dev", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused");
+    assert_eq!(g.kinds(), ["define"], "{:?}", g.events());
+    let show = role_store::show_with(g.root(), Some("dev"), &g.ledger).unwrap();
+    assert_eq!(show["role"]["duties"], "the human card", "{show}");
+    assert!(show["role"].get("as").is_none(), "{show}");
+}
+
+#[test]
+fn an_agent_proposal_claim_refuses_holders_and_foreign_placements_before_writing() {
+    // A live holder: refused by name, nothing written.
+    let f = Fixture::new();
+    f.claim("dev", "holder").unwrap();
+    let (code, detail) = refused(claim_as(&f, "dev", "s2", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["holder"], "holder");
+    assert_eq!(detail["state"], "live");
+    assert_eq!(f.kinds(), ["claim"], "{:?}", f.events());
+    // A stale holder is never taken over by a proposal either.
+    let g = Fixture::with_origin("roles-agent-claim-stale");
+    raw_claim(
+        &g,
+        "staleclaim000001",
+        "dev",
+        "old-s",
+        "old-host",
+        60 * 60_000_000_000,
+    );
+    let (code, detail) = refused(claim_as(&g, "dev", "s2", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["holder"], "old-s");
+    assert_eq!(detail["state"], "stale");
+    assert_eq!(g.kinds(), ["claim"], "{:?}", g.events());
+    // A placement on another host refuses the claim before any write (§13.2).
+    let h = Fixture::with_origin("roles-agent-claim-foreign");
+    h.assign("dev", "other-host", "human", Some("human"))
+        .unwrap();
+    let (code, detail) = refused(claim_as(&h, "dev", "s2", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["blocking_hosts"], json!(["other-host"]));
+    assert_eq!(h.kinds(), ["assign"], "{:?}", h.events());
+    // Nobody holds it and nothing carries it elsewhere: the claim lands, marked — and `who`
+    // is unchanged by provenance (§13.3): no holder `as`, no placements field.
+    let k = Fixture::with_origin("roles-agent-claim-ok");
+    claim_as(&k, "dev", "s1", Some(AP)).unwrap();
+    assert_eq!(k.events()[0]["as"], AP, "{:?}", k.events());
+    let who = k.who();
+    assert_eq!(who["holders"][0]["session"], "s1", "{who}");
+    assert!(who["holders"][0].get("as").is_none(), "{who}");
+    assert!(who.get("placements").is_none(), "{who}");
+    // The same session re-claiming as a proposal is its own lease, not a takeover.
+    claim_as(&k, "dev", "s1", Some(AP)).unwrap();
+}
+
+#[test]
+fn an_agent_proposal_claim_that_loses_the_race_is_withdrawn_and_refused() {
+    let f = Fixture::new();
+    // The rival proposal: written two seconds before ours, so it is the earlier claim and
+    // wins the fold; ours lands after its read, between the insert and the re-read.
+    let race = json!({
+        "id": "race0000000000009", "kind": "claim", "role": "dev",
+        "session": "earlier-session", "host": "other-host", "as": AP,
+        "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+    });
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: race,
+        },
+    );
+    let (code, detail) = refused(claim_as(&f, "dev", "session-late", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["holder"], "earlier-session", "{detail}");
+    // The loser's claim and its lost_claim release both landed (§13.2's settle).
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["session"], "session-late");
+    assert_eq!(release["why"], "lost_claim");
+    let who = f.who();
+    assert_eq!(who["holders"][0]["session"], "earlier-session", "{who}");
+}
+
+#[test]
+fn an_agent_proposal_assign_needs_the_live_lease_the_own_host_and_no_foreign_placement() {
+    // Happy path — through §2's checks, never `authority()`: `s1` holds no coordinator
+    // lease and did not act as human, yet the assign lands.
+    let f = Fixture::new();
+    let host = own_host(&f);
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    let out = assign_as(&f, "dev", &host, "s1", Some(AP)).unwrap();
+    assert_eq!(out["outcome"], "assigned", "{out}");
+    assert_eq!(f.events()[1]["as"], AP, "{:?}", f.events());
+    let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    let dev = show["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == "dev")
+        .unwrap();
+    // `assigned_hosts` stays the pinned string array; provenance rides the placements entry.
+    assert_eq!(dev["assigned_hosts"], json!([host.clone()]), "{show}");
+    assert!(dev["assigned_hosts"][0].is_string());
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host, "as": AP}]),
+        "{show}"
+    );
+    let lean = role_store::render_lean("show", &show);
+    assert!(
+        lean.contains(&format!("dev\t{host} (agent proposal)\t")),
+        "{lean}"
+    );
+    // No lease: refused, nothing written.
+    let g = Fixture::with_origin("roles-agent-assign-nolease");
+    let host = own_host(&g);
+    let (code, detail) = refused(assign_as(&g, "dev", &host, "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["session"], "s1");
+    assert!(g.kinds().is_empty(), "{:?}", g.events());
+    // Another machine's host: refused before the lease is even consulted.
+    let h = Fixture::with_origin("roles-agent-assign-foreign-target");
+    let host = own_host(&h);
+    claim_as(&h, "dev", "s1", Some(AP)).unwrap();
+    let (code, detail) = refused(assign_as(&h, "dev", "other-host", "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["own_host"], host);
+    assert_eq!(h.kinds(), ["claim"], "{:?}", h.events());
+    // Another host already carries the role: refused by name.
+    let k = Fixture::with_origin("roles-agent-assign-foreign-carrier");
+    let host = own_host(&k);
+    claim_as(&k, "dev", "s1", Some(AP)).unwrap();
+    k.assign("dev", "other-host", "human", Some("human"))
+        .unwrap();
+    let (code, detail) = refused(assign_as(&k, "dev", &host, "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["blocking_hosts"], json!(["other-host"]));
+    assert_eq!(k.kinds(), ["claim", "assign"], "{:?}", k.events());
+    // A stale lease of one's own: refused as stale, not as a takeover.
+    let m = Fixture::with_origin("roles-agent-assign-stale");
+    let host = own_host(&m);
+    raw_claim(
+        &m,
+        "staleclaim000002",
+        "dev",
+        "s1",
+        &host,
+        60 * 60_000_000_000,
+    );
+    let (code, detail) = refused(assign_as(&m, "dev", &host, "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["state"], "stale");
+    // A released lease held by somebody else is no lease at all: the refusal names the
+    // missing lease, not the released holder.
+    let n = Fixture::with_origin("roles-agent-assign-released");
+    let host = own_host(&n);
+    raw_claim(
+        &n,
+        "staleclaim000003",
+        "dev",
+        "gone-s",
+        "old-host",
+        60 * 60_000_000_000,
+    );
+    n.insert_event(&json!({
+        "id": "release000000001", "kind": "release", "role": "dev", "session": "gone-s",
+        "why": "sleep",
+        "recorded_at": (now_ns() - 50 * 60_000_000_000).to_string(),
+    }));
+    let (code, detail) = refused(assign_as(&n, "dev", &host, "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["session"], "s1", "{detail}");
+    assert!(detail.get("holder").is_none(), "{detail}");
+}
+
+#[test]
+fn an_agent_proposal_may_not_unassign_undefine_or_release_another_even_as_coordinator() {
+    let f = Fixture::new();
+    let host = own_host(&f);
+    // `boss` holds the live coordinator lease, so `authority()` alone would allow all three
+    // acts below; the agent-proposal refusal (§13.4) is what stops them.
+    f.claim("coordinator", "boss").unwrap();
+    f.assign("dev", &host, "boss", None).unwrap();
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    f.claim("ops", "victim").unwrap();
+    let boss = f.identity("boss");
+    let (code, _) = refused(
+        role_store::unassign_with(f.root(), "dev", &host, &boss, Some(AP), None, &f.ledger)
+            .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    let (code, _) = refused(
+        role_store::undefine_with(f.root(), "dev", &boss, Some(AP), None, &f.ledger).unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    let (code, _) = refused(
+        role_store::release_with(
+            f.root(),
+            "ops",
+            &boss,
+            Some("victim"),
+            None,
+            Some(AP),
+            None,
+            &f.ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "role_not_permitted");
+    // Nothing moved: the placement, the card and the victim's lease all stand.
+    let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host}]),
+        "{show}"
+    );
+    assert!(f.who()["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["role"] == "ops" && h["session"] == "victim"));
+    // Releasing one's own lease as a proposal is allowed, and recorded as such.
+    let out = role_store::release_with(
+        f.root(),
+        "dev",
+        &f.identity("s1"),
+        None,
+        None,
+        Some(AP),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "released", "{out}");
+    let events = f.events();
+    let release = events
+        .iter()
+        .find(|e| e["kind"] == "release" && e["role"] == "dev")
+        .unwrap();
+    assert_eq!(release["as"], AP, "{release}");
+}
+
+#[test]
+fn a_racing_foreign_placement_makes_an_agent_assign_lose_without_a_placement() {
+    let f = Fixture::new();
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    let host = own_host(&f);
+    // A foreign assign with an earlier instant lands right after ours commits: the fold
+    // applies it first, so our proposal assign is ignored and the re-read says so (§13.1).
+    let foreign = json!({
+        "id": "assign00000000001", "kind": "assign", "role": "dev", "host": "other-host",
+        "session": "boss",
+        "recorded_at": (now_ns() - 1_000_000_000).to_string(),
+    });
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: foreign,
+        },
+    );
+    let (code, detail) = refused(assign_as(&f, "dev", &host, "s1", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": "other-host"}]),
+        "{show}: only the racing placement stands"
+    );
+    assert_eq!(f.kinds(), ["claim", "assign", "assign"], "{:?}", f.events());
+}
+
+#[test]
+fn a_failed_re_read_after_an_agent_write_is_committed_unverified() {
+    // Define: post 1 the pre-read, post 2 the insert, post 3 the re-read.
+    let f = Fixture::new();
+    f.arm(3, Action::TimeoutOnly);
+    match define_as(&f, "dev", Some(AP)).unwrap_err() {
+        LedgerError::CommittedUnverified { id, .. } => {
+            assert_eq!(id, f.events()[0]["id"].as_str().unwrap());
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    assert_eq!(
+        f.kinds(),
+        ["define"],
+        "the write itself landed: {:?}",
+        f.events()
+    );
+    // Assign: same shape (read, insert, re-read).
+    let g = Fixture::with_origin("roles-agent-assign-unverified");
+    claim_as(&g, "dev", "s1", Some(AP)).unwrap();
+    let host = own_host(&g);
+    g.arm(3, Action::TimeoutOnly);
+    match assign_as(&g, "dev", &host, "s1", Some(AP)).unwrap_err() {
+        LedgerError::CommittedUnverified { id, .. } => {
+            let events = g.events();
+            let assign = events.iter().find(|e| e["kind"] == "assign").unwrap();
+            assert_eq!(id, assign["id"].as_str().unwrap());
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_racing_human_define_wins_over_an_agent_define_at_the_store() {
+    let f = Fixture::new();
+    let human = json!({
+        "id": "define00000000001", "kind": "define", "role": "dev", "duties": "the human card",
+        "recorded_at": (now_ns() - 1_000_000_000).to_string(),
+    });
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: human,
+        },
+    );
+    let (code, _) = refused(define_as(&f, "dev", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused");
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(show["role"]["duties"], "the human card", "{show}");
+    assert!(show["role"].get("as").is_none(), "{show}");
+}
+
+#[test]
+fn later_human_events_clear_provenance_in_the_store_view() {
+    let f = Fixture::new();
+    let host = own_host(&f);
+    define_as(&f, "dev", Some(AP)).unwrap();
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    assign_as(&f, "dev", &host, "s1", Some(AP)).unwrap();
+    // A human assign of the same host clears the placement's provenance (§13.3).
+    f.assign("dev", &host, "human", Some("human")).unwrap();
+    let show = role_store::show_with(f.root(), None, &f.ledger).unwrap();
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host}]),
+        "{show}"
+    );
+    // A human define replaces the card and clears the definition's provenance.
+    let mut human = cort::role::DefineArgs {
+        role: "dev".into(),
+        duties: Some("the human card".into()),
+        ..Default::default()
+    };
+    human.as_human = Some("human".into());
+    role_store::define_with(f.root(), human, None, &f.ledger).unwrap();
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(show["role"]["duties"], "the human card", "{show}");
+    assert!(show["role"].get("as").is_none(), "{show}");
+}
+
+#[test]
+fn single_role_lean_assigned_line_marks_an_agent_proposal_host() {
+    // #19 r2 (finding 2): the single-role lean `assigned` line carries ` (agent proposal)`
+    // beside the host, like the list form; JSON keeps `assigned_hosts` a plain string array
+    // and puts provenance on the top-level `placements` entries.
+    let f = Fixture::new();
+    let host = own_host(&f);
+    claim_as(&f, "dev", "s1", Some(AP)).unwrap();
+    assign_as(&f, "dev", &host, "s1", Some(AP)).unwrap();
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(
+        show["role"]["assigned_hosts"],
+        json!([host.clone()]),
+        "{show}"
+    );
+    assert!(show["role"]["assigned_hosts"][0].is_string(), "{show}");
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host, "as": AP}]),
+        "{show}"
+    );
+    let lean = role_store::render_lean("show", &show);
+    assert!(
+        lean.contains(&format!("assigned\t{host} (agent proposal)\n")),
+        "{lean}"
+    );
+    // A human placement on the single-role form is unmarked.
+    let g = Fixture::with_origin("roles-single-lean-human");
+    let host = own_host(&g);
+    g.assign("dev", &host, "human", Some("human")).unwrap();
+    let show = role_store::show_with(g.root(), Some("dev"), &g.ledger).unwrap();
+    assert_eq!(
+        show["placements"],
+        json!([{"role": "dev", "host": host}]),
+        "{show}"
+    );
+    let lean = role_store::render_lean("show", &show);
+    assert!(lean.contains(&format!("assigned\t{host}\n")), "{lean}");
+    assert!(!lean.contains("(agent proposal)"), "{lean}");
+}
+
+#[test]
+fn an_agent_proposal_claim_while_holding_a_live_role_is_refused_before_writing() {
+    // #19 r2 (finding 3): the pre-write second-role check under `--as agent-proposal` returns
+    // `role_proposal_refused`, matching `settle_claim` — and, like the plain refusal, writes
+    // nothing.
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    let before = f.kinds();
+    let (code, detail) = refused(claim_as(&f, "ops", "session-a", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["held"], "dev", "{detail}");
+    assert_eq!(detail["role"], "ops", "{detail}");
+    assert_eq!(f.kinds(), before, "{:?}", f.events());
+}
+
+#[test]
+fn an_agent_proposal_claim_that_races_a_second_live_role_is_withdrawn_and_refused() {
+    // #19 r2 (finding 3): `settle_claim`'s branch — this session's own concurrent claim of
+    // `ops` lands between the dev claim's read and re-read; the dev claim is withdrawn with a
+    // `lost_claim` release and refused as a proposal, naming the held role.
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.arm(
+        2,
+        Action::ForwardThenInject {
+            project,
+            event: json!({
+                "id": "57a4e00000000002", "kind": "claim", "role": "ops",
+                "session": "session-a", "host": "other-terminal", "as": AP,
+                "recorded_at": (now_ns() - 1_000_000).to_string(),
+            }),
+        },
+    );
+    let (code, detail) = refused(claim_as(&f, "dev", "session-a", Some(AP)).unwrap_err());
+    assert_eq!(code, "role_proposal_refused", "{detail}");
+    assert_eq!(detail["held"], "ops", "{detail}");
+    assert_eq!(detail["role"], "dev", "{detail}");
+    // Withdrawn: the loser's dev claim and its lost_claim release both landed.
+    assert_eq!(f.kinds(), ["claim", "claim", "release"], "{:?}", f.events());
+    let release = &f.events()[2];
+    assert_eq!(release["role"], "dev", "{release:?}");
+    assert_eq!(release["session"], "session-a", "{release:?}");
+    assert_eq!(release["why"], "lost_claim", "{release:?}");
+    let who = f.who();
+    let holders = who["holders"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{who}");
+    assert_eq!(holders[0]["role"], "ops", "{who}");
 }

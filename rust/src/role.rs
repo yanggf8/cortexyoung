@@ -20,6 +20,19 @@ pub const MAX_STALE_AFTER_MINUTES: u32 = 1440;
 /// `--priority` upper bound; the lower bound is 0.
 pub const MAX_PRIORITY: u32 = 1_000_000;
 
+/// The `--as` value that marks an event written by an agent-run accept line (#19 §2): a
+/// proposal, never human authority.
+pub const AGENT_PROPOSAL: &str = "agent-proposal";
+
+/// The role name the coordinator lease and its authority belong to. Lived in `role_store` before
+/// the proposal needed it in the pure core; `role_store` re-exports this one constant.
+pub const COORDINATOR: &str = "coordinator";
+
+/// Whether the event was written by an agent-run accept line (`--as agent-proposal`).
+pub fn is_agent_proposal(event: &RoleEvent) -> bool {
+    event.as_human.as_deref() == Some(AGENT_PROPOSAL)
+}
+
 /// A define's `--priority` when omitted: lower priorities resolve first.
 pub const DEFAULT_PRIORITY: u32 = 100;
 
@@ -216,6 +229,8 @@ pub struct DefineArgs {
     pub stale_after: Option<u32>,
     pub priority: Option<u32>,
     pub quote: Option<String>,
+    /// `--as human|agent-proposal` (#19 §13.4); clap validates the value, the store records it.
+    pub as_human: Option<String>,
 }
 
 /// Bounds for `define`: the role name (and `--answers-to`, which names a role), card text and
@@ -415,6 +430,15 @@ pub struct Cast {
     pub first_defined_at: BTreeMap<String, String>,
     pub placements: BTreeSet<Placement>,
     pub leases: BTreeMap<String, Lease>,
+    /// #19 §13.3's `role -> as` map: roles whose standing definition came from an agent-proposal
+    /// define that the fold applied. Only `agent-proposal` is ever recorded — `human` authority is
+    /// not tracked — and a later define without it, or an undefine, clears the entry.
+    #[serde(skip)]
+    pub proposed_definitions: BTreeSet<String>,
+    /// #19 §13.3's `(role, host) -> as` map: placements that came from an agent-proposal assign
+    /// the fold's guard let stand. A later assign without it, or an unassign, clears the entry.
+    #[serde(skip)]
+    pub proposed_placements: BTreeSet<Placement>,
 }
 
 impl Cast {
@@ -476,53 +500,114 @@ struct LastEnd<'a> {
 /// Fold every role event of a project into its cast.
 ///
 /// * Definitions: the latest `define` per role wins wholesale (recorded_at, then id); an `undefine` removes the card
-///   and its first-define instant, and a later `define` starts afresh.
-/// * Placements: every (role, host) whose latest event is an `assign`.
-/// * Leases: a chronological state machine per role, see [`fold_lease`].
+///   and its first-define instant, and a later `define` starts afresh. An agent-proposal `define`
+///   is **ignored** when the role already has a definition at that point (#19 §13.1), so a race
+///   with a human's define can never overwrite the human's card.
+/// * Placements: every (role, host) whose latest event is an `assign` — except an agent-proposal
+///   `assign`, which the fold ignores unless, at that event, its `session` holds the role's live
+///   lease and no other host carries the role (#19 §13.1). The lease state is advanced in the
+///   same time-ordered pass, so the guard asks who held the lease *then*, judged under the
+///   `stale_after` of the definition standing at that event — as is every lease step; only
+///   `finish()` judges live/stale at `now` under the final definition.
+/// * Leases: a chronological state machine per role, see [`LeaseMachine::step`].
+/// * Provenance: which definitions and placements came from an agent proposal, in the two §13.3
+///   maps; a later event without `agent-proposal`, an `undefine` or an `unassign` clears an entry.
 pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
     let mut events = events;
     events.sort_by(order);
     let mut cast = Cast::default();
+    let mut leases: BTreeMap<String, LeaseMachine> = BTreeMap::new();
+    // One pass in (recorded_at, id) order (#19 r2): a define/undefine updates the standing
+    // definition at its place in the order, and every assign guard and lease step below reads
+    // the `stale_after` of the definition standing at that event (default when none), never
+    // the final one. `finish()` still judges live/stale at `now` with the final definition.
     for event in &events {
-        if event.kind == RoleEventKind::Undefine {
-            if let Some(role) = &event.role {
-                cast.definitions.remove(role);
-                cast.first_defined_at.remove(role);
+        match event.kind {
+            RoleEventKind::Undefine => {
+                if let Some(role) = &event.role {
+                    cast.definitions.remove(role);
+                    cast.first_defined_at.remove(role);
+                    cast.proposed_definitions.remove(role);
+                }
+                continue;
             }
-        } else if event.kind == RoleEventKind::Define {
-            if let Some(role) = &event.role {
-                // Sorted ascending, so a later define replaces the earlier one wholesale, while
-                // the first define ever recorded keeps its instant for resolution ties.
-                cast.definitions
-                    .insert(role.clone(), definition_from(event));
-                cast.first_defined_at
-                    .entry(role.clone())
-                    .or_insert_with(|| event.recorded_at.clone());
-            }
-        }
-    }
-    for event in &events {
-        let pair = event.role.as_deref().zip(event.host.as_deref());
-        match (event.kind, pair) {
-            (RoleEventKind::Assign, Some((role, host))) => {
-                cast.placements.insert(Placement {
-                    role: role.to_string(),
-                    host: host.to_string(),
-                });
-            }
-            (RoleEventKind::Unassign, Some((role, host))) => {
-                cast.placements.remove(&Placement {
-                    role: role.to_string(),
-                    host: host.to_string(),
-                });
+            RoleEventKind::Define => {
+                if let Some(role) = &event.role {
+                    // Sorted ascending, so a later define replaces the earlier one wholesale, while
+                    // the first define ever recorded keeps its instant for resolution ties. The
+                    // agent-proposal guard reads the card standing at this event.
+                    if is_agent_proposal(event) && cast.definitions.contains_key(role) {
+                        continue;
+                    }
+                    cast.definitions
+                        .insert(role.clone(), definition_from(event));
+                    cast.first_defined_at
+                        .entry(role.clone())
+                        .or_insert_with(|| event.recorded_at.clone());
+                    if is_agent_proposal(event) {
+                        cast.proposed_definitions.insert(role.clone());
+                    } else {
+                        cast.proposed_definitions.remove(role);
+                    }
+                }
+                continue;
             }
             _ => {}
         }
+        let Some(role) = &event.role else {
+            continue;
+        };
+        let stale_after_ns = i128::from(
+            cast.definitions
+                .get(role)
+                .map_or(DEFAULT_STALE_AFTER_MINUTES, |d| d.stale_after),
+        ) * NS_PER_MINUTE;
+        match (event.kind, event.host.as_deref()) {
+            (RoleEventKind::Assign, Some(host)) => {
+                let stands = !is_agent_proposal(event)
+                    || (event.session.as_deref().is_some_and(|session| {
+                        leases.get(role).is_some_and(|state| {
+                            state.holds_live(session, ns(event), stale_after_ns)
+                        })
+                    }) && !cast
+                        .placements
+                        .iter()
+                        .any(|p| p.role == *role && p.host != host));
+                let placement = Placement {
+                    role: role.clone(),
+                    host: host.to_string(),
+                };
+                if stands {
+                    cast.placements.insert(placement.clone());
+                    if is_agent_proposal(event) {
+                        cast.proposed_placements.insert(placement);
+                    } else {
+                        cast.proposed_placements.remove(&placement);
+                    }
+                }
+            }
+            (RoleEventKind::Unassign, Some(host)) => {
+                let placement = Placement {
+                    role: role.clone(),
+                    host: host.to_string(),
+                };
+                cast.placements.remove(&placement);
+                cast.proposed_placements.remove(&placement);
+            }
+            _ => {}
+        }
+        if matches!(
+            event.kind,
+            RoleEventKind::Claim | RoleEventKind::Renew | RoleEventKind::Release
+        ) {
+            leases
+                .entry(role.clone())
+                .or_default()
+                .step(event, stale_after_ns);
+        }
     }
-    let roles: BTreeSet<String> = events.iter().filter_map(|e| e.role.clone()).collect();
-    for role in roles {
-        let definition = cast.definitions.get(&role);
-        if let Some(lease) = fold_lease(&events, &role, definition, now_ns) {
+    for (role, state) in leases {
+        if let Some(lease) = state.finish(&role, now_ns, cast.definitions.get(&role)) {
             cast.leases.insert(role, lease);
         }
     }
@@ -530,14 +615,17 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
 }
 
 /// One role's lease, folded as a state machine over its claim, renew and release events in
-/// `(recorded_at, id)` order (`events` must already be sorted that way; ties are impossible
-/// because the id is part of the order). State: the current holder, and the tenure that ended last.
+/// `(recorded_at, id)` order (the events are already sorted that way; ties are impossible because
+/// the id is part of the order). State: the current holder, and the tenure that ended last.
+/// Extracted from the per-role loop so the placement fold (#19 §13.1) can ask, at each event,
+/// who held the lease then ([`LeaseMachine::holds_live`]).
 ///
 /// * `live(h, t)` is `t - h.last_seen < stale_after`.
 /// * claim by S: with no holder, S already holding, or a holder that is not live at the claim's
 ///   instant, S becomes the holder (a takeover ends the previous tenure, recorded as `taken_over`).
 ///   A claim against another live holder is rejected: it changes nothing here, and the rejected
-///   claimant writes its own release.
+///   claimant writes its own release. A claim with `as: agent-proposal` (#19 §13.2) wins only with
+///   no holder or the same session: a stale holder is never taken over, whatever the clocks say.
 /// * renew by S: refreshes `last_seen` only when S is the holder, a stale own lease included;
 ///   anyone else's renew is ignored.
 /// * release by S: ends the tenure only when S is the holder; anyone else's is ignored.
@@ -548,36 +636,37 @@ pub fn fold(events: Vec<RoleEvent>, now_ns: i128) -> Cast {
 /// Clock skew: the order is each writer's own wall clock, not a shared one. A machine whose clock
 /// lags writes events that sort before events it actually followed, so its claim can land before
 /// the holder it raced and its renew before a takeover; the fold does not try to repair that.
-fn fold_lease(
-    events: &[RoleEvent],
-    role: &str,
-    definition: Option<&Definition>,
-    now_ns: i128,
-) -> Option<Lease> {
-    let stale_after_ns =
-        i128::from(definition.map_or(DEFAULT_STALE_AFTER_MINUTES, |d| d.stale_after))
-            * NS_PER_MINUTE;
-    let live = |h: &Holder, t: i128| t.saturating_sub(ns(h.last_seen)) < stale_after_ns;
-    let mut holder: Option<Holder> = None;
-    let mut last_end: Option<LastEnd> = None;
-    for event in events {
-        if event.role.as_deref() != Some(role) {
-            continue;
-        }
+#[derive(Default)]
+struct LeaseMachine<'a> {
+    holder: Option<Holder<'a>>,
+    last_end: Option<LastEnd<'a>>,
+}
+
+impl<'a> LeaseMachine<'a> {
+    /// Whether `session` holds this role's live lease at instant `t` (#19 §13.1's assign guard).
+    fn holds_live(&self, session: &str, t: i128, stale_after_ns: i128) -> bool {
+        self.holder.as_ref().is_some_and(|h| {
+            h.session == session && t.saturating_sub(ns(h.last_seen)) < stale_after_ns
+        })
+    }
+
+    fn step(&mut self, event: &'a RoleEvent, stale_after_ns: i128) {
+        let live = |h: &Holder, t: i128| t.saturating_sub(ns(h.last_seen)) < stale_after_ns;
         let Some(session) = event.session.as_deref() else {
-            continue;
+            return;
         };
         let t = ns(event);
         match event.kind {
             RoleEventKind::Claim => {
-                let takes = match &holder {
+                let takes = match &self.holder {
                     None => true,
+                    Some(h) if is_agent_proposal(event) => h.session == session,
                     Some(h) => h.session == session || !live(h, t),
                 };
                 if takes {
-                    if let Some(h) = &holder {
+                    if let Some(h) = &self.holder {
                         if h.session != session {
-                            last_end = Some(LastEnd {
+                            self.last_end = Some(LastEnd {
                                 session: h.session,
                                 claim: h.claim,
                                 last_seen: h.last_seen,
@@ -585,7 +674,7 @@ fn fold_lease(
                             });
                         }
                     }
-                    holder = Some(Holder {
+                    self.holder = Some(Holder {
                         session,
                         claim: event,
                         last_seen: event,
@@ -593,14 +682,14 @@ fn fold_lease(
                 }
             }
             RoleEventKind::Renew => {
-                if let Some(h) = holder.as_mut().filter(|h| h.session == session) {
+                if let Some(h) = self.holder.as_mut().filter(|h| h.session == session) {
                     h.last_seen = event;
                 }
             }
             RoleEventKind::Release => {
-                if holder.as_ref().is_some_and(|h| h.session == session) {
-                    if let Some(h) = holder.take() {
-                        last_end = Some(LastEnd {
+                if self.holder.as_ref().is_some_and(|h| h.session == session) {
+                    if let Some(h) = self.holder.take() {
+                        self.last_end = Some(LastEnd {
                             session: h.session,
                             claim: h.claim,
                             last_seen: h.last_seen,
@@ -616,43 +705,50 @@ fn fold_lease(
             | RoleEventKind::Unknown => {}
         }
     }
-    if let Some(h) = holder {
-        let is_live = live(&h, now_ns);
-        let seen = h.last_seen;
-        return Some(Lease {
+
+    fn finish(self, role: &str, now_ns: i128, definition: Option<&Definition>) -> Option<Lease> {
+        let stale_after_ns =
+            i128::from(definition.map_or(DEFAULT_STALE_AFTER_MINUTES, |d| d.stale_after))
+                * NS_PER_MINUTE;
+        let live = |h: &Holder, t: i128| t.saturating_sub(ns(h.last_seen)) < stale_after_ns;
+        if let Some(h) = self.holder {
+            let is_live = live(&h, now_ns);
+            let seen = h.last_seen;
+            return Some(Lease {
+                role: role.to_string(),
+                session: h.session.to_string(),
+                host: seen.host.clone(),
+                model: seen.model.clone(),
+                account: seen.account.clone(),
+                claimed_at: ns(h.claim).to_string(),
+                last_seen: ns(seen).to_string(),
+                state: if is_live {
+                    LeaseState::Live
+                } else {
+                    LeaseState::Stale
+                },
+                ended_with_sleep: false,
+                drift: if is_live {
+                    profile_drift(seen, definition)
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        let ended = self.last_end?;
+        Some(Lease {
             role: role.to_string(),
-            session: h.session.to_string(),
-            host: seen.host.clone(),
-            model: seen.model.clone(),
-            account: seen.account.clone(),
-            claimed_at: ns(h.claim).to_string(),
-            last_seen: ns(seen).to_string(),
-            state: if is_live {
-                LeaseState::Live
-            } else {
-                LeaseState::Stale
-            },
-            ended_with_sleep: false,
-            drift: if is_live {
-                profile_drift(seen, definition)
-            } else {
-                Vec::new()
-            },
-        });
+            session: ended.session.to_string(),
+            host: ended.last_seen.host.clone(),
+            model: ended.last_seen.model.clone(),
+            account: ended.last_seen.account.clone(),
+            claimed_at: ns(ended.claim).to_string(),
+            last_seen: ns(ended.last_seen).to_string(),
+            state: LeaseState::Released,
+            ended_with_sleep: ended.why == Some("sleep"),
+            drift: Vec::new(),
+        })
     }
-    let ended = last_end?;
-    Some(Lease {
-        role: role.to_string(),
-        session: ended.session.to_string(),
-        host: ended.last_seen.host.clone(),
-        model: ended.last_seen.model.clone(),
-        account: ended.last_seen.account.clone(),
-        claimed_at: ns(ended.claim).to_string(),
-        last_seen: ns(ended.last_seen).to_string(),
-        state: LeaseState::Released,
-        ended_with_sleep: ended.why == Some("sleep"),
-        drift: Vec::new(),
-    })
 }
 
 /// Which profiled fields a lease disagrees with, only where the profile names a field and the
@@ -754,5 +850,69 @@ pub fn resolve_role(cast: &Cast, host: &str, session: &str, explicit: Option<&st
             .filter(|l| l.state != LeaseState::Released)
             .cloned()
             .collect(),
+    }
+}
+
+/// #19 §2's proposal for a session whose resolution is `unknown`: which role the brief should
+/// propose, and whether any candidate is left. A pure function over the folded cast, unit-tested
+/// without a network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    /// §2's first row: no role is defined in the project, so the proposal is `coordinator`
+    /// (whose card is therefore missing).
+    Coordinator,
+    /// §2's second row: roles are defined and none is placed on this host; the best unblocked
+    /// one, ordered by the winning define's `--priority`, then the role's first-define time,
+    /// then by name (#13 §7).
+    Role(String),
+    /// A candidate existed but every one is blocked (§2's first row with a blocked coordinator,
+    /// and its third row): an unreleased lease (live or stale) or a placement on another host
+    /// stands in the way. No proposal, no accept line.
+    Blocked,
+    /// §2's fourth row: roles are placed on this host and every one is held by others.
+    Held,
+}
+
+/// A role is **blocked** when it has an unreleased lease (live or stale) or a placement on another
+/// host than `host` (§2).
+fn role_blocked(cast: &Cast, host: &str, role: &str) -> bool {
+    cast.leases
+        .get(role)
+        .is_some_and(|l| l.state != LeaseState::Released)
+        || cast
+            .placements
+            .iter()
+            .any(|p| p.role == role && p.host != host)
+}
+
+pub fn propose(cast: &Cast, host: &str) -> Proposal {
+    if cast.placements.iter().any(|p| p.host == host) {
+        return Proposal::Held;
+    }
+    if cast.definitions.is_empty() {
+        return if role_blocked(cast, host, COORDINATOR) {
+            Proposal::Blocked
+        } else {
+            Proposal::Coordinator
+        };
+    }
+    let rank = |role: &str| {
+        (
+            cast.definitions[role].priority,
+            cast.first_defined_at
+                .get(role)
+                .and_then(|t| t.parse::<i128>().ok())
+                .map_or((1u8, 0i128), |t| (0u8, t)),
+            role.to_string(),
+        )
+    };
+    match cast
+        .definitions
+        .keys()
+        .filter(|role| !role_blocked(cast, host, role))
+        .min_by_key(|role| rank(role))
+    {
+        Some(role) => Proposal::Role(role.clone()),
+        None => Proposal::Blocked,
     }
 }
