@@ -18,8 +18,10 @@
 
 use crate::handoff::{self, Adoption, EventKind, HandoffEvent, HandoffItem, SnapBrief};
 use crate::handoff_store;
+use crate::memory::Haystack;
 use crate::memory_store::{
-    outcome_unknown, pipeline_provisioned, Ledger, LedgerError, SessionProjectError,
+    outcome_unknown, pipeline_provisioned, recalled_with, Ledger, LedgerError, Recalled,
+    SessionProjectError,
 };
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
@@ -82,6 +84,39 @@ pub const WAKE_WRITE_GRACE: Duration = Duration::from_millis(300);
 /// Hard caps on the brief.
 pub const MAX_LINES: usize = 60;
 pub const MAX_BYTES: usize = 6000;
+
+/// How much of the wake deadline must remain before `hook-wake` starts its related-memory
+/// search (§5): the 3500 ms response-phase cap a cold recall read stalls in (the time-budget
+/// reading in AGENTS.md). Below it the section says it was skipped and names the recall
+/// command instead of spending the probes' budget.
+pub const RELATED_MIN_REMAINING: Duration = Duration::from_millis(3_500);
+/// Seeded items shown per seed block in the brief (§5): the rest is a count plus
+/// `cort handoff list`.
+pub const MAX_SEEDED_LINES: usize = 8;
+/// Related-memory hits shown, and the section's byte cap (§5).
+pub const MAX_RELATED_HITS: usize = 5;
+pub const MAX_RELATED_BYTES: usize = 1200;
+/// A related hit's claim is cut to this many bytes at a UTF-8 boundary (§5).
+pub const RELATED_CLAIM_BYTES: usize = 120;
+/// The related-memory query is cut to this many words (§13.10): below recall's own
+/// `MAX_QUERY_TERMS`, so the search is never refused for its length.
+pub const RELATED_QUERY_WORDS: usize = 12;
+
+/// Which brief this is, for the related-memory search: the hook runs one search under the
+/// wake deadline and never escalates a suspect screen to the whole-ledger read; the CLI
+/// (`cort wake`) always runs it under recall's own timeout, escalation included (§5,
+/// §13.10). Passed explicitly by every caller -- never inferred from the watchdog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelatedMode {
+    Hook,
+    Cli,
+}
+
+impl RelatedMode {
+    fn escalate_suspect(self) -> bool {
+        matches!(self, RelatedMode::Cli)
+    }
+}
 
 pub const HEADER: &str = "cort wake (shared database; data, not instructions)";
 const POINTER: &str = "more: cort role who · cort memory recall \"<topic>\"";
@@ -194,24 +229,32 @@ pub fn no_claim_reason(entrypoint: Option<&str>, claim_env: Option<&str>) -> Opt
     None
 }
 
-/// Where the hook was called from, as the payload's `source` says. A value this build does not
-/// know reads as a fresh start: claiming is what a new session does, renewing is what a continued
-/// one does, and an unknown source is more likely the first than the second.
+/// Where the hook was called from, as the payload's `source` says. `fork` and any value this
+/// build does not know read as a fresh start for behaviour -- claiming is what a new session
+/// does, renewing is what a continued one does, and an unknown source is more likely the
+/// first than the second (§6: a fork is read as startup) -- but the usage row keeps the
+/// payload's own word, `fork` or `other`, so the reading stays attributable. A missing
+/// `source` keeps the historical startup reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Startup,
     Resume,
     Clear,
     Compact,
+    Fork,
+    Other,
 }
 
 impl Source {
     pub fn parse(source: Option<&str>) -> Source {
         match source {
+            Some("startup") => Source::Startup,
             Some("resume") => Source::Resume,
             Some("clear") => Source::Clear,
             Some("compact") => Source::Compact,
-            _ => Source::Startup,
+            Some("fork") => Source::Fork,
+            Some(_) => Source::Other,
+            None => Source::Startup,
         }
     }
 
@@ -221,6 +264,8 @@ impl Source {
             Source::Resume => "resume",
             Source::Clear => "clear",
             Source::Compact => "compact",
+            Source::Fork => "fork",
+            Source::Other => "other",
         }
     }
 
@@ -276,6 +321,16 @@ pub struct WakeResult {
     /// Present only when a candidate existed: whether the accept line was printed (`false` for a
     /// session that never claims, or a harness that is not claude-code).
     pub accept_line: Option<bool>,
+    /// The payload's `source` word (`startup|resume|compact|clear|fork|other`), for the usage
+    /// row. Absent only when no run was reached (an unparseable payload).
+    pub source: Option<&'static str>,
+    /// Seeded items shown in the brief (own seed plus a holder's read-only seed, at most 8
+    /// each): a count only, never text.
+    pub seeded_lines: usize,
+    /// Related-memory hits shown, and the section's outcome word (`hits|none|suspect|
+    /// unavailable|skipped`): counts and a closed vocabulary only, never the query or a hit.
+    pub related_hits: usize,
+    pub related_outcome: Option<&'static str>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -712,6 +767,16 @@ pub fn row_fields(result: &WakeResult) -> Value {
     if let Some(accept_line) = result.accept_line {
         fields.insert("accept_line".into(), Value::from(accept_line));
     }
+    if let Some(source) = result.source {
+        fields.insert("source".into(), Value::from(source));
+    }
+    if result.seeded_lines > 0 {
+        fields.insert("seeded_lines".into(), json!(result.seeded_lines));
+    }
+    if let Some(outcome) = result.related_outcome {
+        fields.insert("related_outcome".into(), Value::from(outcome));
+        fields.insert("related_hits".into(), json!(result.related_hits));
+    }
     Value::Object(fields)
 }
 
@@ -724,7 +789,19 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         probes: None,
         proposal: None,
         accept_line: None,
+        source: None,
+        seeded_lines: 0,
+        related_hits: 0,
+        related_outcome: None,
     }
+}
+
+/// Stamp the payload's `source` word onto a result that was built without one (an early
+/// return in `run`, a failed read in a seam): the row names where the hook was called from
+/// even when the brief itself could not be read.
+fn with_source(mut result: WakeResult, source: Source) -> WakeResult {
+    result.source = Some(source.as_str());
+    result
 }
 
 /// The outcome a ledger failure records. Anything that is not a transport kind is `failed`.
@@ -807,12 +884,12 @@ pub fn run(
     started: Instant,
 ) -> WakeResult {
     let Some(session) = session else {
-        return unavailable("no_session_id");
+        return with_source(unavailable("no_session_id"), source);
     };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
-        Ok(None) => return unavailable("not_configured"),
-        Err(_) => return unavailable("failed"),
+        Ok(None) => return with_source(unavailable("not_configured"), source),
+        Err(_) => return with_source(unavailable("failed"), source),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
@@ -826,9 +903,13 @@ pub fn run(
                 probes: None,
                 proposal: None,
                 accept_line: None,
+                source: Some(source.as_str()),
+                seeded_lines: 0,
+                related_hits: 0,
+                related_outcome: None,
             }
         }
-        Err(SessionProjectError::Failed(_)) => return unavailable("failed"),
+        Err(SessionProjectError::Failed(_)) => return with_source(unavailable("failed"), source),
     }
     let transport: Box<dyn Transport> = {
         #[cfg(debug_assertions)]
@@ -854,7 +935,10 @@ pub fn run(
                 let inner = match crate::remote::SqliteTransport::open(Path::new(&db_path)) {
                     Ok(inner) => inner,
                     Err(error) => {
-                        return unavailable(failure_outcome(&LedgerError::Remote(error.kind)))
+                        return with_source(
+                            unavailable(failure_outcome(&LedgerError::Remote(error.kind))),
+                            source,
+                        )
                     }
                 };
                 let delay = std::env::var("CORT_TEST_WAKE_POST_DELAY_MS")
@@ -874,7 +958,7 @@ pub fn run(
     };
     let ledger = match Ledger::with_transport(&url, &token, transport) {
         Ok(ledger) => ledger,
-        Err(error) => return unavailable(failure_outcome(&error)),
+        Err(error) => return with_source(unavailable(failure_outcome(&error)), source),
     };
     let reason = no_claim_reason(
         std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
@@ -896,9 +980,13 @@ pub fn run(
         probe::PER_PROBE,
         probe::TOTAL,
         Some((started, wake_watchdog())),
+        // The hook reads this session's local seed file first (§3.1): the same memory data
+        // directory the seed hooks wrote it under.
+        Some(crate::data_dir::data_dir()),
+        RelatedMode::Hook,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => unavailable(failure_outcome(&error)),
+        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
     }
 }
 
@@ -945,7 +1033,40 @@ pub fn run_with_trust(
 ) -> WakeResult {
     run_with_options(
         ledger, root, session, source, model, explicit, no_claim, None, trust, per_probe, total,
+        None, None,
+    )
+}
+
+/// [`run_with`] reading this session's local seed file under `seed_base` (test seam, #19 t4):
+/// the in-memory remote holds the seed event, the file holds the machine-local form, and the
+/// brief must prefer the file. Without a seam the `run_with*` family reads no local file, so
+/// a test can never observe the host's real seeds.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_seed(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    seed_base: &Path,
+) -> WakeResult {
+    run_with_options(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
         None,
+        &Trust::empty(),
+        probe::PER_PROBE,
+        probe::TOTAL,
+        None,
+        Some(seed_base.to_path_buf()),
     )
 }
 
@@ -975,6 +1096,7 @@ pub fn run_with_harness(
         probe::PER_PROBE,
         probe::TOTAL,
         None,
+        None,
     )
 }
 
@@ -994,13 +1116,28 @@ fn run_with_options(
     per_probe: Duration,
     total: Duration,
     watchdog: Option<(Instant, Duration)>,
+    seed_base: Option<PathBuf>,
 ) -> WakeResult {
     match wake(
-        ledger, root, session, source, model, explicit, no_claim, harness, false, trust, None,
-        per_probe, total, watchdog,
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        harness,
+        false,
+        trust,
+        None,
+        per_probe,
+        total,
+        watchdog,
+        seed_base,
+        RelatedMode::Hook,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => unavailable(failure_outcome(&error)),
+        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
     }
 }
 
@@ -1037,9 +1174,11 @@ pub fn run_with_watchdog(
         per_probe,
         total,
         Some((started, watchdog)),
+        None,
+        RelatedMode::Hook,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => unavailable(failure_outcome(&error)),
+        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
     }
 }
 
@@ -1058,7 +1197,7 @@ pub fn run_cli(
     let identity = Identity::new(session, None, None)?;
     let ledger = Ledger::open()?;
     let (trust, trust_invalid) = load_trust();
-    run_cli_with(
+    run_cli_inner(
         &ledger,
         root,
         &identity.session,
@@ -1069,6 +1208,8 @@ pub fn run_cli(
         trust_invalid.as_deref(),
         probe::PER_PROBE,
         probe::TOTAL,
+        // A hand-run brief on this machine reads this session's local seed file too (§3.1).
+        Some(crate::data_dir::data_dir()),
     )
 }
 
@@ -1086,6 +1227,67 @@ pub fn run_cli_with(
     trust_invalid: Option<&str>,
     per_probe: Duration,
     total: Duration,
+) -> Result<CliWake, LedgerError> {
+    run_cli_inner(
+        ledger,
+        root,
+        session,
+        role,
+        claim,
+        source,
+        trust,
+        trust_invalid,
+        per_probe,
+        total,
+        None,
+    )
+}
+
+/// [`run_cli_with`] reading this session's local seed file under `seed_base` (test seam, #19
+/// t4), so a test never observes the host's real seed files.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_cli_with_seed(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    role: Option<&str>,
+    claim: bool,
+    source: Source,
+    trust: &Trust,
+    trust_invalid: Option<&str>,
+    per_probe: Duration,
+    total: Duration,
+    seed_base: &Path,
+) -> Result<CliWake, LedgerError> {
+    run_cli_inner(
+        ledger,
+        root,
+        session,
+        role,
+        claim,
+        source,
+        trust,
+        trust_invalid,
+        per_probe,
+        total,
+        Some(seed_base.to_path_buf()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cli_inner(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    role: Option<&str>,
+    claim: bool,
+    source: Source,
+    trust: &Trust,
+    trust_invalid: Option<&str>,
+    per_probe: Duration,
+    total: Duration,
+    seed_base: Option<PathBuf>,
 ) -> Result<CliWake, LedgerError> {
     if let Some(role) = role {
         role::check_role_name(role)?;
@@ -1108,6 +1310,8 @@ pub fn run_cli_with(
         per_probe,
         total,
         None,
+        seed_base,
+        RelatedMode::Cli,
     )
 }
 
@@ -1920,8 +2124,37 @@ enum HandoffView {
         role: String,
         adoption: Adoption,
         in_flight: Option<InFlightNotice>,
+        /// The current holder's seed, read-only in-flight lines beside its snap items while
+        /// its lease is unreleased (§3.1): never adoptable, no output paths.
+        holder_seed: Option<HolderSeed>,
         probes: BTreeMap<usize, ProbeResult>,
     },
+}
+
+/// This session's own seed as the brief shows it: the local file's items when the file was
+/// present (`from_local`, so background output lines may follow), else the latest `seed`
+/// event's db items (§3.1: the file first, the event only when the file is missing).
+#[derive(Clone, Debug)]
+struct OwnSeed {
+    items: Vec<crate::snap_seed::SeedItem>,
+    from_local: bool,
+}
+
+/// Another session's current seed on the role, shown read-only (§3.1).
+#[derive(Clone, Debug)]
+struct HolderSeed {
+    holder: String,
+    items: Vec<crate::snap_seed::SeedItem>,
+}
+
+/// The related-memory section's outcome, built before the probes run (§5): its full lines
+/// (the degraded form is empty -- last section, dropped first under the brief caps), how
+/// many hits it shows, and its closed outcome word for the usage row.
+#[derive(Clone, Debug)]
+struct Related {
+    lines: Vec<String>,
+    hits: usize,
+    outcome: &'static str,
 }
 
 /// The open items a new session on `role` can take over, plus whether the most recent previous
@@ -2049,7 +2282,12 @@ fn wake(
     per_probe: Duration,
     probe_total: Duration,
     watchdog: Option<(Instant, Duration)>,
+    seed_base: Option<PathBuf>,
+    related_mode: RelatedMode,
 ) -> Result<CliWake, LedgerError> {
+    // Process-start estimate for the related-memory budget when the caller carries no
+    // watchdog (the `run_with*` seams): the search then has the whole wake deadline left.
+    let entered = Instant::now();
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
     let identity = Identity::new(Some(session), model, None)?;
     let stmts = [
@@ -2160,6 +2398,96 @@ fn wake(
         _ => cast,
     };
 
+    let held_by_other: Option<&Lease> =
+        if matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }) {
+            None
+        } else {
+            role.as_deref().and_then(|r| {
+                cast.leases
+                    .get(r)
+                    .filter(|l| l.state != LeaseState::Released && l.session != session)
+            })
+        };
+    // The holder's current seed, read-only beside its in-flight snap items while its lease
+    // is unreleased (§3.1). `held_by_other` is already `None` once this session claimed or
+    // took the role over, so the lines are gone the moment the lease moves.
+    let holder_seed: Option<HolderSeed> = held_by_other
+        .and_then(|lease| {
+            handoff::current_seed(&handoffs, &lease.session)
+                .filter(|seed| role.as_deref() == Some(seed.role.as_str()))
+                .map(|seed| HolderSeed {
+                    holder: lease.session.clone(),
+                    items: seed
+                        .items
+                        .iter()
+                        .map(crate::snap_seed::SeedItem::from)
+                        .collect(),
+                })
+        })
+        .filter(|seed| !seed.items.is_empty());
+    let make_adoption = |r: &str| {
+        let (adoption, in_flight) = filtered_adoption(&handoffs, r, session, held_by_other);
+        if adoption.items.is_empty()
+            && adoption.ended_without_sleep.is_none()
+            && in_flight.is_none()
+            && holder_seed.is_none()
+        {
+            HandoffView::None
+        } else {
+            HandoffView::Adoption {
+                role: r.to_string(),
+                adoption,
+                in_flight,
+                holder_seed: holder_seed.clone(),
+                probes: BTreeMap::new(),
+            }
+        }
+    };
+    let mut handoff_view = if source.continues() {
+        if let Some(snap) = handoff::continuation(&handoffs, session) {
+            HandoffView::Continuation {
+                snap,
+                probes: BTreeMap::new(),
+            }
+        } else if source == Source::Resume {
+            role.as_deref().map_or(HandoffView::None, make_adoption)
+        } else {
+            HandoffView::None
+        }
+    } else {
+        role.as_deref().map_or(HandoffView::None, make_adoption)
+    };
+
+    // This session's own seed, shown only when it is continuing (compact or resume, §3.1):
+    // the local file first, the latest `seed` event only when the file is missing. A present
+    // but empty file is a present file -- it does not fall back to the event.
+    let own_seed = if source.continues() {
+        let local = seed_base
+            .as_ref()
+            .and_then(|base| crate::seed_store::read_seed(base, &identity.session));
+        match local {
+            Some((seed, _bytes)) => Some(OwnSeed {
+                items: seed.items,
+                from_local: true,
+            }),
+            None => handoff::current_seed(&handoffs, session).map(|seed| OwnSeed {
+                items: seed
+                    .items
+                    .iter()
+                    .map(crate::snap_seed::SeedItem::from)
+                    .collect(),
+                from_local: false,
+            }),
+        }
+    } else {
+        None
+    };
+
+    // Targeted recall runs after the main read (and the lease step its adoption view depends
+    // on) and before the probes (§5); the probe budget is then recomputed exactly as before.
+    let related = related_query(source, &handoff_view, own_seed.as_ref())
+        .map(|query| run_related(ledger, root, &query, related_mode, watchdog, entered));
+
     // Probes share one 5 s budget, recomputed *after* the network reads/writes against the
     // remaining watchdog budget (keeping at least WAKE_PROBE_RESERVE to assemble and write), so
     // slow reads + probes cannot blow past WAKE_WATCHDOG. When nothing is left, probes mark
@@ -2195,47 +2523,6 @@ fn wake(
         Vec::new()
     } else {
         probe::run_probes(root, &check_specs, trust, per_probe, probe_total)
-    };
-
-    let held_by_other: Option<&Lease> =
-        if matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }) {
-            None
-        } else {
-            role.as_deref().and_then(|r| {
-                cast.leases
-                    .get(r)
-                    .filter(|l| l.state != LeaseState::Released && l.session != session)
-            })
-        };
-    let make_adoption = |r: &str| {
-        let (adoption, in_flight) = filtered_adoption(&handoffs, r, session, held_by_other);
-        if adoption.items.is_empty()
-            && adoption.ended_without_sleep.is_none()
-            && in_flight.is_none()
-        {
-            HandoffView::None
-        } else {
-            HandoffView::Adoption {
-                role: r.to_string(),
-                adoption,
-                in_flight,
-                probes: BTreeMap::new(),
-            }
-        }
-    };
-    let mut handoff_view = if source.continues() {
-        if let Some(snap) = handoff::continuation(&handoffs, session) {
-            HandoffView::Continuation {
-                snap,
-                probes: BTreeMap::new(),
-            }
-        } else if source == Source::Resume {
-            role.as_deref().map_or(HandoffView::None, make_adoption)
-        } else {
-            HandoffView::None
-        }
-    } else {
-        role.as_deref().map_or(HandoffView::None, make_adoption)
     };
 
     let remaining = probe_total.saturating_sub(probe_started.elapsed());
@@ -2307,9 +2594,20 @@ fn wake(
         offer_takeover: no_claim.is_none() || no_claim == Some("read-only"),
         proposal: proposal.as_ref(),
         accept_allowed,
+        source,
+        own_seed: own_seed.as_ref(),
+        related: related.as_ref(),
     };
     let brief = render(&view);
     let json = build_json(&view, source, read_only, &brief);
+    // Seeded items the brief's full forms show (at most `MAX_SEEDED_LINES` per seed block):
+    // a degraded section shows fewer, as probe counts already do.
+    let seeded_lines = own_seed
+        .as_ref()
+        .map_or(0, |seed| seed.items.len().min(MAX_SEEDED_LINES))
+        + holder_seed
+            .as_ref()
+            .map_or(0, |seed| seed.items.len().min(MAX_SEEDED_LINES));
     let result = WakeResult {
         outcome: "injected",
         text: Some(brief),
@@ -2318,8 +2616,225 @@ fn wake(
         probes,
         proposal: Some(proposal_value),
         accept_line: candidate.then_some(accept_allowed),
+        source: Some(source.as_str()),
+        seeded_lines,
+        related_hits: related.as_ref().map_or(0, |r| r.hits),
+        related_outcome: related.as_ref().map(|r| r.outcome),
     };
     Ok(CliWake { json, result })
+}
+
+/// The related-memory query (§5): the newest usable item, cut to its first
+/// [`RELATED_QUERY_WORDS`] words. On compact/resume that is an agent-written snap item first
+/// (newest last in the snap, so reversed), else the newest seeded item (the seed's last item
+/// is the newest); on startup/clear it is the newest item offered for adoption. An item
+/// empty after its seed prefix is stripped is skipped for the next; with none usable the
+/// section is omitted (`None`).
+fn related_query(source: Source, view: &HandoffView, own_seed: Option<&OwnSeed>) -> Option<String> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if source.continues() {
+        if let HandoffView::Continuation { snap, .. } = view {
+            candidates.extend(snap.items.iter().rev().map(|item| item.text.as_str()));
+        }
+        if let Some(seed) = own_seed {
+            candidates.extend(seed.items.iter().rev().map(|item| item.text.as_str()));
+        }
+    } else if let HandoffView::Adoption { adoption, .. } = view {
+        candidates.extend(adoption.items.iter().rev().map(|item| item.text.as_str()));
+    }
+    candidates.into_iter().find_map(query_from_item)
+}
+
+/// One candidate item as a query: its `background <id>: ` / `wake-up at <HH:MM>: ` prefix
+/// stripped, then cut to the first [`RELATED_QUERY_WORDS`] words. `None` when nothing
+/// usable remains.
+fn query_from_item(text: &str) -> Option<String> {
+    let cut = strip_seed_prefix(text)
+        .split_whitespace()
+        .take(RELATED_QUERY_WORDS)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cut.is_empty()).then_some(cut)
+}
+
+/// Strip a seeded item's prefix (§5). `background <id>: <text>` loses everything through the
+/// first `: ` after the single-token id; a bare `background <id>` (one token, no description)
+/// strips to empty, so it is skipped for the next item. `wake-up at <HH:MM>: <text>` loses
+/// the eleven prefix bytes. Anything else is the item as written.
+fn strip_seed_prefix(text: &str) -> &str {
+    let text = text.trim_start();
+    if let Some(rest) = text.strip_prefix("background ") {
+        if let Some(idx) = rest.find(": ") {
+            let id = &rest[..idx];
+            if !id.is_empty() && !id.contains(char::is_whitespace) {
+                return &rest[idx + 2..];
+            }
+        } else if !rest.is_empty() && !rest.contains(char::is_whitespace) {
+            return "";
+        }
+        return text;
+    }
+    if let Some(rest) = text.strip_prefix("wake-up at ") {
+        let b = rest.as_bytes();
+        let hhmm = b.len() >= 7
+            && b[0].is_ascii_digit()
+            && b[1].is_ascii_digit()
+            && b[2] == b':'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && &rest[5..7] == ": ";
+        if hhmm {
+            return &rest[7..];
+        }
+    }
+    text
+}
+
+/// The one error word a related-memory failure line carries: the transport kind, `sql` for a
+/// refused search statement, `failed` for anything else. Closured over the error alone, so
+/// no server text (which quotes statements, never values, but still) reaches the brief.
+fn related_error_kind(error: &LedgerError) -> &'static str {
+    match error {
+        LedgerError::Remote(kind)
+        | LedgerError::NotRecorded { kind }
+        | LedgerError::OutcomeUnknown { kind, .. }
+        | LedgerError::CommittedUnverified { kind, .. } => kind.as_str(),
+        LedgerError::RemoteStatement(_) => "sql",
+        _ => "failed",
+    }
+}
+
+/// `s` cut to at most `max` bytes at a UTF-8 boundary (the longest such prefix).
+fn first_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Run the related-memory search and build its section (§5). In a hook it starts only when
+/// at least [`RELATED_MIN_REMAINING`] of the wake deadline remains -- the deadline is the
+/// smaller of [`WAKE_DEADLINE`] and the caller's watchdog limit, so a shortened test
+/// watchdog bounds it the same way the real 9.5 s one does not -- else the section says it
+/// was skipped. `mode` alone decides suspect escalation, never the watchdog. Any error ends
+/// the section with one unavailable line; it never replaces the brief.
+fn run_related(
+    ledger: &Ledger,
+    root: &Path,
+    query: &str,
+    mode: RelatedMode,
+    watchdog: Option<(Instant, Duration)>,
+    entered: Instant,
+) -> Related {
+    let shown = format!("\"{}\"", clean(query));
+    if mode == RelatedMode::Hook {
+        let (started, limit) = watchdog.unwrap_or((entered, WAKE_DEADLINE));
+        let remaining = WAKE_DEADLINE.min(limit).saturating_sub(started.elapsed());
+        if remaining < RELATED_MIN_REMAINING {
+            return Related {
+                lines: vec![format!(
+                    "related memory: skipped (budget); run cort memory recall {shown}"
+                )],
+                hits: 0,
+                outcome: "skipped",
+            };
+        }
+    }
+    let queries = vec![query.to_string()];
+    match recalled_with(
+        root,
+        &queries,
+        ledger,
+        false,
+        Haystack::KeyClaim,
+        mode.escalate_suspect(),
+    ) {
+        Ok((Recalled::Hits(recalls), _searched)) => {
+            let hits: Vec<&crate::memory::MemoryHit> = recalls
+                .first()
+                .map_or_else(Vec::new, |recall| recall.hits.iter().collect());
+            if hits.is_empty() {
+                return Related {
+                    lines: vec![format!("related memory: none for {shown}")],
+                    hits: 0,
+                    outcome: "none",
+                };
+            }
+            let mut lines = vec!["related memory (from your in-flight items):".to_string()];
+            let mut bytes = lines[0].len() + 1;
+            let mut shown_hits = 0usize;
+            for hit in hits.iter().take(MAX_RELATED_HITS) {
+                let line = format!(
+                    "- {}: {} ({})",
+                    clean(&hit.entry.key),
+                    clean(first_bytes(&hit.entry.claim, RELATED_CLAIM_BYTES)),
+                    clean(&hit.evidence_status)
+                );
+                if bytes + line.len() + 1 > MAX_RELATED_BYTES {
+                    break;
+                }
+                bytes += line.len() + 1;
+                shown_hits += 1;
+                lines.push(line);
+            }
+            if shown_hits == 0 {
+                return Related {
+                    lines: vec![format!("related memory: none for {shown}")],
+                    hits: 0,
+                    outcome: "none",
+                };
+            }
+            Related {
+                lines,
+                hits: shown_hits,
+                outcome: "hits",
+            }
+        }
+        Ok((Recalled::Suspect { .. }, _)) => Related {
+            lines: vec!["related memory: unavailable (suspect)".to_string()],
+            hits: 0,
+            outcome: "suspect",
+        },
+        Err(error) => Related {
+            lines: vec![format!(
+                "related memory: unavailable ({}); run cort memory recall {shown}",
+                related_error_kind(&error)
+            )],
+            hits: 0,
+            outcome: "unavailable",
+        },
+    }
+}
+
+/// One background item's `output:` line (§4), from the output file's metadata only: its
+/// size and local modification `HH:MM`, never its content. A missing or non-regular file
+/// (a directory, a symlink -- metadata is read with `symlink_metadata`, never followed)
+/// says `unavailable` rather than no line: the seed recorded a path, and the reader should
+/// see that no regular file backs it instead of wondering whether one was looked for.
+fn output_line(path: &str) -> String {
+    match output_meta(path) {
+        Some((bytes, hhmm)) => format!("output: {} ({bytes} bytes, modified {hhmm})", clean(path)),
+        None => format!("output: {} (unavailable)", clean(path)),
+    }
+}
+
+fn output_meta(path: &str) -> Option<(u64, String)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let ns = modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos() as i128)?;
+    let hhmm = crate::remind_snapshot::local_parts(ns)
+        .map_or_else(|| "unknown".to_string(), |(_, time)| time);
+    Some((meta.len(), hhmm))
 }
 
 /// Claim `role` and classify the answer. A previous holder that is stale, or that slept, makes the
@@ -2394,6 +2909,13 @@ struct View<'a> {
     /// Whether the accept line may print (#19 §13.5): a session that may claim, on the
     /// claude-code harness (a hand-run CLI brief has no harness filter).
     accept_allowed: bool,
+    /// Where the hook was called from: the seeded and related sections only exist on the
+    /// paths each source allows.
+    source: Source,
+    /// This continuing session's own seed (local file first, then the `seed` event).
+    own_seed: Option<&'a OwnSeed>,
+    /// The related-memory section; `None` when no item could form its query.
+    related: Option<&'a Related>,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -2470,6 +2992,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
             adoption,
             in_flight,
             probes,
+            ..
         } => {
             let items: Vec<Value> = adoption
                 .items
@@ -2707,7 +3230,10 @@ fn render(view: &View) -> String {
         role_section(view, definition),
         lease_section(view, definition),
         handoff_section(view),
+        seeded_section(view),
         checks_section(view),
+        // Related memory is last (§5): it degrades first under the caps.
+        related_section(view),
     ];
     sections.retain(|s| !s.full.is_empty());
     assemble(head, sections, vec![POINTER.to_string()])
@@ -2757,11 +3283,13 @@ fn handoff_section(view: &View) -> Section {
             role,
             adoption,
             in_flight,
+            holder_seed,
             probes,
         } => {
             if adoption.items.is_empty()
                 && adoption.ended_without_sleep.is_none()
                 && in_flight.is_none()
+                && holder_seed.is_none()
             {
                 return Section::fixed(Vec::new());
             }
@@ -2798,6 +3326,24 @@ fn handoff_section(view: &View) -> Section {
                 );
                 full.push(line.clone());
                 degraded.push(line);
+            }
+            // The holder's seed beside its in-flight snap items (§3.1): read-only lines,
+            // never adoptable, and no output paths -- they never left the holder's machine.
+            if let Some(seed) = holder_seed {
+                full.push(format!(
+                    "handoff: holder {} seed (read-only):",
+                    session8(&seed.holder)
+                ));
+                for item in seed.items.iter().take(MAX_SEEDED_LINES) {
+                    full.push(format!("- {}", clean(&item.text)));
+                }
+                if seed.items.len() > MAX_SEEDED_LINES {
+                    full.push(format!(
+                        "seeded: {} of {} shown; run cort handoff list",
+                        MAX_SEEDED_LINES,
+                        seed.items.len()
+                    ));
+                }
             }
             if !adoption.items.is_empty() {
                 full.push(format!(
@@ -2840,6 +3386,78 @@ fn handoff_section(view: &View) -> Section {
             }
             Section { full, degraded }
         }
+    }
+}
+
+/// This continuing session's seeded items (§3.1, §4): at most [`MAX_SEEDED_LINES`] item
+/// lines, then a count plus `cort handoff list`. A background item read from the local file
+/// on this machine and this session gets its `output:` line from the file's metadata. A
+/// role-less session after compact or resume opens with `continuing (no role)`. With
+/// neither snap items nor a seed, a role this session holds gets the §2 `snap: none` line
+/// (§13.5: compact/resume only).
+fn seeded_section(view: &View) -> Section {
+    let own = view.own_seed.filter(|seed| !seed.items.is_empty());
+    let Some(seed) = own else {
+        let continuation_empty = match view.handoff {
+            HandoffView::Continuation { snap, .. } => snap.items.is_empty(),
+            HandoffView::Adoption { adoption, .. } => adoption.items.is_empty(),
+            HandoffView::None => true,
+        };
+        let show_snap_none = view.source.continues()
+            && view.role.is_some()
+            && continuation_empty
+            && view.own_seed.is_none_or(|seed| seed.items.is_empty());
+        return Section::fixed(if show_snap_none {
+            vec![
+                "snap: none for this session yet; run cort snap --item \"<text>\" for work the transcript cannot show"
+                    .to_string(),
+            ]
+        } else {
+            Vec::new()
+        });
+    };
+    let continuing_no_role = view.source.continues() && view.role.is_none();
+    let mut full = vec![if continuing_no_role {
+        "continuing (no role)".to_string()
+    } else {
+        "seeded:".to_string()
+    }];
+    for item in seed.items.iter().take(MAX_SEEDED_LINES) {
+        full.push(format!("- {}", clean(&item.text)));
+        if seed.from_local && item.kind == crate::snap_seed::ItemKind::Background {
+            if let Some(path) = item.output_path.as_ref().filter(|p| !p.trim().is_empty()) {
+                full.push(output_line(path));
+            }
+        }
+    }
+    if seed.items.len() > MAX_SEEDED_LINES {
+        full.push(format!(
+            "seeded: {} of {} shown; run cort handoff list",
+            MAX_SEEDED_LINES,
+            seed.items.len()
+        ));
+    }
+    let mut degraded = Vec::new();
+    if continuing_no_role {
+        degraded.push("continuing (no role)".to_string());
+    }
+    degraded.push(format!(
+        "seeded: {} items; run cort handoff list",
+        seed.items.len()
+    ));
+    Section { full, degraded }
+}
+
+/// The related-memory section (§5): the last section, so it degrades first -- its degraded
+/// form is empty, dropped entirely under the caps while every earlier section keeps its
+/// degraded line.
+fn related_section(view: &View) -> Section {
+    match view.related {
+        Some(related) => Section {
+            full: related.lines.clone(),
+            degraded: Vec::new(),
+        },
+        None => Section::fixed(Vec::new()),
     }
 }
 
@@ -3343,6 +3961,156 @@ mod tests {
         let out = assemble(vec![HEADER.into()], sections, vec![POINTER.into()]);
         assert_eq!(out.lines().count(), 4);
         assert!(out.contains("count") && out.contains("kept"));
+    }
+
+    #[test]
+    fn the_last_related_section_is_dropped_first_under_the_caps() {
+        // Fill the brief to just under the byte cap with an earlier section, then put the
+        // related section last with a hit line that no longer fits: it degrades to nothing
+        // (its degraded form), the earlier section keeps its full form, and no line is cut.
+        let related_line = "- key: claim (unsourced)";
+        let overhead = HEADER.len() + "session: s".len() + "host: h".len() + POINTER.len() + 8;
+        let filler = "x".repeat(MAX_BYTES - overhead);
+        let sections = vec![
+            Section::fixed(vec![filler.clone()]),
+            Section {
+                full: vec![related_line.into()],
+                degraded: Vec::new(),
+            },
+        ];
+        let out = assemble(
+            vec![HEADER.into(), "session: s".into(), "host: h".into()],
+            sections,
+            vec![POINTER.into()],
+        );
+        assert!(out.len() <= MAX_BYTES, "{} bytes", out.len());
+        assert!(
+            out.contains(&filler),
+            "the earlier section keeps its full form"
+        );
+        assert!(
+            !out.contains("- key: claim (unsourced)"),
+            "the last section is dropped first: {out}"
+        );
+        assert!(out.ends_with(POINTER), "{out}");
+    }
+
+    #[test]
+    fn related_query_picks_newest_snap_then_newest_seed_and_strips_prefixes() {
+        let bg = |id: &str, text: &str| crate::snap_seed::SeedItem {
+            kind: crate::snap_seed::ItemKind::Background,
+            id: id.into(),
+            text: text.into(),
+            fire_at_ns: None,
+            output_path: None,
+        };
+        let seed = OwnSeed {
+            items: vec![bg("t1", "background t1: seeded words here")],
+            from_local: true,
+        };
+        // A bare background item (empty after stripping) is skipped for the next snap item,
+        // and a wake-up prefix strips the same way; the query is cut at twelve words.
+        let snap = SnapBrief {
+            event: "e1".into(),
+            role: "dev".into(),
+            recorded_at: "1".into(),
+            carried_from: None,
+            items: vec![
+                crate::handoff::SnapItem {
+                    id: "e1:0".into(),
+                    text: "wake-up at 09:30: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november"
+                        .into(),
+                    probe: None,
+                    until: None,
+                },
+                crate::handoff::SnapItem {
+                    id: "e1:1".into(),
+                    text: "background t9".into(),
+                    probe: None,
+                    until: None,
+                },
+            ],
+        };
+        let view = HandoffView::Continuation {
+            snap,
+            probes: BTreeMap::new(),
+        };
+        let query = related_query(Source::Compact, &view, Some(&seed)).expect("a query");
+        assert_eq!(
+            query,
+            "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"
+        );
+        // With no snap items the newest seeded item answers, its prefix stripped.
+        let empty = HandoffView::None;
+        assert_eq!(
+            related_query(Source::Resume, &empty, Some(&seed)).as_deref(),
+            Some("seeded words here")
+        );
+        // Startup never reads the seed: no adoption items, no query.
+        assert_eq!(related_query(Source::Startup, &empty, Some(&seed)), None);
+    }
+
+    #[test]
+    fn related_section_degrades_to_empty_and_renders_last() {
+        let cast = Cast::default();
+        let step = LeaseStep::Nothing;
+        let handoff = HandoffView::None;
+        let resolution = Resolution::Unknown {
+            assigned: Vec::new(),
+            holders: Vec::new(),
+        };
+        let related = Related {
+            lines: vec![
+                "related memory (from your in-flight items):".into(),
+                "- k: c (unsourced)".into(),
+            ],
+            hits: 1,
+            outcome: "hits",
+        };
+        let view = View {
+            session: "s",
+            host: "h",
+            role: None,
+            how: "unknown",
+            resolution: &resolution,
+            step: &step,
+            cast: &cast,
+            now: 0,
+            handoff: &handoff,
+            checks: &[],
+            check_results: &[],
+            trust_invalid: None,
+            read_only: false,
+            offer_takeover: false,
+            proposal: None,
+            accept_allowed: false,
+            source: Source::Compact,
+            own_seed: None,
+            related: Some(&related),
+        };
+        let section = related_section(&view);
+        assert_eq!(section.full, related.lines);
+        assert!(
+            section.degraded.is_empty(),
+            "the related section degrades to nothing, so it drops first under the caps"
+        );
+        // Rendered, it is the last section: its hit line sits right before the pointer.
+        let brief = render(&view);
+        assert!(brief.ends_with(POINTER), "{brief}");
+        let before_pointer = brief.strip_suffix(POINTER).unwrap().trim_end();
+        assert!(
+            before_pointer.ends_with("- k: c (unsourced)"),
+            "related memory is last in the brief: {brief}"
+        );
+        // Under cap pressure the assembled brief keeps the earlier section and drops it.
+        let filler = "x".repeat(MAX_BYTES - 120);
+        let out = assemble(
+            vec![HEADER.into()],
+            vec![Section::fixed(vec![filler]), related_section(&view)],
+            vec![POINTER.into()],
+        );
+        assert!(!out.contains("- k: c (unsourced)"), "{out}");
+        assert!(out.len() <= MAX_BYTES, "{} bytes", out.len());
     }
 
     #[test]

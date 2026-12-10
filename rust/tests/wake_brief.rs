@@ -1,0 +1,777 @@
+//! Tests for the wake brief's seeded lines and related-memory section (i19-t4, spec
+//! `2026-12-10-wake-compact-defaults-design.md` §3.1, §4, §5, §13.10): the local seed file
+//! read first with the `seed` event as fallback, the 8-line cap, the metadata-only output
+//! line, a holder's seed shown read-only, targeted recall under its budget, and the usage
+//! row's `source`. Against the in-memory Hrana remote like `wake.rs` / `wake_seed.rs`, with
+//! the seed file under a temp base injected through the `run_with_seed` seams.
+
+use cort::handoff;
+use cort::memory_store::{self, Ledger};
+use cort::remote::{SqliteTransport, Transport};
+use cort::role_store::{self, Identity};
+use cort::seed_store;
+use cort::snap_seed::{ItemKind, Seed, SeedItem};
+use cort::wake::{self, Source};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i128
+}
+
+fn bg_item(id: &str, text: &str) -> SeedItem {
+    SeedItem {
+        kind: ItemKind::Background,
+        id: id.into(),
+        text: text.into(),
+        fire_at_ns: None,
+        output_path: None,
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    ledger: Ledger,
+    inner: Arc<SqliteTransport>,
+    host: String,
+    seed_base: PathBuf,
+}
+
+fn git_origin(root: &Path, name: &str) {
+    for args in [
+        vec!["init"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            &format!("https://example.test/{name}.git"),
+        ],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        git_origin(temp.path(), "wake-brief");
+        let inner = Arc::new(SqliteTransport::new().unwrap());
+        struct Shared(Arc<SqliteTransport>);
+        impl Transport for Shared {
+            fn post(
+                &self,
+                url: &str,
+                body: &[u8],
+                headers: &[(&str, &str)],
+            ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+                self.0.post(url, body, headers)
+            }
+        }
+        let ledger = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(Shared(inner.clone())),
+        )
+        .unwrap();
+        role_store::who_with(temp.path(), &ledger).unwrap();
+        let host = Identity::new(Some("probe"), None, Some("a")).unwrap().host;
+        let seed_base = temp.path().join("seedbase");
+        Fixture {
+            _temp: temp,
+            ledger,
+            inner,
+            host,
+            seed_base,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self._temp.path()
+    }
+
+    fn sql(&self, sql: &str) -> Vec<Value> {
+        let body =
+            json!({"requests":[{"type":"execute","stmt":{"sql":sql,"args":[]}},{"type":"close"}]})
+                .to_string();
+        let response = self
+            .inner
+            .post("https://example.test", body.as_bytes(), &[])
+            .unwrap();
+        let value: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(value["results"][0]["type"], "ok", "{value}");
+        value["results"][0]["response"]["result"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn insert_table(&self, table: &str, id: &str, body: &Value) {
+        let project = memory_store::project(self.root()).unwrap();
+        self.sql(&format!(
+            "INSERT INTO {table} VALUES ('{project}', '{id}', '{}')",
+            body.to_string().replace('\'', "''")
+        ));
+    }
+
+    fn assign_here(&self, role: &str) {
+        let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
+        role_store::assign_with(
+            self.root(),
+            role,
+            &self.host,
+            &identity,
+            Some("human"),
+            None,
+            &self.ledger,
+        )
+        .unwrap();
+    }
+
+    /// Claim `role` for `session` through a startup hook wake.
+    fn claim(&self, role: &str, session: &str) {
+        self.assign_here(role);
+        let result = self.wake_seed(session, Source::Startup, None);
+        assert_eq!(result.lease, Some("claimed"), "{result:?}");
+    }
+
+    fn wake_seed(
+        &self,
+        session: &str,
+        source: Source,
+        no_claim: Option<&'static str>,
+    ) -> cort::wake::WakeResult {
+        wake::run_with_seed(
+            &self.ledger,
+            self.root(),
+            session,
+            source,
+            Some("glm-5.3"),
+            None,
+            no_claim,
+            &self.seed_base,
+        )
+    }
+
+    fn snap(&self, role: &str, session: &str, texts: &[&str]) {
+        cort::handoff_store::snap_with(
+            self.root(),
+            cort::handoff_store::SnapArgs {
+                role: role.into(),
+                session: session.into(),
+                items: texts
+                    .iter()
+                    .map(|t| handoff::HandoffItem {
+                        text: t.to_string(),
+                        probe: None,
+                        until: None,
+                        status: None,
+                        why: None,
+                    })
+                    .collect(),
+                harness: None,
+            },
+            &self.ledger,
+        )
+        .unwrap();
+    }
+
+    fn write_local_seed(&self, session: &str, items: Vec<SeedItem>) {
+        let mut seed = Seed { items };
+        seed_store::write_seed(&self.seed_base, session, &mut seed).unwrap();
+    }
+
+    fn insert_seed_event(&self, id: &str, role: &str, session: &str, texts: &[(&str, &str)]) {
+        let items: Vec<Value> = texts
+            .iter()
+            .map(|(item_id, text)| json!({"kind": "background", "id": item_id, "text": text}))
+            .collect();
+        self.insert_table(
+            "project_handoffs",
+            id,
+            &json!({
+                "id": id, "kind": "seed", "role": role, "session": session,
+                "items": items, "recorded_at": now_ns().to_string(),
+            }),
+        );
+    }
+
+    fn entry(&self, id: &str, key: &str, claim: &str) {
+        let body = json!({"id":id,"key":key,"claim":claim,"source":"s","source_line":1,
+            "source_sha256":"","unsourced":true,"recorded_at":"100"});
+        self.insert_table("project_memory", id, &body);
+    }
+}
+
+fn text(result: &cort::wake::WakeResult) -> &str {
+    result.text.as_deref().expect("a brief was printed")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Seeded lines (§3.1, §4)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn local_seed_is_read_first_and_its_output_line_comes_from_metadata_only() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // The output file's content must never be read: it is unreadable (mode 000) while its
+    // metadata still stats, so a content read would fail where a stat succeeds.
+    let out_path = f.root().join("task-output.log");
+    let content = "output-content-xyz";
+    fs::write(&out_path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&out_path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let out_len = fs::metadata(&out_path).unwrap().len();
+    let missing = f.root().join("gone.log");
+    let mut first = bg_item("t1", "background t1: local work");
+    first.output_path = Some(out_path.to_string_lossy().into_owned());
+    let mut second = bg_item("t2", "background t2: gone work");
+    second.output_path = Some(missing.to_string_lossy().into_owned());
+    f.write_local_seed("s1", vec![first, second]);
+    // A newer db seed event stands beside the file; the file wins (§3.1).
+    f.insert_seed_event(
+        "aaaa000000000001",
+        "dev",
+        "s1",
+        &[("dbt", "background dbt: from db")],
+    );
+
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(t.contains("- background t1: local work"), "{t}");
+    assert!(
+        t.contains(&format!(
+            "output: {} ({out_len} bytes, modified ",
+            out_path.display()
+        )),
+        "{t}"
+    );
+    assert!(t.contains("- background t2: gone work"), "{t}");
+    assert!(
+        t.contains(&format!("output: {} (unavailable)", missing.display())),
+        "a missing output file says so instead of vanishing: {t}"
+    );
+    assert!(
+        !t.contains("from db"),
+        "the local file beats the event: {t}"
+    );
+    assert!(
+        !t.contains("output-content-xyz"),
+        "the output file's content is never read: {t}"
+    );
+    assert_eq!(result.source, Some("compact"));
+    assert_eq!(result.seeded_lines, 2);
+    let fields = wake::row_fields(&result);
+    assert_eq!(fields["source"], "compact");
+    assert_eq!(fields["seeded_lines"], 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[test]
+fn db_seed_event_is_the_fallback_only_when_the_local_file_is_missing() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.insert_seed_event(
+        "aaaa000000000002",
+        "dev",
+        "s1",
+        &[("dbt", "background dbt: from the event")],
+    );
+    for source in [Source::Compact, Source::Resume] {
+        let result = f.wake_seed("s1", source, None);
+        let t = text(&result);
+        assert!(t.contains("- background dbt: from the event"), "{t}");
+        assert!(
+            !t.contains("output:"),
+            "db items carry no path, so no output line: {t}"
+        );
+    }
+}
+
+#[test]
+fn seeded_lines_stop_at_eight_then_a_count_and_handoff_list() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let items: Vec<SeedItem> = (0..10)
+        .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: job{n}")))
+        .collect();
+    f.write_local_seed("s1", items);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    for n in 0..8 {
+        assert!(t.contains(&format!("job{n}")), "job{n} shown: {t}");
+    }
+    // The 9th and 10th seeded lines are not shown (the related query still reads the
+    // newest seed item, job9, so that word may appear in its none-for line).
+    assert!(!t.contains("- background t8:"), "{t}");
+    assert!(!t.contains("- background t9:"), "{t}");
+    assert!(
+        t.contains("seeded: 8 of 10 shown; run cort handoff list"),
+        "{t}"
+    );
+    assert_eq!(result.seeded_lines, 8);
+}
+
+#[test]
+fn a_worker_after_compact_continues_with_no_role_then_its_seeded_items() {
+    let f = Fixture::new();
+    f.write_local_seed("worker1", vec![bg_item("bt", "background bt: worker job")]);
+    let result = f.wake_seed("worker1", Source::Compact, Some("headless"));
+    let t = text(&result);
+    assert!(
+        t.contains("continuing (no role)\n- background bt: worker job"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_role_with_no_snap_and_no_seed_says_snap_none_on_compact() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
+        "{t}"
+    );
+    assert!(!t.contains("related memory"), "{t}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The holder's seed (§3.1)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn holder_seed_is_read_only_in_flight_and_gone_once_the_lease_is_released() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    // A live holder on another host, with a snap and a seed of its own.
+    f.insert_table(
+        "project_roles",
+        "c000000000000001",
+        &json!({
+            "id": "c000000000000001", "kind": "claim", "role": "dev",
+            "session": "holder1", "host": "other-host",
+            "model": "other-model", "account": "other-account",
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        }),
+    );
+    f.snap("dev", "holder1", &["holder snap work"]);
+    f.insert_seed_event(
+        "aaaa000000000003",
+        "dev",
+        "holder1",
+        &[("ht", "background ht: holder seeded work")],
+    );
+
+    let cli = wake::run_cli_with_seed(
+        &f.ledger,
+        f.root(),
+        "obs1",
+        Some("dev"),
+        false,
+        Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &f.seed_base,
+    )
+    .unwrap();
+    let t = text(&cli.result);
+    assert!(t.contains("seed (read-only):"), "{t}");
+    assert!(t.contains("- background ht: holder seeded work"), "{t}");
+    assert!(
+        !t.contains("output:"),
+        "no path leaves the holder's machine: {t}"
+    );
+    // Never adoptable: the handoff JSON offers neither the seed nor the live holder's snap.
+    let items = cli.json["handoff"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(items.is_empty(), "{items:?}");
+    assert_eq!(cli.result.seeded_lines, 1);
+
+    // The lease is released; the seed lines are gone with it.
+    f.insert_table(
+        "project_roles",
+        "c000000000000002",
+        &json!({
+            "id": "c000000000000002", "kind": "release", "role": "dev",
+            "session": "holder1", "why": "sleep",
+            "recorded_at": now_ns().to_string(),
+        }),
+    );
+    // Already gone while the role merely stands released (before anyone takes it): the
+    // lid is the unreleased lease, not the takeover.
+    let released_cli = wake::run_cli_with_seed(
+        &f.ledger,
+        f.root(),
+        "obs1",
+        Some("dev"),
+        false,
+        Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &f.seed_base,
+    )
+    .unwrap();
+    assert!(
+        !text(&released_cli.result).contains("holder seeded work"),
+        "gone once released: {}",
+        text(&released_cli.result)
+    );
+    let result = f.wake_seed("obs1", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        matches!(result.lease, Some("claimed" | "takeover")),
+        "the observer now takes the role: {t}"
+    );
+    assert!(!t.contains("holder seeded work"), "gone once released: {t}");
+    assert_eq!(result.seeded_lines, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Related memory (§5)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    for n in 1..=7 {
+        f.entry(
+            &format!("dw{n:02}"),
+            &format!("dw-key-{n:02}"),
+            &format!("deploywidget {} TAILMARKER{n}", "x".repeat(150)),
+        );
+    }
+    f.snap("dev", "s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    let section = t
+        .split("related memory (from your in-flight items):")
+        .nth(1)
+        .expect("the related section");
+    let section = section.split("\nmore:").next().unwrap();
+    assert!(section.len() <= 1200, "{} bytes: {section}", section.len());
+    for n in 1..=5 {
+        assert!(t.contains(&format!("dw-key-{n:02}")), "{t}");
+    }
+    assert!(!t.contains("dw-key-06") && !t.contains("dw-key-07"), "{t}");
+    assert!(
+        !t.contains("TAILMARKER"),
+        "the claim is cut at 120 bytes: {t}"
+    );
+    let first_line = t
+        .lines()
+        .find(|line| line.starts_with("- dw-key-01:"))
+        .expect("the first hit line");
+    let claim = first_line
+        .strip_prefix("- dw-key-01: ")
+        .unwrap()
+        .strip_suffix(" (unsourced)")
+        .expect("the evidence label");
+    assert_eq!(claim.len(), 120, "{claim}");
+    assert_eq!(result.related_outcome, Some("hits"));
+    assert_eq!(result.related_hits, 5);
+}
+
+#[test]
+fn related_query_skips_a_bare_background_item_and_prefers_snap_over_seed() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.entry("fb01", "fallback-key", "real fallback words here explained");
+    f.snap(
+        "dev",
+        "s1",
+        &["background b1: real fallback words here", "background b2"],
+    );
+    f.write_local_seed(
+        "s1",
+        vec![bg_item("st", "background st: seedonly words here")],
+    );
+    f.add_check();
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        t.contains("- fallback-key: real fallback words here explained (unsourced)"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("none for \"seedonly"),
+        "the snap item answers before the seed (the seed still shows above): {t}"
+    );
+    // The section is last: after the checks section, before the pointer tail.
+    let checks_at = t.find("checks:").expect("the checks section");
+    let related_at = t.find("related memory").expect("the related section");
+    let pointer_at = t.find("\nmore: cort role who").expect("the pointer");
+    assert!(checks_at < related_at && related_at < pointer_at, "{t}");
+}
+
+#[test]
+fn related_query_falls_back_to_the_newest_usable_seed_item() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.write_local_seed(
+        "s1",
+        vec![
+            bg_item("t1", "background t1: seeded recall words"),
+            bg_item("t2", "background t2"),
+        ],
+    );
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    // The newest seeded item is bare (empty after stripping), so the query is the one
+    // before it; with no matching entry the section says so, naming the query.
+    assert!(
+        t.contains("related memory: none for \"seeded recall words\""),
+        "{t}"
+    );
+    assert_eq!(result.related_outcome, Some("none"));
+    assert_eq!(result.related_hits, 0);
+    let fields = wake::row_fields(&result);
+    assert_eq!(fields["related_outcome"], "none");
+    assert_eq!(fields["related_hits"], 0);
+    assert!(
+        !fields.to_string().contains("seeded recall words"),
+        "the query never reaches the usage row: {fields}"
+    );
+}
+
+#[test]
+fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "old1".into(),
+            items: vec![
+                handoff::HandoffItem {
+                    text: "oldest alpha words".into(),
+                    probe: None,
+                    until: None,
+                    status: Some("unhandled".into()),
+                    why: None,
+                },
+                handoff::HandoffItem {
+                    text: "newest beta words".into(),
+                    probe: None,
+                    until: None,
+                    status: Some("unhandled".into()),
+                    why: None,
+                },
+            ],
+            harness: None,
+        },
+        &f.ledger,
+    )
+    .unwrap();
+    let result = f.wake_seed("obs1", Source::Startup, None);
+    let t = text(&result);
+    assert!(
+        t.contains("related memory: none for \"newest beta words\""),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_suspect_screen_ends_the_hook_section_but_the_cli_escalates_to_the_whole_read() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // A blank-id row trips the integrity screen; the whole read accepts it (#13.10's shape,
+    // as in memory_search's suspect fixture).
+    f.entry("   ", "spaced", "deploy under a blank id");
+    f.entry("s1000001", "deploy-plan", "deploy plan on nuc");
+    f.snap("dev", "s1", &["deploy plan"]);
+
+    let hooked = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&hooked);
+    assert!(
+        t.contains("\nrelated memory: unavailable (suspect)\n"),
+        "{t}"
+    );
+    assert_eq!(hooked.related_outcome, Some("suspect"));
+    assert_eq!(hooked.related_hits, 0);
+
+    let cli = wake::run_cli_with_seed(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        false,
+        Source::Compact,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &f.seed_base,
+    )
+    .unwrap();
+    let t = text(&cli.result);
+    assert!(
+        t.contains("- deploy-plan: deploy plan on nuc (unsourced)"),
+        "{t}"
+    );
+    assert!(!t.contains("unavailable (suspect)"), "{t}");
+    assert_eq!(cli.result.related_outcome, Some("hits"));
+}
+
+#[test]
+fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.entry("e1000001", "deploy-plan", "deploy plan on nuc");
+    f.snap("dev", "s1", &["deploy plan"]);
+    // Refuse only the search's posts (they name project_memory); the main read, the renew
+    // and the re-read still land.
+    struct Flaky {
+        inner: Arc<SqliteTransport>,
+    }
+    impl Transport for Flaky {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            if String::from_utf8_lossy(body).contains("project_memory") {
+                let down = SqliteTransport::new().unwrap();
+                down.fail_next_status(504);
+                return down.post(url, body, headers);
+            }
+            self.inner.post(url, body, headers)
+        }
+    }
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Flaky {
+            inner: f.inner.clone(),
+        }),
+    )
+    .unwrap();
+    let result = wake::run_with_seed(
+        &ledger,
+        f.root(),
+        "s1",
+        Source::Compact,
+        Some("glm-5.3"),
+        None,
+        None,
+        &f.seed_base,
+    );
+    let t = text(&result);
+    assert_eq!(result.outcome, "injected");
+    assert!(t.contains("deploy plan"), "the brief itself stands: {t}");
+    assert!(
+        t.contains("related memory: unavailable (timeout); run cort memory recall \"deploy plan\""),
+        "{t}"
+    );
+    assert_eq!(result.related_outcome, Some("unavailable"));
+}
+
+#[test]
+fn related_search_is_skipped_when_the_wake_budget_is_spent() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.snap("dev", "s1", &["budget query words"]);
+    // A 1.2 s watchdog leaves far less than the 3500 ms the search needs: skipped, with
+    // the recall command naming the query, and no search spent.
+    let result = wake::run_with_watchdog(
+        &f.ledger,
+        f.root(),
+        "s1",
+        Source::Compact,
+        Some("glm-5.3"),
+        None,
+        None,
+        &cort::probe::Trust::empty(),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Instant::now(),
+        Duration::from_millis(1_200),
+    );
+    let t = text(&result);
+    assert!(
+        t.contains(
+            "related memory: skipped (budget); run cort memory recall \"budget query words\""
+        ),
+        "{t}"
+    );
+    assert_eq!(result.related_outcome, Some("skipped"));
+    assert_eq!(wake::row_fields(&result)["related_outcome"], "skipped");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Usage row source (§7, t4)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn fork_and_other_sources_behave_as_startup_and_keep_their_row_word() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    let forked = f.wake_seed("fork1", Source::Fork, None);
+    assert_eq!(
+        forked.lease,
+        Some("claimed"),
+        "a fork claims like a startup"
+    );
+    assert_eq!(forked.source, Some("fork"));
+    assert_eq!(wake::row_fields(&forked)["source"], "fork");
+
+    let g = Fixture::new();
+    g.assign_here("dev");
+    let other = g.wake_seed("oth1", Source::Other, None);
+    assert_eq!(
+        other.lease,
+        Some("claimed"),
+        "an unknown source claims like a startup"
+    );
+    assert_eq!(wake::row_fields(&other)["source"], "other");
+}
+
+impl Fixture {
+    /// One untrusted check, so the brief carries a checks section for the related
+    /// section's ordering assertion.
+    fn add_check(&self) {
+        cort::wake_check_store::add_with(
+            self.root(),
+            cort::wake_check_store::AddArgs {
+                name: "c-order".into(),
+                probe: "true".into(),
+                expect: None,
+                if_missing: None,
+                role: None,
+                harness: None,
+            },
+            &self.ledger,
+        )
+        .unwrap();
+    }
+}

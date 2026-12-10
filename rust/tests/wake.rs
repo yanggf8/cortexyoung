@@ -327,7 +327,10 @@ fn startup_claims_the_assigned_role_and_prints_the_card() {
 #[test]
 fn clear_claims_like_a_startup_and_an_unknown_source_reads_as_startup() {
     assert_eq!(Source::parse(Some("clear")), Source::Clear);
-    assert_eq!(Source::parse(Some("something-new")), Source::Startup);
+    // An unknown source word behaves as startup but keeps its own row word (`other`), and a
+    // fork reads as startup with the row word `fork` (#19 §6, t4).
+    assert_eq!(Source::parse(Some("something-new")), Source::Other);
+    assert_eq!(Source::parse(Some("fork")), Source::Fork);
     assert_eq!(Source::parse(None), Source::Startup);
     let f = Fixture::new();
     f.assign_here("dev");
@@ -805,7 +808,7 @@ fn the_usage_row_fields_carry_no_role_text_session_or_card() {
     let fields = wake::row_fields(&result);
     assert_eq!(
         fields,
-        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none"})
+        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none", "source": "startup"})
     );
     let serialized = fields.to_string();
     for private in ["secret", "session-secret-id", "duties"] {

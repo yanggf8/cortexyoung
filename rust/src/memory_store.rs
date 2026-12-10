@@ -2257,6 +2257,86 @@ fn keys_next(queries: &[String], include_hidden: bool) -> String {
     next
 }
 
+/// What one targeted recall answered: the hits for its queries, or that the integrity screen
+/// returned a row and the search cannot vouch for the ledger. A caller that passes
+/// `escalate_suspect: true` to [`recalled_with`] never sees `Suspect` -- the whole-ledger read
+/// answered instead, exactly as `recall_each` always has.
+pub enum Recalled {
+    Hits(Vec<MemoryRecall>),
+    Suspect {
+        /// Search trips spent before the screen spoke, the suspect one included.
+        trips: usize,
+        /// The server's `rows_read` over every statement of those trips; `None` when any
+        /// statement's result did not report it.
+        server_rows_read: Option<u64>,
+    },
+}
+
+/// Several queries over one search, each query's own recall over the merged rows: the one
+/// search-and-view path `recall_each` and the wake brief's related-memory section share
+/// (#19 §5, §13.10), so recall and the brief make the same decision. `escalate_suspect` is
+/// the caller's explicit choice -- `recall_each` and CLI `cort wake` pass `true` (a suspect
+/// screen is answered through the whole-ledger read, `whole_searched`), `hook-wake` passes
+/// `false` (it ends its section as unavailable rather than spend a second read); it is never
+/// inferred from a watchdog or any other ambient state. The returned `Searched` is `Some`
+/// exactly on `Recalled::Hits`: it carries the merged ledger the hits were viewed over, which
+/// `recall_each`'s reports still need.
+pub fn recalled_with(
+    root: &Path,
+    queries: &[String],
+    ledger: &Ledger,
+    include_hidden: bool,
+    haystack: Haystack,
+    escalate_suspect: bool,
+) -> Result<(Recalled, Option<Searched>), LedgerError> {
+    let project = project(root)?;
+    let now_ns = crate::remind_store::now_ns()?;
+    let searched = match search_with(
+        ledger,
+        &project,
+        &SearchRequest {
+            queries,
+            haystack,
+            include_hidden,
+        },
+        now_ns,
+    )? {
+        SearchOutcome::Searched(searched) => *searched,
+        SearchOutcome::Suspect {
+            trips,
+            server_rows_read,
+        } => {
+            if !escalate_suspect {
+                return Ok((
+                    Recalled::Suspect {
+                        trips,
+                        server_rows_read,
+                    },
+                    None,
+                ));
+            }
+            whole_searched(ledger, &project, now_ns, trips, server_rows_read)?
+        }
+    };
+    let recalls = queries
+        .iter()
+        .map(|query| {
+            memory::recall_ledger_view_in(
+                root,
+                query,
+                &searched.ledger,
+                searched.present,
+                None,
+                Some(&searched.view),
+                include_hidden,
+                Some(&searched.conflicts),
+                haystack,
+            )
+        })
+        .collect();
+    Ok((Recalled::Hits(recalls), Some(searched)))
+}
+
 /// Several queries over one search: each query's own recall over the merged rows, with the
 /// conflict keys the database computed over every row; over the whole ledger (`whole_searched`)
 /// when the integrity screen finds a suspect row.
@@ -2280,41 +2360,20 @@ fn recall_each(
             });
         }
     }
-    let project = project(root)?;
-    let now_ns = crate::remind_store::now_ns()?;
-    let searched = match search_with(
-        ledger,
-        &project,
-        &SearchRequest {
-            queries,
-            haystack,
-            include_hidden,
-        },
-        now_ns,
-    )? {
-        SearchOutcome::Searched(searched) => *searched,
-        SearchOutcome::Suspect {
-            trips,
-            server_rows_read,
-        } => whole_searched(ledger, &project, now_ns, trips, server_rows_read)?,
-    };
-    let recalls = queries
-        .iter()
-        .map(|query| {
-            memory::recall_ledger_view_in(
-                root,
-                query,
-                &searched.ledger,
-                searched.present,
-                None,
-                Some(&searched.view),
-                include_hidden,
-                Some(&searched.conflicts),
-                haystack,
-            )
-        })
-        .collect();
-    Ok((recalls, searched))
+    // Escalating, as recall always has: a suspect screen answers through the whole read.
+    let (recalled, searched) =
+        recalled_with(root, queries, ledger, include_hidden, haystack, true)?;
+    match recalled {
+        Recalled::Hits(recalls) => Ok((
+            recalls,
+            searched.ok_or_else(|| {
+                LedgerError::Message("recalled hits without their searched ledger".into())
+            })?,
+        )),
+        Recalled::Suspect { .. } => Err(LedgerError::Message(
+            "an escalating recall cannot answer suspect".into(),
+        )),
+    }
 }
 
 /// Every query's hits in its own order, the queries in argument order, each entry once at its
