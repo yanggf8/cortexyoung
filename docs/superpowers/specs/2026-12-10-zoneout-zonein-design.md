@@ -5,6 +5,9 @@ Source: GitHub yanggf8/cortexyoung #21 (NUC, aib claude-code #8372, 2026-12-10).
 `2026-12-09-cort-wake-design.md` (#13). Integrator: cortgpu (i514400RTX4060Ti), 2026-12-10. Design
 questions: #8373 (§10 records the answers).
 
+**Revision 5.** Revision 4's review: concern from both, no block. Contradictions fixed in place, the rest ruled
+in §12; no further spec review.
+
 **Revision 4.** Revision 3's review (Hydrogen block, Ember concern) found decisions still left to the implementer:
 exit codes, the write order without a local file, the note on a failed path, the empty-case matrix, the board kill
 race. §11's third table maps each finding.
@@ -171,10 +174,11 @@ Note     { doing: Option<String>, next: Option<String>, promised: Vec<String>, w
 - **Local seed file first** (`seeds/<sha256(session)>.json`, #19 §3.1): same safety, same 64 KiB bound.
   The note is never dropped by the cap; seed items are dropped first, oldest first.
 - **Every writer keeps the fields it does not own.**
-  - `snap_seed::apply` (the PreCompact fold) returns the previous `note`, `zoned_out_at_ns` and
-    `transcript_path` unchanged; the hook then sets the last two (§6).
+  - `snap_seed::apply` (the PreCompact fold) returns the previous `note`, `note_cleared_at_ns`,
+    `zoned_out_at_ns` and `transcript_path` unchanged; the hook then sets the last two (§6).
   - `cort zoneout` keeps `items` and the capture fields and replaces only `note`.
-  - A test writes a note, runs the fold, and finds the note intact.
+  - Tests: a note survives the fold; a `note_cleared_at_ns` survives the fold, and the database note stays
+    hidden after it.
 - **The seed event, for a held role only** *(Q2)*.
   - Its body gains `note` beside `items`. An older binary reads only `items` (`handoff.rs` reads
     `body.items`), so it ignores the note.
@@ -383,7 +387,7 @@ line, and the brief never falls to `wake: the brief did not fit`.
 
 ### 4.1 Background tasks that finished
 
-- **Source:** the transcript window read at zonein, with #19's bounded read (16 MiB tail), bounded at 1300 ms here (§6).
+- **Source:** the transcript window read at zonein, with #19's bounded read (16 MiB tail), bounded at 1500 ms with a 2500 ms join here (§6).
 - **Path:**
   - the payload's `transcript_path` when SessionStart carries one;
   - otherwise the one `hook-snap` stored in the local file.
@@ -414,10 +418,16 @@ line, and the brief never falls to `wake: the brief did not fit`.
     - on the 2 s bound;
     - by the `hook-wake` watchdog, which kills the board group as well as the probe group;
     - by a guard dropped when `hook-wake` returns on any path, early errors included.
-  - **No spawn-time race:** the guard first sets a shared `BOARD_CANCELLED` flag, then kills the group if
-    one is recorded. The board thread checks the flag after `spawn()` and records the group id; if the
-    flag is set, it kills its own new group at once and returns. So a hook that returns while the thread is
-    still inside `spawn()` leaves no orphan.
+  - **No spawn-time race:** one `Mutex<BoardSlot { cancelled: bool, pgid: Option<i32> }>`, shared through
+    an `Arc`, which the board call registers process-wide for the watchdog (one hook per process; tests
+    use their own `Arc`, never a global).
+    - **The board thread:** it locks the slot; if `cancelled`, it returns without spawning. Otherwise it
+      spawns **while holding the lock**, records `pgid`, and unlocks. When the child is reaped it locks
+      again and clears `pgid`, so nothing ever kills a reaped group.
+    - **The guard and the watchdog:** each locks the slot, sets `cancelled`, kills the recorded group if
+      any, and clears `pgid`.
+    - Because the spawn happens under the lock, there is no moment when a child exists and the slot
+      does not know it, and a guard that runs during the spawn waits for it to finish.
   - So an `aib` that runs `llm4cc` never outlives the hook or holds its pipe.
 - **Whose mail:** whatever `--to-me` covers in the hook's environment.
   - cort passes `--to-me` and nothing of its own, and never reads `~/.secrets`; which names that covers is
@@ -466,8 +476,9 @@ line, and the brief never falls to `wake: the brief did not fit`.
       `env!("CARGO_BIN_EXE_fake_aib")`, and runs the `cort` binary with `PATH` set to that directory
       first. A bin named `fake_aib` on `PATH` would never be found as `aib`.
     - A test with no `aib` sets `PATH` to a directory without one.
-    - `fake_aib` reads its behaviour from its own environment: `FAKE_AIB_JSON=<file>` (print it, exit
-      0), `FAKE_AIB_EXIT=<n>`, and `FAKE_AIB_HANG=1`.
+    - `fake_aib` reads its behaviour from its own environment: `FAKE_AIB_JSON=<file>` (print it),
+      `FAKE_AIB_EXIT=<n>` (exit with it after printing; default 0, so JSON plus exit 3 is one test), and
+      `FAKE_AIB_HANG=1`. The hanging child sleeps 60 s; a test waits at most 5 s for it to be gone.
       - With `FAKE_AIB_HANG=1`, `fake_aib` starts a copy of itself with `FAKE_AIB_CHILD=1` (which only
         sleeps, so there is no recursion), writes the child's pid to `FAKE_AIB_PIDFILE`, then sleeps.
       - The test reads that pid and asserts the process is gone after the kill.
@@ -530,20 +541,25 @@ as "dead" *(Q5)*.
     note, as t0 did for #19.
 - **zonein runs inside `hook-wake`** (SessionStart), not as a second entry. It shares the 8 s deadline and
   the 9.5 s watchdog.
-  - **Thread start, one place for every entry:** `wake::run` (the hook) and `run_cli_inner` (`cort wake`)
-    both reach one function that starts the side reads. It runs right after the source and harness are
-    known, when `source == compact`, the zonein view applies (§4: `claude-code`, or no harness) and a
-    project is resolved, **before** the main network read. The reads overlap that read rather than follow
-    it:
-    - the transcript scan for §4.1, whose read is bounded at **1300 ms** inside the thread;
+  - **Thread start, one place:** inside `wake()`, after `memory_store::project(root)` and
+    `Identity::new`, before `pipeline_provisioned` (the main network read).
+    - `wake()` takes a `SideReads` parameter: `Live` from `wake::run` (the hook) and `run_cli`
+      (`cort wake`, `cort zonein`) only; `Provided(scan, board)` from every seam (`run_with*`,
+      `run_cli_with*`). `Live` starts the threads when `source == compact`, the zonein view applies
+      (§4: `claude-code`, or no harness) and a project was resolved. `Provided` never spawns.
+    - The reads overlap the main read rather than follow it:
+    - the transcript scan for §4.1. Its read is bounded at **1500 ms** from the thread's start, the
+      clock `read_window` is given, as #19's seed thread is;
     - the board call, bounded at 2 s.
   - **No stray spawns:** no other source and no other harness spawns either.
   - **Seams:** the test seams (`run_with_seed`, `run_cli_with_seed`) take the scan result and the board
-    result as inputs and start neither thread. Their callers in `wake_brief.rs` and `wake_seed.rs` change
-    with them (z3).
+    result as inputs and start neither thread. Their callers in `wake_brief.rs` change with them (z3);
+    `wake_seed.rs` calls none of them.
   - **Join:** each is joined before rendering.
-    - The scan's join waits up to 1500 ms from its start, 200 ms past the thread's own 1300 ms read
-      bound, so the partial lines the thread returns at its bound arrive before the join gives up.
+    - The scan's join waits up to **2500 ms** from the thread's start: #19's measured basis for its own
+      seed join (`SEED_JOIN_DEADLINE`, `wake.rs`: a 1500 ms read plus about 500 ms of measured 16 MiB
+      parse in a debug build, plus margin). So the parse of a partial window finishes before the join
+      gives up.
     - A board call not back within 2 s prints `board: unavailable (timeout)`; its group is killed.
     - A scan that hit its bound uses the lines it read (§4.1) and records `scan_outcome: timeout`. One
       not back even by the join's limit counts as no lines, also `timeout`.
@@ -569,7 +585,7 @@ as "dead" *(Q5)*.
       `board_pending`/`board_new` unless `board_outcome` is `ok` or `exit_3`. The same rule holds for
       the usage row.
   - Exit 0; a bad argument is an ordinary error, exit 1.
-  - It has no watchdog. The board call keeps its 2 s bound, and the scan its 1300/1500 ms.
+  - It has no watchdog. The board call keeps its 2 s bound, and the scan its 1500/2500 ms.
 - **Lease:** compact renews only (#19 already does). The brief never prints `accept:` for a role this
   session holds (already true: a proposal is computed only for `role: unknown`).
 
@@ -600,9 +616,9 @@ i19-t6 (the scan defect, §4.1) lands before z1 starts: z1 and z3 change `snap_s
 |---|---|---|---|
 | z1 | note data and verb: `Seed` new fields (incl. `note_cleared_at_ns`), field-wise note resolution, apply keeps them, `SessionSeed`/`db_seed` carry `note`, fold/`seed_due` note rules, seed event `note` (decode, `Unknown` fallback), `cort zoneout` (bounds incl. U+2028/9, secret refusal, the write cases with read-first when no local file, JSON/lean, every refusal exit 1, usage row) | `snap_seed.rs`, `seed_store.rs`, `handoff.rs`, `handoff_store.rs`, `wake.rs` (`run_snap_core`, `db_seed`, `own_seed`), new `zoneout.rs`, `lib.rs`, `main.rs` (verb, help), tests `snap_seed.rs`, `wake_seed.rs`, `cli.rs`, new `tests/zoneout.rs` | t6 landed |
 | z2 | `hook-snap`: capture helper used by all three writers (`spawn_seed`, `settle_seed_error`, `finalize_seed`), `SeedOpts` stamp/path, output baselines, §3.1 stdout built in `cmd_hook_snap` from one local re-read on every path, `render_emit`, `hook-snap`-only usage fields; tests that asserted `{}`; then the manual `/compact` check | `wake.rs`, `main.rs`, tests `wake.rs`, `wake_seed.rs` | z1 |
-| z3 | zonein view: `scan` ends keep status (map) incl. unit tests, partial window, `note` section and `snap: none` suppression, liveness, seeded-to-zonein switch with every degraded form and the fit test, scan thread started in one place for `run` and `run_cli_inner` (`run` gains `transcript_path`), seams take scan/board results, `cort zonein` (board part `skipped`) | `snap_seed.rs`, `wake.rs`, new `zonein.rs`, `lib.rs`, `main.rs` (`cmd_hook_wake`, verb, help), tests `snap_seed.rs`, `wake_brief.rs`, `wake_seed.rs`, new `tests/zonein.rs` | z2 |
+| z3 | zonein view: `scan` ends keep status (map) incl. unit tests, partial window, `note` section and `snap: none` suppression, liveness, seeded-to-zonein switch with every degraded form and the fit test, side reads started in `wake()` through `SideReads` (`run` gains `transcript_path`), seams take scan/board results, `cort zonein` (board part `skipped`) | `snap_seed.rs`, `wake.rs`, new `zonein.rs`, `lib.rs`, `main.rs` (`cmd_hook_wake`, verb, help), tests `snap_seed.rs`, `wake_brief.rs`, new `tests/zonein.rs` | z2 |
 | z4 | board: `aib pending` thread, reader thread and 1 MiB cap, `ACTIVE_BOARD_PGID` with the three kill points and `BOARD_CANCELLED`, `overflowed` flag, exit-3 lines, JSON reading, title rule, lines, failure lines, board as an input to the pure renderer, `fake_aib` bin and `PATH` symlink tests | `zonein.rs`, `wake.rs`, `main.rs` (watchdog), `rust/Cargo.toml`, new `rust/src/bin/fake_aib.rs`, tests `tests/zonein.rs`, `tests/wake.rs` (`Bin::run` PATH), `tests/install-smoke.sh` (`fake_aib` absent) | z3 |
-| z5 | nudge in `hook-remind` (marker, state transitions, output join, harness gate); note handover in `hook-sleep` (prefix, order, dedupe, note-only sleep, database note fallback) | `zoneout.rs` (marker, nudge text), `main.rs` (`cmd_hook_remind`), `wake.rs` (sleep), tests `hook_remind.rs`, `wake_seed.rs` | z1 |
+| z5 | nudge in `hook-remind` (marker, state transitions, output join, harness gate); note handover in `hook-sleep` (prefix, order, dedupe, note-only sleep, database note fallback) | `zoneout.rs` (marker, nudge text), `seed_store.rs` (`sweep`), `main.rs` (`cmd_hook_remind`), `wake.rs` (sleep), tests `hook_remind.rs`, `wake_seed.rs` | z1 |
 | z6 | docs: `docs/memory.md` "Session wake", AGENTS.md (`hook-snap` output, zoneout, zonein), skill, help strings | `docs/memory.md`, `AGENTS.md`, `skills/cort/SKILL.md`, `main.rs` | z1-z5 |
 
 - **Ordering:** z3, z4 and z5 touch `wake.rs`. z5 may run beside z3; the integrator merges z3 first.
@@ -701,10 +717,69 @@ in revision 4:
 | H3-4 `tests/wake.rs` compact test reaches the real `aib` | §4.2; §8 z4 |
 | H3-5 spawn-time race with `ACTIVE_BOARD_PGID` | §4.2 `BOARD_CANCELLED` |
 | H3-6 overflow flag; exit-3 total; `fake_aib` in install-smoke; 4,000-byte reserve; `clean()` replaces; baselines on the window path; four degraded lines | §4.2, §3.1, §4 |
-| E3-6 scan join and thread bound expire together | §6 1300/1500 ms |
+| E3-6 scan join and thread bound expire together | §6 1500/2500 ms (r5; 1300/1500 in r4 had no measurement) |
 | E3-7 exit 3 totals; aib's 1,000-message cap | §4.2 |
 | E3-8 hang test has no observation point | §4.2 `FAKE_AIB_CHILD`, `FAKE_AIB_PIDFILE` |
 | E3-9 thread start for both entries; seams; `wake_seed.rs` | §6; §8 z3 |
 | E3-10 nudge without a path, shrinking transcript, marker sweep | §3.2 |
 | E3-11 zoneout failure output, roles read failure | §2.1 outcome |
 | E3-12 `clean()` replaces, not removes | §3.1 |
+
+## 12. Revision 5 rulings
+
+Revision 4's review (logs `spec21-review4.{agy.log,oremcode.jsonl}`) came back **concern** from both, with no
+block and no design change. The contradictions it found are fixed in place above:
+- `apply` keeps `note_cleared_at_ns`, with a test;
+- the board slot is one mutex, and the spawn happens under it;
+- the side reads start inside `wake()` through `SideReads`;
+- the scan is bounded at 1500/2500 ms, #19's measured basis;
+- the `fake_aib` knobs combine;
+- the z3 test list is corrected.
+
+The rest are rulings, and each holds over any earlier sentence it touches. There is no fifth spec review: each
+ticket's own review checks its part against this section.
+
+1. **Summary and a database-only note (§3.1).** Accepted loss.
+   - The summary reads only the local file, so a note that lives only in the database is not in it.
+     That happens after `settle_seed_error` wrote a note-less file, or on another machine.
+   - The brief after compact shows it (§4), and nothing in the hook carries it further.
+   - With no parsed payload or no session id, `hook-snap` prints nothing.
+2. **"Local file exists" (§2.1)** means `seed_store::read_seed` returned a seed.
+   - A path that is corrupt, a symlink or not a regular file counts as **no local file**: read first, then
+     overwrite it through `seed_store`, which refuses a symlink target.
+   - A failed local write is an error, exit 1, and the events are not written.
+   - On success, `local_written` is always `true`.
+3. **Config and project errors (§2.1).** `session_config()` returning `Err` (say a symlinked or broken
+   config) and `SessionProjectError::Failed(_)` count as **the read fails**: case 2 refuses, case 1 fills
+   `db_error`. Only `Ok(None)` and `NoProject` count as **absent**.
+4. **Session id.** Every local path keyed by session goes through `handoff::normalize_identity("session",
+   …)` before hashing: the seed file, the nudge marker, `cort zoneout`, `cort zonein`, `cmd_hook_remind`.
+5. **Transcript size (§3.2)** is `symlink_metadata`. A symlinked transcript counts as no path.
+6. **`(+N more)` in the summary (§3.1)** reads `(+N more open background tasks)`.
+   - It prints whenever fewer items are shown than exist, for either reason: the 8-item cap or the byte
+     bound.
+   - The reserve for it is the length of that line with N written as the item count, which bounds it.
+7. **`cort zonein` (§6).**
+   - **Database absent or failed:**
+     - the role is **unknown**, so neither `continuing (no role)` nor `snap: none` prints;
+     - the line is `roles: unavailable (<outcome>)`, with `<outcome>` from `wake`'s existing
+       `failure_outcome` words (`not_configured`, `no_project`, `remote_timeout`, `remote_unreachable`,
+       and the rest);
+     - the board part still runs.
+   - **Read-only, like `cort wake` without `--claim`:** it never claims, renews or releases a lease, and
+     never runs probes.
+   - **No item cap:** it lists every item, with no `8 of <n> shown` line. Only the hook's brief caps at 8.
+8. **Board, exit 3 (§4.2).**
+   - With empty stdout, the outcome is `exit_3`, no messages are listed, and `board_pending` and
+     `board_new` are 0. Empty stdout is never `bad json`.
+   - With JSON, every message in it is counted, as for exit 0, though at most 5 are listed.
+   - The same holds for exit 0: `board_pending` is all messages returned, never just the listed 5.
+9. **Board degraded forms (§4).**
+   - With a stamp: `board P pending (M new)`, or `board P+ pending (M new)`.
+   - Without a stamp: `board P pending`, or `board P+ pending`, with no `new` part.
+   - With none pending: `board 0 pending` in every case.
+10. **Nudge marker (§3.2).** `seed_store` exposes its cleanup as `pub(crate) fn sweep(dir)`, and
+    `zoneout.rs` calls it on the marker directory each time it writes a marker. A marker that does not
+    decode counts as no marker and is rewritten. z5's files add `seed_store.rs`.
+11. **`scan_outcome` (§7)** is left out when no scan was attempted: no stamp, no seed, or not a compact.
+    `no_path` means a stamped seed had no transcript path.
