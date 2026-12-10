@@ -2850,3 +2850,530 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
     let events = f.events();
     assert!(events.iter().any(|e| e.kind == EventKind::Seed));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The note handed over at session end (#21 §2.3)
+// ---------------------------------------------------------------------------------------------
+
+const NOTE_TEXTS: [&str; 4] = [
+    "doing: building the cap",
+    "next: run the gate",
+    "promised: report back by five",
+    "waiting: the review",
+];
+
+fn write_local_seed(f: &Fixture, session: &str, note: Option<Note>, items: Vec<SeedItem>) {
+    let mut seed = Seed {
+        note,
+        items,
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, session, &mut seed).unwrap();
+}
+
+fn sleep_now(f: &Fixture, session: &str) -> wake::HookEndResult {
+    wake::run_sleep_with_seed(
+        &f.ledger,
+        f.root(),
+        session,
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+    )
+    .unwrap()
+}
+
+/// Every sleep event, oldest first.
+fn sleeps(f: &Fixture) -> Vec<HandoffEvent> {
+    let mut sleeps: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Sleep)
+        .collect();
+    sleeps.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+    sleeps
+}
+
+fn texts_of(event: &HandoffEvent) -> Vec<String> {
+    event
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.clone())
+        .collect()
+}
+
+fn db_note_event(f: &Fixture, session: &str, note: &Note) {
+    let body = json!({
+        "id": "aaaa000000000001", "kind": "seed", "role": "dev", "session": session,
+        "items": [], "note": note, "recorded_at": now_ns().to_string(),
+    });
+    f.insert_handoff("aaaa000000000001", &body);
+}
+
+#[test]
+fn hook_sleep_hands_over_note_texts_between_snap_and_seed_items_deduped() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    f.snap("dev", "s1", &["next: run the gate", "snap only"]);
+    write_local_seed(
+        &f,
+        "s1",
+        Some(sample_note(5)),
+        vec![
+            bg_item("t1", "doing: building the cap"),
+            bg_item("t2", "background t2: seeded"),
+        ],
+    );
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    let all = sleeps(&f);
+    assert_eq!(
+        texts_of(&all[0]),
+        [
+            "next: run the gate",
+            "snap only",
+            "doing: building the cap",
+            "promised: report back by five",
+            "waiting: the review",
+            "background t2: seeded",
+        ]
+    );
+    assert!(all[0]
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|i| i.status.as_deref() == Some("unhandled")));
+}
+
+#[test]
+fn hook_sleep_writes_a_note_only_sleep_for_every_held_role_and_no_other() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // Startup retains an existing lease instead of claiming a second role. Insert a
+    // historical second lease directly to exercise sleep's per-held-role contract.
+    f.assign_here("ops");
+    let project = memory_store::project(f.root()).unwrap();
+    let body = json!({
+        "id": "bbbb000000000001", "kind": "claim", "role": "ops", "session": "s1",
+        "host": f.host, "model": "glm-5.3", "account": "a",
+        "recorded_at": now_ns().to_string(),
+    });
+    f.sql(&format!(
+        "INSERT INTO project_roles VALUES ('{project}', 'bbbb000000000001', '{}')",
+        body.to_string().replace('\'', "''")
+    ));
+    write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    let all = sleeps(&f);
+    let mut roles: Vec<_> = all.iter().map(|e| e.role.clone().unwrap()).collect();
+    roles.sort();
+    assert_eq!(roles, ["dev", "ops"]);
+    for sleep in &all {
+        assert_eq!(texts_of(sleep), NOTE_TEXTS);
+    }
+    // A session holding no role hands nothing over.
+    write_local_seed(&f, "s2", Some(sample_note(5)), Vec::new());
+    assert_eq!(sleep_now(&f, "s2").outcome, "noop");
+    assert_eq!(sleeps(&f).len(), 2);
+}
+
+#[test]
+fn hook_sleep_cap_keeps_snap_then_note_and_drops_seed_items() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let snaps: Vec<String> = (0..15).map(|n| format!("snap {n}")).collect();
+    let snaps: Vec<&str> = snaps.iter().map(String::as_str).collect();
+    f.snap("dev", "s1", &snaps);
+    let seeded = (0..5)
+        .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}")))
+        .collect();
+    write_local_seed(&f, "s1", Some(sample_note(5)), seeded);
+    let res = sleep_now(&f, "s1");
+    assert_eq!(res.seed.unwrap().row_fields()["seed_left_out"], 4);
+    let texts = texts_of(&sleeps(&f)[0]);
+    assert_eq!(texts.len(), 20);
+    assert_eq!(texts[15..19], NOTE_TEXTS);
+    assert_eq!(texts[19], "background t0");
+}
+
+#[test]
+fn hook_sleep_every_prefixed_note_text_fits_the_handoff_item_bound() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    // The longest text `cort zoneout` accepts, ASCII and three-byte, under every prefix.
+    let ascii = "a".repeat(cort::zoneout::MAX_TEXT_BYTES);
+    let chinese = format!("{}a", "測".repeat(cort::zoneout::MAX_TEXT_BYTES / 3));
+    assert_eq!(chinese.len(), cort::zoneout::MAX_TEXT_BYTES);
+    let note = Note {
+        doing: Some(ascii.clone()),
+        next: Some(chinese.clone()),
+        promised: vec![ascii, chinese.clone()],
+        waiting: vec![chinese],
+        written_at_ns: 5,
+    };
+    write_local_seed(&f, "s1", Some(note), Vec::new());
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    let texts = texts_of(&sleeps(&f)[0]);
+    assert_eq!(texts.len(), 5);
+    for text in &texts {
+        assert!(text.len() <= handoff::MAX_ITEM_TEXT, "{} bytes", text.len());
+    }
+}
+
+#[test]
+fn hook_sleep_of_a_resumed_session_hands_over_only_new_note_texts() {
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    wake::run_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+    );
+    let mut note = sample_note(6);
+    note.next = Some("write the report".into());
+    write_local_seed(&f, "s1", Some(note), Vec::new());
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    assert_eq!(texts_of(&sleeps(&f)[1]), ["next: write the report"]);
+}
+
+#[test]
+fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_cleared_one() {
+    // No local file at all.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    db_note_event(&f, "s1", &sample_note(5));
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    assert_eq!(texts_of(&sleeps(&f)[0]), NOTE_TEXTS);
+
+    // A local file that merely lacks the note.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    db_note_event(&f, "s1", &sample_note(5));
+    write_local_seed(&f, "s1", None, Vec::new());
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    assert_eq!(texts_of(&sleeps(&f)[0]), NOTE_TEXTS);
+
+    // An explicit clear hides the database note.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    db_note_event(&f, "s1", &sample_note(5));
+    let mut cleared = Seed {
+        note_cleared_at_ns: Some(9),
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s1", &mut cleared).unwrap();
+    assert_eq!(sleep_now(&f, "s1").outcome, "released");
+    assert!(sleeps(&f).is_empty());
+}
+
+#[test]
+fn hook_sleep_join_timeout_still_resolves_the_note_from_the_local_file() {
+    let f = Fixture::new();
+    f.claim("dev", "s-timeout");
+    db_note_event(&f, "s-timeout", &sample_note(5));
+    let local = Note {
+        doing: Some("the local one".into()),
+        written_at_ns: 6,
+        ..Note::default()
+    };
+    write_local_seed(&f, "s-timeout", Some(local), Vec::new());
+    with_seed_delay("s-timeout", 4_000, || {
+        assert_eq!(sleep_now(&f, "s-timeout").outcome, "slept");
+    });
+    assert_eq!(texts_of(&sleeps(&f)[0]), ["doing: the local one"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// hook-wake with an unreadable database still shows the local note (NUC #8653)
+// ---------------------------------------------------------------------------------------------
+
+fn wake_context(bin: &Bin, harness: &str, source: &str, envs: &[(&str, &str)]) -> String {
+    let payload = json!({
+        "hook_event_name": "SessionStart", "session_id": " s-bin ",
+        "source": source, "cwd": bin.root,
+    })
+    .to_string();
+    let mut envs = envs.to_vec();
+    let tz = std::env::var("TZ").ok();
+    if let Some(tz) = &tz {
+        envs.push(("TZ", tz));
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cort"));
+    command
+        .args(["hook-wake", "--harness", harness])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", bin.root.parent().unwrap())
+        .env("CORT_MEMORY_DIR", &bin.data)
+        .env("CORT_CACHE_DIR", &bin.cache)
+        .env("CORT_MACHINE_ID", "seed-test")
+        .envs(envs)
+        .current_dir(&bin.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The expected `HH:MM` of an instant in the local zone, computed in the test itself:
+/// `cort::snap_seed::local_hhmm` stays crate-private, so this test binary declares its
+/// own `localtime_r` (the same minimal FFI `remind.rs` uses) instead of widening the
+/// library API for a fixture. Off unix there is no helper to mirror, and the expectation
+/// is the raw-ns fallback the production code documents.
+#[cfg(unix)]
+fn expected_hhmm(ns: i64) -> String {
+    use std::os::raw::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const c_long, out: *mut Tm) -> *mut Tm;
+    }
+    let secs = c_long::try_from(i128::from(ns).div_euclid(1_000_000_000)).unwrap();
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: both pointers refer to live, initialized values for the whole call;
+    // `localtime_r` writes only through `out` and keeps no reference.
+    let done = unsafe { localtime_r(&secs, &mut tm) };
+    if done.is_null() {
+        format!("{ns}ns")
+    } else {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+#[cfg(not(unix))]
+fn expected_hhmm(ns: i64) -> String {
+    format!("{ns}ns")
+}
+
+fn note_from_local() -> String {
+    format!(
+        "note (written {}) (from the local file; database unreadable):\n{}",
+        expected_hhmm(NOTE_AT_NS),
+        NOTE_TEXTS.join("\n")
+    )
+}
+
+const NOTE_AT_NS: i64 = 1_800_000_000_000_000_000;
+
+#[test]
+fn binary_hook_wake_prints_the_local_note_when_the_database_read_fails() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    bin_seed(
+        &bin,
+        "s-bin",
+        &mut Seed {
+            note: Some(sample_note(NOTE_AT_NS)),
+            zoned_out_at_ns: Some(NOTE_AT_NS),
+            items: vec![bg_item("t1", "background t1: running")],
+            ..Seed::default()
+        },
+    );
+    // Which transport word a refused port earns is the machine's business, not this test's.
+    let failed = wake_context(&bin, "claude-code", "startup", &[]);
+    assert!(failed.starts_with("wake: unavailable (remote_"), "{failed}");
+    assert!(!failed.contains('\n'), "{failed}");
+    for source in ["compact", "resume"] {
+        assert_eq!(
+            wake_context(&bin, "claude-code", source, &[]),
+            format!("{failed}\n{}", note_from_local()),
+            "{source}: the note, and no zonein view"
+        );
+    }
+    // A new session has no note, and the gate is the zonein view's.
+    for text in [
+        wake_context(&bin, "claude-code", "clear", &[]),
+        wake_context(&bin, "codex", "compact", &[]),
+    ] {
+        assert_eq!(text, failed);
+    }
+    // The database that cannot even be opened.
+    let dir = bin.root.to_str().unwrap();
+    let text = wake_context(
+        &bin,
+        "claude-code",
+        "compact",
+        &[("CORT_TEST_WAKE_SQLITE_DB", dir)],
+    );
+    assert!(text.starts_with("wake: unavailable ("), "{text}");
+    assert!(text.ends_with(&note_from_local()), "{text}");
+    // The usage rows (§7): only a compact under the gate carries the note fields --
+    // note 1 with its age when the local note printed, nothing otherwise. The rows in
+    // call order: startup, compact, resume, clear, codex compact, sqlite-open compact.
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert!(rows[0].get("note").is_none(), "startup: {}", rows[0]);
+    assert_eq!(rows[1]["note"], json!(1), "compact: {}", rows[1]);
+    assert!(
+        rows[1]["note_age_s"].as_i64().is_some_and(|age| age >= 0),
+        "compact: {}",
+        rows[1]
+    );
+    assert!(
+        rows[2].get("note").is_none(),
+        "resume: the §7 note fields are compact's: {}",
+        rows[2]
+    );
+    assert!(rows[3].get("note").is_none(), "clear: {}", rows[3]);
+    assert!(rows[4].get("note").is_none(), "codex compact: {}", rows[4]);
+    assert_eq!(rows[5]["note"], json!(1), "sqlite open: {}", rows[5]);
+    assert!(
+        rows[5]["note_age_s"].as_i64().is_some_and(|age| age >= 0),
+        "sqlite open: {}",
+        rows[5]
+    );
+}
+
+#[test]
+fn binary_hook_wake_adds_nothing_without_a_local_note_or_without_a_database() {
+    let bin = Bin::new();
+    bin_seed(
+        &bin,
+        "s-bin",
+        &mut Seed {
+            note: Some(sample_note(NOTE_AT_NS)),
+            ..Seed::default()
+        },
+    );
+    // Not configured is an absent database, not a failed read.
+    assert_eq!(
+        wake_context(&bin, "claude-code", "compact", &[]),
+        "wake: unavailable (not_configured); run cort role who"
+    );
+    let rows = bin.rows("hook-wake");
+    assert!(
+        rows[0].get("note").is_none(),
+        "not_configured carries no note fields: {}",
+        rows[0]
+    );
+    // A failed read with no local note says nothing about a note it cannot know.
+    bin.configure("https://127.0.0.1:1");
+    bin_seed(&bin, "s-bin", &mut Seed::default());
+    let text = wake_context(&bin, "claude-code", "compact", &[]);
+    assert!(text.starts_with("wake: unavailable (remote_"), "{text}");
+    assert!(!text.contains('\n'), "{text}");
+    // §7 on compact with no note: note 0, and note_age_s left out.
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows[1]["note"], json!(0), "no local note: {}", rows[1]);
+    assert!(
+        rows[1].get("note_age_s").is_none(),
+        "no local note: {}",
+        rows[1]
+    );
+}
+
+/// A binary whose only seed is the local note: every `unreadable` wiring point below
+/// answers it with that note and the §7 row (note 1, an age), so changing any one point
+/// back to a plain `unavailable` fails its own test.
+fn bin_with_local_note() -> Bin {
+    let bin = Bin::new();
+    bin_seed(
+        &bin,
+        "s-bin",
+        &mut Seed {
+            note: Some(sample_note(NOTE_AT_NS)),
+            ..Seed::default()
+        },
+    );
+    bin
+}
+
+fn assert_unreadable_note(bin: &Bin, first_line: &str) {
+    assert_eq!(
+        wake_context(bin, "claude-code", "compact", &[]),
+        format!("{first_line}\n{}", note_from_local())
+    );
+    let row = last_row(bin, "hook-wake");
+    assert_eq!(row["note"], json!(1), "{row}");
+    assert!(
+        row["note_age_s"].as_i64().is_some_and(|age| age >= 0),
+        "{row}"
+    );
+}
+
+#[test]
+fn binary_hook_wake_prints_the_local_note_when_the_config_is_unreadable() {
+    let bin = bin_with_local_note();
+    // A config file that exists but does not decode: `session_config` errs, it is not
+    // the absent-config (`not_configured`) case.
+    fs::create_dir_all(&bin.data).unwrap();
+    fs::write(bin.data.join("turso-memory.json"), "not json").unwrap();
+    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort role who");
+}
+
+#[test]
+fn binary_hook_wake_prints_the_local_note_when_project_resolution_fails() {
+    let bin = bin_with_local_note();
+    bin.configure("https://127.0.0.1:1");
+    // An origin that resolves to nothing is a failure, not `no_project`: `git remote
+    // get-url origin` succeeds with empty output, which the resolver refuses.
+    let out = Command::new("git")
+        .current_dir(&bin.root)
+        .args(["remote", "set-url", "origin", ""])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort role who");
+}
+
+#[test]
+fn binary_hook_wake_prints_the_local_note_when_the_ledger_cannot_be_built() {
+    let bin = bin_with_local_note();
+    // A scheme `RemoteDb::new` refuses: the ledger build fails before any transport
+    // runs, unlike the refused-port pipeline case above.
+    bin.configure("http://127.0.0.1:1");
+    assert_unreadable_note(
+        &bin,
+        "wake: unavailable (remote_unreachable); run cort role who",
+    );
+}

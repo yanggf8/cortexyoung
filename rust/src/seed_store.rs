@@ -74,11 +74,12 @@ pub fn read_seed(base: &Path, session: &str) -> Option<(Seed, Vec<u8>)> {
     Some((seed, bytes))
 }
 
-/// Remove `.tmp` leftovers older than [`TMP_MAX_AGE`] and seed files older than
-/// [`SEED_MAX_AGE`] in the seeds directory. A `.tmp` left by a watchdog exit is removed by a
-/// later write once it is that old (§13.7); a younger one may be a live writer's temp and
-/// survives. Errors are ignored, as the reminder snapshot's pruning ignores them.
-fn cleanup(dir: &Path) {
+/// Remove `.tmp` leftovers older than [`TMP_MAX_AGE`] and `.json` files older than
+/// [`SEED_MAX_AGE`] in `dir`: the seeds directory, and the zoneout nudge's marker directory.
+/// A `.tmp` left by a watchdog exit is removed by a later write once it is that old (§13.7);
+/// a younger one may be a live writer's temp and survives. Errors are ignored, as the
+/// reminder snapshot's pruning ignores them.
+pub(crate) fn sweep(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -109,7 +110,7 @@ fn cleanup(dir: &Path) {
 /// Write `seed` to the session's local file, capping it at [`MAX_SEED_BYTES`] first (the
 /// oldest items drop first). Returns how many items the cap dropped. Refuses a symlink or a
 /// non-regular file at the target, writes a temp file (0600) and renames it over the target,
-/// and runs the [`cleanup`] every write runs.
+/// and runs the [`sweep`] every write runs.
 pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, String> {
     let dropped = seed.cap_bytes(MAX_SEED_BYTES);
     write_seed_capped(base, session, seed)?;
@@ -119,19 +120,30 @@ pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, 
 /// Write an already-capped seed (the caller took the drop count from `cap_bytes` itself).
 pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), String> {
     let dir = seed_dir(base);
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+    private_dir(&dir)?;
+    sweep(&dir);
+    let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
+    replace_file(&dir, &seed_path(base, session), &body)
+}
+
+/// Create `dir` as a 0700 directory, refusing a symlink in its place.
+pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("{} must not be a symlink", dir.display()));
     }
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
-    cleanup(&dir);
-    let path = seed_path(base, session);
-    refuse_non_regular(&path)?;
-    let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Replace `path` (inside `dir`) with `body` through a 0600 temp file and a rename, refusing a
+/// symlink or a non-regular file at the target.
+pub(crate) fn replace_file(dir: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+    refuse_non_regular(path)?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -146,10 +158,10 @@ pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), 
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(&body)?;
+        file.write_all(body)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, path)
     })();
     if write.is_err() {
         let _ = fs::remove_file(&tmp);

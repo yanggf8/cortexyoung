@@ -943,6 +943,56 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
     }
 }
 
+/// The `note` section from the local seed file alone, for a brief whose database read failed
+/// (NUC #8653): under the zonein gate only (compact and resume, claude-code), marked as local
+/// in its header. No local note, no lines: whether the database holds one is unknown. The role
+/// is unknown too, so no zonein view goes with it. On compact the §7 note counts ride along
+/// (`note` 1 with `note_age_s` when the note printed, `note` 0 with no age when it did not),
+/// exactly as on the read path; resume and a failed gate carry no counts, also as there.
+fn local_note_lines(
+    base: &Path,
+    session: &str,
+    source: Source,
+    harness: &str,
+) -> (Option<String>, Option<crate::zonein::ZoneinCounts>) {
+    if !zonein_gate(source, Some(harness)) {
+        return (None, None);
+    }
+    let session = handoff::normalize_identity("session", session).ok();
+    let note = session
+        .as_deref()
+        .and_then(|session| crate::seed_store::read_seed(base, session))
+        .and_then(|(seed, _bytes)| seed.note);
+    let shown = crate::zonein::has_note(note.as_ref());
+    let counts = (source == Source::Compact).then(|| crate::zonein::ZoneinCounts {
+        note: Some(shown),
+        note_age_s: shown.then(|| {
+            let written = i128::from(note.as_ref().expect("has_note").written_at_ns);
+            let age_ns = i128::from(now_ns_i64()).saturating_sub(written).max(0);
+            i64::try_from(age_ns / 1_000_000_000).unwrap_or(i64::MAX)
+        }),
+        ..crate::zonein::ZoneinCounts::default()
+    });
+    if !shown {
+        return (None, counts);
+    }
+    let (mut lines, _) = crate::zonein::render_note_section(
+        note.as_ref(),
+        session
+            .as_deref()
+            .expect("a shown note came through the normalized session"),
+        None,
+    );
+    let Some(header) = lines.first_mut() else {
+        return (None, counts);
+    };
+    *header = format!(
+        "{} (from the local file; database unreadable):",
+        header.trim_end_matches(':')
+    );
+    (Some(lines.join("\n")), counts)
+}
+
 /// Stamp the payload's `source` word onto a result that was built without one (an early
 /// return in `run`, a failed read in a seam): the row names where the hook was called from
 /// even when the brief itself could not be read.
@@ -1020,8 +1070,9 @@ fn clamp_probe_reserve(raw: Option<&str>, watchdog: Duration) -> Duration {
 }
 
 /// The whole hook after the payload is read: configuration, project, one network pipeline, the
-/// lease action, probes, the brief. Every failure is a one-line [`WakeResult`], never an error,
-/// because the hook must never block a session. `transcript_path` is the payload's, when it
+/// lease action, probes, the brief. Every failure is an unavailable [`WakeResult`], never an
+/// error; compact/resume can still carry a local note when the database is unreadable.
+/// The hook must never block a session. `transcript_path` is the payload's, when it
 /// carries one: the zonein scan's first choice, ahead of the path `hook-snap` stored (§4.1).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1036,10 +1087,24 @@ pub fn run(
     let Some(session) = session else {
         return with_source(unavailable("no_session_id"), source);
     };
+    // A database that exists and cannot be read still leaves the local note (NUC #8653).
+    let unreadable = |outcome: &'static str| {
+        let mut result = with_source(unavailable(outcome), source);
+        let (note, counts) =
+            local_note_lines(&crate::data_dir::data_dir(), session, source, harness);
+        if let Some(note) = note {
+            if let Some(text) = result.text.as_mut() {
+                text.push('\n');
+                text.push_str(&note);
+            }
+        }
+        result.zonein = counts;
+        result
+    };
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
         Ok(None) => return with_source(unavailable("not_configured"), source),
-        Err(_) => return with_source(unavailable("failed"), source),
+        Err(_) => return unreadable("failed"),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
@@ -1060,7 +1125,7 @@ pub fn run(
                 zonein: None,
             }
         }
-        Err(SessionProjectError::Failed(_)) => return with_source(unavailable("failed"), source),
+        Err(SessionProjectError::Failed(_)) => return unreadable("failed"),
     }
     let transport: Box<dyn Transport> = {
         #[cfg(debug_assertions)]
@@ -1086,10 +1151,7 @@ pub fn run(
                 let inner = match crate::remote::SqliteTransport::open(Path::new(&db_path)) {
                     Ok(inner) => inner,
                     Err(error) => {
-                        return with_source(
-                            unavailable(failure_outcome(&LedgerError::Remote(error.kind))),
-                            source,
-                        )
+                        return unreadable(failure_outcome(&LedgerError::Remote(error.kind)))
                     }
                 };
                 let delay = std::env::var("CORT_TEST_WAKE_POST_DELAY_MS")
@@ -1109,7 +1171,7 @@ pub fn run(
     };
     let ledger = match Ledger::with_transport(&url, &token, transport) {
         Ok(ledger) => ledger,
-        Err(error) => return with_source(unavailable(failure_outcome(&error)), source),
+        Err(error) => return unreadable(failure_outcome(&error)),
     };
     let reason = no_claim_reason(
         std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
@@ -1140,7 +1202,7 @@ pub fn run(
         false,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
+        Err(error) => unreadable(failure_outcome(&error)),
     }
 }
 
@@ -1947,8 +2009,8 @@ fn run_snap_core(
 }
 
 /// `cort hook-sleep`: if the session snapped in its current epoch (unslept), write a sleep with
-/// its last snap's items marked `unhandled` -- plus its seed's open items, for each role it
-/// still holds (§6, §13.9) -- and release every lease the session holds (`why: "sleep"`), in
+/// its last snap's items marked `unhandled` -- plus its note and seed's open items, for each
+/// role it still holds (§6, §13.9) -- and release every lease the session holds (`why: "sleep"`), in
 /// one pipeline. The seed thread reads the local file and the transcript window in parallel
 /// with the network read and never writes the local file; on every path the file is removed
 /// only when its bytes are still those read (§13.8). The sleep and release are never delayed
@@ -2166,6 +2228,30 @@ fn run_sleep_core(
                 .collect()
         })
         .unwrap_or_default();
+    // The note is handed over too (#21 §2.3), resolved field-wise against the database seed's.
+    // A join timeout says nothing about the local file, so it is read here: a clear or a newer
+    // local note must not lose to the database copy.
+    let note_texts: Vec<String> = seed_ctx
+        .zip(seed_final.as_ref())
+        .and_then(|((_, opts, _), f)| {
+            let reread = f
+                .timed_out
+                .then(|| crate::seed_store::read_seed(&opts.base_dir, &session))
+                .flatten()
+                .map(|(seed, _bytes)| seed);
+            let local = if f.timed_out {
+                reread.as_ref()
+            } else {
+                Some(&f.seed)
+            };
+            let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
+            crate::snap_seed::resolve_note(local, db_note.as_ref())
+        })
+        .map(|note| note.texts())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|text| !latest_sleep_texts.contains(&text.as_str()))
+        .collect();
 
     // Do not write an empty sleep for a session that never snapped (or has no items in its
     // current epoch): the release's `why: sleep` already marks a clean end.
@@ -2209,10 +2295,10 @@ fn run_sleep_core(
         (None, Vec::new())
     };
 
-    // One sleep per role still held (§13.9): written when there are snap items or seed items,
-    // even with no snap at all. Seed items go only to held roles; a seed item whose text
-    // equals a snap item's is dropped (the snap item keeps its probe/until). At most
-    // `MAX_ITEMS`: snap items first, then seed; the left-out count goes into the sleep's
+    // One sleep per role still held (§13.9): written when there are snap items, note texts or
+    // seed items, even with no snap at all. Note texts and seed items go only to held roles; one
+    // whose text is already listed is dropped (so the snap item keeps its probe/until). At most
+    // `MAX_ITEMS`: snap items first, then the note, then seed; the left-out count goes into the sleep's
     // `why` and the usage row. The snap role's own sleep stands even when the role is no
     // longer held (as before), with snap items only.
     let mut sleep_roles: Vec<String> = held_roles.clone();
@@ -2229,14 +2315,17 @@ fn run_sleep_core(
             Vec::new()
         };
         let held = held_roles.contains(role);
-        let mut items = base.clone();
+        let mut items = base;
         if held {
-            for seed_item in &seed_items {
-                if base.iter().any(|item| item.text == seed_item.text) {
+            let handed = note_texts
+                .iter()
+                .chain(seed_items.iter().map(|item| &item.text));
+            for text in handed {
+                if items.iter().any(|item| item.text == *text) {
                     continue;
                 }
                 items.push(HandoffItem {
-                    text: seed_item.text.clone(),
+                    text: text.clone(),
                     probe: None,
                     until: None,
                     status: Some("unhandled".to_string()),
