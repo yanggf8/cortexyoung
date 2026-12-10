@@ -206,6 +206,13 @@ Otherwise there is no window: the previous seed carries forward unchanged, and t
   i514400RTX4060Ti (WSL2, warm cache, GLM 5.4's review). After t2 lands, the integrator measures cort's
   own parser on the same sizes, here and on MacBook-Pro.local, and records the readings here before the
   1500 ms bound is final.
+  - **cort's parser (t2, 2026-12-10).** Debug build, `snap_seed` ignored timing test, warm cache, a
+    generated window of 3,246 lines (4 MiB) and 12,966 lines (16 MiB), every task left open:
+    - i514400RTX4060Ti (WSL2): 4 MiB scan 102 ms + apply 9 ms; 16 MiB scan 323-376 ms + apply 36-49 ms.
+    - MacBook-Pro.local (Apple M2): 4 MiB scan 123 ms + apply 7 ms; 16 MiB scan 463 ms + apply 44 ms.
+
+    The slowest 16 MiB reading, about 510 ms, uses a third of the 1500 ms bound, so the bound stands. The
+    release build is faster; a cold file read is not measured here.
 
 ### 3.6 Usage row
 
