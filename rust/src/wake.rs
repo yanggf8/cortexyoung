@@ -381,6 +381,8 @@ fn seed_read_bound() -> Duration {
 /// `<session>:<ms>` so only the one session a test means is delayed while other seed runs
 /// in the same test process are not. Release builds never read it.
 fn seed_thread_delay(session: &str) -> Duration {
+    #[cfg(not(debug_assertions))]
+    let _ = session;
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("CORT_TEST_SEED_DELAY_MS") {
         if let Some((delay_session, ms)) = raw.rsplit_once(':') {
@@ -1609,7 +1611,9 @@ fn run_sleep_core(
             .filter(|i| i.session == session && i.from_sleep)
             .max_by(|a, b| {
                 a.recorded_at
-                    .cmp(&b.recorded_at)
+                    .parse::<i128>()
+                    .unwrap_or(0)
+                    .cmp(&b.recorded_at.parse::<i128>().unwrap_or(0))
                     .then_with(|| a.id.cmp(&b.id))
             });
         match latest {
