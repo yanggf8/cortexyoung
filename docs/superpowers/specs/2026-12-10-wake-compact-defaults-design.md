@@ -5,8 +5,8 @@ Source: GitHub yanggf8/cortexyoung #19 (webfunction-tpm, 2026-12-10), UC1-UC6 an
 Integrator: cortgpu (i514400RTX4060Ti), 2026-12-10. Dispatched by NUC (aib claude-code #8240). Design
 questions: #8242, answered in #8245 (§10).
 
-**Revision 3.** Revision 1 was blocked by GLM 5.4. Revision 2 was blocked by agy Hydrogen (GLM 5.4 paused
-until 2026-12-11 11:00, NUC #8295). §11 and §12 map each finding to the section that answers it.
+**Revision 4.** Revision 1 was blocked by GLM 5.4, revisions 2 and 3 by agy Hydrogen (GLM 5.4 paused
+until 2026-12-11 11:00, NUC #8295). §11-§13 map each finding to its answer. **§13 governs where it differs from §2-§8.**
 
 ## 0. The problem
 
@@ -386,3 +386,101 @@ sessions were removed afterwards.
 | 6 search return type, `Suspect`, an empty query, the threshold and the order | §5 |
 | 7 output path P, telling notifications from pastes, transcript file checks, control characters, provenance storage, Codex leases | §4 output line; §3.2; §3.3; §3.1; §2 provenance map; §1 and §2: Codex gets no accept line |
 | 8 tickets | §8: t3 depends on t1 and t2, t4 on t1 and t3; macOS timing moved to the integrator; `alias_remove_with` and the help strings are listed |
+
+## 13. Review of revision 3 (agy Hydrogen, block): integrator decisions
+
+These govern §2-§8 where they differ.
+
+**Roles (t1):**
+
+1. **The fold guards agent-proposal events, so no rollback is needed.**
+   - **assign** with `as: agent-proposal` is ignored by the fold unless, at that event, the event's
+     `session` holds the role's live lease and no other host carries the role. A losing race leaves no
+     placement, so nothing has to be unassigned.
+   - **define** with `as: agent-proposal` is ignored when the role already has a definition. A later
+     define without `--as agent-proposal` clears that provenance.
+   - The store re-reads after writing, as claim does. A failed re-read is `CommittedUnverified`, never "not
+     written".
+2. **Claim.**
+   - `fold_lease`: a `Claim` with `as: agent-proposal` wins only when the role has no holder, or the holder
+     is the same session. A stale holder is never taken over, whatever the clocks say. `settle_claim` then
+     releases the losing claim and reports `role_proposal_refused`, exiting non-zero.
+   - The store refuses before writing when another host carries the role.
+   - If a race places the role elsewhere after this claim lands, the claim stands and the assign is
+     ignored. The session holds an unplaced role until its SessionEnd releases it, and the brief says
+     `not placed here`.
+3. **Provenance.**
+   - Two fold maps: `role -> as` for definitions and `(role, host) -> as` for placements. A later event
+     without agent-proposal clears an entry, and so do `undefine` and `unassign`.
+   - `role show` JSON carries `"as": "agent-proposal"` on the definition and on each placement it applies
+     to. `role show` lean appends ` (agent proposal)` to that card line or host.
+   - The wake card shows the same suffix.
+   - `role who` is unchanged. It lists leases, and leases record `as` in their own events.
+4. **CLI.**
+   - `--as` accepts `human` and `agent-proposal` on `define`, `claim`, `assign`, `unassign`, `undefine` and
+     `release`. `define` and `claim` gain the flag.
+   - `unassign`, `undefine` and releasing another session's lease with agent-proposal: `role_not_permitted`.
+   - A refused agent-proposal `define`: `role_proposal_refused`.
+5. **Brief.**
+   - `wake::run` gains the harness. The accept line is printed only for claude-code.
+   - The CLI `cort wake` also prints it: its reader is a human or the agent the brief is for.
+   - The "snap: none" line moves to t4 and shows only on compact/resume.
+   - With nothing defined but a blocked coordinator (a placement elsewhere, or a lease), the brief prints
+     the blocker line instead of `no roles are defined`. No accept line.
+   - The usage row's `proposal` takes one of:
+     - `none`: the role was resolved;
+     - `coordinator` or `role`: an accept line was printed;
+     - `blocked`: a candidate existed but every one was blocked;
+     - `held`: the §2 table row where every role assigned here is held.
+   - The tests asserting `ask the human` are updated.
+
+**Seed (t2, t3):**
+
+6. **t2 API: two pure functions.**
+   - `scan(window_lines, now) -> Window`: starts and ends, keyed by task id or wake-up id.
+   - `apply(prev, window) -> (Seed, Counts)`.
+   - **Dedupe by task id.** A task in both `prev` and the window appears once.
+   - **Wake-ups.** A wake-up whose result is `is_error`, or whose `delaySeconds` is negative or not an
+     integer, is ignored.
+   - **Structured items.** Every item is structured: `{kind, id, text, fire_at_ns?}`.
+     - The `seed` event stores `kind`, `id`, `text` and `fire_at_ns`, never a path. A seed restored from
+       the database can therefore still expire its wake-ups.
+     - The local file adds `output_path`.
+   - **Order of text work:**
+     1. `looks_secret` on the raw field, before anything else;
+     2. strip control characters;
+     3. truncate to 300 bytes at a UTF-8 boundary, ending in `…`.
+   - `Counts` is returned, never stored.
+   - The 64 KiB cap is measured on the serialized local file; the oldest items are dropped first.
+   - The ticket carries redacted real lines for each of: a background start, its `toolUseResult`, a
+     `<task-notification>` (tags `<task-id>` and `<status>`), `TaskStop` (`input.task_id`), and
+     `ScheduleWakeup` with and without `stop: true`.
+7. **hook-snap thread layout.**
+   - **Local seed file present.** The seed thread runs `scan` and `apply`, then writes the file at once.
+   - **Local seed file absent.** The seed thread runs `scan` only. The main thread joins it, applies the
+     window to the `seed` event from the database (or to an empty seed when there is none or the read
+     failed), and writes the local file.
+   - **Every return path joins the seed thread first**, the early ones (`not_configured`, `no_project`,
+     a network error) included. The join waits no later than 4.3 s after process start, so it stays inside
+     the 4.5 s watchdog. A `.tmp` left by a watchdog exit is removed by the next write.
+8. **hook-sleep never writes the local file.**
+   - Its thread reads the file and computes, nothing more.
+   - At the end it removes the file only when the bytes are still those it read. It does this on every
+     path, whether or not a sleep was written.
+9. **hook-sleep hand-over.**
+   - For each role the session still holds, a sleep is written when there are snap items or seed items,
+     even with no snap at all.
+   - Seed items go only to roles still held. Existing snap-item behaviour is unchanged.
+   - A seed item whose text equals a snap item's is dropped, and the snap item keeps its probe and until.
+   - The sleep holds at most `MAX_ITEMS` (20): snap items first, then seed items. The number left out
+     goes into the sleep's `why` and the usage row.
+
+**Search (t4):**
+
+10. **Extracted function.**
+    - It returns `enum Recalled { Hits(Vec<MemoryRecall>), Suspect { trips, server_rows_read } }`.
+    - The caller passes `escalate_suspect: bool`. `recall_each` and CLI `cort wake` pass true; hook-wake
+      passes false. It is never inferred from the watchdog.
+    - The wake query is cut to its first 12 words, below `MAX_QUERY_TERMS`, so it is never refused.
+    - The hits are the view's order, first 5. Zero hits print `related memory: none for "<query>"`.
+    - `source_root`'s git call is accepted inside the 3500 ms budget.
