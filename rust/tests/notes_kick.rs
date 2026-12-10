@@ -164,8 +164,10 @@ fn hook_refresh_kicks_memory_edit_without_an_index_and_records_tag() {
     assert!(out.status.success());
     assert!(f.data.join("notes-upload.spawned").exists());
     // The detached child must finish inside the tempdir, or it recreates `data` after cleanup.
+    // Waited for by the whole line, not by the file being there: `append_log` creates the file
+    // before it writes to it.
     for _ in 0..500 {
-        if f.data.join("memory-upload.log").is_file() {
+        if fs::read_to_string(f.data.join("memory-upload.log")).is_ok_and(|s| s.ends_with('\n')) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
