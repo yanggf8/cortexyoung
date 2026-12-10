@@ -468,8 +468,13 @@ These govern §2-§8 where they differ.
      window to the `seed` event from the database (or to an empty seed when there is none or the read
      failed), and writes the local file.
    - **Every return path joins the seed thread first**, the early ones (`not_configured`, `no_project`,
-     a network error) included. The join waits no later than 4.3 s after process start, so it stays inside
-     the 4.5 s watchdog. A `.tmp` left by a watchdog exit is removed by the next write.
+     a network error) included. The join happens once and waits no later than **2500 ms** after process start
+     (`SEED_JOIN_DEADLINE`; integrator decision on 2026-12-10, t3 review, replacing 4.3 s: a 4.3 s join could
+     push the sleep and release past the 4 s network deadline, which §6 forbids). 2500 ms is the 1500 ms read
+     bound, about 500 ms of measured 16 MiB parse (§3.5), and a margin. Past it, both hooks go on without the
+     seed: hook-snap writes its snap with no seed event, hook-sleep its sleep and release as before, and the
+     usage row counts `seed_join_timed_out`. A `.tmp` older than 60 s, left by a watchdog exit, is removed by
+     the next write.
 8. **hook-sleep never writes the local file.**
    - Its thread reads the file and computes, nothing more.
    - At the end it removes the file only when the bytes are still those it read. It does this on every
