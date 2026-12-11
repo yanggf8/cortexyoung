@@ -1763,8 +1763,9 @@ fn hook_wake_calls_the_board_only_on_a_claude_code_compact() {
     }
 }
 
-/// A watchdog exit remains silent and leaves no board descendants. Its shortened limit
-/// still allows a call to start; the board's own bound now normally kills it first.
+/// The watchdog kills the board group before it ends the process (§4.2). The board's own bound
+/// always ends earlier, so the board thread is held past the watchdog here: nothing else is left
+/// to kill the group.
 #[cfg(debug_assertions)]
 #[test]
 fn hook_wake_watchdog_kills_the_board_group() {
@@ -1775,7 +1776,8 @@ fn hook_wake_watchdog_kills_the_board_group() {
     let pidfile = bin.hang_board();
     bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "2600".into()));
     bin.envs
-        .push(("CORT_TEST_WAKE_POST_DELAY_MS", "3000".into()));
+        .push(("CORT_TEST_WAKE_POST_DELAY_MS", "6000".into()));
+    bin.envs.push(("CORT_TEST_BOARD_HOLD_MS", "5000".into()));
     let out = bin.run_stdin(
         &["hook-wake", "--harness", "claude-code"],
         &compact_payload(&bin, "compact"),

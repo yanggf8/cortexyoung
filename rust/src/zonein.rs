@@ -746,6 +746,15 @@ fn run_board_until(command: &mut Command, slot: &Mutex<BoardSlot>, deadline: Ins
         held.pgid = Some(child.id() as i32);
         child
     };
+    // Test seam: a stalled board thread, past its own bound with the child alive and the slot
+    // lock free. Only then is the watchdog the one that has to kill the group.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CORT_TEST_BOARD_HOLD_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     let pipe = child.stdout.take();
     let kept = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
     let shared = Arc::clone(&kept);
