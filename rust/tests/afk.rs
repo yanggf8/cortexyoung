@@ -232,6 +232,7 @@ fn fold_payload_times_are_rfc3339_and_present_lean_is_exact() {
         maybe_back_at: Some(PAST_NS + 1_000_000_000),
         overdue: false,
         away_id: Some("a1".into()),
+        state_at: None,
     };
     let payload = status.payload();
     assert_payload_shape(&payload);
@@ -441,16 +442,22 @@ fn store_off_while_present_writes_a_back_anyway() {
 #[test]
 fn store_maybe_back_adds_maybe_back_at_once_per_away() {
     let fx = Fixture::new();
-    afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
-    let status =
-        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    let written =
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id)
+            .unwrap();
+    assert!(!written.period_over);
+    let status = written.status;
     assert!(status.afk);
     assert!(status.maybe_back_at.is_some());
     assert!(status.payload()["maybe_back_at"].is_string());
 
     // Once per AFK period: a second maybe-back writes nothing.
     let again =
-        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "def456").unwrap();
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "def456", &away_id)
+            .unwrap()
+            .status;
     assert_eq!(again.maybe_back_at, status.maybe_back_at);
     assert_eq!(fx.count("maybe_back"), 1);
 
@@ -462,17 +469,58 @@ fn store_maybe_back_adds_maybe_back_at_once_per_away() {
 #[test]
 fn store_maybe_back_while_present_writes_nothing() {
     // The hook's snapshot can be minutes stale: when the database says present (never AFK, or
-    // back already), a maybe-back is not written.
+    // back already), a maybe-back is not written and the period is over for the caller.
     let fx = Fixture::new();
-    let status =
-        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
-    assert!(!status.afk);
+    let written = afk_store::maybe_back_with(
+        &fx.ledger,
+        Some("s1"),
+        Some("codex"),
+        "abc123",
+        "away000000000001",
+    )
+    .unwrap();
+    assert!(written.period_over);
+    assert!(!written.status.afk);
     assert_eq!(fx.count("maybe_back"), 0);
 
-    afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
     afk_store::off_with(&fx.ledger, "back", None, None).unwrap();
-    afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "def456").unwrap();
+    let written =
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "def456", &away_id)
+            .unwrap();
+    assert!(written.period_over);
     assert_eq!(fx.count("maybe_back"), 0);
+}
+
+#[test]
+fn store_a_delayed_child_of_period_a_writes_nothing_into_period_b() {
+    // Fix2 §4: the child's away id travels with it. A child spawned in period A that runs
+    // after `off` and a new `on` records nothing and leaves B's slot free.
+    let fx = Fixture::new();
+    let a = afk_store::on_with(&fx.ledger, "out a", None, None, None, None).unwrap();
+    let away_a = a.away_id.clone().unwrap();
+    afk_store::off_with(&fx.ledger, "back", None, None).unwrap();
+    let b = afk_store::on_with(&fx.ledger, "out b", None, None, None, None).unwrap();
+    let away_b = b.away_id.clone().unwrap();
+    assert_ne!(away_a, away_b);
+
+    let stale =
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_a)
+            .unwrap();
+    assert!(stale.period_over);
+    assert!(stale.status.afk);
+    assert_eq!(stale.status.away_id.as_deref(), Some(away_b.as_str()));
+    assert_eq!(stale.status.maybe_back_at, None, "B was not written into");
+    assert_eq!(fx.count("maybe_back"), 0);
+
+    // B's own child still records, once.
+    let fresh =
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_b)
+            .unwrap();
+    assert!(!fresh.period_over);
+    assert!(fresh.status.maybe_back_at.is_some());
+    assert_eq!(fx.count("maybe_back"), 1);
 }
 
 #[test]
@@ -537,10 +585,13 @@ fn store_writes_after_a_future_prior_are_stamped_after_it() {
     let status = afk_store::on_with(&fx.ledger, "out again", None, None, None, None).unwrap();
     assert!(status.afk, "{status:?}");
     assert_eq!(status.since, Some(ahead + 2));
+    let away_id = status.away_id.clone().unwrap();
 
     // `maybe_back`: at ahead+3, after the newest away, so it counts.
     let status =
-        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
+        afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id)
+            .unwrap()
+            .status;
     assert!(status.afk, "{status:?}");
     assert_eq!(status.maybe_back_at, Some(ahead + 3));
 }
@@ -578,15 +629,23 @@ fn store_maybe_back_dedupes_in_the_database_by_the_away_id() {
     let fx = Fixture::new();
     let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
     let away_at = on.since.unwrap();
-    afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123").unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id).unwrap();
     assert_eq!(fx.count("maybe_back"), 1);
     fx.query(&format!(
         "UPDATE supervisor_presence SET at_ns = {} WHERE kind = 'maybe_back'",
         away_at - 1
     ));
 
-    let status =
-        afk_store::maybe_back_with(&fx.ledger, Some("s2"), Some("claude-code"), "def456").unwrap();
+    let status = afk_store::maybe_back_with(
+        &fx.ledger,
+        Some("s2"),
+        Some("claude-code"),
+        "def456",
+        &away_id,
+    )
+    .unwrap()
+    .status;
     assert!(status.afk, "{status:?}");
     assert_eq!(fx.count("maybe_back"), 1, "the loser wrote nothing");
     // The winner's row is under the away now, so the rewritten stamp is the
@@ -1346,7 +1405,7 @@ fn a_slower_earlier_read_never_replaces_a_newer_snapshot() {
     }
 
     // A read that is newer still replaces it.
-    afk_snapshot::write(&dir, &afk::fold(vec![], now), now).unwrap();
+    afk_snapshot::write(&dir, &away_then_back(now - 2_000_000, Some(now), None), now).unwrap();
     assert!(matches!(afk_snapshot::read(&dir, now_ns()), Read::Known(s) if !s.afk));
 }
 
@@ -1362,4 +1421,410 @@ fn a_snapshot_stamped_in_the_future_never_blocks_a_write() {
         Read::Known(s) => assert!(!s.afk && s.read_at_ns == now, "{s:?}"),
         other => panic!("expected the write to land, got {other:?}"),
     }
+}
+
+// ---- a3: not-a-return classification (§11) ----
+
+/// Intercepted 2026-12-11 on mgpu: a cross-session `SendMessage` as `UserPromptSubmit` sees it.
+const CROSS_SESSION: &str = "<cross-session-message from=\"uds:/run/user/1000/cc-socks/10244.sock\" from-name=\"cortgpu\" from-mode=\"prompting\">\nhello\n</cross-session-message>";
+
+fn not_a_return(text: &str) {
+    assert_eq!(
+        afk::return_kind(text),
+        afk::PromptKind::NotAReturn,
+        "{text}"
+    );
+    assert_eq!(
+        afk::return_kind(&format!(" \n\t{text}")),
+        afk::PromptKind::NotAReturn,
+        "leading whitespace: {text}"
+    );
+}
+
+#[test]
+fn claudecat_wake_prefix_is_not_a_return() {
+    not_a_return("[claudecat wake] new messages on the board");
+}
+
+#[test]
+fn nuc_wake_prefix_is_not_a_return() {
+    not_a_return("[NUC wake] check the board");
+}
+
+#[test]
+fn task_notification_is_not_a_return() {
+    not_a_return("<task-notification>\n<task-id>b1</task-id>\n</task-notification>");
+}
+
+#[test]
+fn system_notification_wrapper_is_not_a_return() {
+    not_a_return("[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification></task-notification>");
+}
+
+#[test]
+fn loop_replay_is_not_a_return() {
+    not_a_return("/loop 5m check the build");
+}
+
+#[test]
+fn cross_session_message_is_not_a_return() {
+    not_a_return(CROSS_SESSION);
+}
+
+#[test]
+fn typed_text_is_a_return_and_empty_text_never_is() {
+    use afk::PromptKind;
+    assert_eq!(afk::return_kind("I am back"), PromptKind::Return);
+    assert_eq!(
+        afk::return_kind("what does /loop do"),
+        PromptKind::Return,
+        "only a prefix excludes"
+    );
+    assert_eq!(afk::return_kind(""), PromptKind::NoText);
+    assert_eq!(afk::return_kind(" \n\t "), PromptKind::NoText);
+}
+
+// ---- a3: the snapshot is ordered by the newest state event first ----
+
+fn away_then_back(away_at: i128, back_at: Option<i128>, maybe_at: Option<i128>) -> Status {
+    let mut events = vec![event("away000000000001", EventKind::Away, away_at)];
+    if let Some(at) = maybe_at {
+        events.push(event("maybe00000000001", EventKind::MaybeBack, at));
+    }
+    if let Some(at) = back_at {
+        events.push(event("back000000000001", EventKind::Back, at));
+    }
+    afk::fold(events, now_ns())
+}
+
+fn known(dir: &std::path::Path) -> cort::afk_snapshot::Snapshot {
+    match cort::afk_snapshot::read(dir, now_ns()) {
+        cort::afk_snapshot::Read::Known(s) => s,
+        other => panic!("expected a known snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_late_on_answer_never_replaces_a_newer_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = now_ns();
+    let off = away_then_back(100, Some(200), None);
+    cort::afk_snapshot::write(temp.path(), &off, now - 1_000_000).unwrap();
+    // `on` committed first, but its answer arrived late, so it stamps later.
+    let on = away_then_back(100, None, None);
+    cort::afk_snapshot::write(temp.path(), &on, now).unwrap();
+    assert!(!known(temp.path()).afk);
+    // The newer event wins whatever the clocks say.
+    let temp = tempfile::tempdir().unwrap();
+    cort::afk_snapshot::write(temp.path(), &on, now).unwrap();
+    cort::afk_snapshot::write(temp.path(), &off, now - 1_000_000).unwrap();
+    assert!(!known(temp.path()).afk);
+}
+
+#[test]
+fn the_same_event_refreshes_the_stamp_and_maybe_back_at() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = now_ns();
+    let first = away_then_back(100, None, None);
+    cort::afk_snapshot::write(temp.path(), &first, now - 5_000_000).unwrap();
+    let again = away_then_back(100, None, Some(150));
+    cort::afk_snapshot::write(temp.path(), &again, now - 1_000_000).unwrap();
+    let s = known(temp.path());
+    assert_eq!(
+        (s.read_at_ns, s.maybe_back_at),
+        (now - 1_000_000, Some(150))
+    );
+    cort::afk_snapshot::write(temp.path(), &first, now - 3_000_000).unwrap();
+    assert_eq!(known(temp.path()).read_at_ns, now - 1_000_000);
+}
+
+#[test]
+fn an_empty_table_read_replaces_only_an_aged_out_snapshot_with_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = now_ns();
+    let empty = afk::fold(vec![], now);
+    let on = away_then_back(100, None, None);
+    cort::afk_snapshot::write(temp.path(), &on, now - 1_000_000).unwrap();
+    cort::afk_snapshot::write(temp.path(), &empty, now).unwrap();
+    assert!(known(temp.path()).afk);
+    // A replaced database: once the old file has aged out it no longer blocks.
+    let temp = tempfile::tempdir().unwrap();
+    let aged = now - cort::afk_snapshot::STALE_AFTER_NS - 1_000_000_000;
+    cort::afk_snapshot::write(temp.path(), &on, aged).unwrap();
+    cort::afk_snapshot::write(temp.path(), &empty, now).unwrap();
+    assert!(!known(temp.path()).afk);
+}
+
+#[test]
+fn a_writer_blocked_by_the_lock_gives_up_without_touching_the_file() {
+    // Fix2 §1: compare-then-rename is one critical section under an exclusive flock beside
+    // the snapshot. While someone else holds it, `write` retries without blocking for at
+    // most 200 ms in total, then gives up unwritten — the next writer repairs it.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let now = now_ns();
+    let base = away_then_back(100, None, None);
+    cort::afk_snapshot::write(dir, &base, now - 1_000_000).unwrap();
+    let before = cort::afk_snapshot::load(dir).unwrap();
+    let lock_path = dir.join(".afk-snapshot.lock");
+    let _held = cort::upgrade::try_exclusive_lock(&lock_path).unwrap();
+    let newer = away_then_back(100, Some(200), None);
+    let started = std::time::Instant::now();
+    cort::afk_snapshot::write(dir, &newer, now).unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "write waited past its lock budget: {took:?}"
+    );
+    assert_eq!(
+        cort::afk_snapshot::load(dir),
+        Some(before),
+        "a refused writer touched the file"
+    );
+    drop(_held);
+    // The lock released, the next writer lands.
+    cort::afk_snapshot::write(dir, &newer, now).unwrap();
+    assert!(!known(dir).afk);
+}
+
+#[test]
+fn two_writers_interleaved_through_the_lock_newer_event_wins() {
+    // An older writer held at the lock while a newer state is written cannot land after it:
+    // both writers load only inside the lock, so the compare sees the winner's file.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let now = now_ns();
+    cort::afk_snapshot::write(&dir, &away_then_back(10, None, None), now - 5_000_000).unwrap();
+    let lock_path = dir.join(".afk-snapshot.lock");
+    let held = cort::upgrade::try_exclusive_lock(&lock_path).unwrap();
+    std::thread::scope(|scope| {
+        let old_dir = dir.clone();
+        let old = scope.spawn(move || {
+            cort::afk_snapshot::write(&old_dir, &away_then_back(20, None, None), now_ns())
+        });
+        let new_dir = dir.clone();
+        let new = scope.spawn(move || {
+            cort::afk_snapshot::write(&new_dir, &away_then_back(20, Some(30), None), now_ns())
+        });
+        // Both writers are inside their 200 ms retry budget when the lock frees.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+        old.join().unwrap().unwrap();
+        new.join().unwrap().unwrap();
+    });
+    let landed = known(&dir);
+    assert_eq!(landed.state_at_ns, Some(30), "{landed:?}");
+    assert!(!landed.afk, "{landed:?}");
+}
+
+/// Hold the seam database exclusively while `run` starts, release after two seconds, and hand
+/// back the instant of release: a clock taken before the blocked read is older than it.
+fn while_locked(db: &std::path::Path, run: impl FnOnce() + Send) -> i128 {
+    let lock = rusqlite::Connection::open(db).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    std::thread::scope(|scope| {
+        let child = scope.spawn(run);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let released = now_ns();
+        lock.execute_batch("COMMIT").unwrap();
+        child.join().unwrap();
+        released
+    })
+}
+
+#[test]
+fn afk_status_stamps_the_snapshot_with_the_clock_before_its_read() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    fs::remove_file(bin.data.join("afk-snapshot.json")).unwrap();
+    let released = while_locked(&bin.db_path, || {
+        bin.ok_json(&["afk", "status"]);
+    });
+    assert!(known(&bin.data).read_at_ns < released);
+}
+
+#[test]
+fn renew_background_stamps_the_snapshot_with_the_clock_before_its_read() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    fs::remove_file(bin.data.join("afk-snapshot.json")).unwrap();
+    let released = while_locked(&bin.db_path, || {
+        bin.run(&["role", "renew", "--background"], true);
+    });
+    assert!(known(&bin.data).read_at_ns < released);
+}
+
+// ---- a3: `cort afk maybe-back` ----
+
+const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn away_id_of(bin: &Bin) -> String {
+    bin.db_rows(
+        "SELECT id FROM supervisor_presence WHERE kind = 'away' ORDER BY rowid DESC LIMIT 1",
+    )[0][0]
+        .clone()
+}
+
+#[test]
+fn cli_maybe_back_records_once_per_away_and_never_a_back() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    let away_id = away_id_of(&bin);
+    fs::remove_file(bin.data.join("afk-snapshot.json")).unwrap();
+    let args = [
+        "afk",
+        "maybe-back",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_id,
+    ];
+    let first = bin.ok_json(&args);
+    assert!(
+        first["afk"] == json!(true) && first["maybe_back_at"].is_string(),
+        "{first}"
+    );
+    assert!(known(&bin.data).maybe_back_at.is_some());
+    bin.ok_json(&args);
+    assert_eq!(
+        bin.db_rows(
+            "SELECT kind, session, prompt_sha256 FROM supervisor_presence WHERE kind != 'away'"
+        ),
+        vec![vec![
+            "maybe_back".to_string(),
+            "s1".to_string(),
+            SHA.to_string()
+        ]]
+    );
+    assert_eq!(
+        bin.rows().last().unwrap(),
+        &json!({"v":1,"verb":"maybe-back","quoted":false,"until_set":false,"outcome":"ok"})
+    );
+}
+
+#[test]
+fn cli_maybe_back_refuses_a_bad_hash_or_session_and_writes_nothing() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    let short = &SHA[1..];
+    let not_hex = format!("g{short}");
+    let long = format!("{SHA}0");
+    for bad in [short, not_hex.as_str(), long.as_str(), ""] {
+        let error = bin.err_json(
+            &[
+                "afk",
+                "maybe-back",
+                "--session",
+                "s1",
+                "--prompt-sha256",
+                bad,
+                "--away-id",
+                "away000000000001",
+            ],
+            true,
+        );
+        assert_eq!(error["error"], json!("afk_prompt_sha256"), "{bad}: {error}");
+    }
+    let error = bin.err_json(
+        &[
+            "afk",
+            "maybe-back",
+            "--session",
+            "  ",
+            "--prompt-sha256",
+            SHA,
+            "--away-id",
+            "away000000000001",
+        ],
+        true,
+    );
+    assert_eq!(error["error"], json!("afk_session"), "{error}");
+    // A bad away id is refused the same way, before anything is written.
+    let too_long = "a".repeat(65);
+    for bad in ["", "with space", "slash/id", too_long.as_str()] {
+        let error = bin.err_json(
+            &[
+                "afk",
+                "maybe-back",
+                "--session",
+                "s1",
+                "--prompt-sha256",
+                SHA,
+                "--away-id",
+                bad,
+            ],
+            true,
+        );
+        assert_eq!(error["error"], json!("afk_away_id"), "{bad}: {error}");
+    }
+    assert!(bin
+        .db_rows("SELECT id FROM supervisor_presence WHERE kind = 'maybe_back'")
+        .is_empty());
+    // A missing flag (here --away-id, there --prompt-sha256) is an ordinary argument error.
+    bin.err_json(
+        &[
+            "afk",
+            "maybe-back",
+            "--session",
+            "s1",
+            "--prompt-sha256",
+            SHA,
+        ],
+        true,
+    );
+    bin.err_json(&["afk", "maybe-back", "--session", "s1"], true);
+}
+
+#[test]
+fn cli_maybe_back_from_a_previous_period_is_period_over_and_writes_nothing() {
+    // Fix2 §4 at the CLI: period A's delayed child, run after `off` and period B's `on`,
+    // exits 0, says `period_over` in its output and usage row, and leaves B's slot free.
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away a"]);
+    let away_a = away_id_of(&bin);
+    bin.ok_json(&["afk", "off", "--quote", "back"]);
+    bin.ok_json(&["afk", "on", "--quote", "away b"]);
+    let away_b = away_id_of(&bin);
+    assert_ne!(away_a, away_b);
+
+    let stale = bin.ok_json(&[
+        "afk",
+        "maybe-back",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_a,
+    ]);
+    assert_eq!(stale["outcome"], json!("period_over"), "{stale}");
+    assert_eq!(stale["afk"], json!(true), "{stale}");
+    assert_eq!(stale["maybe_back_at"], Value::Null, "{stale}");
+    assert!(bin
+        .db_rows("SELECT id FROM supervisor_presence WHERE kind = 'maybe_back'")
+        .is_empty());
+    assert_eq!(
+        bin.rows().last().unwrap(),
+        &json!({"v":1,"verb":"maybe-back","quoted":false,"until_set":false,"outcome":"period_over"})
+    );
+
+    // B's own child still records.
+    let fresh = bin.ok_json(&[
+        "afk",
+        "maybe-back",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_b,
+    ]);
+    assert!(fresh.get("outcome").is_none(), "{fresh}");
+    assert!(fresh["maybe_back_at"].is_string(), "{fresh}");
+    assert_eq!(
+        bin.db_rows("SELECT kind FROM supervisor_presence WHERE kind = 'maybe_back'"),
+        vec![vec!["maybe_back".to_string()]]
+    );
 }

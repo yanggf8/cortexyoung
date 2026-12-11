@@ -3465,3 +3465,286 @@ fn a_wake_read_in_flight_never_replaces_the_snapshot_an_afk_on_wrote_meanwhile()
         other => panic!("expected the afk snapshot, got {other:?}"),
     }
 }
+
+// ---- a3: the presence line survives a later failure; the coordinator ask line ----
+
+const ASK_LINE: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
+
+fn seed_maybe_back(f: &Fixture) {
+    let at = now_ns() - 30_000_000_000;
+    f.sql(&format!(
+        "INSERT INTO supervisor_presence VALUES ('maybe00000000001', 'maybe_back', {at}, NULL, NULL, NULL, 'host', 'sess', 'claude-code', NULL)"
+    ));
+}
+
+fn coordinator_here(f: &Fixture) {
+    f.define("coordinator", |_| {});
+    f.assign_here("coordinator");
+}
+
+fn refuse_role_writes(f: &Fixture) {
+    f.sql("CREATE TRIGGER no_role_write BEFORE INSERT ON project_roles BEGIN SELECT RAISE(ABORT, 'refused'); END");
+}
+
+#[test]
+fn a_failure_after_the_presence_read_keeps_the_afk_line_and_tag() {
+    // The claim write fails, then (a held lease on resume) the renew write.
+    for held in [false, true] {
+        let f = Fixture::new();
+        coordinator_here(&f);
+        if held {
+            f.wake("s", Source::Startup, None);
+        }
+        seed_presence_away(&f, now_ns() - 60_000_000_000, None);
+        refuse_role_writes(&f);
+        let source = if held {
+            Source::Resume
+        } else {
+            Source::Startup
+        };
+        let result = f.wake("s", source, None);
+        assert_ne!(result.outcome, "injected", "held={held}: {result:?}");
+        let t = text(&result);
+        assert!(t.starts_with("supervisor AFK since "), "held={held}: {t}");
+        assert!(t.contains("\nwake: unavailable ("), "held={held}: {t}");
+        assert_eq!(wake::row_fields(&result)["afk_line"], json!("afk"));
+    }
+}
+
+#[test]
+fn hook_wake_binary_keeps_the_afk_line_when_the_claim_fails() {
+    let bin = Bin::new();
+    bin.configure("https://example.test");
+    let db = bin.root.parent().unwrap().join("seam.db");
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SqliteTransport::open(&db).unwrap()),
+    )
+    .unwrap();
+    cort::afk_store::on_with(&ledger, "gone", None, None, None, None).unwrap();
+    role_store::define_with(
+        &bin.root,
+        DefineArgs {
+            role: "coordinator".into(),
+            ..Default::default()
+        },
+        None,
+        &ledger,
+    )
+    .unwrap();
+    let host = Identity::new(Some("probe"), None, Some("a")).unwrap().host;
+    let human = Identity::new(Some("human"), None, Some("a")).unwrap();
+    role_store::assign_with(
+        &bin.root,
+        "coordinator",
+        &host,
+        &human,
+        Some("human"),
+        None,
+        &ledger,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER no_role_write BEFORE INSERT ON project_roles BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        .unwrap();
+    let (out, _) = bin.run(
+        "hook-wake",
+        &bin.payload("s"),
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ],
+    );
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = shown["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.starts_with("supervisor AFK since "), "{context}");
+    assert!(context.contains("\nwake: unavailable ("), "{context}");
+    assert_eq!(bin.rows("hook-wake")[0]["afk_line"], json!("afk"));
+}
+
+fn wake_at(f: &Fixture, base: &Path, session: &str) -> WakeResult {
+    wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        session,
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        base,
+        cort::zonein::SideReads::Provided(
+            cort::zonein::ScanInput::default(),
+            cort::zonein::BoardView::skipped(),
+        ),
+    )
+}
+
+#[test]
+fn only_the_coordinator_wake_brief_asks_and_only_once() {
+    let f = Fixture::new();
+    coordinator_here(&f);
+    seed_presence_away(&f, now_ns() - 60_000_000_000, None);
+    let base = tempfile::tempdir().unwrap();
+    let project = memory_store::project(f.root()).unwrap();
+
+    // AFK, no maybe_back yet: the coordinator is recorded and not asked.
+    let result = wake_at(&f, base.path(), "c");
+    assert!(!text(&result).contains(ASK_LINE), "{}", text(&result));
+    assert!(cort::afk_local::holds_coordinator(
+        base.path(),
+        &project,
+        "c"
+    ));
+
+    seed_maybe_back(&f);
+    let other = wake_at(&f, base.path(), "worker");
+    assert!(!text(&other).contains(ASK_LINE), "{}", text(&other));
+    assert!(!cort::afk_local::holds_coordinator(
+        base.path(),
+        &project,
+        "worker"
+    ));
+
+    let result = wake_at(&f, base.path(), "c");
+    let t = text(&result);
+    assert_eq!(t.lines().nth(1), Some(ASK_LINE), "{t}");
+    // Fix2 §3: the brief peeks, it does not spend. A second brief before any commit shows
+    // the line again; committing (the caller's after-output step) spends it for the period.
+    let uncommitted = wake_at(&f, base.path(), "c");
+    assert!(
+        text(&uncommitted).contains(ASK_LINE),
+        "{}",
+        text(&uncommitted)
+    );
+    result.ask.expect("the shown ask").commit();
+    let again = wake_at(&f, base.path(), "c");
+    assert!(!text(&again).contains(ASK_LINE), "{}", text(&again));
+    assert!(again.ask.is_none());
+}
+
+/// A binary seam database with an away + maybe_back seeded and `c` holding this project's
+/// coordinator lease: the live brief's ask is due for session `c`.
+fn coordinator_seam(bin: &Bin) -> PathBuf {
+    bin.configure("https://example.test");
+    let db = bin.root.parent().unwrap().join("seam.db");
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SqliteTransport::open(&db).unwrap()),
+    )
+    .unwrap();
+    let on = cort::afk_store::on_with(&ledger, "gone", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    cort::afk_store::maybe_back_with(&ledger, Some("x"), None, &"a".repeat(64), &away_id).unwrap();
+    role_store::define_with(
+        &bin.root,
+        DefineArgs {
+            role: "coordinator".into(),
+            ..Default::default()
+        },
+        None,
+        &ledger,
+    )
+    .unwrap();
+    let identity = Identity::new(Some("c"), None, None).unwrap();
+    role_store::claim_with(&bin.root, "coordinator", &identity, None, None, &ledger).unwrap();
+    db
+}
+
+fn brief_context(out: &std::process::Output) -> String {
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    shown["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_headless_hook_wake_neither_shows_nor_spends_the_ask() {
+    // Fix2 §2: `sdk-cli` or `CORT_WAKE_CLAIM=0` decides in wake too — the AFK line still
+    // prints, the ask line neither shows nor is spent.
+    for envs in [
+        vec![
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+            ("CORT_WAKE_CLAIM", "1"),
+        ],
+        vec![("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CORT_WAKE_CLAIM", "0")],
+    ] {
+        let bin = Bin::new();
+        let db = coordinator_seam(&bin);
+        let seam = ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap());
+        let (out, _) = bin.run("hook-wake", &bin.payload("c"), &[seam, envs[0], envs[1]]);
+        let brief = brief_context(&out);
+        assert!(brief.starts_with("supervisor AFK since "), "{brief}");
+        assert!(!brief.contains(ASK_LINE), "{brief}");
+        // Unspent: the next interactive run still asks, exactly once.
+        let (out, _) = bin.run(
+            "hook-wake",
+            &bin.payload("c"),
+            &[seam, ("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        );
+        let brief = brief_context(&out);
+        assert_eq!(brief.lines().nth(1), Some(ASK_LINE), "{brief}");
+        let (out, _) = bin.run(
+            "hook-wake",
+            &bin.payload("c"),
+            &[seam, ("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        );
+        assert!(!brief_context(&out).contains(ASK_LINE));
+    }
+}
+
+#[test]
+fn a_hook_wake_watchdog_win_leaves_the_ask_unspent() {
+    // Fix2 §3 at the binary: the transport stalls past the watchdog, so nothing is printed
+    // and the ask is unspent; a normal run afterwards still asks, once.
+    let bin = Bin::new();
+    let db = coordinator_seam(&bin);
+    let (out, _) = bin.run(
+        "hook-wake",
+        &bin.payload("c"),
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
+            ("CORT_TEST_WAKE_POST_DELAY_MS", "3000"),
+            ("CORT_TEST_WAKE_WATCHDOG_MS", "400"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let rows = bin.rows("hook-wake");
+    assert_eq!(rows[0]["hook"], "watchdog", "{rows:?}");
+    let (out, _) = bin.run(
+        "hook-wake",
+        &bin.payload("c"),
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ],
+    );
+    let brief = brief_context(&out);
+    assert_eq!(brief.lines().nth(1), Some(ASK_LINE), "{brief}");
+    let (out, _) = bin.run(
+        "hook-wake",
+        &bin.payload("c"),
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ],
+    );
+    assert!(!brief_context(&out).contains(ASK_LINE));
+}
+
+#[test]
+fn the_ask_line_is_not_printed_while_present() {
+    let f = Fixture::new();
+    coordinator_here(&f);
+    seed_maybe_back(&f);
+    let base = tempfile::tempdir().unwrap();
+    let result = wake_at(&f, base.path(), "c");
+    assert!(!text(&result).contains(ASK_LINE), "{}", text(&result));
+}

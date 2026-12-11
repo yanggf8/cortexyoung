@@ -895,6 +895,15 @@ const SESSION_NOTES: &str = "SELECT n.note_id, n.machine, m.host, n.file_name, n
 const SESSION_NOTES_COUNT: &str =
     "SELECT COUNT(*) FROM harness_notes WHERE project=? AND machine<>? AND deleted=0";
 
+const ALL_QUESTIONS: &str = "SELECT q.body FROM project_questions AS q";
+
+fn open_questions(questions: &[crate::question::Question]) -> usize {
+    questions
+        .iter()
+        .filter(|q| q.state == crate::question::State::Open)
+        .count()
+}
+
 /// What a session start read: the ledger, other machines' notes, the question bag and the
 /// reminder fold.
 #[derive(Clone, Debug)]
@@ -911,6 +920,8 @@ pub struct SessionRecall {
     /// False when the answer came from the unaliased retry, whose `= ?` scope is narrower than
     /// the alias component: such a reminder list must never become a snapshot.
     pub reminders_full_scope: bool,
+    /// Open questions over every project; `None` when that read was dropped or undecodable.
+    pub questions_all: Option<usize>,
     /// The lifecycle fold at the caller's `now_ns`; `None` when the lifecycle statement was
     /// dropped after an SQL error (no table yet) or the answer came from the unaliased retry.
     pub lifecycle: Option<crate::memory_lifecycle::LifecycleView>,
@@ -950,6 +961,7 @@ pub fn session_recall_with(
     let mut with_reminders = true;
     let mut with_lifecycle = true;
     let mut with_afk = true;
+    let mut with_all_questions = true;
     let mut retried_alias = false;
     let result = loop {
         if crate::remote::RECALL_DEADLINE.saturating_sub(started.elapsed())
@@ -1007,6 +1019,12 @@ pub fn session_recall_with(
             statements.push(crate::afk_store::read_stmt());
             at
         });
+        // Every project's questions, for the "M in all" count the prompt hook prints (afk §4).
+        let all_questions_step = with_all_questions.then(|| {
+            let at = statements.len();
+            statements.push(Stmt::new(ALL_QUESTIONS, vec![]));
+            at
+        });
         let results = db.pipeline_each(&statements).map_err(|error| error.kind)?;
         // A non-SQL error in any statement is a whole-recall error, even when an earlier
         // optional statement failed with an SQL error this loop would have answered by
@@ -1028,6 +1046,7 @@ pub fn session_recall_with(
         let reminders_sql_failed = sql_failed(reminders_step);
         let lifecycle_sql_failed = sql_failed(lifecycle_step);
         let afk_sql_failed = sql_failed(afk_step);
+        let all_questions_sql_failed = sql_failed(all_questions_step);
         // Only SQL failures remain, so the first one's step decides what the loop does about it.
         let Some(step) = results
             .iter()
@@ -1040,6 +1059,7 @@ pub fn session_recall_with(
                 reminders_step,
                 lifecycle_step,
                 afk_step,
+                all_questions_step,
             );
         };
         match step {
@@ -1058,6 +1078,9 @@ pub fn session_recall_with(
                 if afk_sql_failed {
                     with_afk = false;
                 }
+                if all_questions_sql_failed {
+                    with_all_questions = false;
+                }
                 if lifecycle_sql_failed {
                     with_lifecycle = false;
                 }
@@ -1068,7 +1091,8 @@ pub fn session_recall_with(
             step if questions_step.is_some_and(|at| at == step)
                 || reminders_step.is_some_and(|at| at == step)
                 || lifecycle_step.is_some_and(|at| at == step)
-                || afk_step.is_some_and(|at| at == step) =>
+                || afk_step.is_some_and(|at| at == step)
+                || all_questions_step.is_some_and(|at| at == step) =>
             {
                 break (
                     results,
@@ -1077,12 +1101,21 @@ pub fn session_recall_with(
                     reminders_step,
                     lifecycle_step,
                     afk_step,
+                    all_questions_step,
                 );
             }
             _ => return Err(ErrorKind::Sql.into()),
         }
     };
-    let (results, notes_steps, questions_step, reminders_step, lifecycle_step, afk_step) = result;
+    let (
+        results,
+        notes_steps,
+        questions_step,
+        reminders_step,
+        lifecycle_step,
+        afk_step,
+        all_questions_step,
+    ) = result;
     // The ledger read is required: every failure path for it was taken inside the loop, so
     // here it is the result every other read rests on.
     let rows = match results.first() {
@@ -1169,7 +1202,7 @@ pub fn session_recall_with(
     // An undecodable question row drops the block (recorded as `questions: dropped`) rather
     // than the ledger: the questions are optional, the ledger is not. The fold runs on the
     // caller's `now_ns`, the same instant the renderer will be handed.
-    let questions = question_rows.and_then(|rows| {
+    let fold_questions = |rows: &[Vec<Cell>]| {
         let events = rows
             .iter()
             .map(|row| match row.first() {
@@ -1178,7 +1211,13 @@ pub fn session_recall_with(
             })
             .collect::<Option<Vec<_>>>()?;
         Some(crate::question::fold(events, now_ns, crate::question_store::stale_days()).questions)
-    });
+    };
+    let questions = question_rows.and_then(fold_questions);
+    let questions_all = all_questions_step
+        .and_then(|at| results.get(at))
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|stmt| fold_questions(&stmt.rows))
+        .map(|all| open_questions(&all));
     // An undecodable reminder row drops the reminders the same way, never the ledger.
     let reminders = reminder_rows.and_then(|rows| {
         let events = rows
@@ -1205,6 +1244,7 @@ pub fn session_recall_with(
         questions,
         reminders,
         reminders_full_scope: !retried_alias,
+        questions_all,
         lifecycle,
         lifecycle_full_scope: !retried_alias,
     })
@@ -1230,6 +1270,15 @@ pub fn persist_recall_reminders(
 ) {
     if let Some(session) = session {
         session.afk.persist(dir, read_at_ns);
+    }
+    if let (Some(project), Some(session)) = (project, session) {
+        // Under the unaliased retry the questions are one project of the component: not "here".
+        let here = session
+            .questions
+            .as_deref()
+            .filter(|_| session.reminders_full_scope)
+            .map(open_questions);
+        crate::afk_local::write_counts(dir, project, here, session.questions_all, read_at_ns);
     }
 
     if let (Some(project), Some(session)) = (project, session) {

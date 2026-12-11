@@ -22,6 +22,38 @@ pub fn is_prefixed(prompt: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+/// What the harness or another program sends as a prompt (§11, intercepted 2026-12-10/11):
+/// a background task notification (bare, or wrapped as a system notification), a
+/// `ScheduleWakeup` replay of its `/loop` line, and another session's `SendMessage`. With
+/// [`WAKE_PREFIXES`] these are never the supervisor. A cron firing carries no mark.
+pub const MACHINE_PREFIXES: [&str; 4] = [
+    "<task-notification>",
+    "[SYSTEM NOTIFICATION",
+    "/loop",
+    "<cross-session-message",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Text that may be the supervisor.
+    Return,
+    /// Matched the not-a-return list.
+    NotAReturn,
+    /// Empty or missing text: never a return, and no list entry matched.
+    NoText,
+}
+
+pub fn return_kind(prompt: &str) -> PromptKind {
+    let trimmed = prompt.trim_start();
+    if trimmed.is_empty() {
+        PromptKind::NoText
+    } else if is_prefixed(trimmed) || MACHINE_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        PromptKind::NotAReturn
+    } else {
+        PromptKind::Return
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Away,
@@ -81,6 +113,9 @@ pub struct Status {
     pub overdue: bool,
     /// The newest `away`'s id, when AFK (the `maybe_back` dedup key, §4).
     pub away_id: Option<String>,
+    /// The newest `away`/`back`'s `at_ns`, AFK or not; `None` with no state event. Orders
+    /// local snapshots ([`crate::afk_snapshot::write`]); never part of the payload.
+    pub state_at: Option<i128>,
 }
 
 /// Independent optional read carried by recall and wake.
@@ -142,6 +177,7 @@ impl Status {
             maybe_back_at: None,
             overdue: false,
             away_id: None,
+            state_at: None,
         }
     }
 
@@ -192,7 +228,10 @@ pub fn fold(events: Vec<PresenceEvent>, now_ns: i128) -> Status {
         return Status::present();
     };
     if newest.kind == EventKind::Back {
-        return Status::present();
+        return Status {
+            state_at: Some(newest.at_ns),
+            ..Status::present()
+        };
     }
     let away_order = order(newest);
     let maybe_back_at = events
@@ -209,6 +248,7 @@ pub fn fold(events: Vec<PresenceEvent>, now_ns: i128) -> Status {
         maybe_back_at,
         overdue: until.is_some_and(|until| until < now_ns),
         away_id: Some(newest.id.clone()),
+        state_at: Some(newest.at_ns),
     }
 }
 

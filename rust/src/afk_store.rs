@@ -11,6 +11,7 @@ use crate::memory_store::{
 };
 use crate::remote::{Cell, Stmt};
 use serde_json::json;
+#[cfg(debug_assertions)]
 use std::path::Path;
 
 const INSERT: &str = "INSERT OR IGNORE INTO supervisor_presence (id, kind, at_ns, until_ns, note, quote, host, session, harness, prompt_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -380,26 +381,50 @@ pub fn off(
     off_with(&open_ledger()?, quote, session, harness)
 }
 
-/// Record a `maybe_back` (§4, written by the hook in a later ticket): the
-/// prompt's sha256, never its text. Once per AFK period — when the folded
-/// status already carries a `maybe_back_at` for the current `away`, nothing is
-/// written and that status is returned; a writer that raced that read is
-/// deduped in the database by the away-derived event id (see `maybe_back_id`).
+/// What a `maybe_back` call did. `PeriodOver`: the newest state event is no longer the away
+/// the caller carried (the supervisor came back, or a new period began while the detached
+/// child was delayed), so nothing was written and the new period's slot stays free.
+#[derive(Clone, Debug)]
+pub struct MaybeBackResult {
+    pub status: Status,
+    pub period_over: bool,
+}
+
+/// Record a `maybe_back` (§4, written by the hook): the prompt's sha256, never its text.
+/// The caller carries the `away_id` its snapshot saw; the record lands only when the newest
+/// state event in this same read is still that `away` — otherwise the period is over and
+/// nothing is written. Once per AFK period: when the folded status already carries a
+/// `maybe_back_at` for the current `away`, nothing is written and that status is returned;
+/// a writer that raced that read is deduped in the database by the away-derived event id
+/// (see `maybe_back_id`).
 pub fn maybe_back_with(
     ledger: &Ledger,
     session: Option<&str>,
     harness: Option<&str>,
     prompt_sha256: &str,
-) -> Result<Status, LedgerError> {
+    away_id: &str,
+) -> Result<MaybeBackResult, LedgerError> {
     let (current, prior) = load(ledger).map_err(not_recorded)?;
-    // Only while the database says AFK: the hook's snapshot may be minutes stale (§4).
-    if !current.afk || current.maybe_back_at.is_some() {
-        return Ok(current);
+    // The period travels with the child: only the away the caller saw may be recorded into.
+    if current.away_id.as_deref() != Some(away_id) {
+        return Ok(MaybeBackResult {
+            status: current,
+            period_over: true,
+        });
     }
-    // AFK implies the fold named the away; without its id there is nothing to
-    // dedupe against, so report the folded state rather than writing.
+    if current.maybe_back_at.is_some() {
+        return Ok(MaybeBackResult {
+            status: current,
+            period_over: false,
+        });
+    }
+    // AFK implies the fold named the away, checked just above; without its id there is
+    // nothing to dedupe against, so report the folded state rather than writing.
     let Some(away_id) = current.away_id.as_deref() else {
-        return Ok(current);
+        return Ok(MaybeBackResult {
+            status: current,
+            period_over: true,
+        });
     };
     let at_ns = stamp(&prior)?;
     let mut event = new_event(
@@ -417,15 +442,19 @@ pub fn maybe_back_with(
     write_event(ledger, &event, true)?;
     let mut events = prior;
     events.push(event);
-    Ok(afk::fold(events, crate::remind_store::now_ns()?))
+    Ok(MaybeBackResult {
+        status: afk::fold(events, crate::remind_store::now_ns()?),
+        period_over: false,
+    })
 }
 
 pub fn maybe_back(
     session: Option<&str>,
     harness: Option<&str>,
     prompt_sha256: &str,
-) -> Result<Status, LedgerError> {
-    maybe_back_with(&open_ledger()?, session, harness, prompt_sha256)
+    away_id: &str,
+) -> Result<MaybeBackResult, LedgerError> {
+    maybe_back_with(&open_ledger()?, session, harness, prompt_sha256, away_id)
 }
 
 #[cfg(test)]

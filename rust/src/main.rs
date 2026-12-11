@@ -1401,6 +1401,23 @@ enum AfkAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
+    /// Written by the prompt hook, not a verb to type: record that the supervisor may be back
+    /// (the prompt's hash, never its text), once per AFK period. Never records `back`.
+    MaybeBack {
+        #[arg(long)]
+        session: String,
+        /// The prompt's sha256, 64 hex characters.
+        #[arg(long = "prompt-sha256")]
+        prompt_sha256: String,
+        /// The away id the hook's snapshot saw: the record lands only while that away is
+        /// still the newest state event, else nothing is written (`period_over`).
+        #[arg(long = "away-id")]
+        away_id: String,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long, short = 'f')]
+        format: Option<String>,
+    },
     /// The folded presence state. `present` only means nobody recorded AFK.
     Status {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
@@ -2718,7 +2735,13 @@ fn cmd_hook_wake(
     if let Some(project) = &usage.project_id {
         let _ = WAKE_WATCHDOG_PROJECT.set(project.clone());
     }
-    let result = if parsed.is_none() {
+    // The environment is read once here, at the edge: a dispatched run (sdk- entrypoint or
+    // CORT_WAKE_CLAIM=0) neither shows nor spends the coordinator ask line.
+    let headless = cort::afk_local::is_headless(
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+    );
+    let mut result = if parsed.is_none() {
         cort::wake::unavailable("failed")
     } else {
         // #19 §13.5: `wake::run` needs the harness, because the accept line is printed only for
@@ -2731,8 +2754,14 @@ fn cmd_hook_wake(
             &harness,
             started,
             transcript_path.as_deref(),
+            headless,
         )
     };
+    // The ask is spent only after stdout and the usage row, by the after-output step: a
+    // watchdog win parks this path before it, and an error here never registers it.
+    if let Some(ask) = result.ask.take() {
+        set_after_output(Box::new(move || ask.commit()));
+    }
     let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
     row["v"] = json!(1);
     if let Some(fields) = cort::wake::row_fields(&result).as_object() {
@@ -2952,7 +2981,16 @@ static AFTER_OUTPUT: std::sync::Mutex<Option<AfterOutput>> = std::sync::Mutex::n
 
 fn set_after_output(action: AfterOutput) {
     if let Ok(mut slot) = AFTER_OUTPUT.lock() {
-        *slot = Some(action);
+        // Combine, never replace: a run that registers two actions (the shown-set writes and
+        // an AFK ask commit) loses neither.
+        if let Some(previous) = slot.take() {
+            *slot = Some(Box::new(move || {
+                previous();
+                action();
+            }));
+        } else {
+            *slot = Some(action);
+        }
     }
 }
 
@@ -3092,8 +3130,37 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
                 .and_then(Value::as_str);
             cort::zoneout::nudge(&cort::data_dir::data_dir(), id, transcript)
         });
+    // Coming back (afk §4): local files only, apart from the reminders' early returns too.
+    let prompt = parsed
+        .as_ref()
+        .and_then(|v| v.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
+    let wake_claim = std::env::var("CORT_WAKE_CLAIM").ok();
+    let back = cort::afk_local::on_prompt(
+        &cort::data_dir::data_dir(),
+        &cort::afk_local::PromptInput {
+            session: session_id.as_deref(),
+            prompt,
+            harness: &harness,
+            entrypoint: entrypoint.as_deref(),
+            wake_claim: wake_claim.as_deref(),
+        },
+        || {
+            cort::memory_store::session_project_ids(&root)
+                .ok()
+                .map(|ids| ids.0)
+        },
+        now_ns,
+        &mut cort::afk_local::DetachedMaybeBack,
+    );
     let mut row = hook_row(pick.outcome, &harness, differs.as_deref(), model);
     row["reminders_shown"] = json!(pick.lines);
+    row["afk_state"] = json!(back.state);
+    row["afk_prefixed"] = json!(u8::from(back.prefixed));
+    row["afk_headless"] = json!(u8::from(back.headless));
+    row["afk_maybe_back_spawned"] = json!(u8::from(back.spawned));
     row["zoneout_nudged"] = json!(u8::from(nudge.is_some()));
     usage.args_summary = row.to_string();
     if let (Some(id), false) = (session_id, pick.keys.is_empty()) {
@@ -3103,10 +3170,19 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
             let _ = cort::remind_snapshot::append_shown(&data, &id, &keys);
         }));
     }
-    let text = match (pick.text, nudge) {
-        (Some(reminders), Some(nudge)) => Some(format!("{}\n\n{nudge}", reminders.trim_end())),
-        (reminders, nudge) => reminders.or(nudge),
-    };
+    // The coordinator ask is spent only after the output is written; combined with the
+    // shown-keys action above, never replacing it.
+    if let Some(ask) = back.ask {
+        set_after_output(Box::new(move || ask.commit()));
+    }
+    // Reminders, then the supervisor lines, then the nudge, an empty line between.
+    let back = (!back.lines.is_empty()).then(|| back.lines.join("\n"));
+    let parts: Vec<String> = [pick.text, back, nudge]
+        .into_iter()
+        .flatten()
+        .map(|part| part.trim_end().to_string())
+        .collect();
+    let text = (!parts.is_empty()).then(|| parts.join("\n\n"));
     let payload = text
         .map(|text| {
             json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
@@ -3146,6 +3222,12 @@ fn cmd_hook_recall(
         .and_then(|v| v.get("hook_event_name"))
         .and_then(Value::as_str)
         == Some("UserPromptSubmit");
+    // The environment is read once here, at the edge: a dispatched run (sdk- entrypoint or
+    // CORT_WAKE_CLAIM=0) neither shows nor spends the coordinator ask line.
+    let headless = cort::afk_local::is_headless(
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+    );
     // Read on every path: the shown-set files are keyed by it, SessionStart included.
     let session_id: Option<String> = parsed
         .as_ref()
@@ -3192,6 +3274,7 @@ fn cmd_hook_recall(
         .map_or(0, |d| d.as_nanos() as i128);
     // Written to disk only after stdout and the usage row, by `main` (see `AFTER_OUTPUT`).
     let mut recalled: Option<(cort::memory_store::SessionRecall, String)> = None;
+    let mut pending_ask: Option<cort::afk_local::Ask> = None;
     let mut printed_keys: Vec<cort::remind_snapshot::ShownKey> = Vec::new();
     let mut later_keys: Vec<cort::remind_snapshot::ShownKey> = Vec::new();
     let mut later_shown: Option<usize> = None;
@@ -3227,19 +3310,25 @@ fn cmd_hook_recall(
                 return Err("remote_timeout");
             }
             let configured = std::env::var("CORT_RECALL_TIMEOUT_MS").ok();
-            let db = cort::remote::RemoteDb::new(
-                &url,
-                token,
+            #[allow(unused_mut)]
+            let mut transport: Box<dyn cort::remote::Transport> =
                 Box::new(cort::remote::RecallTransport {
                     started,
                     max_timeout: cort::remote::recall_timeout(configured.as_deref()),
-                }),
-            )
-            .map_err(|e| match e.kind {
-                cort::remote::ErrorKind::Blocked => "remote_blocked",
-                cort::remote::ErrorKind::Timeout => "remote_timeout",
-                _ => "remote_unreachable",
-            })?;
+                });
+            // The wake tests' file-backed database stands in for the server (debug builds).
+            #[cfg(debug_assertions)]
+            if let Ok(path) = std::env::var("CORT_TEST_WAKE_SQLITE_DB") {
+                transport = Box::new(
+                    cort::remote::SqliteTransport::open(Path::new(&path)).map_err(|_| "failed")?,
+                );
+            }
+            let db =
+                cort::remote::RemoteDb::new(&url, token, transport).map_err(|e| match e.kind {
+                    cort::remote::ErrorKind::Blocked => "remote_blocked",
+                    cort::remote::ErrorKind::Timeout => "remote_timeout",
+                    _ => "remote_unreachable",
+                })?;
             cort::memory_store::session_recall_with(
                 &root,
                 &db,
@@ -3263,8 +3352,31 @@ fn cmd_hook_recall(
                 if let Some(rendered) = &rendered {
                     printed_keys = rendered.reminder_keys.clone();
                 }
+                // The coordinator's ask (afk §4), under the presence line that heads the block.
+                // Peeked while rendering, spent only after the output is written (below):
+                // a watchdog win or an unrendered block spends nothing.
+                let ask = match (&session.afk, session_id.as_deref()) {
+                    (cort::afk::PresenceRead::Known(status), Some(id)) if !headless => {
+                        cort::afk_local::peek_ask_for(
+                            &cort::data_dir::data_dir(),
+                            &project,
+                            id,
+                            status,
+                        )
+                    }
+                    _ => None,
+                };
                 recalled = Some((session, project));
-                match rendered {
+                match rendered.map(|mut rendered| {
+                    if ask.is_some() {
+                        let at = rendered.text.find('\n').unwrap_or(rendered.text.len());
+                        rendered
+                            .text
+                            .insert_str(at, &format!("\n{}", cort::afk_local::ASK_LINE));
+                        pending_ask = ask;
+                    }
+                    rendered
+                }) {
                     Some(rendered) => (
                         "injected",
                         Some(rendered.text),
@@ -3327,6 +3439,11 @@ fn cmd_hook_recall(
                 now_ns,
             );
         }));
+    }
+    // The coordinator ask, spent after the output alongside the writes above (combined,
+    // never replacing them): only when the line was actually rendered into the block.
+    if let Some(ask) = pending_ask {
+        set_after_output(Box::new(move || ask.commit()));
     }
     let payload = content
         .map(|text| {
@@ -5233,7 +5350,24 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
             format: _,
         } => {
             let result = Identity::new(session.as_deref(), model.as_deref(), account.as_deref())
-                .and_then(|identity| role_store::renew(&root, &identity, harness));
+                .and_then(|identity| {
+                    let ledger = cort::afk_store::open_ledger()?;
+                    let renewed = role_store::renew_with(&root, &identity, harness, &ledger)?;
+                    // The renew names every role this session still holds: the local record the
+                    // prompt hook reads for the coordinator's ask (afk §4).
+                    if let Ok(project) = cort::memory_store::project(&root) {
+                        let coordinates = renewed["roles"].as_array().is_some_and(|roles| {
+                            roles.iter().any(|r| r == cort::role::COORDINATOR)
+                        });
+                        cort::afk_local::record_coordinator(
+                            &cort::data_dir::data_dir(),
+                            &project,
+                            &identity.session,
+                            coordinates,
+                        );
+                    }
+                    Ok(renewed)
+                });
             if background {
                 // The kick also refreshes the local AFK snapshot (§4): one extra read of the
                 // presence table, so a session started before `afk on` learns of it within one
@@ -5650,7 +5784,7 @@ fn cmd_wake_with_ledger(
                 cort::role::validate_session(session).map_err(memory_error)?;
             }
             let source = cort::wake::Source::parse(a.source.as_deref());
-            let cli_wake = match ledger {
+            let mut cli_wake = match ledger {
                 Some(ledger) => {
                     let identity = cort::role_store::Identity::new(session.as_deref(), None, None)
                         .map_err(memory_read_error)?;
@@ -5677,6 +5811,11 @@ fn cmd_wake_with_ledger(
                 ),
             }
             .map_err(role_error)?;
+            // Spent only after this command's output is written (an error above registers
+            // nothing); the seam-path commit runs through the same after-output step.
+            if let Some(ask) = cli_wake.result.ask.take() {
+                set_after_output(Box::new(move || ask.commit()));
+            }
             if let Some(fields) = cort::wake::row_fields(&cli_wake.result).as_object() {
                 for (key, value) in fields {
                     row[key] = value.clone();
@@ -5830,12 +5969,14 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
         } => ("on", quote.is_some(), until.is_some(), format.as_deref()),
         AfkAction::Off { quote, format, .. } => ("off", quote.is_some(), false, format.as_deref()),
         AfkAction::Status { format } => ("status", false, false, format.as_deref()),
+        AfkAction::MaybeBack { format, .. } => ("maybe-back", false, false, format.as_deref()),
     };
     usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "error").to_string();
     let format = resolve_fmt(format_raw)?;
     // Bounds and the --until parse need no network, so they are refused here, before the
     // store opens the ledger: an unconfigured machine answers them as itself.
     let session_default;
+    let mut period_over = false;
     let before_ns = cort::afk_snapshot::now_ns();
     let status = match a.action {
         AfkAction::On {
@@ -5890,6 +6031,45 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
                 .map_err(afk_error)?
         }
         AfkAction::Status { format: _ } => cort::afk_store::status().map_err(memory_read_error)?,
+        AfkAction::MaybeBack {
+            session,
+            prompt_sha256,
+            away_id,
+            harness,
+            format: _,
+        } => {
+            let session = cort::handoff::normalize_identity("session", &session)
+                .map_err(|message| CortError::new("afk_session", json!({ "message": message })))?;
+            if prompt_sha256.len() != 64 || !prompt_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CortError::new(
+                    "afk_prompt_sha256",
+                    json!({"message": "--prompt-sha256 is the prompt's sha256: 64 hex characters"}),
+                ));
+            }
+            let away_id = away_id.trim();
+            if away_id.is_empty()
+                || away_id.len() > 64
+                || !away_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(CortError::new(
+                    "afk_away_id",
+                    json!({"message": "--away-id is the id of the away event the hook saw: non-empty, at most 64 letters, digits, '-' or '_'"}),
+                ));
+            }
+            let written = cort::afk_store::maybe_back(
+                Some(&session),
+                harness.as_deref(),
+                &prompt_sha256,
+                away_id,
+            )
+            .map_err(afk_error)?;
+            if written.period_over {
+                period_over = true;
+            }
+            written.status
+        }
     };
 
     // Every successful verb refreshes the local snapshot (§4): the status a write just
@@ -5901,18 +6081,30 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
         cort::afk_snapshot::now_ns()
     };
     cort::afk_snapshot::persist(&status, as_of_ns);
-    usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "ok").to_string();
+    // A delayed child whose period is over wrote nothing and still exits 0: the output and
+    // the row say `period_over` instead of `ok`.
+    let outcome = if period_over { "period_over" } else { "ok" };
+    usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, outcome).to_string();
     if format == Format::Lean {
+        let lean = if period_over {
+            format!("{}period_over\n", status.render_lean())
+        } else {
+            status.render_lean()
+        };
         Ok(Emit {
             render_command: Some("afk-lean"),
             format,
-            payload: json!({"lean": status.render_lean()}),
+            payload: json!({"lean": lean}),
         })
     } else {
+        let mut payload = status.payload();
+        if period_over {
+            payload["outcome"] = json!("period_over");
+        }
         Ok(Emit {
             render_command: Some("afk-status"),
             format,
-            payload: status.payload(),
+            payload,
         })
     }
 }

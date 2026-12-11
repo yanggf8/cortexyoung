@@ -665,3 +665,658 @@ fn nudge_refuses_symlinked_marker_storage_and_failed_writes_are_silent() {
     assert_eq!(at(root.path(), &repo, 9 * MIB), None);
     assert_eq!(outcomes(root.path()).last().unwrap()["zoneout_nudged"], 0);
 }
+
+// ---- a3: return detection and the coordinator line ----
+
+use cort::afk::{self, EventKind, PresenceEvent};
+use cort::afk_local::{self, MaybeBackSpawner, PromptInput};
+
+fn presence(id: &str, kind: EventKind, at_ns: i128) -> PresenceEvent {
+    PresenceEvent {
+        id: id.into(),
+        kind,
+        at_ns,
+        until_ns: None,
+        note: None,
+        quote: None,
+        host: None,
+        session: None,
+        harness: None,
+        prompt_sha256: None,
+    }
+}
+
+/// An AFK snapshot for the period `away`, stamped `age_ns` ago.
+fn afk_snapshot_at(data: &Path, away: &str, maybe_back: bool, age_ns: i128) {
+    let now = now_ns();
+    // Later periods have later events, as in the real append-only table.
+    let at = now - 60_000_000_000 + i128::from(away.as_bytes()[away.len() - 1]);
+    let mut events = vec![presence(away, EventKind::Away, at)];
+    if maybe_back {
+        events.push(presence("maybe00000000001", EventKind::MaybeBack, at + 1));
+    }
+    cort::afk_snapshot::write(data, &afk::fold(events, now), now - age_ns).unwrap();
+}
+
+#[derive(Default)]
+struct Spawns(Vec<(String, String, String, String)>);
+
+impl MaybeBackSpawner for Spawns {
+    fn spawn(
+        &mut self,
+        session: &str,
+        sha: &str,
+        away_id: &str,
+        harness: &str,
+    ) -> std::io::Result<()> {
+        self.0
+            .push((session.into(), sha.into(), away_id.into(), harness.into()));
+        Ok(())
+    }
+}
+
+fn on_prompt(
+    data: &Path,
+    session: &str,
+    prompt: &str,
+    spawner: &mut dyn MaybeBackSpawner,
+) -> afk_local::PromptAfk {
+    on_prompt_env(data, session, prompt, Some("cli"), None, spawner)
+}
+
+fn on_prompt_env(
+    data: &Path,
+    session: &str,
+    prompt: &str,
+    entrypoint: Option<&str>,
+    wake_claim: Option<&str>,
+    spawner: &mut dyn MaybeBackSpawner,
+) -> afk_local::PromptAfk {
+    afk_local::on_prompt(
+        data,
+        &PromptInput {
+            session: Some(session),
+            prompt,
+            harness: "claude-code",
+            entrypoint,
+            wake_claim,
+        },
+        || Some("proj".to_string()),
+        now_ns(),
+        spawner,
+    )
+}
+
+const ABC_SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn unprefixed_prompt_while_afk_spawns_once_per_period() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    let mut spawns = Spawns::default();
+    let first = on_prompt(&data, "s1", "abc", &mut spawns);
+    assert_eq!(
+        (first.state, first.prefixed, first.spawned),
+        ("afk", false, true)
+    );
+    // The child carries the away id its snapshot saw (fix2 §4).
+    assert_eq!(
+        spawns.0,
+        vec![(
+            "s1".into(),
+            ABC_SHA.into(),
+            "away000000000001".into(),
+            "claude-code".into()
+        )]
+    );
+    // Neither a second prompt nor a second session spawns in the same period.
+    let second = on_prompt(&data, "s1", "abc", &mut spawns);
+    let other = on_prompt(&data, "s2", "still here", &mut spawns);
+    assert!(!second.spawned && second.lines.is_empty());
+    assert!(!other.spawned);
+    assert_eq!(spawns.0.len(), 1);
+    // A new away id is a new period.
+    afk_snapshot_at(&data, "away000000000002", false, 0);
+    assert!(on_prompt(&data, "s1", "abc", &mut spawns).spawned);
+    assert_eq!(spawns.0.len(), 2);
+}
+
+#[test]
+fn not_a_return_prompts_never_spawn() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    let mut spawns = Spawns::default();
+    for prompt in [
+        "[claudecat wake] x",
+        "  [NUC wake] x",
+        "<task-notification>",
+        "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+        "/loop 5m x",
+        "<cross-session-message from=\"uds:/x\">\nhi\n</cross-session-message>",
+    ] {
+        let seen = on_prompt(&data, "s1", prompt, &mut spawns);
+        assert!(
+            seen.prefixed && !seen.spawned && seen.lines.is_empty(),
+            "{prompt}"
+        );
+    }
+    let empty = on_prompt(&data, "s1", "  ", &mut spawns);
+    assert!(!empty.prefixed && !empty.spawned);
+    assert!(spawns.0.is_empty());
+}
+
+#[test]
+fn dispatched_runs_never_spawn_and_cli_unset_or_other_entrypoints_do() {
+    // Each of the two headless marks alone suppresses an otherwise-return prompt.
+    for (entrypoint, wake_claim) in [
+        (Some("sdk-cli"), None),
+        (Some("sdk-cli"), Some("1")),
+        (Some("cli"), Some("0")),
+        (Some("cli"), Some(" 0 ")),
+    ] {
+        let root = temp();
+        let data = root.path().join("data");
+        afk_snapshot_at(&data, "away000000000001", false, 0);
+        let mut spawns = Spawns::default();
+        let seen = on_prompt_env(&data, "s1", "abc", entrypoint, wake_claim, &mut spawns);
+        assert!(
+            seen.headless && !seen.prefixed && !seen.spawned && seen.lines.is_empty(),
+            "{entrypoint:?} {wake_claim:?}"
+        );
+        assert!(spawns.0.is_empty(), "{entrypoint:?} {wake_claim:?}");
+        // `afk_prefixed` keeps its meaning under a headless run.
+        let seen = on_prompt_env(
+            &data,
+            "s1",
+            "[NUC wake] x",
+            entrypoint,
+            wake_claim,
+            &mut spawns,
+        );
+        assert!(
+            seen.headless && seen.prefixed && !seen.spawned,
+            "{entrypoint:?}"
+        );
+    }
+    // `cli`, unset, and a made-up non-sdk entrypoint all spawn.
+    for (entrypoint, wake_claim) in [
+        (Some("cli"), None),
+        (None, None),
+        (Some("made-up-entrypoint"), None),
+    ] {
+        let root = temp();
+        let data = root.path().join("data");
+        afk_snapshot_at(&data, "away000000000001", false, 0);
+        let mut spawns = Spawns::default();
+        let seen = on_prompt_env(&data, "s1", "abc", entrypoint, wake_claim, &mut spawns);
+        assert!(
+            !seen.headless && seen.spawned && spawns.0.len() == 1 && seen.lines.len() == 1,
+            "{entrypoint:?} {wake_claim:?}"
+        );
+    }
+}
+
+#[test]
+fn a_headless_run_never_takes_the_coordinators_ask_line() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_local::record_coordinator(&data, "proj", "coord", true);
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    let mut spawns = Spawns::default();
+    // A prompt that would otherwise take the ask line (as in the coordinator test below).
+    let seen = on_prompt_env(
+        &data,
+        "coord",
+        "[NUC wake] x",
+        Some("sdk-cli"),
+        None,
+        &mut spawns,
+    );
+    assert!(seen.headless && seen.lines.is_empty() && seen.ask.is_none());
+    // The ask was not spent: the coordinator's next real prompt still gets it, once (the
+    // library peek spends nothing; committing it is the caller's after-output step, done
+    // here the way `main` does it).
+    let seen = on_prompt(&data, "coord", "[NUC wake] x", &mut Spawns::default());
+    assert_eq!(seen.lines, [ASK]);
+    seen.ask.unwrap().commit();
+    assert!(
+        on_prompt(&data, "coord", "[NUC wake] x", &mut Spawns::default())
+            .lines
+            .is_empty()
+    );
+}
+
+#[test]
+fn present_unknown_and_stale_never_spawn() {
+    let root = temp();
+    let data = root.path().join("data");
+    let mut spawns = Spawns::default();
+    let seen = on_prompt(&data, "s1", "abc", &mut spawns);
+    assert_eq!((seen.state, seen.spawned), ("unknown", false));
+    afk_snapshot_at(&data, "away000000000001", false, 11 * 60_000_000_000);
+    let seen = on_prompt(&data, "s1", "abc", &mut spawns);
+    assert_eq!((seen.state, seen.spawned), ("stale", false));
+    fs::remove_file(data.join("afk-snapshot.json")).unwrap();
+    cort::afk_snapshot::write(&data, &afk::fold(vec![], now_ns()), now_ns()).unwrap();
+    let seen = on_prompt(&data, "s1", "abc", &mut spawns);
+    assert_eq!((seen.state, seen.spawned), ("present", false));
+    assert!(spawns.0.is_empty());
+}
+
+#[test]
+fn a_failed_spawn_leaves_the_period_open() {
+    struct Failing;
+    impl MaybeBackSpawner for Failing {
+        fn spawn(&mut self, _: &str, _: &str, _: &str, _: &str) -> std::io::Result<()> {
+            Err(std::io::Error::other("no"))
+        }
+    }
+    let root = temp();
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    let seen = on_prompt(&data, "s1", "abc", &mut Failing);
+    assert!(!seen.spawned && seen.lines.is_empty());
+    assert!(on_prompt(&data, "s1", "abc", &mut Spawns::default()).spawned);
+}
+
+#[test]
+fn the_may_be_back_line_is_exact_with_known_and_unknown_counts() {
+    let root = temp();
+    let data = root.path().join("data");
+    let mut spawns = Spawns::default();
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    assert_eq!(
+        on_prompt(&data, "s1", "abc", &mut spawns).lines,
+        ["the supervisor may be back (an unprefixed message arrived); open questions unknown: the coordinator confirms, see cort afk status"]
+    );
+    afk_local::write_counts(&data, "proj", Some(2), Some(5), now_ns());
+    afk_snapshot_at(&data, "away000000000002", false, 0);
+    assert_eq!(
+        on_prompt(&data, "s1", "abc", &mut spawns).lines,
+        ["the supervisor may be back (an unprefixed message arrived); 2 open questions here, 5 in all: the coordinator confirms, see cort afk status"]
+    );
+    // One unknown count is not filled in.
+    fs::remove_dir_all(&data).unwrap();
+    afk_local::write_counts(&data, "proj", Some(2), None, now_ns());
+    afk_snapshot_at(&data, "away000000000003", false, 0);
+    assert!(
+        on_prompt(&data, "s1", "abc", &mut spawns).lines[0].contains("; open questions unknown: ")
+    );
+}
+
+const ASK: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
+
+#[test]
+fn only_the_coordinator_gets_the_ask_line_and_only_once_per_period() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_local::record_coordinator(&data, "proj", "coord", true);
+    let ask = |session: &str| {
+        // A not-a-return prompt: the ask line does not depend on who typed. Committing the
+        // peeked ask stands in for the caller's after-output step (fix2 §3).
+        let seen = on_prompt(&data, session, "[NUC wake] x", &mut Spawns::default());
+        let lines = seen.lines;
+        if let Some(ask) = seen.ask {
+            ask.commit();
+        }
+        lines
+    };
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    assert!(ask("coord").is_empty(), "no maybe_back_at yet");
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    assert!(ask("worker").is_empty());
+    assert_eq!(ask("coord"), [ASK]);
+    assert!(ask("coord").is_empty(), "once");
+    afk_snapshot_at(&data, "away000000000002", true, 0);
+    assert_eq!(ask("coord"), [ASK], "a new period asks again");
+    // Losing the lease ends it; another session's record is not removed by a non-holder.
+    afk_snapshot_at(&data, "away000000000003", true, 0);
+    afk_local::record_coordinator(&data, "proj", "worker", false);
+    assert!(afk_local::holds_coordinator(&data, "proj", "coord"));
+    afk_local::record_coordinator(&data, "proj", "coord", false);
+    assert!(ask("coord").is_empty());
+}
+
+#[test]
+fn the_project_is_never_resolved_on_a_non_spawning_prompt() {
+    use std::cell::Cell;
+    let root = temp();
+    let data = root.path().join("data");
+    afk_local::record_coordinator(&data, "proj", "coord", true);
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    let calls = Cell::new(0usize);
+    let run = |session: &str, prompt: &str, spawner: &mut dyn MaybeBackSpawner| {
+        afk_local::on_prompt(
+            &data,
+            &PromptInput {
+                session: Some(session),
+                prompt,
+                harness: "claude-code",
+                entrypoint: Some("cli"),
+                wake_claim: None,
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Some("proj".to_string())
+            },
+            now_ns(),
+            spawner,
+        )
+    };
+    // A worker with a maybe_back pending: no resolution, no ask.
+    let seen = run("worker", "[NUC wake] x", &mut Spawns::default());
+    assert!(seen.lines.is_empty() && seen.ask.is_none());
+    assert_eq!(calls.get(), 0, "a worker resolved the project");
+    // The coordinator being asked: the line shows, still no resolution.
+    let seen = run("coord", "[NUC wake] x", &mut Spawns::default());
+    assert_eq!(seen.lines, [ASK]);
+    assert_eq!(calls.get(), 0, "the ask resolved the project");
+    let ask = seen.ask.expect("the shown line carries its pending ask");
+    // Peeking spent nothing: a second peek still finds the ask.
+    assert!(
+        afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_some(),
+        "the peek spent the ask"
+    );
+    ask.commit();
+    assert!(
+        afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_none(),
+        "the commit did not spend the ask"
+    );
+    // The coordinator already asked (marker spent): again no resolution.
+    let seen = run("coord", "[NUC wake] x", &mut Spawns::default());
+    assert!(seen.lines.is_empty() && seen.ask.is_none());
+    assert_eq!(calls.get(), 0, "an asked coordinator resolved the project");
+    // A spawning prompt resolves exactly once (the counts line), in a fresh period whose
+    // snapshot carries no maybe_back yet.
+    afk_snapshot_at(&data, "away000000000002", false, 0);
+    let seen = run("s1", "abc", &mut Spawns::default());
+    assert!(seen.spawned);
+    assert_eq!(calls.get(), 1, "a spawning prompt resolves once");
+}
+
+#[test]
+fn a_prompt_records_shown_reminder_keys_and_spends_the_ask_in_one_run() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let data = root.path().join("data");
+    seed(
+        &data,
+        &repo,
+        now_ns(),
+        vec![overdue_add(now_ns() - 2 * DAY)],
+    );
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
+    afk_local::record_coordinator(&data, &project, "coord", true);
+    let first = run(root.path(), &payload(&repo, "coord"));
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let text = context(&first).expect("the reminder and the ask");
+    assert!(text.contains("Reboot the NUC"), "{text}");
+    assert!(text.contains(ASK), "{text}");
+    // Both after-output writes landed: the shown key and the spent ask.
+    let shown = cort::remind_snapshot::read_shown(&data, "coord");
+    assert_eq!(shown.len(), 1, "the shown key was lost: {shown:?}");
+    assert!(afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_none());
+    let second = run(root.path(), &payload(&repo, "coord"));
+    assert!(second.stdout.is_empty(), "{second:?}");
+}
+
+fn run_seam(root: &Path, args: &[&str], stdin: &str) -> std::process::Output {
+    run_seam_env(root, args, stdin, Some("cli"), None)
+}
+
+/// As [`run_seam`], with the two AFK-headless variables set explicitly: a test run inside a
+/// dispatched session inherits `CORT_WAKE_CLAIM=0` (and an `sdk-` entrypoint), so neither may
+/// leak in and make a test pass or fail by accident.
+fn run_seam_env(
+    root: &Path,
+    args: &[&str],
+    stdin: &str,
+    entrypoint: Option<&str>,
+    wake_claim: Option<&str>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cort"));
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("CORT_MEMORY_DIR", root.join("data"))
+        .env("CORT_CACHE_DIR", root.join("cache"))
+        .env("CORT_MACHINE_ID", "self")
+        .env("CORT_TEST_WAKE_SQLITE_DB", root.join("presence.db"));
+    match entrypoint {
+        Some(value) => {
+            command.env("CLAUDE_CODE_ENTRYPOINT", value);
+        }
+        None => {
+            command.env_remove("CLAUDE_CODE_ENTRYPOINT");
+        }
+    }
+    match wake_claim {
+        Some(value) => {
+            command.env("CORT_WAKE_CLAIM", value);
+        }
+        None => {
+            command.env_remove("CORT_WAKE_CLAIM");
+        }
+    }
+    let mut child = command
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let _ = pipe.write_all(stdin.as_bytes());
+    drop(pipe);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    out
+}
+
+/// The detached child's own `afk` usage rows for `maybe-back`, waiting until `want` finished.
+fn maybe_back_children(root: &Path, want: usize) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let db = rusqlite::Connection::open(root.join("cache/usage.db")).unwrap();
+        let n: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM command_log WHERE command = 'afk' AND args_summary LIKE '%maybe-back%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if n as usize >= want || std::time::Instant::now() > deadline {
+            return n as usize;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn presence_kinds(root: &Path) -> Vec<(String, Option<String>)> {
+    let db = rusqlite::Connection::open(root.join("presence.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT kind, prompt_sha256 FROM supervisor_presence ORDER BY rowid")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn hook_remind_spawns_the_real_maybe_back_child_and_records_counts_only() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    fs::create_dir_all(root.path().join("data")).unwrap();
+    fs::write(
+        root.path().join("data/turso-memory.json"),
+        json!({"url":"https://example.test","token":"test"}).to_string(),
+    )
+    .unwrap();
+    run_seam(root.path(), &["afk", "on", "--quote", "gone"], "");
+    let stdin =
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"s1","cwd":repo,"prompt":"abc"})
+            .to_string();
+    let hook = ["hook-remind", "--harness", "claude-code"];
+    let first = run_seam(root.path(), &hook, &stdin);
+    let text = context(&first).expect("a line");
+    assert!(
+        text.contains("the supervisor may be back (an unprefixed message arrived)"),
+        "{text}"
+    );
+    assert_eq!(maybe_back_children(root.path(), 1), 1);
+    let second = run_seam(root.path(), &hook, &stdin);
+    assert!(second.stdout.is_empty(), "{second:?}");
+    // The hook records the question, never the answer: no `back` row.
+    assert_eq!(
+        presence_kinds(root.path()),
+        vec![
+            ("away".to_string(), None),
+            ("maybe_back".to_string(), Some(ABC_SHA.to_string())),
+        ]
+    );
+    let rows = outcomes(root.path());
+    let fields = |row: &Value| {
+        (
+            row["afk_state"].clone(),
+            row["afk_prefixed"].clone(),
+            row["afk_headless"].clone(),
+            row["afk_maybe_back_spawned"].clone(),
+        )
+    };
+    assert_eq!(
+        fields(&rows[0]),
+        (json!("afk"), json!(0), json!(0), json!(1))
+    );
+    assert_eq!(
+        fields(&rows[1]),
+        (json!("afk"), json!(0), json!(0), json!(0))
+    );
+    assert!(!rows[0].to_string().contains("abc"), "{}", rows[0]);
+
+    let wake = json!({"hook_event_name":"UserPromptSubmit","session_id":"s1","cwd":repo,"prompt":"[NUC wake] x"})
+        .to_string();
+    run_seam(root.path(), &hook, &wake);
+    let rows = outcomes(root.path());
+    assert_eq!(
+        fields(&rows[2]),
+        (json!("afk"), json!(1), json!(0), json!(0))
+    );
+}
+
+#[test]
+fn hook_remind_a_dispatched_run_never_spawns_and_records_headless() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    fs::create_dir_all(root.path().join("data")).unwrap();
+    fs::write(
+        root.path().join("data/turso-memory.json"),
+        json!({"url":"https://example.test","token":"test"}).to_string(),
+    )
+    .unwrap();
+    run_seam(root.path(), &["afk", "on", "--quote", "gone"], "");
+    let stdin =
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"s1","cwd":repo,"prompt":"abc"})
+            .to_string();
+    let hook = ["hook-remind", "--harness", "claude-code"];
+    // An `sdk-cli` dispatch (the `claude -p` interception): no line, no child, no row.
+    let dispatched = run_seam_env(root.path(), &hook, &stdin, Some("sdk-cli"), None);
+    assert!(dispatched.stdout.is_empty(), "{dispatched:?}");
+    assert_eq!(maybe_back_children(root.path(), 0), 0);
+    assert_eq!(
+        presence_kinds(root.path()),
+        vec![("away".to_string(), None)]
+    );
+    let rows = outcomes(root.path());
+    assert_eq!(
+        (
+            rows[0]["afk_state"].clone(),
+            rows[0]["afk_prefixed"].clone(),
+            rows[0]["afk_headless"].clone(),
+            rows[0]["afk_maybe_back_spawned"].clone(),
+        ),
+        (json!("afk"), json!(0), json!(1), json!(0))
+    );
+    // The period was not spent: a `cli` run of the same prompt still spawns.
+    let real = run_seam(root.path(), &hook, &stdin);
+    assert!(context(&real).is_some(), "{real:?}");
+    assert_eq!(maybe_back_children(root.path(), 1), 1);
+    // `CORT_WAKE_CLAIM=0` (a dispatch wrapper) under a `cli` entrypoint is the same: a new
+    // period, no second child, and the row says headless.
+    run_seam(root.path(), &["afk", "on", "--quote", "gone again"], "");
+    let claimed = run_seam_env(root.path(), &hook, &stdin, Some("cli"), Some("0"));
+    assert!(claimed.stdout.is_empty(), "{claimed:?}");
+    assert_eq!(maybe_back_children(root.path(), 1), 1);
+    let rows = outcomes(root.path());
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (
+            last["afk_state"].clone(),
+            last["afk_prefixed"].clone(),
+            last["afk_headless"].clone(),
+            last["afk_maybe_back_spawned"].clone(),
+        ),
+        (json!("afk"), json!(0), json!(1), json!(0))
+    );
+}
+
+#[test]
+fn renew_background_kick_records_and_clears_the_held_coordinator() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("turso-memory.json"),
+        json!({"url":"https://example.test","token":"test"}).to_string(),
+    )
+    .unwrap();
+    let ledger = cort::memory_store::Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(cort::remote::SqliteTransport::open(&root.path().join("presence.db")).unwrap()),
+    )
+    .unwrap();
+    cort::role_store::define_with(
+        &repo,
+        cort::role::DefineArgs {
+            role: "coordinator".into(),
+            ..Default::default()
+        },
+        None,
+        &ledger,
+    )
+    .unwrap();
+    let identity = cort::role_store::Identity::new(Some("s1"), None, None).unwrap();
+    cort::role_store::claim_with(&repo, "coordinator", &identity, None, None, &ledger).unwrap();
+    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
+    let renew = [
+        "role",
+        "renew",
+        "--background",
+        "--session",
+        "s1",
+        "--root",
+        repo.to_str().unwrap(),
+    ];
+    run_seam(root.path(), &renew, "");
+    assert!(afk_local::holds_coordinator(&data, &project, "s1"));
+    cort::role_store::release_with(
+        &repo,
+        "coordinator",
+        &identity,
+        None,
+        None,
+        None,
+        None,
+        &ledger,
+    )
+    .unwrap();
+    run_seam(root.path(), &renew, "");
+    assert!(!afk_local::holds_coordinator(&data, &project, "s1"));
+}

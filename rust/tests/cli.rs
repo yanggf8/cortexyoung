@@ -347,7 +347,10 @@ fn help_for_one_command_answers_with_that_command_alone() {
     assert_eq!(keys(&["impact", "--symbol", "x", "--help"]), ["impact"]);
     assert_eq!(keys(&["zoneout", "--help"]), ["zoneout"]);
     assert_eq!(keys(&["afk", "on", "--help"]), ["on"]);
-    assert_eq!(keys(&["afk", "--help"]), ["off", "on", "status"]);
+    assert_eq!(
+        keys(&["afk", "--help"]),
+        ["maybe-back", "off", "on", "status"]
+    );
     assert!(keys(&["memory", "nonsense", "--help"]).len() > 5);
     assert!(keys(&["--help"]).len() > 5);
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
@@ -393,6 +396,14 @@ fn afk_help_says_present_only_means_nobody_recorded_afk() {
     let line = help["commands"]["on"].as_str().unwrap();
     for needle in ["cort afk on", "--quote", "--until", "--note"] {
         assert!(line.contains(needle), "{needle} missing from {line}");
+    }
+    // The maybe-back child carries its period's away id (fix2 §4).
+    let maybe_back = help["commands"]["maybe-back"].as_str().unwrap();
+    for needle in ["cort afk maybe-back", "--away-id", "--prompt-sha256"] {
+        assert!(
+            maybe_back.contains(needle),
+            "{needle} missing from {maybe_back}"
+        );
     }
     let all = payload(&run_cort(&["--help"], &cwd, &cache));
     assert!(all["commands"]["afk"]

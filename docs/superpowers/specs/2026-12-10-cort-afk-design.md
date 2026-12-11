@@ -1,4 +1,4 @@
-# cort afk: the supervisor is away, and comes back (design, revision 3)
+# cort afk: the supervisor is away, and comes back (design, revision 4)
 
 Requested by NUC (aib claude-code #8542, rulings #8552; reader side catgpu #8550/#8556/#8557). One page; a
 reviewer reads §1-§7, the rest is the test list.
@@ -48,14 +48,24 @@ cort afk status [-f json|lean]
 - **Prefix list:** a prompt whose text starts, after leading whitespace, with an entry of `WAKE_PREFIXES` in
   `rust/src/afk.rs` is never the supervisor. The list is `[claudecat wake]`, `[NUC wake]`, and grows only there
   (NUC #8552 point 1). The hook also never treats a payload that carries no prompt text as a return.
-- **First unprefixed prompt while the snapshot says AFK:** the hook spawns a detached `cort afk maybe-back`
-  (records a `maybe_back` event with this host, session and the prompt's sha256, never its text; once per AFK
-  period, deduplicated in the database by the newest `away` id) and prints one line to this session:
+- **First unprefixed prompt while the snapshot says AFK:** the hook spawns a detached `cort afk maybe-back
+  --away-id <id>` carrying the snapshot's away id (records a `maybe_back` event with this host, session and
+  the prompt's sha256, never its text; once per AFK period, deduplicated in the database by the newest
+  `away` id). The store records only when the newest state event is still that `away`: a child delayed past
+  `off` and a new `on` writes nothing, exits 0 and reports `period_over`, leaving the new period's slot
+  free. The hook prints one line to this session:
   `the supervisor may be back (an unprefixed message arrived); N open questions here, M in all: the coordinator
   confirms, see cort afk status`.
 - **Who asks:** only a session holding the project's `coordinator` lease. Its next recall/wake/remind line says
   `supervisor may be back: ask once "are you back?"; on yes, cort afk off --quote "<their words>", then ask the
   open questions one at a time, most important first, after closing stale ones`. Other sessions keep working.
+  The ask is **spent when shown**: recall, wake and hook-remind peek while rendering and commit the marker
+  only after the output was written, so a watchdog win, a wake error after the peek, or the brief's caps
+  dropping the line spends nothing (two simultaneous outputs may both show the line before either commits;
+  accepted). A headless run (§11.1: `sdk-` entrypoint or `CORT_WAKE_CLAIM=0`) neither shows nor spends it, in
+  recall and wake as in hook-remind. hook-remind decides the ask from local files alone (the asked marker,
+  then any `afk-coordinator/` record naming this session) and resolves the project only for a prompt that
+  spawned, so ordinary prompts cost no git subprocess.
 - **Off:** always `cort afk off --quote`, by an agent recording the supervisor's own words, in the coordinator
   session or any session where the supervisor says they are back. The hook never writes `back` (§7 compares).
 - **Order of questions:** a question with `--blocks` first, then newest activity; no new priority field
@@ -73,8 +83,10 @@ the spec before ship; the design does not guess.
 
 ## 6. Usage rows
 
-`afk` verb rows (`v:1`, `verb`, `quoted`, `until_set`, outcome), and on `hook-remind` rows `afk_state`
-(`afk`/`present`/`unknown`/`stale`), `afk_prefixed` (0/1), `afk_maybe_back_spawned` (0/1). Counts only, never text.
+`afk` verb rows (`v:1`, `verb`, `quoted`, `until_set`, outcome; a `maybe-back` whose period is over records
+outcome `period_over` instead of `ok`), and on `hook-remind` rows `afk_state`
+(`afk`/`present`/`unknown`/`stale`), `afk_prefixed` (0/1), `afk_headless` (0/1: 1 when the entrypoint
+starts `sdk-` or `CORT_WAKE_CLAIM=0`), `afk_maybe_back_spawned` (0/1). Counts only, never text.
 
 ## 7. Choices compared
 
@@ -110,6 +122,10 @@ tests, land, fleet upgrade, then catgpu lands its reader.
 4. When the state cannot be read (§3's read fails, or the hook's snapshot is missing or older than 10 minutes), the
    line says `supervisor: unknown (<reason>)`, never the last AFK seen. The hook treats `unknown` like `present`
    for `maybe_back` (it never spawns on it) and records `afk_state: unknown|stale`.
+   What recall and wake print: an SQL error on the presence statement alone drops the line (§3); a failed whole
+   read prints the existing one-line unavailable notice and no separate `supervisor: unknown` line (a wake that
+   read presence and failed later keeps the AFK line first); `supervisor: unknown (<reason>)` prints only for an
+   undecodable presence row.
 
 ## 11. a0 findings and rulings (cortgpu #8579, NUC #8580)
 
@@ -122,12 +138,31 @@ the same eight keys (`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `
 1. **Not a return** (each with a test whose text is an intercepted one): a `WAKE_PREFIXES` entry; a prompt whose
    text starts `<task-notification>`, or starts `[SYSTEM NOTIFICATION` (NUC's session receives the notification
    wrapped that way, with `<task-notification>` later in the text); a prompt starting `/loop` (a `ScheduleWakeup`
-   replay; the supervisor typing `/loop` is excluded too, a small cost); Stop hook feedback (the automatic wake after
-   compact); a cross-session `SendMessage` message. The last two are intercepted in a3's first step; a kind that
-   cannot be intercepted is listed below as a known false positive instead of guessed.
-2. **Known false positives:** a cron firing (no mark at all); anything a3 could not intercept.
+   replay; the supervisor typing `/loop` is excluded too, a small cost); a prompt starting `<cross-session-message`.
+   Intercepted 2026-12-11 04:53 on mgpu (Claude Code 2.1.341, haiku, temp `--settings`):
+   - A Stop hook block (`{"decision":"block","reason":...}`) makes the session continue but fires **no**
+     `UserPromptSubmit`, only a second `Stop` with `stop_hook_active: true`. It never reaches `hook-remind` and
+     needs no exclusion.
+   - A cross-session `SendMessage` fires `UserPromptSubmit` with the same eight keys; its `prompt` starts
+     `<cross-session-message from="uds:/run/user/1000/cc-socks/10244.sock" from-name="cortgpu" from-mode="prompting">`,
+     then a newline, the text, a newline, `</cross-session-message>`.
+   - Intercepted 2026-12-11 07:2x on i514400RTX4060Ti (Claude Code 2.1.341, haiku, temp `--settings`, run from
+     inside another session): `claude -p "<prompt>"` fires `UserPromptSubmit` with a plain unprefixed prompt and
+     seven keys (no `scratchpad_dir`), and the hook's environment has `CLAUDE_CODE_ENTRYPOINT=sdk-cli`; with the
+     dispatch wrappers' `CORT_WAKE_CLAIM=0` that variable is there too. `claude --bg "<prompt>"` fires it with
+     `CLAUDE_CODE_ENTRYPOINT=cli`, eight keys, nothing that marks it. So an entrypoint starting `sdk-`, or
+     `CORT_WAKE_CLAIM=0` (trimmed), is never a return and never spawns, and such a run never takes the
+     coordinator's ask line; it is recorded as `afk_headless`. Not every non-`cli` entrypoint: a desktop or IDE
+     session can be the supervisor typing.
+2. **Known false positives:** a cron firing (no mark at all); a `claude --bg` start (nothing marks it).
 3. **Typing and Remote Control are not tested with the supervisor:** typed and tmux-typed keys are identical, and a
    phone message outside the exclusion list is "may be back", which is the right answer either way. The first real
    phone return is checked from its record afterwards.
 4. **A false positive costs one question:** in one AFK period the coordinator asks "are you back?" at most once
-   (keyed by the newest `away` id); no answer keeps AFK and nothing asks again.
+   (keyed by the newest `away` id); no answer keeps AFK and nothing asks again. The ask is spent when shown
+   (§4): peeked while rendering, committed only after the output was written, and never shown or spent by a
+   headless run (§11.1) in recall, wake or hook-remind.
+5. **Known gaps:** Kimi is not wired (its prompt field was never intercepted); codex exec showed no
+   `UserPromptSubmit` in the hook lines of this machine's dispatch logs, so nothing is claimed about it; the
+   question counts come from the last session-start recall and have no age limit; `maybe-back` is not retried in
+   the same period if its child cannot reach the database.

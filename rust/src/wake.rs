@@ -337,6 +337,11 @@ pub struct WakeResult {
     /// The supervisor-presence read's tag for the usage row (`afk|present|unknown|dropped`):
     /// counts and closed vocabulary only, never presence text.
     pub afk_line: Option<&'static str>,
+    /// The coordinator ask this brief shows, unspent: the caller (the hook in `main`) commits
+    /// it after its output was written, through the after-output step, so a watchdog win, an
+    /// error after the peek, or the brief's caps dropping the line spends nothing. `None`
+    /// when no line was shown. Never in the usage row or the JSON.
+    pub ask: Option<crate::afk_local::Ask>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -932,6 +937,17 @@ pub fn row_fields(result: &WakeResult) -> Value {
     Value::Object(fields)
 }
 
+/// An unavailable brief whose presence read did succeed keeps the line first and the tag.
+fn with_presence(mut result: WakeResult, seen: Option<&crate::afk::PresenceRead>) -> WakeResult {
+    if let Some(afk) = seen {
+        if let (Some(line), Some(text)) = (afk.line(), result.text.as_mut()) {
+            *text = format!("{line}\n{text}");
+        }
+        result.afk_line = Some(afk.tag());
+    }
+    result
+}
+
 pub fn unavailable(outcome: &'static str) -> WakeResult {
     WakeResult {
         outcome,
@@ -947,6 +963,7 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         related_outcome: None,
         zonein: None,
         afk_line: Some("unknown"),
+        ask: None,
     }
 }
 
@@ -1090,13 +1107,14 @@ pub fn run(
     harness: &str,
     started: Instant,
     transcript_path: Option<&str>,
+    headless: bool,
 ) -> WakeResult {
     let Some(session) = session else {
         return with_source(unavailable("no_session_id"), source);
     };
     // A database that exists and cannot be read still leaves the local note (NUC #8653).
-    let unreadable = |outcome: &'static str| {
-        let mut result = with_source(unavailable(outcome), source);
+    let unreadable = |outcome: &'static str, seen: Option<&crate::afk::PresenceRead>| {
+        let mut result = with_source(with_presence(unavailable(outcome), seen), source);
         let (note, counts) =
             local_note_lines(&crate::data_dir::data_dir(), session, source, harness);
         if let Some(note) = note {
@@ -1111,7 +1129,7 @@ pub fn run(
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
         Ok(None) => return with_source(unavailable("not_configured"), source),
-        Err(_) => return unreadable("failed"),
+        Err(_) => return unreadable("failed", None),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
@@ -1131,9 +1149,10 @@ pub fn run(
                 related_outcome: None,
                 zonein: None,
                 afk_line: Some("unknown"),
+                ask: None,
             }
         }
-        Err(SessionProjectError::Failed(_)) => return unreadable("failed"),
+        Err(SessionProjectError::Failed(_)) => return unreadable("failed", None),
     }
     let transport: Box<dyn Transport> = {
         #[cfg(debug_assertions)]
@@ -1159,7 +1178,7 @@ pub fn run(
                 let inner = match crate::remote::SqliteTransport::open(Path::new(&db_path)) {
                     Ok(inner) => inner,
                     Err(error) => {
-                        return unreadable(failure_outcome(&LedgerError::Remote(error.kind)))
+                        return unreadable(failure_outcome(&LedgerError::Remote(error.kind)), None)
                     }
                 };
                 let delay = std::env::var("CORT_TEST_WAKE_POST_DELAY_MS")
@@ -1179,13 +1198,14 @@ pub fn run(
     };
     let ledger = match Ledger::with_transport(&url, &token, transport) {
         Ok(ledger) => ledger,
-        Err(error) => return unreadable(failure_outcome(&error)),
+        Err(error) => return unreadable(failure_outcome(&error), None),
     };
     let reason = no_claim_reason(
         std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
         std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
     );
     let (trust, trust_invalid) = load_trust();
+    let mut seen = None;
     match wake(
         &ledger,
         root,
@@ -1208,9 +1228,11 @@ pub fn run(
         crate::zonein::SideReads::Live,
         transcript_path,
         false,
+        headless,
+        &mut seen,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => unreadable(failure_outcome(&error)),
+        Err(error) => unreadable(failure_outcome(&error), seen.as_ref()),
     }
 }
 
@@ -1401,6 +1423,7 @@ fn run_with_options(
     seed_base: Option<PathBuf>,
     sides: crate::zonein::SideReads,
 ) -> WakeResult {
+    let mut seen = None;
     match wake(
         ledger,
         root,
@@ -1421,9 +1444,14 @@ fn run_with_options(
         sides,
         None,
         false,
+        false,
+        &mut seen,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
+        Err(error) => with_source(
+            with_presence(unavailable(failure_outcome(&error)), seen.as_ref()),
+            source,
+        ),
     }
 }
 
@@ -1465,6 +1493,8 @@ pub fn run_with_watchdog(
         skipped_sides(),
         None,
         false,
+        false,
+        &mut None,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
@@ -1502,6 +1532,11 @@ pub fn run_cli(
         crate::zonein::SideReads::Live,
         None,
         false,
+        // The edge reads the environment once: a dispatched run never shows or spends the ask.
+        crate::afk_local::is_headless(
+            std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+            std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+        ),
     )
 }
 
@@ -1534,6 +1569,7 @@ pub fn run_cli_with(
         None,
         skipped_sides(),
         None,
+        false,
         false,
     )
 }
@@ -1572,6 +1608,7 @@ pub fn run_cli_with_seed(
         sides,
         None,
         false,
+        false,
     )
 }
 
@@ -1603,6 +1640,7 @@ pub fn run_cli_zonein_with(
         crate::zonein::SideReads::Live,
         None,
         true,
+        false,
     )
 }
 
@@ -1631,6 +1669,7 @@ pub fn run_cli_zonein_with_seed(
         sides,
         None,
         true,
+        false,
     )
 }
 
@@ -1650,6 +1689,7 @@ fn run_cli_inner(
     sides: crate::zonein::SideReads,
     transcript_path: Option<&str>,
     zonein_only: bool,
+    headless: bool,
 ) -> Result<CliWake, LedgerError> {
     if let Some(role) = role {
         role::check_role_name(role)?;
@@ -1677,6 +1717,8 @@ fn run_cli_inner(
         sides,
         transcript_path,
         zonein_only,
+        headless,
+        &mut None,
     )
 }
 
@@ -2705,6 +2747,12 @@ fn wake(
     sides: crate::zonein::SideReads,
     transcript_path: Option<&str>,
     zonein_only: bool,
+    // A dispatched/headless run (read once at the edge): it neither shows nor spends the
+    // coordinator ask line.
+    headless: bool,
+    // Set as soon as the presence read is decoded, so a caller whose wake then fails can still
+    // say what it read.
+    seen: &mut Option<crate::afk::PresenceRead>,
 ) -> Result<CliWake, LedgerError> {
     // Process-start estimate for the related-memory budget when the caller carries no
     // watchdog (the `run_with*` seams): the search then has the whole wake deadline left.
@@ -2802,6 +2850,7 @@ fn wake(
     if let Some(base) = &seed_base {
         afk.persist(base, as_of_ns);
     }
+    *seen = Some(afk.clone());
 
     let cast = role::fold(role_events, now);
     let handoffs = handoff::fold(handoff_events, now);
@@ -2895,6 +2944,19 @@ fn wake(
         }
         _ => cast,
     };
+
+    // The coordinator lease as this hook just saw it, left locally for the prompt hook and
+    // recall, which read no roles (afk §4). A hand-run read-only wake writes nothing.
+    let coordinates = cast
+        .leases
+        .get(COORDINATOR)
+        .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
+        || (role.as_deref() == Some(COORDINATOR)
+            && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }));
+    let ask_base = seed_base.as_ref().filter(|_| !read_only);
+    if let Some(base) = ask_base {
+        crate::afk_local::record_coordinator(base, &project, session, coordinates);
+    }
 
     let held_by_other: Option<&Lease> =
         if matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }) {
@@ -3130,6 +3192,12 @@ fn wake(
     if let Some(call) = &live_board {
         board = call.join(own_seed.as_ref().and_then(|seed| seed.zoned_out_at_ns));
     }
+    let ask = match (ask_base, &afk) {
+        (Some(base), crate::afk::PresenceRead::Known(status)) if !headless => {
+            crate::afk_local::peek_ask_for(base, &project, session, status)
+        }
+        _ => None,
+    };
     let view = View {
         session,
         host: &identity.host,
@@ -3156,8 +3224,13 @@ fn wake(
         item_states: item_states.as_deref(),
         zonein_cmd: zonein_only,
         afk_line: afk.line(),
+        // Peeked last, after the probes, and spent only by the caller's after-output step
+        // once the brief is written: nothing here writes the marker.
+        ask_line: ask.as_ref().map(|_| crate::afk_local::ASK_LINE),
     };
     let brief = render(&view);
+    // The brief's caps may have dropped the line: an unshown ask is unspent.
+    let ask_commit = ask.filter(|_| brief.contains(crate::afk_local::ASK_LINE));
     let json = build_json(&view, source, read_only, &brief);
     // The §7 zonein fields (§12.11): on compact under the gate only. The item state counts
     // and `scan_outcome` ride along only with a stamped seed -- no stamp, no seed, or a
@@ -3196,6 +3269,7 @@ fn wake(
         related_outcome: related.as_ref().map(|r| r.outcome),
         zonein,
         afk_line: Some(afk.tag()),
+        ask: ask_commit,
     };
     Ok(CliWake { json, result })
 }
@@ -3585,6 +3659,8 @@ struct View<'a> {
     zonein_cmd: bool,
     /// The supervisor-presence line (§3), first in the brief when it prints.
     afk_line: Option<String>,
+    /// The coordinator's "are you back?" line (afk §4), right under it.
+    ask_line: Option<&'static str>,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -3883,17 +3959,19 @@ fn assemble(head: Vec<String>, sections: Vec<Section>, tail: Vec<String>) -> Str
             .find(|line| line.starts_with("session: "))
             .cloned()
             .unwrap_or_default();
-        // The presence line heads the brief when it prints, and it is an instruction: keep it.
-        let presence = out.first().filter(|line| line.as_str() != HEADER).cloned();
+        // The presence lines head the brief when they print, and they are instructions: keep them.
+        let presence: Vec<String> = out
+            .iter()
+            .take_while(|line| line.as_str() != HEADER)
+            .cloned()
+            .collect();
         out = vec![
             HEADER.to_string(),
             session_line,
             "wake: the brief did not fit; run cort role who".to_string(),
             POINTER.to_string(),
         ];
-        if let Some(line) = presence {
-            out.insert(0, line);
-        }
+        out.splice(0..0, presence);
     }
     out.join("\n")
 }
@@ -3911,10 +3989,11 @@ fn render(view: &View) -> String {
         lines.extend(seeded_section(view).full);
         return lines.join("\n");
     }
-    let mut head = Vec::with_capacity(4);
+    let mut head = Vec::with_capacity(5);
     if let Some(line) = &view.afk_line {
         head.push(line.clone());
     }
+    head.extend(view.ask_line.map(str::to_string));
     head.push(HEADER.to_string());
     head.push(format!("session: {}", clean(view.session)));
     head.push(format!("host: {}", clean(view.host)));
@@ -4688,6 +4767,25 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_that_does_not_fit_keeps_the_ask_line_under_the_presence_line() {
+        let head = [
+            "supervisor AFK",
+            crate::afk_local::ASK_LINE,
+            HEADER,
+            "session: s",
+        ]
+        .map(String::from)
+        .to_vec();
+        let huge = vec![Section::fixed(vec!["x".repeat(MAX_BYTES)])];
+        let out = assemble(head, huge, vec![POINTER.into()]);
+        let lines: Vec<&str> = out.lines().take(3).collect();
+        assert_eq!(
+            lines,
+            ["supervisor AFK", crate::afk_local::ASK_LINE, HEADER]
+        );
+    }
+
+    #[test]
     fn a_brief_that_does_not_fit_keeps_the_presence_line_first() {
         let huge = || vec![Section::fixed(vec!["x".repeat(MAX_BYTES)])];
         let head = |afk: Option<&str>| {
@@ -4926,6 +5024,7 @@ mod tests {
             item_states: None,
             zonein_cmd: false,
             afk_line: None,
+            ask_line: None,
         };
         let section = related_section(&view);
         assert_eq!(section.full, related.lines);
