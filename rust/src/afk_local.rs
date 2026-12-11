@@ -155,7 +155,7 @@ impl Ask {
     }
 }
 
-/// [`Ask::line`] when eligible, without spending it. Only an AFK state carries an away id and
+/// The [`Ask`] when eligible, without spending it. Only an AFK state carries an away id and
 /// a `maybe_back_at`; `eligible` is the caller's coordinator test (the project's record for a
 /// database read, any record for the prompt hook).
 fn peek_ask(

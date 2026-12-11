@@ -297,6 +297,14 @@ Every successful presence read and every successful `cort afk` verb refreshes th
 `afk-snapshot.json` (session-start recall, wake, `cort afk on|off|status`, and the 5-minute
 `role renew --background` kick); it is a local trigger only, never the truth, and every reader that
 prints the state reads the database.
+While that snapshot says AFK, `hook-remind` (Claude Code and Codex) treats a prompt that is not on the
+machine-sent list (`afk::WAKE_PREFIXES`, `afk::MACHINE_PREFIXES`) as a possible return: once per AFK
+period and machine it spawns a detached `cort afk maybe-back` and prints one line with the open-question
+counts. It never writes a `back`; that is always `cort afk off --quote`. The session holding the
+project's `coordinator` lease is told once per period, by recall, wake or `hook-remind`, to ask "are you
+back?", and that line counts as spent only after it was written out. A dispatched run (entrypoint `sdk-*`
+or `CORT_WAKE_CLAIM=0`) is never a return and never gets the line. The hook stays network-free: the
+child does the one write.
 `Snap` also captures a local-first seed of the session's open background work (a `seed` event in the
 shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
 and `Wake` proposes a default role with one `accept:` line instead of asking the human — an

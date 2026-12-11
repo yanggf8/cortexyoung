@@ -91,7 +91,7 @@ fn usage_value() -> Value {
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
-            "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown; no network; not a verb to type)",
+            "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown, the stale-note nudge, and, while the supervisor is AFK, that they may be back; no network; not a verb to type)",
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
             "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and prints the summary instructions (or nothing when there is no note and no open work); not a verb to type)",
             "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items and seeded items for roles still held, releases held leases, and outputs {}; not a verb to type)",

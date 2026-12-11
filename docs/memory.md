@@ -850,6 +850,25 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `afk-snapshot.json` caches the last successful read as a trigger only, never as truth: recall,
   wake, every successful `cort afk` verb, and the 5-minute `role renew --background` kick write
   it; every reader that prints the state reads the shared database.
+- **May be back.** While the snapshot says AFK, `hook-remind` (Claude Code and Codex; Kimi is not
+  wired) looks at each prompt. One that starts with a machine-sent prefix (`[claudecat wake]`,
+  `[NUC wake]`, `<task-notification>`, `[SYSTEM NOTIFICATION`, `/loop`, `<cross-session-message`), or
+  that carries no text, is not a return. The first other prompt of an AFK period on this machine
+  starts a detached `cort afk maybe-back --session <id> --prompt-sha256 <hash> --away-id <id>` -- the
+  hash, never the text; not a verb to type -- and prints `the supervisor may be back (an unprefixed
+  message arrived); N open questions here, M in all: the coordinator confirms, see cort afk status`
+  (`open questions unknown` when no session-start recall has left the counts here). The child writes
+  one `maybe_back` row per period, and nothing (`period_over`) when its away is no longer the newest
+  state. A `maybe_back` changes no state: only `cort afk off --quote` ends the period.
+  - **Who asks:** recall, wake and `hook-remind` add `supervisor may be back: ask once "are you
+    back?"; ...` for the session that holds the project's `coordinator` lease (remembered in local
+    `afk-coordinator/` files), at most once per period and session, marked as used only after the
+    output was written.
+  - **Dispatched runs** (`CLAUDE_CODE_ENTRYPOINT` starting `sdk-`, as `claude -p` sets, or
+    `CORT_WAKE_CLAIM=0`) are never a return and never get the question.
+  - **Known false positives:** a cron firing and a `claude --bg` prompt carry no mark; each costs at
+    most the one question. The counts are from the last session-start recall and have no age limit,
+    and a child that fails is not retried in that period.
 
 - **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
