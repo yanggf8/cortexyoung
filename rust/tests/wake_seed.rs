@@ -3351,18 +3351,13 @@ fn binary_hook_wake_prints_the_local_note_when_the_config_is_unreadable() {
 fn binary_hook_wake_prints_the_local_note_when_project_resolution_fails() {
     let bin = bin_with_local_note();
     bin.configure("https://127.0.0.1:1");
-    // An origin that resolves to nothing is a failure, not `no_project`: `git remote
-    // get-url origin` succeeds with empty output, which the resolver refuses.
-    let out = Command::new("git")
-        .current_dir(&bin.root)
-        .args(["remote", "set-url", "origin", ""])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // Git itself fails here, and not with "not a git repository": a config line no
+    // version can parse. (An empty origin URL is no such case: git 2.34 prints an empty
+    // line for it, while CI's newer git resolves it to something else.)
+    let config = bin.root.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[broken\n");
+    fs::write(&config, text).unwrap();
     assert_unreadable_note(&bin, "wake: unavailable (failed); run cort role who");
 }
 
