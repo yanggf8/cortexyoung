@@ -131,9 +131,9 @@ pub fn holds_coordinator_anywhere(dir: &Path, session: &str) -> bool {
 }
 
 /// A coordinator ask seen while rendering but not yet spent. The line is spent only by
-/// [`Ask::commit`], which the caller runs after its output was written (the after-output
-/// step): a lost output — the watchdog won, a wake errored after the peek, the brief's caps
-/// dropped the line — spends nothing, and a later run asks again. Two simultaneous outputs
+/// [`Ask::commit`], which the caller runs as soon as stdout took its output: a lost output — a
+/// failed write, the watchdog won, a wake errored after the peek, the brief's caps dropped the
+/// line — spends nothing, and a later run asks again. Two simultaneous outputs
 /// may both show the line before either commits; that is accepted, the marker still lands
 /// exactly once per session and period.
 #[derive(Clone, Debug, PartialEq, Eq)]

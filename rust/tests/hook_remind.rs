@@ -67,8 +67,9 @@ fn run(root: &Path, stdin: &str) -> std::process::Output {
     run_as(root, stdin, "claude-code")
 }
 
-fn run_as(root: &Path, stdin: &str, harness: &str) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cort"))
+fn command(root: &Path, harness: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cort"));
+    command
         .args(["hook-remind", "--harness", harness])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -81,9 +82,12 @@ fn run_as(root: &Path, stdin: &str, harness: &str) -> std::process::Output {
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_as(root: &Path, stdin: &str, harness: &str) -> std::process::Output {
+    let mut child = command(root, harness).spawn().unwrap();
     let mut pipe = child.stdin.take().unwrap();
     let _ = pipe.write_all(stdin.as_bytes());
     drop(pipe);
@@ -693,7 +697,11 @@ fn afk_snapshot_at(data: &Path, away: &str, maybe_back: bool, age_ns: i128) {
     let at = now - 60_000_000_000 + i128::from(away.as_bytes()[away.len() - 1]);
     let mut events = vec![presence(away, EventKind::Away, at)];
     if maybe_back {
-        events.push(presence("maybe00000000001", EventKind::MaybeBack, at + 1));
+        events.push(presence(
+            &afk::maybe_back_id(away),
+            EventKind::MaybeBack,
+            at + 1,
+        ));
     }
     cort::afk_snapshot::write(data, &afk::fold(events, now), now - age_ns).unwrap();
 }
@@ -1061,6 +1069,32 @@ fn a_prompt_records_shown_reminder_keys_and_spends_the_ask_in_one_run() {
     assert!(afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_none());
     let second = run(root.path(), &payload(&repo, "coord"));
     assert!(second.stdout.is_empty(), "{second:?}");
+}
+
+/// The reader of stdout is gone before the hook writes: the ask was never shown, so it is unspent.
+#[test]
+fn an_output_that_could_not_be_written_leaves_the_ask_unspent() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
+    afk_local::record_coordinator(&data, &project, "coord", true);
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let mut child = command(root.path(), "claude-code")
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(payload(&repo, "coord").as_bytes()).unwrap();
+    drop(pipe);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let next = run(root.path(), &payload(&repo, "coord"));
+    assert!(
+        context(&next).is_some_and(|text| text.contains(ASK)),
+        "{next:?}"
+    );
 }
 
 fn run_seam(root: &Path, args: &[&str], stdin: &str) -> std::process::Output {

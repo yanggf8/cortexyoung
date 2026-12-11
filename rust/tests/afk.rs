@@ -124,18 +124,23 @@ fn fold_afk_carries_the_newest_away_and_overdue_only_when_until_is_past() {
     assert!(afk::fold(vec![past], 16).overdue);
 }
 
+/// A `maybe_back` as the store writes it: its id names the period.
+fn maybe_back_of(away_id: &str, at_ns: i128) -> PresenceEvent {
+    event(&afk::maybe_back_id(away_id), EventKind::MaybeBack, at_ns)
+}
+
 #[test]
-fn fold_maybe_back_only_after_the_newest_away_and_only_while_afk() {
-    // A maybe_back before the away, and one after a later back, change nothing.
+fn fold_maybe_back_only_of_the_newest_away_and_only_while_afk() {
+    // Another period's maybe_back, and one after a later back, change nothing.
     let mut away = event("a1", EventKind::Away, 100);
     away.until_ns = Some(1_000);
-    let before = event("m0", EventKind::MaybeBack, 50);
-    let after = event("m1", EventKind::MaybeBack, 150);
+    let before = maybe_back_of("a0", 50);
+    let after = maybe_back_of("a1", 150);
     let status = afk::fold(vec![before.clone(), after.clone(), away.clone()], 200);
     assert!(status.afk);
     assert_eq!(status.maybe_back_at, Some(150));
 
-    // Only a maybe_back before the away: no maybe_back_at at all.
+    // Only another period's maybe_back: no maybe_back_at at all.
     let status = afk::fold(vec![before, away.clone()], 200);
     assert!(status.afk);
     assert_eq!(status.maybe_back_at, None);
@@ -145,10 +150,16 @@ fn fold_maybe_back_only_after_the_newest_away_and_only_while_afk() {
     assert!(!status.afk);
     assert_eq!(status.maybe_back_at, None);
 
-    // The newest of several maybe_backs after the away wins.
-    let later = event("m2", EventKind::MaybeBack, 180);
-    let status = afk::fold(vec![event("a1", EventKind::Away, 100), after, later], 200);
-    assert_eq!(status.maybe_back_at, Some(180));
+    // A child of period a0 that passed its check, stalled, and wrote after a1 began: the later
+    // clock does not make it a1's, and a1's own still counts.
+    let stalled = maybe_back_of("a0", 190);
+    let status = afk::fold(
+        vec![event("a1", EventKind::Away, 100), stalled.clone()],
+        200,
+    );
+    assert_eq!(status.maybe_back_at, None);
+    let status = afk::fold(vec![event("a1", EventKind::Away, 100), after, stalled], 200);
+    assert_eq!(status.maybe_back_at, Some(150));
 }
 
 #[test]
@@ -200,7 +211,7 @@ fn fold_maybe_back_before_the_newest_away_is_ignored() {
     let status = afk::fold(
         vec![
             event("a1", EventKind::Away, 100),
-            event("m1", EventKind::MaybeBack, 150),
+            maybe_back_of("a1", 150),
             newest,
         ],
         300,
@@ -213,9 +224,9 @@ fn fold_maybe_back_before_the_newest_away_is_ignored() {
     let status = afk::fold(
         vec![
             event("a1", EventKind::Away, 100),
-            event("m1", EventKind::MaybeBack, 150),
+            maybe_back_of("a1", 150),
             event("a2", EventKind::Away, 200),
-            event("m2", EventKind::MaybeBack, 250),
+            maybe_back_of("a2", 250),
         ],
         300,
     );
@@ -1489,7 +1500,7 @@ fn typed_text_is_a_return_and_empty_text_never_is() {
 fn away_then_back(away_at: i128, back_at: Option<i128>, maybe_at: Option<i128>) -> Status {
     let mut events = vec![event("away000000000001", EventKind::Away, away_at)];
     if let Some(at) = maybe_at {
-        events.push(event("maybe00000000001", EventKind::MaybeBack, at));
+        events.push(maybe_back_of("away000000000001", at));
     }
     if let Some(at) = back_at {
         events.push(event("back000000000001", EventKind::Back, at));

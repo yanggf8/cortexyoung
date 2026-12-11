@@ -229,17 +229,6 @@ fn stamp(prior: &[PresenceEvent]) -> Result<i128, LedgerError> {
     Ok(at_ns)
 }
 
-/// The `maybe_back` event id for one AFK period, derived from the newest
-/// `away`'s id alone (§4): two concurrent writers after the same `away`
-/// derive the same id — whatever their prompt hash, clock or machine — so
-/// their `INSERT OR IGNORE`s collide in the database and only one row lands.
-fn maybe_back_id(away_id: &str) -> String {
-    let digest = crate::memory::hash(
-        format!("{}\0{away_id}", afk::kind_name(EventKind::MaybeBack)).as_bytes(),
-    );
-    digest[..16].to_string()
-}
-
 fn opt_cell(text: &Option<String>) -> Cell {
     text.as_ref().map_or(Cell::Null, |t| Cell::Text(t.clone()))
 }
@@ -437,7 +426,7 @@ pub fn maybe_back_with(
     // §4 dedupe in the database: the id comes from the away alone, so a
     // concurrent writer's row — landed after this read, with another prompt
     // hash or clock — collides on INSERT OR IGNORE and affected 0 is success.
-    event.id = maybe_back_id(away_id);
+    event.id = afk::maybe_back_id(away_id);
     event.prompt_sha256 = Some(prompt_sha256.to_string());
     write_event(ledger, &event, true)?;
     let mut events = prior;

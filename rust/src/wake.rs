@@ -338,7 +338,7 @@ pub struct WakeResult {
     /// counts and closed vocabulary only, never presence text.
     pub afk_line: Option<&'static str>,
     /// The coordinator ask this brief shows, unspent: the caller (the hook in `main`) commits
-    /// it after its output was written, through the after-output step, so a watchdog win, an
+    /// it as soon as stdout took the output, so a watchdog win, an
     /// error after the peek, or the brief's caps dropping the line spends nothing. `None`
     /// when no line was shown. Never in the usage row or the JSON.
     pub ask: Option<crate::afk_local::Ask>,
@@ -3231,8 +3231,8 @@ fn wake(
         item_states: item_states.as_deref(),
         zonein_cmd: zonein_only,
         afk_line: afk.line(),
-        // Peeked last, after the probes, and spent only by the caller's after-output step
-        // once the brief is written: nothing here writes the marker.
+        // Peeked last, after the probes, and spent only by the caller once stdout took the
+        // brief: nothing here writes the marker.
         ask_line: ask.as_ref().map(|_| crate::afk_local::ASK_LINE),
     };
     let brief = render(&view);

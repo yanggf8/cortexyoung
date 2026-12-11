@@ -305,7 +305,7 @@ While that snapshot says AFK, `hook-remind` (Claude Code and Codex) treats a pro
 machine-sent list (`afk::WAKE_PREFIXES`, `afk::MACHINE_PREFIXES`) as a possible return: once per AFK
 period and machine it spawns a detached `cort afk maybe-back` and prints one line with the open-question
 counts. It never writes a `back`; that is always `cort afk off --quote`. The session holding the
-project's `coordinator` lease is told once per period, by recall, wake or `hook-remind`, to ask "are you
+project's `coordinator` lease is told once per period, by recall, `hook-wake` or `hook-remind`, to ask "are you
 back?", and that line counts as spent only after it was written out. A dispatched run (entrypoint `sdk-*`
 or `CORT_WAKE_CLAIM=0`) is never a return and never gets the line. The hook stays network-free: the
 child does the one write.

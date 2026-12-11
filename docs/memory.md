@@ -865,7 +865,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   (`open questions unknown` when no session-start recall has left the counts here). The child writes
   one `maybe_back` row per period, and nothing (`period_over`) when its away is no longer the newest
   state. A `maybe_back` changes no state: only `cort afk off --quote` ends the period.
-  - **Who asks:** recall, wake and `hook-remind` add `supervisor may be back: ask once "are you
+  - **Who asks:** session-start recall, `hook-wake` and `hook-remind` (not a read-only `cort wake`) add `supervisor may be back: ask once "are you
     back?"; ...` for the session that holds the project's `coordinator` lease (remembered in local
     `afk-coordinator/` files), at most once per period and session, marked as used only after the
     output was written.

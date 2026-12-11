@@ -3473,7 +3473,8 @@ const ASK_LINE: &str = "supervisor may be back: ask once \"are you back?\"; on y
 fn seed_maybe_back(f: &Fixture) {
     let at = now_ns() - 30_000_000_000;
     f.sql(&format!(
-        "INSERT INTO supervisor_presence VALUES ('maybe00000000001', 'maybe_back', {at}, NULL, NULL, NULL, 'host', 'sess', 'claude-code', NULL)"
+        "INSERT INTO supervisor_presence VALUES ('{}', 'maybe_back', {at}, NULL, NULL, NULL, 'host', 'sess', 'claude-code', NULL)",
+        cort::afk::maybe_back_id("away000000000001")
     ));
 }
 

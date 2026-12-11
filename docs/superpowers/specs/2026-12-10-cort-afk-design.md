@@ -65,7 +65,10 @@ cort afk status [-f json|lean]
   accepted). A headless run (§11.1: `sdk-` entrypoint or `CORT_WAKE_CLAIM=0`) neither shows nor spends it, in
   recall and wake as in hook-remind. hook-remind decides the ask from local files alone (the asked marker,
   then any `afk-coordinator/` record naming this session) and resolves the project only for a prompt that
-  spawned, so ordinary prompts cost no git subprocess.
+  spawned, so the ask adds no git subprocess of its own (the reminder pick already resolves the project on
+  every prompt, and did before this). `maybe_back` rows belong to a period by their id, derived from the
+  away's, never by their clock. A hand-run `cort wake` without `--role` and `--claim` is read-only: it neither
+  shows nor spends the ask.
 - **Off:** always `cort afk off --quote`, by an agent recording the supervisor's own words, in the coordinator
   session or any session where the supervisor says they are back. The hook never writes `back` (§7 compares).
 - **Order of questions:** a question with `--blocks` first, then newest activity; no new priority field

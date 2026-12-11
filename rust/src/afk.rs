@@ -215,10 +215,22 @@ fn order(e: &PresenceEvent) -> (i128, &str) {
     (e.at_ns, e.id.as_str())
 }
 
+/// The `maybe_back` event id for one AFK period, derived from the newest
+/// `away`'s id alone (§4): two concurrent writers after the same `away`
+/// derive the same id — whatever their prompt hash, clock or machine — so
+/// their `INSERT OR IGNORE`s collide in the database and only one row lands.
+/// [`fold`] matches on it, so the id is also what ties a `maybe_back` to its period.
+pub fn maybe_back_id(away_id: &str) -> String {
+    let digest =
+        crate::memory::hash(format!("{}\0{away_id}", kind_name(EventKind::MaybeBack)).as_bytes());
+    digest[..16].to_string()
+}
+
 /// Fold every presence event into the current state (§1): the state comes from
 /// the newest `away`/`back` (no such row = present); `maybe_back_at` is the
-/// newest `maybe_back` after that newest `away`, while AFK; an unknown kind is
-/// ignored.
+/// `maybe_back` whose id is derived from that newest `away`, while AFK -- by id and not by
+/// clock, because a child of the previous period may write after this `away` landed; an
+/// unknown kind is ignored.
 pub fn fold(events: Vec<PresenceEvent>, now_ns: i128) -> Status {
     let newest_state = events
         .iter()
@@ -233,10 +245,10 @@ pub fn fold(events: Vec<PresenceEvent>, now_ns: i128) -> Status {
             ..Status::present()
         };
     }
-    let away_order = order(newest);
+    let period = maybe_back_id(&newest.id);
     let maybe_back_at = events
         .iter()
-        .filter(|e| e.kind == EventKind::MaybeBack && order(e) > away_order)
+        .filter(|e| e.kind == EventKind::MaybeBack && e.id == period)
         .map(|e| e.at_ns)
         .max();
     let until = newest.until_ns;

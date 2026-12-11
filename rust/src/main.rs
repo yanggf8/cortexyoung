@@ -2758,11 +2758,8 @@ fn cmd_hook_wake(
             headless,
         )
     };
-    // The ask is spent only after stdout and the usage row, by the after-output step: a
-    // watchdog win parks this path before it, and an error here never registers it.
-    if let Some(ask) = result.ask.take() {
-        set_after_output(Box::new(move || ask.commit()));
-    }
+    // Spent by `main` once stdout took the brief: a watchdog win parks this path before it.
+    set_shown_ask(result.ask.take());
     let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
     row["v"] = json!(1);
     if let Some(fields) = cort::wake::row_fields(&result).as_object() {
@@ -2982,16 +2979,23 @@ static AFTER_OUTPUT: std::sync::Mutex<Option<AfterOutput>> = std::sync::Mutex::n
 
 fn set_after_output(action: AfterOutput) {
     if let Ok(mut slot) = AFTER_OUTPUT.lock() {
-        // Combine, never replace: a run that registers two actions (the shown-set writes and
-        // an AFK ask commit) loses neither.
-        if let Some(previous) = slot.take() {
-            *slot = Some(Box::new(move || {
-                previous();
-                action();
-            }));
-        } else {
-            *slot = Some(action);
-        }
+        *slot = Some(action);
+    }
+}
+
+/// The coordinator ask this run prints (afk §4). Apart from `AFTER_OUTPUT`: it is spent only when
+/// the output was really written, and at once, before any slower write can outlast the watchdog.
+static SHOWN_ASK: std::sync::Mutex<Option<cort::afk_local::Ask>> = std::sync::Mutex::new(None);
+
+fn set_shown_ask(ask: Option<cort::afk_local::Ask>) {
+    if let Ok(mut slot) = SHOWN_ASK.lock() {
+        *slot = ask;
+    }
+}
+
+fn commit_shown_ask() {
+    if let Some(ask) = SHOWN_ASK.lock().ok().and_then(|mut slot| slot.take()) {
+        ask.commit();
     }
 }
 
@@ -3171,11 +3175,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
             let _ = cort::remind_snapshot::append_shown(&data, &id, &keys);
         }));
     }
-    // The coordinator ask is spent only after the output is written; combined with the
-    // shown-keys action above, never replacing it.
-    if let Some(ask) = back.ask {
-        set_after_output(Box::new(move || ask.commit()));
-    }
+    set_shown_ask(back.ask);
     // Reminders, then the supervisor lines, then the nudge, an empty line between.
     let back = (!back.lines.is_empty()).then(|| back.lines.join("\n"));
     let parts: Vec<String> = [pick.text, back, nudge]
@@ -3441,11 +3441,8 @@ fn cmd_hook_recall(
             );
         }));
     }
-    // The coordinator ask, spent after the output alongside the writes above (combined,
-    // never replacing them): only when the line was actually rendered into the block.
-    if let Some(ask) = pending_ask {
-        set_after_output(Box::new(move || ask.commit()));
-    }
+    // Only an ask whose line was rendered into the block.
+    set_shown_ask(pending_ask);
     let payload = content
         .map(|text| {
             if prompt {
@@ -5812,11 +5809,7 @@ fn cmd_wake_with_ledger(
                 ),
             }
             .map_err(role_error)?;
-            // Spent only after this command's output is written (an error above registers
-            // nothing); the seam-path commit runs through the same after-output step.
-            if let Some(ask) = cli_wake.result.ask.take() {
-                set_after_output(Box::new(move || ask.commit()));
-            }
+            set_shown_ask(cli_wake.result.ask.take());
             if let Some(fields) = cort::wake::row_fields(&cli_wake.result).as_object() {
                 for (key, value) in fields {
                     row[key] = value.clone();
@@ -7149,10 +7142,19 @@ fn main() {
             if !background_quiet {
                 if recall_hook || wake_hook || end_hook {
                     let mut stdout = std::io::stdout().lock();
-                    let _ = stdout.write_all(rendered.as_bytes());
-                    let _ = stdout.flush();
+                    if stdout
+                        .write_all(rendered.as_bytes())
+                        .and_then(|()| stdout.flush())
+                        .is_ok()
+                    {
+                        commit_shown_ask();
+                    }
                 } else {
                     print!("{rendered}");
+                    // `print!` may leave the text in the buffer, whose failure at exit is silent.
+                    if std::io::stdout().flush().is_ok() {
+                        commit_shown_ask();
+                    }
                 }
             }
             finish_record(
