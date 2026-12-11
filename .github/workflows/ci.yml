@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, 'ci/**']
   pull_request:
 
 # The repo is pure Rust: the product crate in rust/ and the dev-only eval harness in evals/.
