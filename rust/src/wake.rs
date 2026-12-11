@@ -2782,8 +2782,12 @@ fn wake(
                 let rx = crate::zonein::spawn_scan(path, started);
                 (started, rx)
             });
-            let board_call = (source == Source::Compact && zonein_gate(source, harness))
-                .then(crate::zonein::BoardCall::start);
+            let board_call =
+                (source == Source::Compact && zonein_gate(source, harness)).then(|| {
+                    crate::zonein::BoardCall::start(
+                        watchdog.map(|(started, limit)| started + WAKE_DEADLINE.min(limit)),
+                    )
+                });
             (
                 handle,
                 None,
@@ -3189,6 +3193,9 @@ fn wake(
             None
         };
 
+    // Join after probes: a full 4 s board wait overlaps the pipeline, scan, related recall
+    // and probes, and never reduces the startup checks' budget. Only its unoverlapped tail
+    // delays the brief. The resolved bound reserved both cleanup waits and brief time.
     if let Some(call) = &live_board {
         board = call.join(own_seed.as_ref().and_then(|seed| seed.zoned_out_at_ns));
     }

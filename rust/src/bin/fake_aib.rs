@@ -8,6 +8,7 @@
 //! and `FAKE_AIB_HANG=1` starts a copy of itself (`FAKE_AIB_CHILD=1`, which only sleeps),
 //! writes that child's pid to `FAKE_AIB_PIDFILE`, then sleeps.
 //! `FAKE_AIB_LEAVE_CHILD=1` starts the same child but exits normally, testing wrapper cleanup.
+//! `FAKE_AIB_DELAY_MS=<n>` delays the answer to test configurable timeouts.
 
 use std::io::Write;
 use std::process::Command;
@@ -25,6 +26,12 @@ fn main() {
         std::process::exit(2);
     }
     let hang = std::env::var_os("FAKE_AIB_HANG").is_some();
+    if let Some(ms) = std::env::var("FAKE_AIB_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     if hang || std::env::var_os("FAKE_AIB_LEAVE_CHILD").is_some() {
         // The child inherits this process's group and its stdout pipe, as a wrapper's
         // real client would.

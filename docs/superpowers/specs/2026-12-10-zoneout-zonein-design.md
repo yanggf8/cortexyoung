@@ -408,14 +408,29 @@ line, and the brief never falls to `wake: the brief did not fit`.
 ### 4.2 Board messages *(Q4)*
 
 - **Call:** `aib pending --all-boards --to-me --json`, as a child process in its own process group.
-  - Bound: 2 s. `pending` never marks anything read (board contract, "已讀回條").
+  - Bound: `CORT_ZONEIN_BOARD_TIMEOUT_MS`, default 4000 ms (unset, invalid or 0 uses the default),
+    per NUC #8734. The pure resolver takes configured text and time left. Manual calls cap at 10 s;
+    hook calls use the smaller of wake's 8 s deadline and its watchdog, less 2010 ms:
+    two 500 ms end waits, two 5 ms polls, 300 ms join margin, and the existing 700 ms brief reserve.
+    Under 100 ms useful time starts no call and prints `board: unavailable (timeout)` immediately.
+    Start and join share the resolved bound and one start instant, including thread scheduling time.
+    `pending` never marks anything read (board contract, "已讀回條").
+  - Measurement: `aib pending --all-boards --to cortgpu --json`, 2026-12-11 08:0x,
+    ccr-config 5212002 (parallel fetch), seconds:
+    NUC11i5: 2.20, 2.08, 1.93, 2.01, 1.77, 1.74;
+    i514400RTX4060Ti: 2.48, 1.75, 2.51, 1.56, 1.54, 1.82;
+    Thinkpade15: 0.87, 0.64, 1.35, 2.32, 0.52, 0.87;
+    MacBook-Pro: 1.20, 0.46, 0.48, 0.44, 0.43, 0.45.
+    Before parallel fetch the respective ranges were 5.98–6.27, 5.54–5.95, 2.48–2.91,
+    and 1.35–1.49 s. These readings set the 4 s default; the cleanup reserve is derived
+    from existing code bounds, not a new fleet measurement.
   - Its stdout is read on a reader thread capped at 1 MiB, as `probe.rs` reads a probe's output, but with
     an `overflowed` flag of its own: `probe.rs` silently stops buffering at its cap. An overflowed read
     counts as `bad json` even if the kept bytes happen to parse.
   - **Killing the group:** the board's group id is kept in its own `ACTIVE_BOARD_PGID`, never in
     `probe.rs`'s `ACTIVE_PROBE_PGID`, so a board call and a probe running together never overwrite each
     other's slot. The group is killed in three places:
-    - on the 2 s bound;
+    - on the resolved bound;
     - by the `hook-wake` watchdog, which kills the board group as well as the probe group;
     - by a guard dropped when `hook-wake` returns on any path, early errors included.
   - **No spawn-time race:** one `Mutex<BoardSlot { cancelled: bool, pgid: Option<i32> }>`, shared through
@@ -550,7 +565,7 @@ as "dead" *(Q5)*.
     - The reads overlap the main read rather than follow it:
     - the transcript scan for §4.1. Its read is bounded at **1500 ms** from the thread's start, the
       clock `read_window` is given, as #19's seed thread is;
-    - the board call, bounded at 2 s.
+    - the board call, bounded as §4.2 (default 4 s).
   - **No stray spawns:** no other source and no other harness spawns either.
   - **Seams:** the test seams (`run_with_seed`, `run_cli_with_seed`) take the scan result and the board
     result as inputs and start neither thread. Their callers in `wake_brief.rs` change with them (z3);
@@ -560,11 +575,15 @@ as "dead" *(Q5)*.
       seed join (`SEED_JOIN_DEADLINE`, `wake.rs`: a 1500 ms read plus about 500 ms of measured 16 MiB
       parse in a debug build, plus margin). So the parse of a partial window finishes before the join
       gives up.
-    - A board call not back within 2 s prints `board: unavailable (timeout)`; its group is killed.
+    - A board call not back within its resolved bound prints `board: unavailable (timeout)`;
+      its group is killed. Joining allows the cleanup and join grace reserved in §4.2.
     - A scan that hit its bound uses the lines it read (§4.1) and records `scan_outcome: timeout`. One
       not back even by the join's limit counts as no lines, also `timeout`.
-  - Neither moves `RELATED_MIN_REMAINING` or the probe reserve, since both were started before the read
-    that those budgets follow.
+  - The scan joins before related recall and probes; the board joins after probes. Both start
+    before the database pipeline. A full 4 s board wait therefore consumes no startup-check
+    probe budget; it delays the brief only by the remainder not overlapped with database reads,
+    the scan, related recall and probes (plus bounded cleanup). Neither moves
+    `RELATED_MIN_REMAINING` or the probe reserve.
 - **`cort zonein [--session <id>] [--root <path>] [-f json|lean]`** prints the `note` section and the
   `seeded` section (§4) by hand. It is `cort wake --source compact` reduced to those two sections, through
   the same code:
@@ -585,7 +604,8 @@ as "dead" *(Q5)*.
       `board_pending`/`board_new` unless `board_outcome` is `ok` or `exit_3`. The same rule holds for
       the usage row.
   - Exit 0; a bad argument is an ordinary error, exit 1.
-  - It has no watchdog. The board call keeps its 2 s bound, and the scan its 1500/2500 ms.
+  - It has no watchdog. The board call uses §4.2's setting with a fixed 10 s upper cap,
+    and the scan keeps its 1500/2500 ms.
 - **Lease:** compact renews only (#19 already does). The brief never prints `accept:` for a role this
   session holds (already true: a proposal is computed only for `role: unknown`).
 
@@ -649,7 +669,7 @@ NUC decides cort design (supervisor, 11/14).
 
 - Q1: default, plus the nudge line carries a copyable command template with every field (§3.2).
 - Q2, Q3, Q7: defaults. Q6: default, withdrawn in r2 (§9 R2).
-- Q4: cort may call `aib`, 2 s bound, never marks read, failure is one `unavailable` line.
+- Q4: cort may call `aib`, configurable bound (§4.2), never marks read, failure is one `unavailable` line.
   - Changed: list all unread messages to this name, mark those after zoneout `new`, at most 5 titles plus
     the total (§4.2).
   - cortgpu updates llm4cc on i514400RTX4060Ti (its `aib` had no `pending`): done, #8377.
@@ -783,3 +803,6 @@ ticket's own review checks its part against this section.
     decode counts as no marker and is rewritten. z5's files add `seed_store.rs`.
 11. **`scan_outcome` (§7)** is left out when no scan was attempted: no stamp, no seed, or not a compact.
     `no_path` means a stamped seed had no transcript path.
+12. **Board timing (NUC #8734, 2026-12-11).** §4.2's configurable 4000 ms default supersedes
+    the unmeasured 2 s bound. Keep the board parallel to database reads and probes and join it
+    after probes; reserve cleanup and brief time before wake's deadline, and cap manual calls.

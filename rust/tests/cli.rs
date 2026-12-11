@@ -307,6 +307,9 @@ fn every_spelling_of_help_reaches_the_same_usage_and_none_of_them_is_an_error() 
         assert_eq!(r.code, 0, "{} should exit 0", args.join(" "));
         let p = payload(&r);
         assert_eq!(p["usage"], "cort <command> [options]");
+        assert!(p["env"]["CORT_ZONEIN_BOARD_TIMEOUT_MS"]
+            .as_str()
+            .is_some_and(|text| text.contains("4000") && text.contains("10000")));
         // Removed 2026-10-23 (zero invocations in 30 days); the map must not advertise them.
         for gone in ["context", "struct", "read", "recall"] {
             assert!(p["commands"].get(gone).is_none(), "{gone} is still listed");

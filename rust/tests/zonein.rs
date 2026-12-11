@@ -1675,17 +1675,19 @@ fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
     }
 }
 
-/// A board that never answers (§4.2): the 2 s bound, the timeout line, the whole group dead.
+/// A hanging fake and its child obey the configured bound and leave no live group.
 #[test]
 fn zonein_kills_a_hanging_board_at_its_bound() {
     let mut bin = Bin::new();
     bin.write_local("s1", &bin.stamped_seed());
     let pidfile = bin.hang_board();
+    bin.envs
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
     let started = std::time::Instant::now();
     let payload = bin.zonein_json();
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
         "{elapsed:?}"
     );
     assert!(
@@ -1761,8 +1763,8 @@ fn hook_wake_calls_the_board_only_on_a_claude_code_compact() {
     }
 }
 
-/// The watchdog kills the board group before it ends the process (§4.2): it fires here
-/// before the 2 s bound could.
+/// A watchdog exit remains silent and leaves no board descendants. Its shortened limit
+/// still allows a call to start; the board's own bound now normally kills it first.
 #[cfg(debug_assertions)]
 #[test]
 fn hook_wake_watchdog_kills_the_board_group() {
@@ -1771,7 +1773,9 @@ fn hook_wake_watchdog_kills_the_board_group() {
     bin.ledger();
     bin.write_local("s1", &bin.stamped_seed());
     let pidfile = bin.hang_board();
-    bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "1000".into()));
+    bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "2600".into()));
+    bin.envs
+        .push(("CORT_TEST_WAKE_POST_DELAY_MS", "3000".into()));
     let out = bin.run_stdin(
         &["hook-wake", "--harness", "claude-code"],
         &compact_payload(&bin, "compact"),
@@ -2084,6 +2088,115 @@ fn fake_command(envs: &[(&str, &str)]) -> Command {
         .env_clear()
         .envs(envs.iter().copied());
     command
+}
+
+#[test]
+fn board_timeout_configuration_and_remaining_budget() {
+    use cort::zonein::board_timeout;
+    let ample = Duration::from_secs(60);
+    for raw in [
+        None,
+        Some("bad"),
+        Some("-1"),
+        Some("18446744073709551616"),
+        Some("0"),
+    ] {
+        assert_eq!(board_timeout(raw, ample), Some(Duration::from_secs(4)));
+    }
+    assert_eq!(
+        board_timeout(Some("250"), ample),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(
+        board_timeout(Some("18446744073709551615"), ample),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        board_timeout(Some("9000"), Duration::from_millis(2310)),
+        Some(Duration::from_millis(300))
+    );
+    for left in [
+        Duration::ZERO,
+        Duration::from_millis(2010),
+        Duration::from_millis(2109),
+    ] {
+        assert_eq!(board_timeout(None, left), None);
+    }
+}
+
+#[test]
+fn zonein_accepts_a_board_slower_than_two_seconds() {
+    let mut bin = Bin::new();
+    bin.envs.push(("FAKE_AIB_DELAY_MS", "2800".into()));
+    let started = std::time::Instant::now();
+    let payload = bin.zonein_json();
+    assert!(started.elapsed() >= Duration::from_millis(2800));
+    assert_eq!(payload["counts"]["board_outcome"], "ok", "{payload}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn hook_wake_spent_board_budget_starts_no_call() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.hang_board();
+    // At 2.1 s the watchdog has less than cleanup + brief reserve left.
+    bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "2100".into()));
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "compact"),
+    );
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        printed.contains("board: unavailable (timeout)"),
+        "{printed}"
+    );
+    assert!(
+        !pidfile.exists(),
+        "a nearly spent budget must not start aib"
+    );
+}
+
+#[test]
+fn board_wait_stays_parallel_to_startup_checks() {
+    let mut bin = Bin::new();
+    bin.configure();
+    let ledger = bin.ledger();
+    let marker = bin.root.join("probe-started");
+    let probe = format!("touch '{}'", marker.display());
+    cort::wake_check_store::add_with(
+        &bin.root,
+        cort::wake_check_store::AddArgs {
+            name: "parallel-check".into(),
+            probe: probe.clone(),
+            expect: None,
+            if_missing: None,
+            role: None,
+            harness: None,
+        },
+        &ledger,
+    )
+    .unwrap();
+    cort::probe::Trust::write(
+        &bin.data,
+        &[cort::probe::Trust::hash(&probe)].into_iter().collect(),
+    )
+    .unwrap();
+    bin.envs.push(("FAKE_AIB_DELAY_MS", "3500".into()));
+    let started = SystemTime::now();
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "compact"),
+    );
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.contains("board: 0 pending"), "{printed}");
+    let probe_at = fs::metadata(marker).unwrap().modified().unwrap();
+    assert!(
+        probe_at.duration_since(started).unwrap_or_default() < Duration::from_secs(3),
+        "probe waited for board"
+    );
 }
 
 fn hanging_command(pidfile: &Path) -> Command {

@@ -281,7 +281,11 @@ says `note: none written before this compact` and resume nothing), and on compac
 stamp, the `seeded` section becomes a `zonein` view: each item once
 as `finished <status>`, `running (...)`, `quiet since <HH:MM>` with its `check: tail` line, or `open`
 (wake-ups keep their own line), then board messages from `aib pending --all-boards --to-me --json`
-under a 2 s bound -- at most 5 titles plus the total, `new` for messages after the stamp, or a
+under `CORT_ZONEIN_BOARD_TIMEOUT_MS` (default 4000 ms; unset, invalid or zero uses the default;
+hook calls are cut to wake's remaining deadline less 2010 ms for cleanup, join and brief,
+and manual calls cap at 10 s; under 100 ms useful time starts no call; NUC #8734's 2026-12-11
+parallel-fetch readings on NUC11i5, i514400RTX4060Ti, Thinkpade15 and MacBook-Pro are in the
+zoneout/zonein spec §4.2) -- at most 5 titles plus the total, `new` for messages after the stamp, or a
 `board: unavailable (<reason>)` line when the call is absent, fails, returns bad JSON or times out
 (exit 3 still lists what it returned, in place of the total). Without a stamp the seeded form stays,
 the brief says `during compact: unknown (no zoneout stamp)`, and the board still shows with no `new`

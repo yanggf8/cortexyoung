@@ -4,7 +4,7 @@
 //! seeded sections).
 //!
 //! The board part is an input to the pure renderer. Live paths run `aib pending` under a
-//! two-second bound; seams pass the result so every degraded/full shape is testable
+//! configurable bound; seams pass the result so every degraded/full shape is testable
 //! without spawning `aib`.
 //! The transcript scan is likewise an input ([`ScanInput`]) except on the live paths, where
 //! [`spawn_scan`]/[`join_scan`] run it on a thread bounded at 1500 ms read / 2500 ms join (§6),
@@ -600,12 +600,35 @@ pub fn build_counts(
 // The board (§4.2): one `aib pending` child, its kill slot, and the reading of its answer.
 // ---------------------------------------------------------------------------
 
-/// The board call's bound, from its start.
-pub const BOARD_BOUND: Duration = Duration::from_secs(2);
+/// The board default follows NUC #8734's fleet readings (spec §4.2).
+pub const BOARD_DEFAULT_BOUND: Duration = Duration::from_secs(4);
+/// A manual call has no watchdog, so even an enormous setting has a fixed ceiling.
+pub const BOARD_MANUAL_CAP: Duration = Duration::from_secs(10);
+/// Two end waits (reap and pipe), two polls (deadline and reap overshoot), the
+/// 300 ms join margin, and wake's existing 700 ms brief reserve: 2010 ms total.
+pub const BOARD_FINISH_RESERVE: Duration =
+    BOARD_JOIN_GRACE.saturating_add(crate::wake::WAKE_PROBE_RESERVE);
+
+/// Resolve the configured text against time left, leaving cleanup and brief time intact.
+/// Less than 100 ms of useful work is not worth starting a process.
+pub fn board_timeout(configured: Option<&str>, time_left: Duration) -> Option<Duration> {
+    let configured = configured
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(BOARD_DEFAULT_BOUND);
+    let bound = configured
+        .min(BOARD_MANUAL_CAP)
+        .min(time_left.saturating_sub(BOARD_FINISH_RESERVE));
+    (bound >= Duration::from_millis(100)).then_some(bound)
+}
 /// How much of `aib`'s stdout is kept. Past it the read is drained and counts as `bad json`.
 pub const BOARD_OUTPUT_CAP: usize = 1024 * 1024;
-/// What the join allows past [`BOARD_BOUND`] for the board thread to kill, reap and report.
-const BOARD_JOIN_GRACE: Duration = Duration::from_millis(300);
+/// Reap + pipe waits, both poll overshoots, then the original 300 ms reporting margin.
+const BOARD_JOIN_GRACE: Duration = BOARD_END_GRACE
+    .saturating_mul(2)
+    .saturating_add(BOARD_POLL.saturating_mul(2))
+    .saturating_add(Duration::from_millis(300));
 const BOARD_POLL: Duration = Duration::from_millis(5);
 /// How long a finished child's stdout, and a killed child's reap, are waited for.
 const BOARD_END_GRACE: Duration = Duration::from_millis(500);
@@ -696,7 +719,10 @@ fn aib_command() -> Command {
 /// The whole group is killed on the bound, and again when the leader exits: `aib` is a
 /// wrapper, and nothing it started may outlive the call or hold the pipe.
 pub fn run_board(mut command: Command, slot: &Mutex<BoardSlot>, bound: Duration) -> BoardRun {
-    let deadline = Instant::now() + bound;
+    run_board_until(&mut command, slot, Instant::now() + bound)
+}
+
+fn run_board_until(command: &mut Command, slot: &Mutex<BoardSlot>, deadline: Instant) -> BoardRun {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -710,6 +736,9 @@ pub fn run_board(mut command: Command, slot: &Mutex<BoardSlot>, bound: Duration)
         let mut held = locked(slot);
         if held.cancelled {
             return BoardRun::without_output(BoardEnd::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return BoardRun::without_output(BoardEnd::TimedOut);
         }
         let Ok(child) = command.spawn() else {
             return BoardRun::without_output(BoardEnd::NoAib);
@@ -824,29 +853,49 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 pub(crate) struct BoardCall {
     slot: Arc<Mutex<BoardSlot>>,
     started: Instant,
+    bound: Duration,
     rx: mpsc::Receiver<BoardRun>,
 }
 
 impl BoardCall {
-    pub(crate) fn start() -> BoardCall {
+    /// Resolve once at the call's start. `None` is a manual call with a fixed upper cap.
+    pub(crate) fn start(wake_deadline: Option<Instant>) -> BoardCall {
+        let started = Instant::now();
+        let time_left = wake_deadline.map_or(BOARD_MANUAL_CAP + BOARD_FINISH_RESERVE, |deadline| {
+            deadline.saturating_duration_since(started)
+        });
+        let configured = std::env::var("CORT_ZONEIN_BOARD_TIMEOUT_MS").ok();
+        let bound = board_timeout(configured.as_deref(), time_left);
         let slot = Arc::new(Mutex::new(BoardSlot::default()));
         {
             let mut active = locked(&ACTIVE_BOARD_PGID);
             locked(&slot).cancelled = active.ended;
             active.slot = Some(Arc::clone(&slot));
         }
-        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
-        let theirs = Arc::clone(&slot);
-        std::thread::spawn(move || {
-            let _ = tx.send(run_board(aib_command(), &theirs, BOARD_BOUND));
-        });
-        BoardCall { slot, started, rx }
+        if let Some(bound) = bound {
+            let theirs = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let _ = tx.send(run_board_until(
+                    &mut aib_command(),
+                    &theirs,
+                    started + bound,
+                ));
+            });
+        } else {
+            let _ = tx.send(BoardRun::without_output(BoardEnd::TimedOut));
+        }
+        BoardCall {
+            slot,
+            started,
+            bound: bound.unwrap_or_default(),
+            rx,
+        }
     }
 
     /// The board's answer, `new` marks judged against `stamp_ns`.
     pub(crate) fn join(&self, stamp_ns: Option<i64>) -> BoardView {
-        let wait = (self.started + BOARD_BOUND + BOARD_JOIN_GRACE)
+        let wait = (self.started + self.bound + BOARD_JOIN_GRACE)
             .saturating_duration_since(Instant::now());
         let run = self.rx.recv_timeout(wait).unwrap_or_else(|_| {
             cancel_board(&self.slot);
@@ -1135,7 +1184,7 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
 /// neither `continuing (no role)` nor `snap: none` prints), the scan still run against the
 /// stored transcript path when a stamp is present, then the one `roles:` line.
 fn degraded(session: String, word: &str) -> Outcome {
-    let call = BoardCall::start();
+    let call = BoardCall::start(None);
     let local = crate::seed_store::read_seed(&crate::data_dir::data_dir(), &session)
         .map(|(seed, _bytes)| seed);
     let roles_line = format!("roles: unavailable ({word})");
@@ -1210,6 +1259,27 @@ fn degraded(session: String, word: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_join_uses_the_calls_resolved_bound() {
+        let (tx, rx) = mpsc::channel();
+        let call = BoardCall {
+            slot: Arc::new(Mutex::new(BoardSlot::default())),
+            started: Instant::now() - Duration::from_secs(6),
+            bound: Duration::from_secs(7),
+            rx,
+        };
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = tx.send(BoardRun {
+                end: BoardEnd::Exited(0),
+                stdout: br#"{"boards":[]}"#.to_vec(),
+                overflowed: false,
+            });
+        });
+        assert_eq!(call.join(None).outcome, "ok");
+        sender.join().unwrap();
+    }
 
     #[test]
     fn join_scan_that_never_answers_times_out_with_no_ends() {

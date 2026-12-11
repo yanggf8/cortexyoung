@@ -793,7 +793,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `zonein: finished F, running R, quiet Q, open O, wake-ups W; <board>; cort zonein --session <id>`.
 - **Board messages.** On compact under the same gate, the brief (and `cort zonein`) adds pending
   board mail from one call, `aib pending --all-boards --to-me --json`, in its own process group
-  under a 2 s bound (`zonein::BOARD_BOUND`); `pending` never marks anything read. At most 5 lines,
+  under a configurable bound (`CORT_ZONEIN_BOARD_TIMEOUT_MS`, default 4000 ms; unset, invalid or
+  zero uses the default); `pending` never marks anything read. At most 5 lines,
   `<board> #<id> <author> [new] <title>` (newest first by `created_at`, milliseconds; `[new]` when
   it arrived after the zoneout stamp, and only with a stamp), then a total over **all** messages
   returned, never just the 5 listed: `board: <P> pending (<M> new)` -- `<P>+` when any board's
@@ -805,10 +806,14 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `(exit 3: connection or a board read failed)` -- on exit 3 the messages it did return are still
   listed and this line takes the total's place, since a total would be short -- `(timeout)`,
   `(exit <n>)` or `(bad json)` (output past the 1 MiB cap counts as bad json even if the kept
-  bytes parse). The 2 s bound was written before measurement: `aib pending --all-boards --to-me
-  --json` measured 5.6/5.9 s on i514400RTX4060Ti (mgpu) and 5.0/4.9 s on NUC11i5 on 2026-12-11, so
-  on those machines the line reads `board: unavailable (timeout)`. NUC has ruled the bound becomes
-  configurable later; today it is the code constant, with no environment override.
+  bytes parse). The default follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
+  parallelised fetches (the machine readings are in spec §4.2). The hook cuts the bound to the
+  time left before the smaller of wake's 8 s deadline and its watchdog, reserving 2010 ms:
+  two 500 ms cleanup waits, two 5 ms polls, 300 ms join grace, and 700 ms for the brief.
+  With less than 100 ms of useful call time left it starts no process and prints the timeout
+  line immediately. Manual `cort zonein` and `cort wake` cap the call at 10 s. The board starts
+  before the database pipeline and joins after probes: a full 4 s wait adds at most the
+  unoverlapped remainder (plus cleanup) to the brief and takes no startup-probe budget.
 - **The nudge.** `hook-remind` on Claude Code only keeps the note current. It reads the local seed
   file and a per-session marker (`zoneout-nudge/<sha256(session)>.json` under the memory data
   directory: `note_key` -- the note's `written_at_ns`, or 0 for no note -- `base_bytes`,

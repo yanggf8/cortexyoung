@@ -103,6 +103,7 @@ fn usage_value() -> Value {
         },
         "env": {
             "CORT_CACHE_DIR": "where indexes live (default ~/.cache/cortex-ng)",
+            "CORT_ZONEIN_BOARD_TIMEOUT_MS": "board call timeout in milliseconds (default 4000; unset, invalid or 0 uses default; capped by wake's remaining deadline, manual calls at 10000)",
         },
         "note": "Commands read the project at the cwd unless they take a root argument.",
     })
