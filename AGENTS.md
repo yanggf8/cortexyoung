@@ -212,13 +212,21 @@ including comments that belong to other owners; that is a test, because it was a
 **A third event, recall: `SessionStart` runs `cort hook-recall` for Claude Code and Codex, `UserPromptSubmit` for Kimi** (Claude Code since 2026-10-27; Codex and Kimi payloads intercepted 2026-10-29). Agents did
 not recall the ledger unprompted, so recall is pushed at session start, resume, clear and compaction:
 the active entries for the project go into `additionalContext`, newest first, capped at 20 entries and
-6000 bytes. It also lists other machines' harness notes for the project -- names and hosts
+6000 bytes. Global lessons (#20) join the same pipeline as two more optional reads pushed last -- the
+global ledger and its lifecycle rows, each dropped alone on its SQL error or an undecodable body,
+resent in the unaliased retry under their literal `GLOBAL_PROJECT` binding, and disabled in a notes
+retry when they failed in the same answer -- and render under their own header inside a 1200-byte /
+4-entry sub-cap carved from the same 6000/20: the project share shrinks to 4800 bytes and
+20-minus-globals-shown entries only when at least one global renders, the weekend reserve stays
+charged to the project share, and each global line is labelled `(global, from <origin-id8>, ...)`
+carrying its entry id8 token (2c §2.2.1). SessionStart writes no use rows for them (shown is not
+use). It also lists other machines' harness notes for the project -- names and hosts
 only, never bodies, capped at 15 and 1200 bytes, and labelled unreviewed. Open questions (1500
 bytes) and dated reminders (`cort remind`, 800 bytes, listed from the day before their date, or from
 their instant when filed with a time of day, until closed, placed right after the ledger entries) come from the same pipeline; each of notes,
 questions and reminders is dropped on its own SQL error without taking the others (a dropped
 reminders read still prints one line saying so); a non-SQL error in any statement fails the whole
-read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes. It reads the shared database over the network in one pipeline (plus at most two retries, each
+read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). It reads the shared database over the network in one pipeline (plus at most two retries, each
 only with at least 200 ms remaining: under the unaliased project id when the ledger read fails with
 a SQL error, and without the notes -- and without any optional read that failed in the same answer --
 when a notes statement does) and never writes to it or takes a local lock. The

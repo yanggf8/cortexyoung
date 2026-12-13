@@ -761,7 +761,7 @@ pub fn review_with(
 /// What an `archive`/`drop` command names an entry by: the 8-character prefix when the id is
 /// lowercase hex and no other ledger id starts with it, else the shortest prefix (8 or more) that
 /// is unique, else the full id (a non-hex, imported id is only accepted whole).
-fn id_ref(data: &MemoryLedger, id: &str) -> String {
+pub(crate) fn id_ref(data: &MemoryLedger, id: &str) -> String {
     let hex = id
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));

@@ -1004,6 +1004,20 @@ fn open_questions(questions: &[crate::question::Question]) -> usize {
         .count()
 }
 
+/// The global-lessons read at session start (#20 §4.2): the newest visible cut of
+/// `GLOBAL_PROJECT`'s ledger (hidden entries already removed by its fold), the full ledger its
+/// `id8` tokens resolve against, and that namespace's own lifecycle fold. `lifecycle` is `None`
+/// when the global lifecycle statement was dropped: globals then render with no lifecycle
+/// labels, today's disabled behaviour.
+#[derive(Clone, Debug)]
+pub struct SessionGlobals {
+    pub recall: MemoryRecall,
+    /// Visible globals past the newest-20 cut, before the renderer's own caps.
+    pub omitted: usize,
+    pub ledger: MemoryLedger,
+    pub lifecycle: Option<crate::memory_lifecycle::LifecycleView>,
+}
+
 /// What a session start read: the ledger, other machines' notes, the question bag and the
 /// reminder fold.
 #[derive(Clone, Debug)]
@@ -1028,18 +1042,25 @@ pub struct SessionRecall {
     /// False when the answer came from the unaliased retry, whose `= ?` scope could miss an
     /// `on` or `off` written under another alias id: the lifecycle is then not read at all.
     pub lifecycle_full_scope: bool,
+    /// The global-lessons cut (#20 §4.2); `None` when the globals statement was dropped after
+    /// an SQL error or its bodies did not decode. Read-only like every other block here: it
+    /// writes no use rows (shown is not use, 2c §2.2).
+    pub globals: Option<SessionGlobals>,
 }
 
-/// Read only, one pipeline of five reads -- ledger, notes (two statements), questions,
-/// reminders, lifecycle -- where every statement keeps its own result and every read is decided
+/// Read only, one pipeline of reads -- ledger, notes (two statements), questions,
+/// reminders, lifecycle, presence, every-project questions and globals (two statements,
+/// #20 §4.2) -- where every statement keeps its own result and every read is decided
 /// from that result alone, never by position. The ledger (step zero) is required: an SQL error
 /// there retries the whole pipeline under the unaliased project, and a non-SQL error anywhere
-/// fails the whole recall. Notes, questions, reminders and lifecycle are optional: an SQL error
-/// at a notes step drops the notes and retries without them -- and without the questions,
-/// reminders or lifecycle that failed in the same answer, which are not sent again to fail a
-/// second time -- while an SQL error at the questions, reminders or lifecycle step drops that
-/// one read (`None`), keeps every other result that arrived with it, and never retries. The
-/// lifecycle statement is never sent in the unaliased retry, and no `CREATE` is ever sent: on a
+/// fails the whole recall. Notes, questions, reminders, lifecycle and globals are optional: an
+/// SQL error at a notes step drops the notes and retries without them -- and without the
+/// questions, reminders, lifecycle or globals that failed in the same answer, which are not
+/// sent again to fail a second time -- while an SQL error at the questions, reminders,
+/// lifecycle or globals step drops that one read (`None`), keeps every other result that
+/// arrived with it, and never retries. The lifecycle statement is never sent in the unaliased
+/// retry; the two globals statements bind `GLOBAL_PROJECT` as a literal, alias-independent, so
+/// they are sent in every attempt including that retry. No `CREATE` is ever sent: on a
 /// database without the table the read fails with an SQL error, the normal dropped path. An
 /// optional read is dropped at most once, and every retry is subject to the remaining-budget
 /// rule.
@@ -1062,6 +1083,8 @@ pub fn session_recall_with(
     let mut with_lifecycle = true;
     let mut with_afk = true;
     let mut with_all_questions = true;
+    let mut with_globals = true;
+    let mut with_global_lifecycle = true;
     let mut retried_alias = false;
     let result = loop {
         if crate::remote::RECALL_DEADLINE.saturating_sub(started.elapsed())
@@ -1125,6 +1148,26 @@ pub fn session_recall_with(
             statements.push(Stmt::new(ALL_QUESTIONS, vec![]));
             at
         });
+        // Last, so every earlier step keeps its position (#20 §4.2, the lifecycle precedent).
+        // Both bind `GLOBAL_PROJECT` as a literal: alias-independent, so they are sent in
+        // every attempt including the unaliased retry, unlike the lifecycle statement above.
+        let globals_args = || vec![Cell::Text(global_project().to_string())];
+        let globals_step = with_globals.then(|| {
+            let at = statements.len();
+            statements.push(Stmt::new(
+                "SELECT body FROM project_memory WHERE project = ?",
+                globals_args(),
+            ));
+            at
+        });
+        let globals_lifecycle_step = with_global_lifecycle.then(|| {
+            let at = statements.len();
+            statements.push(Stmt::new(
+                "SELECT body FROM project_memory_lifecycle WHERE project = ?",
+                globals_args(),
+            ));
+            at
+        });
         let results = db.pipeline_each(&statements).map_err(|error| error.kind)?;
         // A non-SQL error in any statement is a whole-recall error, even when an earlier
         // optional statement failed with an SQL error this loop would have answered by
@@ -1147,6 +1190,8 @@ pub fn session_recall_with(
         let lifecycle_sql_failed = sql_failed(lifecycle_step);
         let afk_sql_failed = sql_failed(afk_step);
         let all_questions_sql_failed = sql_failed(all_questions_step);
+        let globals_sql_failed = sql_failed(globals_step);
+        let globals_lifecycle_sql_failed = sql_failed(globals_lifecycle_step);
         // Only SQL failures remain, so the first one's step decides what the loop does about it.
         let Some(step) = results
             .iter()
@@ -1160,6 +1205,8 @@ pub fn session_recall_with(
                 lifecycle_step,
                 afk_step,
                 all_questions_step,
+                globals_step,
+                globals_lifecycle_step,
             );
         };
         match step {
@@ -1184,6 +1231,12 @@ pub fn session_recall_with(
                 if lifecycle_sql_failed {
                     with_lifecycle = false;
                 }
+                if globals_sql_failed {
+                    with_globals = false;
+                }
+                if globals_lifecycle_sql_failed {
+                    with_global_lifecycle = false;
+                }
             }
             // The questions, the reminders or the lifecycle read failed, alone or together:
             // keep the answer; the decode below decides each read from its own result, and
@@ -1192,7 +1245,9 @@ pub fn session_recall_with(
                 || reminders_step.is_some_and(|at| at == step)
                 || lifecycle_step.is_some_and(|at| at == step)
                 || afk_step.is_some_and(|at| at == step)
-                || all_questions_step.is_some_and(|at| at == step) =>
+                || all_questions_step.is_some_and(|at| at == step)
+                || globals_step.is_some_and(|at| at == step)
+                || globals_lifecycle_step.is_some_and(|at| at == step) =>
             {
                 break (
                     results,
@@ -1202,6 +1257,8 @@ pub fn session_recall_with(
                     lifecycle_step,
                     afk_step,
                     all_questions_step,
+                    globals_step,
+                    globals_lifecycle_step,
                 );
             }
             _ => return Err(ErrorKind::Sql.into()),
@@ -1215,6 +1272,8 @@ pub fn session_recall_with(
         lifecycle_step,
         afk_step,
         all_questions_step,
+        globals_step,
+        globals_lifecycle_step,
     ) = result;
     // The ledger read is required: every failure path for it was taken inside the loop, so
     // here it is the result every other read rests on.
@@ -1335,6 +1394,46 @@ pub fn session_recall_with(
         .map_or(crate::afk::PresenceRead::Dropped, |r| {
             crate::afk::PresenceRead::from_rows(&r.rows, now_ns)
         });
+    // Globals are optional like lifecycle: an SQL failure, a non-text cell or a body that
+    // does not decode drops the global block alone (`None`) -- never a `ledger_invalid`,
+    // which exists to protect trust in this project's answer (#20 §4.2). A dropped global
+    // lifecycle statement drops only its labels: the block renders unlifecycle'd.
+    let globals = globals_step
+        .and_then(|at| results.get(at))
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|stmt| {
+            let bodies = stmt
+                .rows
+                .iter()
+                .map(|row| match row.first() {
+                    Some(Cell::Text(body)) => Some(body.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let bodies = merge_bodies(bodies).ok()?;
+            let ledger = ledger_from_bodies(bodies, Scope::Whole).ok()?;
+            let lifecycle = globals_lifecycle_step
+                .and_then(|at| results.get(at))
+                .and_then(|result| result.as_ref().ok())
+                .map(|stmt| {
+                    let read = lifecycle_rows(stmt.rows.clone());
+                    crate::memory_lifecycle::fold(
+                        &ledger,
+                        read.events,
+                        read.unreadable,
+                        now_ns,
+                        None,
+                    )
+                });
+            let (recall, omitted) =
+                memory::recall_ledger_for_hook(&top, &ledger, lifecycle.as_ref());
+            Some(SessionGlobals {
+                recall,
+                omitted,
+                ledger,
+                lifecycle,
+            })
+        });
     Ok(SessionRecall {
         afk,
         recall,
@@ -1347,6 +1446,7 @@ pub fn session_recall_with(
         questions_all,
         lifecycle,
         lifecycle_full_scope: !retried_alias,
+        globals,
     })
 }
 
