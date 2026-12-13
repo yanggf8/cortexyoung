@@ -1129,6 +1129,23 @@ enum MemoryAction {
         #[arg(long, default_value = "project", value_parser = ["project", "global"])]
         scope: String,
     },
+    /// Lift an active project entry to a global lesson: a copy under the global namespace
+    /// with its origin stamped, the origin entry untouched.
+    Globalize {
+        /// Full id or unique lowercase-hex prefix (at least 8 characters).
+        id: String,
+        /// Reshaped claim for the global copy; without it the origin claim is copied
+        /// verbatim, and the origin entry keeps its own claim either way.
+        #[arg(long, value_name = "TEXT")]
+        claim: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// `lean` prints `globalized <new-id8> from <origin-id8>`; `json` (default) the outcome.
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"], conflicts_with = "lean")]
+        format: Option<String>,
+        #[arg(long, conflicts_with = "format")]
+        lean: bool,
+    },
     /// Alias for record with repeated --supersedes.
     ///
     /// `--source` and `--line` anchor the claim together: the `anchor` group is usage-only (the pairing
@@ -4588,6 +4605,36 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 .map_err(memory_ledger_error)?,
             )
         }
+        MemoryAction::Globalize {
+            id,
+            claim,
+            root,
+            format,
+            lean,
+        } => {
+            // §11: the globalize row names the global namespace this write lands in and the
+            // outcome; no claim text, no ids beyond that.
+            usage.args_summary =
+                json!({"v": 1, "verb": "globalize", "outcome": "globalized", "scope": "global"})
+                    .to_string();
+            usage.project_id = Some(cort::memory_store::global_project().to_string());
+            let format = if lean {
+                Format::Lean
+            } else {
+                resolve_fmt(format.as_deref())?
+            };
+            let payload = cort::memory_store::globalize(&root, &id, claim.as_deref())
+                .map_err(memory_ledger_error)?
+                .to_json();
+            if format == Format::Lean {
+                return Ok(Emit {
+                    render_command: Some("memory-list-lean"),
+                    format: Format::Lean,
+                    payload: json!({"lean": cort::memory_store::render_globalize_lean(&payload)}),
+                });
+            }
+            payload
+        }
         MemoryAction::Recall {
             query,
             root,
@@ -7438,6 +7485,51 @@ mod tests {
                 ..
             } if scope == "global"
         ));
+    }
+
+    #[test]
+    fn globalize_parses_id_claim_and_one_format_only() {
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from([
+            "globalize",
+            "abcdef01",
+            "--claim",
+            "reshaped",
+            "-f",
+            "lean",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Globalize {
+                id,
+                claim,
+                format,
+                lean,
+                ..
+            } if id == "abcdef01"
+                && claim.as_deref() == Some("reshaped")
+                && format.as_deref() == Some("lean")
+                && !lean
+        ));
+        let parsed =
+            super::MemoryArgs::try_parse_from(["globalize", "abcdef01", "--lean"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Globalize { lean: true, .. }
+        ));
+        // `-f` and `--lean` are two spellings of one answer; both at once is a usage error.
+        assert!(super::MemoryArgs::try_parse_from([
+            "globalize",
+            "abcdef01",
+            "--lean",
+            "-f",
+            "json",
+        ])
+        .is_err());
+        assert!(
+            super::MemoryArgs::try_parse_from(["globalize", "abcdef01", "-f", "wide"]).is_err()
+        );
     }
 
     #[test]

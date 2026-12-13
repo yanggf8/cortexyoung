@@ -293,7 +293,11 @@ impl Ledger {
         project: &str,
         with_lifecycle: bool,
     ) -> Result<BodiesRead, LedgerError> {
-        let sql = format!("SELECT body FROM project_memory WHERE project IN ({COMPONENT})");
+        // `project` rides along (#20 t2): a component read must be able to name the row's own
+        // stored project, or `globalize` cannot stamp an honest `origin_project` for an entry
+        // visible only through an alias component.
+        let sql =
+            format!("SELECT project, body FROM project_memory WHERE project IN ({COMPONENT})");
         let lifecycle_sql =
             format!("SELECT body FROM project_memory_lifecycle WHERE project IN ({COMPONENT})");
         let arg = || vec![Cell::Text(project.into())];
@@ -315,16 +319,21 @@ impl Ledger {
         let server_rows_read = server_rows_read(&results);
         let memory_rows = results[bodies_at].rows.len();
         let lifecycle = lifecycle_at.map(|at| std::mem::take(&mut results[at].rows));
-        let bodies: Vec<String> = results[bodies_at]
+        let projected: Vec<(String, String)> = results[bodies_at]
             .rows
             .iter()
-            .map(|row| match row.first() {
-                Some(Cell::Text(body)) => Ok(body.clone()),
+            .map(|row| match (row.first(), row.get(1)) {
+                (Some(Cell::Text(project)), Some(Cell::Text(body))) => {
+                    Ok((project.clone(), body.clone()))
+                }
                 _ => Err(LedgerError::Message("invalid remote memory row".into())),
             })
             .collect::<Result<_, _>>()?;
+        let projected = merge_projected_bodies(projected).map_err(LedgerError::Message)?;
+        let bodies: Vec<String> = projected.iter().map(|(_, body)| body.clone()).collect();
         Ok(BodiesRead {
-            bodies: merge_bodies(bodies).map_err(LedgerError::Message)?,
+            bodies,
+            projected,
             lifecycle,
             memory_rows,
             server_rows_read,
@@ -363,6 +372,27 @@ impl Ledger {
     ) -> Result<(MemoryLedger, LifecycleRows), LedgerError> {
         self.read_with_lifecycle_counted(project)
             .map(|read| (read.ledger, read.rows))
+    }
+
+    /// The component read plus, per entry id, the stored project of the row that supplied the
+    /// winning body (#20 t2): `globalize`'s honest `origin_project`.
+    fn read_projected_with_lifecycle(
+        &self,
+        project: &str,
+    ) -> Result<(MemoryLedger, LifecycleRows, BTreeMap<String, String>), LedgerError> {
+        let read = self.read_bodies_with(project, true)?;
+        let ledger = ledger_for_read(read.bodies)?;
+        let mut projects = BTreeMap::new();
+        for (stored, body) in &read.projected {
+            let entry: MemoryEntry = serde_json::from_str(body)
+                .map_err(|e| LedgerError::Message(format!("invalid remote memory row: {e}")))?;
+            projects.insert(entry.id, stored.clone());
+        }
+        Ok((
+            ledger,
+            lifecycle_rows(read.lifecycle.unwrap_or_default()),
+            projects,
+        ))
     }
 
     /// `read_with_lifecycle`, and what the read cost.
@@ -413,9 +443,11 @@ pub(crate) fn lifecycle_rows(rows: Vec<Vec<Cell>>) -> LifecycleRows {
     }
 }
 
-/// What one ledger read returned: merged bodies, and the raw lifecycle rows when asked for.
+/// What one ledger read returned: merged bodies, their supplying rows' stored projects
+/// alongside, and the raw lifecycle rows when asked for.
 struct BodiesRead {
     bodies: Vec<String>,
+    projected: Vec<(String, String)>,
     lifecycle: Option<Vec<Vec<Cell>>>,
     /// Rows the `project_memory` statement returned, before merging.
     memory_rows: usize,
@@ -740,29 +772,45 @@ fn require_committed_source(root: &Path, source: &Path) -> Result<(), String> {
 }
 
 fn merge_bodies(bodies: Vec<String>) -> Result<Vec<String>, String> {
-    let mut groups: BTreeMap<String, Vec<(MemoryEntry, String)>> = BTreeMap::new();
-    for body in bodies {
+    Ok(merge_projected_bodies(
+        bodies
+            .into_iter()
+            .map(|body| (String::new(), body))
+            .collect(),
+    )?
+    .into_iter()
+    .map(|(_, body)| body)
+    .collect())
+}
+
+/// Dedup `(stored project, body)` pairs by entry id, exactly as `merge_bodies` always did:
+/// a collision is two different contents for one id, and the winning body (the most
+/// machine-stamped copy) keeps the stored project of the row that supplied it (#20 t2 —
+/// that project is `globalize`'s `origin_project`, never the caller's aliased id).
+fn merge_projected_bodies(rows: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
+    let mut groups: BTreeMap<String, Vec<(MemoryEntry, String, String)>> = BTreeMap::new();
+    for (project, body) in rows {
         let entry: MemoryEntry =
             serde_json::from_str(&body).map_err(|e| format!("invalid remote memory row: {e}"))?;
         let group = groups.entry(entry.id.clone()).or_default();
-        if group.iter().any(|(_, old)| !same_claim(old, &body)) {
+        if group.iter().any(|(_, _, old)| !same_claim(old, &body)) {
             return Err(format!(
                 "memory id collision: {} is stored under two aliased projects with different content",
                 entry.id
             ));
         }
-        group.push((entry, body));
+        group.push((entry, project, body));
     }
     Ok(groups
         .into_values()
         .filter_map(|group| {
             group
                 .into_iter()
-                .max_by_key(|(entry, _)| {
+                .max_by_key(|(entry, _, _)| {
                     usize::from(entry.recorded_machine.is_some())
                         + usize::from(entry.recorded_machine_source.is_some())
                 })
-                .map(|(_, body)| body)
+                .map(|(_, project, body)| (project, body))
         })
         .collect())
 }
@@ -4388,6 +4436,235 @@ fn record_entry(
     Ok(entry)
 }
 
+/// What `globalize` wrote: the new global entry and the origin it was lifted from (#20 §3).
+#[derive(Debug)]
+pub struct Globalized {
+    pub entry: MemoryEntry,
+    pub origin_project: String,
+    pub origin_id: String,
+    pub origin_key: String,
+}
+
+impl Globalized {
+    /// The verb's JSON answer (§3): `globalized`, the global entry view, and the origin.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "outcome": "globalized",
+            "entry": memory::entry_view(&self.entry),
+            "origin": {
+                "project": self.origin_project,
+                "id": self.origin_id,
+                "key": self.origin_key,
+            },
+        })
+    }
+}
+
+/// `--lean` for `globalize`, one line (§3): `globalized <new-id8> from <origin-id8>`.
+pub fn render_globalize_lean(payload: &Value) -> String {
+    let id8 = |value: &Value| -> String {
+        let id = value.as_str().unwrap_or_default();
+        let short: String = id.chars().take(8).collect();
+        if short.is_empty() {
+            "-".to_string()
+        } else {
+            short
+        }
+    };
+    format!(
+        "globalized {} from {}\n",
+        id8(&payload["entry"]["id"]),
+        id8(&payload["origin"]["id"])
+    )
+}
+
+fn globalize_refuse(code: &'static str, message: String, detail: Value) -> LedgerError {
+    LedgerError::Refused {
+        code,
+        message,
+        detail,
+    }
+}
+
+/// Follow `supersedes`/`resolves` from `id` to the entry that is active now (the lifecycle
+/// verbs' `active_successor` rule, kept here so `globalize` names the same successor).
+fn active_successor_id(data: &MemoryLedger, id: &str) -> Option<String> {
+    let active = memory::active_entries(data);
+    let mut current = id.to_string();
+    for _ in 0..=data.entries.len() {
+        let next = data.entries.iter().find(|entry| {
+            entry.supersedes.as_deref() == Some(current.as_str())
+                || entry.resolves.contains(&current)
+        })?;
+        if active.iter().any(|entry| entry.id == next.id) {
+            return Some(next.id.clone());
+        }
+        current = next.id.clone();
+    }
+    None
+}
+
+pub fn globalize(
+    root: &Path,
+    id: &str,
+    claim_override: Option<&str>,
+) -> Result<Globalized, LedgerError> {
+    globalize_with(root, &Ledger::open()?, id, claim_override)
+}
+
+/// Lift an active project entry to a new global entry (#20 §3): a copy under
+/// `GLOBAL_PROJECT` with the same key and verbatim source fields, the origin entry untouched.
+/// Without `claim_override` the claim is copied verbatim; with it, the global copy carries
+/// the reshaped text and the origin keeps its own. Every refusal is decided before any write
+/// and names its next step.
+pub fn globalize_with(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    claim_override: Option<&str>,
+) -> Result<Globalized, LedgerError> {
+    // A blank override is refused from the arguments alone (`new_entry`'s claim rule).
+    let claim_override = match claim_override {
+        Some(text) if text.trim().is_empty() => {
+            return Err(LedgerError::Message("claim must be nonempty".into()));
+        }
+        Some(text) => Some(text.trim()),
+        None => None,
+    };
+    let caller = project(root)?;
+    let (data, rows, row_projects) = ledger
+        .read_projected_with_lifecycle(&caller)
+        .map_err(not_recorded_read)?;
+    let global = global_project();
+    let full = match resolve_entry_id(&data, id) {
+        Ok(full) => full,
+        Err(ResolveFailure::Missing) => {
+            // Not in the caller's component: it may already be a global entry (§3). An id
+            // absent from both scopes keeps today's resolution refusal, unchanged.
+            let globals = ledger.read(global).map_err(not_recorded_read)?;
+            if let Ok(found) = resolve_entry_id(&globals, id) {
+                let key = globals
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == found)
+                    .map(|entry| entry.key.clone())
+                    .unwrap_or_default();
+                return Err(globalize_refuse(
+                    "memory_already_global",
+                    format!(
+                        "{found} is already a global entry; nothing was written; correct it with `cort memory record --scope global --supersedes {found} …`"
+                    ),
+                    json!({"id": found, "key": key}),
+                ));
+            }
+            return Err(resolve_one(&data, id).unwrap_err());
+        }
+        Err(_) => return Err(resolve_one(&data, id).unwrap_err()),
+    };
+    let origin = data
+        .entries
+        .iter()
+        .find(|entry| entry.id == full)
+        .ok_or_else(|| LedgerError::Message("invalid remote memory row".into()))?
+        .clone();
+    if !memory::active_entries(&data)
+        .iter()
+        .any(|entry| entry.id == full)
+    {
+        let successor = active_successor_id(&data, &full);
+        let named = successor
+            .as_deref()
+            .unwrap_or("an entry the ledger no longer lists");
+        return Err(globalize_refuse(
+            "memory_entry_superseded",
+            format!(
+                "{full} was superseded by {named}; globalize {named} instead; nothing was written"
+            ),
+            json!({"id": full, "successor": successor}),
+        ));
+    }
+    let origin_project = row_projects.get(&full).cloned().ok_or_else(|| {
+        LedgerError::Message(format!("memory {full} has no stored project in the read"))
+    })?;
+    if origin_project == global {
+        return Err(globalize_refuse(
+            "memory_already_global",
+            format!(
+                "{full} is already a global entry; nothing was written; correct it with `cort memory record --scope global --supersedes {full} …`"
+            ),
+            json!({"id": full, "key": origin.key}),
+        ));
+    }
+    // A hidden lesson (archived/dropped/wrong on an enabled project) is not silently
+    // resurrected fleet-wide; an off project's view names no hidden state, as everywhere.
+    let now = crate::remind_store::now_ns()?;
+    let view = crate::memory_lifecycle::fold(&data, rows.events, rows.unreadable, now, None);
+    if let Some(state) = view.state_of(&full).filter(|state| state.is_hidden()) {
+        return Err(globalize_refuse(
+            "memory_entry_hidden",
+            format!(
+                "{full} is hidden (state={}); restore it first, or record fresh at global scope with `cort memory record --scope global …`; nothing was written",
+                state.as_str()
+            ),
+            json!({"id": full, "key": origin.key, "state": state.as_str()}),
+        ));
+    }
+    // `globalize` never supersedes on the author's behalf (§3): an active global under the
+    // same key refuses, naming the global id and the correcting command.
+    let globals = ledger.read(global).map_err(not_recorded_read)?;
+    let active_global: Vec<&MemoryEntry> = memory::active_entries(&globals)
+        .into_iter()
+        .filter(|entry| entry.key == origin.key)
+        .collect();
+    if let Some(existing) = active_global.first() {
+        let active_ids: Vec<&str> = active_global
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        return Err(globalize_refuse(
+            "memory_key_taken",
+            format!(
+                "key {:?} already has an active global entry {}; nothing was written; correct it with `cort memory record --scope global --supersedes {} …`",
+                origin.key, existing.id, existing.id
+            ),
+            json!({"key": origin.key, "existing_id": existing.id, "active_ids": active_ids, "origin_id": full}),
+        ));
+    }
+    let mut entry = origin.clone();
+    if let Some(text) = claim_override {
+        entry.claim = text.to_string();
+    }
+    // A new id is minted (§3): reusing the origin id under `GLOBAL_PROJECT` would make
+    // bare-id lookup across scopes ambiguous forever; `origin_entry` carries the trace.
+    // Source fields are carried verbatim and never revalidated against the caller's cwd.
+    entry.id = digest(&format!(
+        "{}\0{}\0{}\0{}\0{}",
+        entry.key, entry.claim, origin_project, full, now
+    ));
+    entry.supersedes = None;
+    entry.resolves = Vec::new();
+    entry.recorded_at = now.to_string();
+    entry.recorded_machine = Some(usage::machine_id().to_string());
+    entry.recorded_machine_source = Some(usage::machine_id_source().to_string());
+    entry.origin_project = Some(origin_project.clone());
+    entry.origin_entry = Some(full.clone());
+    let _ = ledger.db.execute(CREATE_CHAIN_INDEX, vec![]);
+    ledger.write_checked(
+        global,
+        &entry,
+        "INSERT OR IGNORE INTO project_memory (project, id, body) VALUES (?, ?, ?)",
+        entry_args(global, &entry)?,
+        &[],
+        false,
+    )?;
+    Ok(Globalized {
+        entry,
+        origin_project,
+        origin_id: full,
+        origin_key: origin.key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4566,8 +4843,8 @@ mod tests {
                 body: &[u8],
                 headers: &[(&str, &str)],
             ) -> Result<Vec<u8>, crate::remote::RemoteError> {
-                let read =
-                    String::from_utf8_lossy(body).contains("SELECT body FROM project_memory");
+                let read = String::from_utf8_lossy(body)
+                    .contains("SELECT project, body FROM project_memory");
                 if read && self.snapshot.borrow().replay {
                     self.snapshot.borrow_mut().replay = false;
                     return Ok(self.snapshot.borrow().body.clone().unwrap());

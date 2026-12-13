@@ -1016,6 +1016,209 @@ fn alias_touching_global_project_is_refused() {
 }
 
 #[test]
+fn globalize_copies_verbatim_and_stamps_origin() {
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    // A sourced origin: every source field rides to the global copy verbatim (a2).
+    let origin = f.record("choice", "A claim", None).unwrap();
+    let origin_body = serde_json::to_string(&origin).unwrap();
+    let out = memory_store::globalize_with(f.root(), &f.ledger, &origin.id[..8], None).unwrap();
+    let g = &out.entry;
+    assert_ne!(g.id, origin.id);
+    assert_eq!(out.origin_id, origin.id);
+    assert_eq!(out.origin_key, "choice");
+    assert_eq!(out.origin_project, f.project());
+    assert_eq!(g.key, origin.key);
+    assert_eq!(g.claim, origin.claim);
+    assert_eq!(g.source, origin.source);
+    assert_eq!(g.source_line, origin.source_line);
+    assert_eq!(g.source_sha256, origin.source_sha256);
+    assert_eq!(g.source_line_sha256, origin.source_line_sha256);
+    assert_eq!(g.unsourced, origin.unsourced);
+    assert_eq!(g.supersedes, None);
+    assert!(g.resolves.is_empty());
+    assert_eq!(g.origin_project.as_deref(), Some(f.project().as_str()));
+    assert_eq!(g.origin_entry.as_deref(), Some(origin.id.as_str()));
+    assert!(g.recorded_machine.is_some());
+    assert!(g.recorded_at.parse::<i128>().is_ok());
+    // The origin entry is untouched, byte for byte; the lesson now lives twice.
+    let projects = f.ledger.read(&f.project()).unwrap();
+    assert_eq!(projects.entries.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&projects.entries[0]).unwrap(),
+        origin_body
+    );
+    let globals = f.ledger.read(&global).unwrap();
+    assert_eq!(globals.entries.len(), 1);
+    assert_eq!(globals.entries[0].id, g.id);
+    // The §3 outcome and its lean line.
+    let payload = out.to_json();
+    assert_eq!(payload["outcome"], "globalized");
+    assert_eq!(payload["entry"]["id"], g.id);
+    assert_eq!(payload["origin"]["id"], origin.id);
+    assert_eq!(payload["origin"]["project"], f.project());
+    assert_eq!(payload["origin"]["key"], "choice");
+    assert_eq!(
+        memory_store::render_globalize_lean(&payload),
+        format!("globalized {} from {}\n", &g.id[..8], &origin.id[..8])
+    );
+    // An unsourced origin globalizes verbatim too.
+    let bare = memory_store::record_optional_with(
+        f.root(),
+        "bare",
+        "B claim",
+        None,
+        &[],
+        false,
+        &f.ledger,
+    )
+    .unwrap();
+    let out = memory_store::globalize_with(f.root(), &f.ledger, &bare.id, None).unwrap();
+    assert!(out.entry.unsourced);
+    assert_eq!(out.entry.source, bare.source);
+    assert_eq!(out.entry.source_sha256, bare.source_sha256);
+    assert_eq!(out.entry.source_line_sha256, bare.source_line_sha256);
+    assert_eq!(out.entry.claim, bare.claim);
+}
+
+#[test]
+fn globalize_claim_override_reshapes_only_the_global_copy() {
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let origin = f.record("choice", "one line", None).unwrap();
+    // A blank override is refused before anything is written.
+    for blank in ["", "   "] {
+        assert!(matches!(
+            memory_store::globalize_with(f.root(), &f.ledger, &origin.id, Some(blank)),
+            Err(LedgerError::Message(message)) if message.contains("nonempty")
+        ));
+    }
+    assert!(f.ledger.read(&global).unwrap().entries.is_empty());
+    let out =
+        memory_store::globalize_with(f.root(), &f.ledger, &origin.id, Some("  reshaped claim  "))
+            .unwrap();
+    assert_eq!(out.entry.claim, "reshaped claim");
+    assert_eq!(out.entry.key, origin.key);
+    // The origin entry keeps its own claim, untouched.
+    let projects = f.ledger.read(&f.project()).unwrap();
+    assert_eq!(projects.entries[0].claim, "one line");
+    let globals = f.ledger.read(&global).unwrap();
+    assert_eq!(globals.entries[0].claim, "reshaped claim");
+}
+
+#[test]
+fn globalize_stamps_the_supplying_rows_own_project_under_an_alias() {
+    let f = Fixture::new();
+    let a = f.project();
+    let entry = f.record("choice", "A", None).unwrap();
+    // The row now lives only under "B"; the caller reaches it through the a<->B alias, so
+    // the honest origin_project is "B", never the caller's aliased id `a` (a2).
+    f.sql(&format!(
+        "DELETE FROM project_memory WHERE project = '{a}' AND id = '{}'",
+        entry.id
+    ));
+    f.insert("B", &entry);
+    f.alias(&a, "B");
+    assert_eq!(f.ledger.read(&a).unwrap().entries.len(), 1);
+    let out = memory_store::globalize_with(f.root(), &f.ledger, &entry.id, None).unwrap();
+    assert_eq!(out.origin_project, "B");
+    assert_eq!(out.entry.origin_project.as_deref(), Some("B"));
+    assert_eq!(out.entry.origin_entry.as_deref(), Some(entry.id.as_str()));
+}
+
+#[test]
+fn globalize_refusals_name_their_next_step_and_write_nothing() {
+    use memory_store::RecordScope;
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    // Unknown and malformed ids keep today's resolution refusal.
+    for (id, code) in [
+        ("deadbeef", "memory_id_unknown"),
+        ("not hex!", "memory_id_unknown"),
+    ] {
+        assert!(matches!(
+            memory_store::globalize_with(f.root(), &f.ledger, id, None),
+            Err(LedgerError::Refused { code: c, .. }) if c == code
+        ));
+    }
+    // An ambiguous prefix names its matches.
+    let base = f.record("amb0", "base", None).unwrap();
+    for (suffix, key) in [("a", "amb1"), ("b", "amb2")] {
+        let mut e = base.clone();
+        e.id = format!("abcdef01{}", suffix.repeat(56));
+        e.key = key.into();
+        f.insert(&f.project(), &e);
+    }
+    assert!(matches!(
+        memory_store::globalize_with(f.root(), &f.ledger, "abcdef01", None),
+        Err(LedgerError::Refused { code: "memory_id_ambiguous", detail, .. })
+            if detail["matches"].as_array().is_some_and(|m| m.len() == 2)
+    ));
+    // A superseded id names its successor.
+    let first = f.record("succ", "v1", None).unwrap();
+    let second = f.record("succ", "v2", Some(&first.id)).unwrap();
+    assert!(matches!(
+        memory_store::globalize_with(f.root(), &f.ledger, &first.id, None),
+        Err(LedgerError::Refused { code: "memory_entry_superseded", detail, .. })
+            if detail["successor"] == second.id
+    ));
+    // A key that already has an active global entry refuses `memory_key_taken`, naming the
+    // global id and the correcting command; `globalize` never supersedes for the author.
+    let p = f.record("shared", "P", None).unwrap();
+    let g = memory_store::record_optional_with_scope(
+        f.root(),
+        "shared",
+        "G",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    assert!(matches!(
+        memory_store::globalize_with(f.root(), &f.ledger, &p.id, None),
+        Err(LedgerError::Refused { code: "memory_key_taken", message, detail })
+            if detail["existing_id"] == g.id
+                && message.contains(&g.id)
+                && message.contains("--scope global --supersedes")
+    ));
+    // Globalizing an already-global entry is its own named refusal.
+    assert!(matches!(
+        memory_store::globalize_with(f.root(), &f.ledger, &g.id, None),
+        Err(LedgerError::Refused { code: "memory_already_global", detail, .. })
+            if detail["id"] == g.id
+    ));
+    // Nothing was written by any refusal above: still exactly the one direct global.
+    let globals = f.ledger.read(&global).unwrap();
+    assert_eq!(globals.entries.len(), 1);
+    assert_eq!(globals.entries[0].id, g.id);
+}
+
+#[test]
+fn globalize_refuses_a_hidden_origin() {
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let origin = f.record("choice", "A", None).unwrap();
+    cort::lifecycle_store::switch_with(f.root(), &f.ledger, true, None).unwrap();
+    cort::lifecycle_store::act_with(
+        f.root(),
+        &f.ledger,
+        cort::lifecycle_store::Verb::Archive,
+        &origin.id,
+        cort::lifecycle_store::Release::default(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        memory_store::globalize_with(f.root(), &f.ledger, &origin.id, None),
+        Err(LedgerError::Refused { code: "memory_entry_hidden", message, detail })
+            if detail["state"] == "archived" && message.contains("restore it first")
+    ));
+    assert!(f.ledger.read(&global).unwrap().entries.is_empty());
+}
+
+#[test]
 fn alias_components_are_bidirectional_transitive_and_cycle_safe() {
     let f = Fixture::new();
     let a = f.project();
@@ -1924,7 +2127,7 @@ fn read_with_lifecycle_one_round_trip() {
         let sent = &bodies[0];
         assert!(!sent.contains("CREATE"), "{sent}");
         for needle in [
-            "SELECT body FROM project_memory WHERE project IN (WITH RECURSIVE",
+            "SELECT project, body FROM project_memory WHERE project IN (WITH RECURSIVE",
             "SELECT body FROM project_memory_lifecycle WHERE project IN (WITH RECURSIVE",
         ] {
             assert!(sent.contains(needle), "{needle} missing from {sent}");
