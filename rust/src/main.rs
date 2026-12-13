@@ -1335,12 +1335,17 @@ enum MemoryAction {
         lean: bool,
     },
     /// Entries due for review, oldest first, each with the commands that settle it; --all adds
-    /// hidden entries, superseded entries' events and orphan events. Read-only.
+    /// hidden entries, superseded entries' events and orphan events. Read-only. By default the
+    /// caller's dues merge with the global namespace's enabled dues; --scope global lists the
+    /// global namespace alone.
     Review {
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(long)]
         all: bool,
+        /// List only the global namespace's dues (#20 §6.3's symmetric filter).
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long)]
         lean: bool,
     },
@@ -4757,6 +4762,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Promote,
@@ -4786,6 +4792,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Restore,
@@ -4817,6 +4824,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Archive,
@@ -4851,6 +4859,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Drop,
@@ -4885,6 +4894,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Wrong,
@@ -4917,6 +4927,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &harness,
                 lean,
                 bound,
+                scope.is_some(),
                 cort::lifecycle_store::switch_scoped(
                     &root,
                     state == "on",
@@ -4926,11 +4937,34 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 ),
             );
         }
-        MemoryAction::Review { root, all, lean } => {
+        MemoryAction::Review {
+            root,
+            all,
+            scope,
+            lean,
+        } => {
+            let review_scope = if scope.is_some() {
+                cort::lifecycle_store::ReviewScope::Global
+            } else {
+                cort::lifecycle_store::ReviewScope::Caller
+            };
             usage.args_summary = json!({"v":1,"verb":"review"}).to_string();
             usage.project_id = cort::memory_store::project(&root).ok();
-            let report = cort::lifecycle_store::review(&root, all)
+            let report = cort::lifecycle_store::review_scoped(&root, all, review_scope)
                 .map_err(|e| lifecycle_error("review", e))?;
+            // #20 §11: the review usage row gains the global due count when the global
+            // namespace contributed (and the filter, when it was named). Whole-system
+            // `components` is 2c t4's enumeration field, not this ticket's.
+            {
+                let mut row = json!({"v":1,"verb":"review"});
+                if let Some(n) = report["globals_due"].as_u64() {
+                    row["globals_due"] = json!(n);
+                }
+                if scope.is_some() {
+                    row["scope"] = json!("global");
+                }
+                usage.args_summary = row.to_string();
+            }
             if lean {
                 return Ok(Emit {
                     render_command: Some("memory-list-lean"),
@@ -4973,6 +5007,7 @@ fn lifecycle_scope(
 /// ids, notes and quotes are the user's words and never enter usage.db. `bound_project` is the
 /// namespace the verb bound explicitly (`--project`/`--scope global`), when it named one
 /// validly; otherwise the row keeps naming the caller's project.
+#[allow(clippy::too_many_arguments)]
 fn lifecycle_emit(
     usage: &mut UsageEvent,
     verb: &'static str,
@@ -4980,11 +5015,16 @@ fn lifecycle_emit(
     harness: &Option<String>,
     lean: bool,
     bound_project: Option<String>,
+    scope_global: bool,
     result: Result<Value, cort::memory_store::LedgerError>,
 ) -> Result<Emit, CortError> {
     let mut row = json!({"v": 1, "verb": verb});
     if let Some(h) = harness {
         row["harness_declared"] = json!(h);
+    }
+    // #20 §11: a `--scope global` lifecycle/mark-wrong row names its scope; absent otherwise.
+    if scope_global {
+        row["scope"] = json!("global");
     }
     usage.args_summary = row.to_string();
     usage.project_id = bound_project.or_else(|| cort::memory_store::project(root).ok());
@@ -7500,6 +7540,26 @@ mod tests {
                 ..
             } if scope == "global"
         ));
+    }
+
+    #[test]
+    fn review_scope_global_is_the_only_scope_spelling() {
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from(["review", "--scope", "global"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Review {
+                scope: Some(ref s),
+                ..
+            } if s == "global"
+        ));
+        let parsed = super::MemoryArgs::try_parse_from(["review"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Review { scope: None, .. }
+        ));
+        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "project"]).is_err());
+        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "everywhere"]).is_err());
     }
 
     #[test]

@@ -196,12 +196,15 @@ fn check_quote(quote: Option<&str>) -> Result<(), LedgerError> {
     }
 }
 
-fn off_error() -> LedgerError {
-    refuse(
-        "memory_lifecycle_off",
-        "this project's lifecycle is not switched on; nothing was written; run `cort memory lifecycle on` first",
-        json!({}),
-    )
+fn off_error(global: bool) -> LedgerError {
+    // #20 §5.1: a tier verb bound to the global namespace names the `--scope global` switch
+    // command — the bare form would switch the caller's project, not the namespace it bound.
+    let message = if global {
+        "the global namespace's lifecycle is not switched on; nothing was written; run `cort memory lifecycle on --scope global` first"
+    } else {
+        "this project's lifecycle is not switched on; nothing was written; run `cort memory lifecycle on` first"
+    };
+    refuse("memory_lifecycle_off", message, json!({}))
 }
 
 fn new_event(
@@ -465,7 +468,9 @@ fn act_inner(
     let project = resolve_scope(root, &scope)?;
     let loaded = load(ledger, &project)?;
     if !loaded.view.enabled {
-        return Err(off_error());
+        let global =
+            scope.global || scope.project.as_deref() == Some(crate::memory_store::global_project());
+        return Err(off_error(global));
     }
     let entry = find_active(&loaded.data, id)?;
     let state = loaded
@@ -631,24 +636,57 @@ const STATES: [State; 7] = [
 ];
 
 pub fn review(root: &Path, all: bool) -> Result<Value, LedgerError> {
-    review_with(root, &Ledger::open()?, all, now_ns()?)
+    review_scoped(root, all, ReviewScope::Caller)
 }
 
-/// What is due for review, and how to settle each item. Read-only. A project whose lifecycle is
-/// off answers `lifecycle: "off"` with a what-if: the fold with the epoch set to `now_ns` and
-/// every existing event applied, which is what `cort memory lifecycle on` would place today.
-pub fn review_with(
-    root: &Path,
+pub fn review_scoped(root: &Path, all: bool, scope: ReviewScope) -> Result<Value, LedgerError> {
+    review_with_scope(root, &Ledger::open()?, all, now_ns()?, scope)
+}
+
+/// Which namespaces `cort memory review` lists (#20 §5.3/§6.3, t5): the caller's component
+/// merged with the global namespace's enabled dues (`Caller`, the default), or the global
+/// namespace alone (`Global`, the `--scope global` filter). Whole-system enumeration over
+/// every project is 2c t4's (§6.3's adoption pointer), not this ticket's: no `DISTINCT`
+/// namespace scan happens here, and when 2c t4 lands it generalises the merge below.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewScope {
+    #[default]
+    Caller,
+    Global,
+}
+
+/// One namespace's review, before any merge: the shape today's caller-scoped `review_with`
+/// computed for the caller's project, parameterised by the namespace it read. `due` items
+/// carry their numeric `due_at` beside the JSON so two namespaces merge in the one due order
+/// without re-parsing the rendered timestamps.
+struct NamespaceReview {
+    enabled: bool,
+    epoch_ns: Option<i128>,
+    counts: serde_json::Map<String, Value>,
+    due: Vec<(i128, Value)>,
+    hidden: Vec<Value>,
+    superseded: Vec<Value>,
+    orphans: Vec<Value>,
+    unreadable: usize,
+    entries: usize,
+    what_if: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_namespace(
     ledger: &Ledger,
+    project_id: &str,
     all: bool,
     now_ns: i128,
-) -> Result<Value, LedgerError> {
-    let project = project(root)?;
-    let (data, rows) = ledger.read_with_lifecycle(&project)?;
+    what_if_if_disabled: bool,
+    global: bool,
+) -> Result<NamespaceReview, LedgerError> {
+    let (data, rows) = ledger.read_with_lifecycle(project_id)?;
     let unreadable = rows.unreadable;
     let mut view = fold(&data, rows.events.clone(), unreadable, now_ns, None);
     let enabled = view.enabled;
-    if !enabled {
+    let what_if = !enabled && what_if_if_disabled;
+    if what_if {
         view = fold(&data, rows.events, unreadable, now_ns, Some(now_ns));
     }
     let entries = active_entries(&data);
@@ -663,7 +701,15 @@ pub fn review_with(
     let recorded_utc = |entry: &MemoryEntry| {
         crate::memory_tiers::parse_recorded_ns(&entry.recorded_at).map(crate::memory_tiers::utc_iso)
     };
-    let mut due: Vec<(i128, &MemoryEntry, State)> = entries
+    let label_global = |item: &mut Value, entry: &MemoryEntry| {
+        if global {
+            item["scope"] = json!("global");
+            if let Some(origin) = &entry.origin_project {
+                item["origin_project"] = json!(origin);
+            }
+        }
+    };
+    let mut due_raw: Vec<(i128, &MemoryEntry, State)> = entries
         .iter()
         .filter_map(|e| {
             let s = view.entries.get(&e.id)?;
@@ -672,8 +718,8 @@ pub fn review_with(
                 .then(|| (s.due_at_ns.unwrap_or(i128::MAX), *e, s.state))
         })
         .collect();
-    due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    let items: Vec<Value> = due
+    due_raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let due: Vec<(i128, Value)> = due_raw
         .iter()
         .map(|(due_at, entry, state)| {
             let mut item = json!({
@@ -684,43 +730,35 @@ pub fn review_with(
                 "mentions_user": mentions_user(&entry.key, &entry.claim),
                 "id_ref": id_ref(&data, &entry.id),
                 "commands": if enabled {
-                    commands(&id_ref(&data, &entry.id), entry, *state)
+                    commands(&id_ref(&data, &entry.id), entry, *state, global)
                 } else {
                     Vec::new()
                 },
             });
+            label_global(&mut item, entry);
             if let Some(at) = recorded_utc(entry) {
                 item["recorded_at_utc"] = json!(at);
             }
             if *due_at != i128::MAX {
                 item["due_at_utc"] = json!(crate::memory_tiers::utc_iso(*due_at));
             }
-            item
+            (*due_at, item)
         })
         .collect();
-    let mut out = json!({
-        "lifecycle": if enabled { "on" } else { "off" },
-        "epoch_utc": view.epoch_ns.map(crate::memory_tiers::utc_iso),
-        "counts": counts,
-        "items": items,
-    });
-    if !enabled {
-        out["what_if"] = json!(
-            "epoch = now: what `cort memory lifecycle on` would place today; nothing is switched on or written"
-        );
-    }
+    let (mut hidden, mut superseded, mut orphans) = (Vec::new(), Vec::new(), Vec::new());
     if all {
-        let mut hidden: Vec<&MemoryEntry> = entries
+        let mut hidden_entries: Vec<&MemoryEntry> = entries
             .iter()
             .copied()
             .filter(|e| view.entries.get(&e.id).is_some_and(|s| s.state.is_hidden()))
             .collect();
-        hidden.sort_by(|a, b| a.id.cmp(&b.id));
-        out["hidden"] = json!(hidden
+        hidden_entries.sort_by(|a, b| a.id.cmp(&b.id));
+        hidden = hidden_entries
             .iter()
             .filter_map(|entry| {
                 let s = view.entries.get(&entry.id)?;
                 let mut item = json!({"id": entry.id, "id_ref": id_ref(&data, &entry.id), "key": entry.key, "state": s.state.as_str()});
+                label_global(&mut item, entry);
                 if let Some(at) = recorded_utc(entry) {
                     item["recorded_at_utc"] = json!(at);
                 }
@@ -737,25 +775,132 @@ pub fn review_with(
                 }
                 Some(item)
             })
-            .collect::<Vec<_>>());
-        out["superseded"] = json!(view
+            .collect::<Vec<_>>();
+        superseded = view
             .superseded
             .iter()
-            .map(|(id, events)| json!({"id": id, "events": events.len()}))
-            .collect::<Vec<_>>());
-        out["orphans"] = json!(view
+            .map(|(id, events)| {
+                let mut item = json!({"id": id, "events": events.len()});
+                if global {
+                    item["scope"] = json!("global");
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        orphans = view
             .orphans
             .iter()
             .map(|e| {
                 let mut orphan = json!({"id": e.id, "kind": kind_name(e.kind)});
+                if global {
+                    orphan["scope"] = json!("global");
+                }
                 if let Some(entry) = &e.entry {
                     orphan["entry"] = json!(entry);
                 }
                 orphan
             })
-            .collect::<Vec<_>>());
+            .collect::<Vec<_>>();
     }
-    Ok(with_unreadable(out, unreadable))
+    Ok(NamespaceReview {
+        enabled,
+        epoch_ns: view.epoch_ns,
+        counts,
+        due,
+        hidden,
+        superseded,
+        orphans,
+        unreadable,
+        entries: data.entries.len(),
+        what_if,
+    })
+}
+
+/// What is due for review, and how to settle each item. Read-only. A project whose lifecycle is
+/// off answers `lifecycle: "off"` with a what-if: the fold with the epoch set to `now_ns` and
+/// every existing event applied, which is what `cort memory lifecycle on` would place today.
+///
+/// `ReviewScope::Caller` (the default) adds the global namespace's *enabled* dues to the
+/// caller's queue (#20 §6.3 steps 4–5, the review twin of t4's weekend line): each global
+/// item labelled `scope: "global"` with its `origin_project` and `--scope global` settling
+/// commands, merged in the one `(due_at, id)` order. A disabled global namespace contributes
+/// nothing — no what-if dues from beside the caller; the caller's own what-if survives as
+/// today. With no global entries the answer is byte-identical to the caller-only review.
+/// `ReviewScope::Global` lists the global namespace alone, its off state keeping the
+/// caller's what-if posture for the named namespace. Enumeration of every other project is
+/// 2c t4's, adopted by reference (§6.3); this function reads exactly two namespaces.
+pub fn review_with(
+    root: &Path,
+    ledger: &Ledger,
+    all: bool,
+    now_ns: i128,
+) -> Result<Value, LedgerError> {
+    review_with_scope(root, ledger, all, now_ns, ReviewScope::Caller)
+}
+
+pub fn review_with_scope(
+    root: &Path,
+    ledger: &Ledger,
+    all: bool,
+    now_ns: i128,
+    scope: ReviewScope,
+) -> Result<Value, LedgerError> {
+    let global_id = crate::memory_store::global_project();
+    let (base, globals_due, scoped_global) = match scope {
+        ReviewScope::Global => {
+            let ns = review_namespace(ledger, global_id, all, now_ns, true, true)?;
+            let due = ns.due.len();
+            (ns, Some(due), true)
+        }
+        ReviewScope::Caller => {
+            let caller = review_namespace(ledger, &project(root)?, all, now_ns, true, false)?;
+            let global = review_namespace(ledger, global_id, all, now_ns, false, true)?;
+            let due = global.due.len();
+            let globals_due = (global.entries > 0).then_some(due);
+            let mut merged = caller;
+            for (state, n) in &global.counts {
+                let current = merged.counts[state.as_str()].as_u64().unwrap_or(0);
+                merged.counts[state.as_str()] = json!(current + n.as_u64().unwrap_or(0));
+            }
+            merged.due.extend(global.due);
+            merged.due.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str()))
+            });
+            merged.hidden.extend(global.hidden);
+            merged
+                .hidden
+                .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            merged.superseded.extend(global.superseded);
+            merged.orphans.extend(global.orphans);
+            merged.unreadable += global.unreadable;
+            (merged, globals_due, false)
+        }
+    };
+    let items: Vec<Value> = base.due.into_iter().map(|(_, item)| item).collect();
+    let mut out = json!({
+        "lifecycle": if base.enabled { "on" } else { "off" },
+        "epoch_utc": base.epoch_ns.map(crate::memory_tiers::utc_iso),
+        "counts": base.counts,
+        "items": items,
+    });
+    if scoped_global {
+        out["scope"] = json!("global");
+    }
+    if let Some(due) = globals_due {
+        out["globals_due"] = json!(due);
+    }
+    if base.what_if {
+        out["what_if"] = json!(
+            "epoch = now: what `cort memory lifecycle on` would place today; nothing is switched on or written"
+        );
+    }
+    if all {
+        out["hidden"] = json!(base.hidden);
+        out["superseded"] = json!(base.superseded);
+        out["orphans"] = json!(base.orphans);
+    }
+    Ok(with_unreadable(out, base.unreadable))
 }
 
 /// What an `archive`/`drop` command names an entry by: the 8-character prefix when the id is
@@ -804,21 +949,25 @@ fn last_applied_release(state: State, history: &[LifecycleEvent]) -> Option<&Lif
 }
 
 /// The commands that settle an item, complete and runnable apart from the two placeholders
-/// (`<id>`, `<the user's words>`) an entry that mentions the user needs filled in.
-fn commands(id8: &str, entry: &MemoryEntry, state: State) -> Vec<String> {
+/// (`<id>`, `<the user's words>`) an entry that mentions the user needs filled in. A global
+/// item's commands carry `--scope global` (#20 §5.3: once the sugar exists it is what
+/// `commands()` prints — the same binding as `--project <GLOBAL_PROJECT>` by the resolution
+/// order, runnable as printed from any project).
+fn commands(id8: &str, entry: &MemoryEntry, state: State, global: bool) -> Vec<String> {
+    let suffix = if global { " --scope global" } else { "" };
     let release = |verb: &str| {
         if mentions_user(&entry.key, &entry.claim) {
             vec![
-                format!("cort memory {verb} {id8} --superseded-by <id>"),
-                format!("cort memory {verb} {id8} --quote '<the user's words>'"),
+                format!("cort memory {verb} {id8} --superseded-by <id>{suffix}"),
+                format!("cort memory {verb} {id8} --quote '<the user's words>'{suffix}"),
             ]
         } else {
-            vec![format!("cort memory {verb} {id8}")]
+            vec![format!("cort memory {verb} {id8}{suffix}")]
         }
     };
     match state {
         State::ShortTermExpired => {
-            let mut out = vec![format!("cort memory promote {id8}")];
+            let mut out = vec![format!("cort memory promote {id8}{suffix}")];
             out.extend(release("drop"));
             out
         }
@@ -845,6 +994,12 @@ pub fn render_review_lean(report: &Value) -> String {
     }
     if let Some(n) = report["lifecycle_unreadable"].as_u64().filter(|n| *n > 0) {
         out.push_str(&format!(" lifecycle_unreadable={n}"));
+    }
+    if report["scope"] == "global" {
+        out.push_str(" scope=global");
+    }
+    if let Some(n) = report["globals_due"].as_u64() {
+        out.push_str(&format!(" globals_due={n}"));
     }
     out.push('\n');
     for item in report["items"].as_array().into_iter().flatten() {

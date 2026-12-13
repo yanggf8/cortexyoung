@@ -2,8 +2,8 @@
 //! only; no test touches the network or a shared database.
 
 use cort::lifecycle_store::{
-    act_with, act_with_scope, render_lean, render_review_lean, review_with, switch_with,
-    switch_with_scope, Release, Scope, Verb,
+    act_with, act_with_scope, render_lean, render_review_lean, review_with, review_with_scope,
+    switch_with, switch_with_scope, Release, ReviewScope, Scope, Verb,
 };
 use cort::memory_store::{self, Ledger, LedgerError};
 use cort::remote::{SqliteTransport, Transport};
@@ -210,6 +210,27 @@ impl Fixture {
     fn entry_under(&self, project: &str, id: &str, key: &str, claim: &str, at_ns: i128) {
         let entry = json!({"id":id,"key":key,"claim":claim,"source":format!(".cort-unsourced/{id}"),
             "source_line":1,"source_sha256":"","unsourced":true,"recorded_at":at_ns.to_string()});
+        self.query(&format!(
+            "INSERT INTO project_memory VALUES ('{project}', '{id}', '{}')",
+            entry.to_string().replace('\'', "''")
+        ));
+    }
+
+    /// `entry_under` with extra body fields (a global entry's `origin_project`).
+    fn entry_under_with(
+        &self,
+        project: &str,
+        id: &str,
+        key: &str,
+        claim: &str,
+        at_ns: i128,
+        extra: Value,
+    ) {
+        let mut entry = json!({"id":id,"key":key,"claim":claim,"source":format!(".cort-unsourced/{id}"),
+            "source_line":1,"source_sha256":"","unsourced":true,"recorded_at":at_ns.to_string()});
+        for (k, v) in extra.as_object().unwrap() {
+            entry[k] = v.clone();
+        }
         self.query(&format!(
             "INSERT INTO project_memory VALUES ('{project}', '{id}', '{}')",
             entry.to_string().replace('\'', "''")
@@ -1497,4 +1518,249 @@ fn project_scope_loads_a_foreign_namespace_verbatim() {
     ));
     assert_eq!(code, "memory_project_invalid");
     assert_eq!(f.posts(), posts);
+}
+
+#[test]
+fn review_scope_global_lists_only_globals_labelled_with_origin_and_commands() {
+    let f = Fixture::enabled();
+    let g = memory_store::global_project().to_string();
+    f.lifecycle_under(&g, "gon000002", "on", None, f.now - 30 * DAY);
+    // A due global (recorded 20 days ago under a 30-day-old epoch) stamped with its origin,
+    // a not-yet-due global, and a due caller entry the scoped review must not list.
+    f.entry_under_with(
+        &g,
+        "610b0002f0",
+        "k-global-due",
+        "plain global claim",
+        f.now - 20 * DAY,
+        json!({"origin_project": f.project()}),
+    );
+    f.entry_under(&g, "610b0003f0", "k-global-short", "fresh", f.now - DAY);
+    f.due("ddddddd2f0");
+    let scoped = review_with_scope(f.root(), &f.ledger, false, f.now, ReviewScope::Global).unwrap();
+    assert_eq!(scoped["scope"], "global", "{scoped}");
+    assert_eq!(scoped["globals_due"], 1);
+    assert_eq!(scoped["lifecycle"], "on");
+    assert_eq!(scoped["counts"]["short_term_expired"], 1);
+    assert_eq!(scoped["counts"]["short_term"], 1);
+    let items = scoped["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{scoped}");
+    assert_eq!(items[0]["id"], "610b0002f0");
+    assert_eq!(items[0]["scope"], "global");
+    assert_eq!(items[0]["origin_project"], f.project());
+    assert_eq!(
+        items[0]["commands"],
+        json!([
+            "cort memory promote 610b0002 --scope global",
+            "cort memory drop 610b0002 --scope global"
+        ])
+    );
+    // The printed command runs as printed, from this (foreign) root.
+    let v = f
+        .act_scope(Verb::Promote, "610b0002", none(), None, global())
+        .unwrap();
+    assert_eq!(state(&v), "long_term");
+    // The lean header names the scope and the count, with no empty field.
+    let lean = render_review_lean(&scoped);
+    assert!(lean.contains("scope=global"), "{lean}");
+    assert!(lean.contains("globals_due=1"), "{lean}");
+    assert!(lean
+        .lines()
+        .all(|l| l.split('\t').all(|c| !c.trim().is_empty())));
+}
+
+#[test]
+fn review_default_merges_enabled_global_dues_once_in_due_order() {
+    let f = Fixture::enabled();
+    let g = memory_store::global_project().to_string();
+    f.lifecycle_under(&g, "gon000003", "on", None, f.now - 30 * DAY);
+    // Global due earlier (due_at from its 20-day-old recording under the same epoch shape)
+    // than the caller's, so the merged order interleaves by due_at, not by namespace.
+    f.entry_under(
+        &g,
+        "610b0004f0",
+        "k-global-old",
+        "plain global claim",
+        f.now - 25 * DAY,
+    );
+    f.due("ddddddd3f0"); // recorded 20 days ago
+                         // A global forgetting candidate: recorded 70 days ago (due 10 days ago).
+    f.entry_under(
+        &g,
+        "610b0005f0",
+        "k-global-forget",
+        "old global claim",
+        f.now - 70 * DAY,
+    );
+    let v = review(&f, false);
+    assert_eq!(v["globals_due"], 2, "{v}");
+    assert_eq!(v["counts"]["short_term_expired"], 2, "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 1);
+    assert_eq!(
+        ids(&v, "items"),
+        // due_at order: global-old (recorded -25d, due -18d), caller (-20d, due -13d),
+        // global-forget (recorded -70d, candidate due -10d) — one merged order.
+        ["610b0004f0", "ddddddd3f0", "610b0005f0"],
+        "{v}"
+    );
+    let items = v["items"].as_array().unwrap();
+    assert!(
+        items[1].get("scope").is_none(),
+        "caller items stay unlabelled: {items:?}"
+    );
+    assert_eq!(items[0]["scope"], "global");
+    assert_eq!(items[2]["scope"], "global");
+    assert_eq!(
+        items[0]["commands"][0],
+        "cort memory promote 610b0004 --scope global"
+    );
+    assert_eq!(
+        items[2]["commands"][0],
+        "cort memory archive 610b0005 --scope global"
+    );
+    // Each entry once: no id repeats across the merged queue.
+    let got = ids(&v, "items");
+    let mut sorted = got.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(got.len(), sorted.len());
+}
+
+#[test]
+fn review_default_without_globals_is_the_caller_review() {
+    let f = Fixture::enabled();
+    f.due("ddddddd4f0");
+    let v = review(&f, false);
+    assert!(v.get("globals_due").is_none(), "{v}");
+    assert!(v.get("scope").is_none());
+    assert_eq!(ids(&v, "items"), ["ddddddd4f0"]);
+    assert_eq!(v["items"][0]["commands"][0], "cort memory promote ddddddd4");
+    assert!(v["items"][0].get("scope").is_none());
+}
+
+#[test]
+fn review_default_disabled_global_contributes_no_what_if_dues() {
+    let f = Fixture::enabled();
+    let g = memory_store::global_project().to_string();
+    // The global namespace was never switched on: its 70-day-old entry would be a
+    // forgetting candidate under a what-if fold, and the default queue counts enabled
+    // namespaces only (§6.3 step 3).
+    f.entry_under(
+        &g,
+        "610b0006f0",
+        "k-global-off",
+        "plain global claim",
+        f.now - 70 * DAY,
+    );
+    let v = review(&f, false);
+    assert_eq!(v["globals_due"], 0, "{v}");
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["counts"]["short_term_expired"], 0);
+    // The scoped review of that same off namespace keeps the caller's what-if posture for
+    // the named namespace: labelled off, items present, no settling commands.
+    let scoped = review_with_scope(f.root(), &f.ledger, false, f.now, ReviewScope::Global).unwrap();
+    assert_eq!(scoped["lifecycle"], "off", "{scoped}");
+    assert!(scoped["what_if"]
+        .as_str()
+        .unwrap()
+        .contains("nothing is switched on"));
+    assert_eq!(ids(&scoped, "items"), ["610b0006f0"]);
+    assert_eq!(scoped["items"][0]["scope"], "global");
+    assert!(scoped["items"][0]["commands"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn review_scope_global_all_labels_hidden_globals() {
+    let f = Fixture::enabled();
+    let g = memory_store::global_project().to_string();
+    f.lifecycle_under(&g, "gon000004", "on", None, f.now - 30 * DAY);
+    f.entry_under_with(
+        &g,
+        "610b0007f0",
+        "k-global-hidden",
+        "the user chose wrongly here",
+        f.now - 3 * DAY,
+        json!({"origin_project": f.project()}),
+    );
+    f.act_scope(
+        Verb::Archive,
+        "610b0007",
+        quoted("user said it no longer applies"),
+        None,
+        global(),
+    )
+    .unwrap();
+    let v = review_with_scope(f.root(), &f.ledger, true, f.now, ReviewScope::Global).unwrap();
+    let hidden = v["hidden"].as_array().unwrap();
+    assert_eq!(hidden.len(), 1, "{v}");
+    assert_eq!(hidden[0]["id"], "610b0007f0");
+    assert_eq!(hidden[0]["scope"], "global");
+    assert_eq!(hidden[0]["origin_project"], f.project());
+    assert_eq!(hidden[0]["quote"], "user said it no longer applies");
+}
+
+#[test]
+fn archive_scope_global_from_foreign_project_stores_under_global_digest() {
+    // Acceptance a9: a foreign session archives a global by id; the event lands under
+    // GLOBAL_PROJECT only, the origin project is untouched, and a user-mentioning global
+    // still needs a release (quote or successor).
+    let f = Fixture::enabled();
+    let g = memory_store::global_project().to_string();
+    f.lifecycle_under(&g, "gon000005", "on", None, f.now - 30 * DAY);
+    f.entry_under(
+        &g,
+        "610b0008f0",
+        "k-global-plain",
+        "plain global claim",
+        f.now - 3 * DAY,
+    );
+    f.entry_under(
+        &g,
+        "610b0009f0",
+        "k-global-user",
+        "the user adopted this rule",
+        f.now - 3 * DAY,
+    );
+    // Same claim shape in the caller's own ledger, under a different id: unaffected.
+    f.entry(
+        "eeeeeee8f0",
+        "k-global-plain",
+        "plain global claim",
+        f.now - 3 * DAY,
+    );
+
+    let (code, _) = refusal(f.act_scope(Verb::Archive, "610b0009", none(), None, global()));
+    assert_eq!(code, "memory_archive_needs_release");
+
+    let v = f
+        .act_scope(Verb::Archive, "610b0008", none(), None, global())
+        .unwrap();
+    assert_eq!(state(&v), "archived");
+    let global_rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{g}' AND body LIKE '%\"archive\"%'"
+    ));
+    assert_eq!(count_of(&global_rows), 1, "{global_rows}");
+    let caller_rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{}' AND body LIKE '%\"archive\"%'",
+        f.project()
+    ));
+    assert_eq!(count_of(&caller_rows), 0, "{caller_rows}");
+    // The caller's same-shaped entry is still active there.
+    assert!(f.plain(Verb::Archive, "eeeeeee8").is_ok());
+}
+
+#[test]
+fn tier_verb_on_off_global_namespace_names_the_scope_global_switch() {
+    // #20 §5.1: until the global namespace is switched on, tier verbs refuse
+    // `memory_lifecycle_off` naming that switch — never the caller's bare `lifecycle on`.
+    let f = Fixture::new();
+    let g = memory_store::global_project().to_string();
+    f.entry_under(&g, "610b0010f0", "k-global-off", "plain", f.now - DAY);
+    let (code, _) = refusal(f.act_scope(Verb::Archive, "610b0010", none(), None, global()));
+    assert_eq!(code, "memory_lifecycle_off");
+    let m = message(f.act_scope(Verb::Archive, "610b0010", none(), None, global()));
+    assert!(m.contains("lifecycle on --scope global"), "{m}");
 }
