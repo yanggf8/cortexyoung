@@ -580,6 +580,41 @@ fn related_query_falls_back_to_the_newest_usable_seed_item() {
 }
 
 #[test]
+fn wake_related_memory_stays_project_only_when_only_a_global_matches() {
+    // #20 t3 / a19: hook-wake's related-memory section goes through the shared bare
+    // `recalled_with`, which never merges globals — a topic matching only a global lesson
+    // still answers `none` here, while explicit recall over the same words finds it.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let global = memory_store::record_optional_with_scope(
+        f.root(),
+        "globkey",
+        "globtopic onlyglobal claim",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Global,
+    )
+    .unwrap();
+    f.write_local_seed("s1", vec![bg_item("t1", "background t1: globtopic work")]);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    assert!(
+        t.contains("related memory: none for \"globtopic work\""),
+        "{t}"
+    );
+    assert!(!t.contains("globkey") && !t.contains("onlyglobal"), "{t}");
+    assert_eq!(result.related_outcome, Some("none"));
+    assert_eq!(result.related_hits, 0);
+
+    let explicit = memory_store::recall_with(f.root(), "globtopic", &f.ledger).unwrap();
+    assert_eq!(explicit.hits.len(), 1);
+    assert_eq!(explicit.hits[0].entry.id, global.id);
+    assert_eq!(explicit.hits[0].scope.as_deref(), Some("global"));
+}
+
+#[test]
 fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
     let f = Fixture::new();
     f.assign_here("dev");

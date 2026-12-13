@@ -122,6 +122,12 @@ pub struct MemoryHit {
     /// The lifecycle state, set only on an enabled project and only when the entry is due for
     /// review or hidden; healthy hits carry none.
     pub lifecycle: Option<String>,
+    /// `"global"` on a hit merged from the global-lessons ledger (#20 §4.1); absent on every
+    /// project hit, so a project-only answer serializes byte-identically to before the merge.
+    pub scope: Option<String>,
+    /// The merged global hit's origin project (the entry's `origin_project`), repeated at hit
+    /// level per §4.1; absent on project hits and on a global entry carrying no origin.
+    pub origin_project: Option<String>,
 }
 
 impl Serialize for MemoryHit {
@@ -146,6 +152,12 @@ impl Serialize for MemoryHit {
         if let Some(state) = &self.lifecycle {
             fields.insert("lifecycle".into(), state.clone().into());
         }
+        if let Some(scope) = &self.scope {
+            fields.insert("scope".into(), scope.clone().into());
+        }
+        if let Some(origin) = &self.origin_project {
+            fields.insert("origin_project".into(), origin.clone().into());
+        }
         fields.serialize(serializer)
     }
 }
@@ -164,6 +176,14 @@ pub struct MemoryRecall {
     pub lifecycle_unreadable: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle_hint: Option<String>,
+    /// The global selection's own match kind (`all` or `partial`, #20 §4.1), computed inside
+    /// the global selection; absent when the global selection is empty. `match` above keeps
+    /// describing the project selection exactly as before the merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_match_kind: Option<String>,
+    /// Full-term global matches the 5-per-query cap left out (set only when more than zero).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_omitted: Option<usize>,
 }
 
 pub(crate) const LIFECYCLE_UNREADABLE_HINT: &str = "some lifecycle rows could not be read; cort memory review --all lists what was applied, cort memory recall --all finds anything hidden";
@@ -679,6 +699,8 @@ fn recall_ledger_inner(
             source_line_status,
             source_line_now,
             lifecycle,
+            scope: None,
+            origin_project: None,
         });
     }
     if !partial {
@@ -697,6 +719,8 @@ fn recall_ledger_inner(
             hits,
             lifecycle_unreadable: None,
             lifecycle_hint: None,
+            global_match_kind: None,
+            global_omitted: None,
         },
         omitted,
     )

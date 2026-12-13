@@ -739,7 +739,7 @@ fn replace_and_repeated_supersedes_resolve_conflict() {
 }
 
 #[test]
-fn global_record_lands_under_global_project_and_project_recall_misses_it() {
+fn global_record_lands_under_global_project_and_explicit_recall_merges_it_labelled() {
     use memory_store::RecordScope;
     let f = Fixture::new();
     let global = memory_store::global_project().to_string();
@@ -765,8 +765,9 @@ fn global_record_lands_under_global_project_and_project_recall_misses_it() {
     assert_eq!(rows.entries.len(), 1);
     assert_eq!(rows.entries[0].id, g.id);
     assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
-    // a1: the same key in project scope is an independent entry, and project recall
-    // shows only the project one.
+    // a1/a3: the same key in project scope is an independent entry. The raw project
+    // ledger still holds only the project row, but explicit recall (t3) merges the
+    // global hit after it, labelled, with no conflict on either side.
     let p = f.record("choice", "P", None).unwrap();
     assert!(serde_json::to_value(&p)
         .unwrap()
@@ -774,7 +775,14 @@ fn global_record_lands_under_global_project_and_project_recall_misses_it() {
         .is_none());
     let recall = memory_store::recall_with(f.root(), "choice", &f.ledger).unwrap();
     let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
-    assert_eq!(ids, [p.id.as_str()]);
+    assert_eq!(ids, [p.id.as_str(), g.id.as_str()]);
+    assert!(recall.hits[0].scope.is_none());
+    assert_eq!(recall.hits[1].scope.as_deref(), Some("global"));
+    assert_eq!(
+        recall.hits[1].origin_project.as_deref(),
+        Some(f.project().as_str())
+    );
+    assert!(recall.hits.iter().all(|h| h.evidence_status != "conflict"));
     let status = memory_store::status_with(f.root(), &f.ledger, "test").unwrap();
     assert_eq!(status.global_entries, 1);
     assert_eq!(status.active_entries, 1);
@@ -2406,11 +2414,12 @@ impl Recorded {
     }
 }
 
-const ALL_TABLES: [&str; 8] = [
+const ALL_TABLES: [&str; 9] = [
     "project_aliases",
     "project_handoffs",
     "project_memory",
     "project_memory_lifecycle",
+    "project_memory_use",
     "project_questions",
     "project_reminders",
     "project_roles",
@@ -2696,4 +2705,480 @@ fn an_alias_write_that_never_left_is_not_recorded_with_no_read_back() {
         })
     ));
     assert_eq!(f.control.lock().unwrap().posts, before + 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// #20 t3: explicit recall merges globals (5/query, labelled), wake stays project-only, and
+// full-term explicit hits emit `hit` use rows through the single memory_store writer (§6.5).
+// ---------------------------------------------------------------------------------------------
+
+fn record_global(
+    f: &Fixture,
+    key: &str,
+    claim: &str,
+) -> Result<cort::memory::MemoryEntry, LedgerError> {
+    memory_store::record_optional_with_scope(
+        f.root(),
+        key,
+        claim,
+        None,
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Global,
+    )
+}
+
+fn record_project(f: &Fixture, key: &str, claim: &str) -> cort::memory::MemoryEntry {
+    memory_store::record_optional_with(f.root(), key, claim, None, &[], false, &f.ledger).unwrap()
+}
+
+/// The `project_memory_use` rows as `(project, entry, day, kind)` text tuples.
+fn use_rows(f: &Fixture) -> Vec<(String, String, String, String)> {
+    let body = json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT project, entry, day, kind FROM project_memory_use ORDER BY project, entry","args":[]}},{"type":"close"}]})
+        .to_string();
+    let response = f
+        .inner
+        .post("https://example.test", body.as_bytes(), &[])
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(value["results"][0]["type"], "ok", "{value}");
+    value["results"][0]["response"]["result"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|row| {
+            let cell = |i: usize| row[i]["value"].as_str().unwrap_or_default().to_string();
+            (cell(0), cell(1), cell(2), cell(3))
+        })
+        .collect()
+}
+
+fn counted(
+    f: &Fixture,
+    query: &str,
+    also: &[String],
+    keys: bool,
+    all: bool,
+) -> memory_store::RecallReport {
+    memory_store::recall_report_counted_with(
+        f.root(),
+        &memory_store::RecallRequest {
+            query,
+            also,
+            keys,
+            include_hidden: all,
+        },
+        &f.ledger,
+    )
+    .unwrap()
+}
+
+#[test]
+fn explicit_recall_merges_globals_labelled_after_project_hits() {
+    // a3: same key active in both scopes shows both, project first, no conflict either side;
+    // a query matching only a global leaves the project match describing the project side.
+    let f = Fixture::new();
+    let p = record_project(&f, "shared", "P alpha projalpha");
+    let g = record_global(&f, "shared", "G alpha globalpha").unwrap();
+    let recall = memory_store::recall_with(f.root(), "alpha", &f.ledger).unwrap();
+    let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+    assert_eq!(ids, [p.id.as_str(), g.id.as_str()]);
+    assert!(recall.match_kind.is_none(), "project match is unchanged");
+    assert_eq!(recall.global_match_kind.as_deref(), Some("all"));
+    assert!(recall.global_omitted.is_none());
+    assert!(recall.hits.iter().all(|h| h.evidence_status != "conflict"));
+    let json = serde_json::to_value(&recall).unwrap();
+    assert_eq!(json["hits"][1]["scope"], "global");
+    assert_eq!(json["hits"][1]["origin_project"], f.project());
+    assert!(json["hits"][0].get("scope").is_none());
+    assert_eq!(json["global_match_kind"], "all");
+
+    let only_global = memory_store::recall_with(f.root(), "globalpha", &f.ledger).unwrap();
+    assert_eq!(only_global.hits.len(), 1);
+    assert_eq!(only_global.hits[0].entry.id, g.id);
+    assert!(
+        only_global.match_kind.is_none(),
+        "match still describes the project selection"
+    );
+    assert_eq!(only_global.global_match_kind.as_deref(), Some("all"));
+
+    // a11 (foreign checkout): a sourced global hit still shows, labelled, never dropped.
+    let sourced_global = memory_store::record_optional_with_scope(
+        f.root(),
+        "sourced-global",
+        "sourced alpha glob",
+        Some((Path::new("decision.md"), 1)),
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Global,
+    )
+    .unwrap();
+    let recall = memory_store::recall_with(f.root(), "sourced", &f.ledger).unwrap();
+    assert_eq!(recall.hits.len(), 1);
+    assert_eq!(recall.hits[0].entry.id, sourced_global.id);
+    assert_eq!(recall.hits[0].scope.as_deref(), Some("global"));
+    assert!(recall.hits[0].origin_project.is_some());
+
+    // a4: with no globals at all, and with globals that do not match, the merged answer is
+    // byte-identical to the project-only whole-ledger answer.
+    let plain = Fixture::new();
+    record_project(&plain, "k", "alpha plain");
+    let merged = serde_json::to_value(
+        memory_store::recall_with(plain.root(), "alpha", &plain.ledger).unwrap(),
+    )
+    .unwrap();
+    let whole = serde_json::to_value(
+        memory_store::recall_whole_with(plain.root(), "alpha", &plain.ledger, false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(merged, whole);
+    record_global(&plain, "other", "unrelated words").unwrap();
+    let merged = serde_json::to_value(
+        memory_store::recall_with(plain.root(), "alpha", &plain.ledger).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(merged, whole, "a non-matching global changes nothing");
+}
+
+#[test]
+fn global_cap_five_full_term_chooses_by_recency_and_displays_by_key() {
+    // a5: 6 full-term globals -> 5 shown, chosen recorded_at desc (id desc on ties) and
+    // displayed in key/id order after the project hits; global_omitted counts the rest.
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let base = record_global(&f, "seed", "alpha seed").unwrap();
+    for n in 1..=6usize {
+        let mut e = base.clone();
+        e.id = format!("cap{n:02}");
+        e.key = format!("k{}", 7 - n);
+        e.claim = "alpha cap".into();
+        e.supersedes = None;
+        e.resolves = vec![];
+        e.recorded_at = format!("{}", n * 100);
+        f.insert(&global, &e);
+    }
+    let recall = memory_store::recall_with(f.root(), "alpha cap", &f.ledger).unwrap();
+    // Recency chooses n=6,5,4,3,2 (keys k1..k5); display is key order. The seed entry does
+    // not match "alpha cap" (no "cap" term), so it is not part of the selection.
+    let shown: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+    assert_eq!(shown, ["cap06", "cap05", "cap04", "cap03", "cap02"]);
+    assert_eq!(recall.global_omitted, Some(1));
+    assert_eq!(recall.global_match_kind.as_deref(), Some("all"));
+    assert!(recall
+        .hits
+        .iter()
+        .all(|h| h.scope.as_deref() == Some("global")));
+}
+
+#[test]
+fn global_partial_fallback_keeps_partial_ranking_after_project_hits() {
+    // a5 (partial half): partial globals keep select_terms' ranking (matched-count,
+    // recorded_at desc, id asc) after the project hits, already capped at 5 there.
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    record_project(&f, "proj", "alpha beta");
+    let base = record_global(&f, "seed", "alpha beta").unwrap();
+    for n in 1..=6usize {
+        let mut e = base.clone();
+        e.id = format!("par{n:02}");
+        e.key = format!("p{n}");
+        e.claim = "alpha beta".into();
+        e.supersedes = None;
+        e.resolves = vec![];
+        e.recorded_at = format!("{}", n * 100);
+        f.insert(&global, &e);
+    }
+    let recall = memory_store::recall_with(f.root(), "alpha beta gamma delta", &f.ledger).unwrap();
+    assert_eq!(recall.match_kind.as_deref(), Some("partial"));
+    assert_eq!(recall.global_match_kind.as_deref(), Some("partial"));
+    assert!(recall.hits[0].scope.is_none(), "project partial first");
+    let global_ids: Vec<_> = recall.hits[1..]
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert_eq!(global_ids, ["par06", "par05", "par04", "par03", "par02"]);
+}
+
+#[test]
+fn wronged_global_is_absent_from_merged_recall_and_keys() {
+    // a16-adjacent: a wrong-marked global leaves every merged surface at once; under --all
+    // it shows labelled wrong in its own scope and earns no hit row.
+    let f = Fixture::new();
+    let g = record_global(&f, "badlesson", "alpha wronghere").unwrap();
+    let global_scope = cort::lifecycle_store::Scope {
+        project: None,
+        global: true,
+    };
+    cort::lifecycle_store::switch_with_scope(f.root(), &f.ledger, true, None, global_scope.clone())
+        .unwrap();
+    cort::lifecycle_store::act_with_scope(
+        f.root(),
+        &f.ledger,
+        cort::lifecycle_store::Verb::Wrong,
+        &g.id,
+        cort::lifecycle_store::Release {
+            superseded_by: None,
+            quote: Some("contradicted by the cited line".into()),
+        },
+        None,
+        global_scope,
+    )
+    .unwrap();
+    let recall = memory_store::recall_with(f.root(), "wronghere", &f.ledger).unwrap();
+    assert!(recall.hits.is_empty());
+    assert!(recall.global_match_kind.is_none());
+    let keys =
+        memory_store::recall_keys_with(f.root(), &["wronghere".to_string()], &f.ledger, false)
+            .unwrap();
+    assert!(keys["hits"].as_array().unwrap().is_empty());
+    let all = counted(&f, "wronghere", &[], false, true);
+    let hits = all.value["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["scope"], "global");
+    assert_eq!(hits[0]["lifecycle"], "wrong");
+    assert_eq!(
+        all.hits_written.written, 0,
+        "a wrong entry never gains strength"
+    );
+    assert!(use_rows(&f).is_empty());
+}
+
+#[test]
+fn explicit_recall_emits_hit_rows_keyed_by_entry_project_per_scope() {
+    // a18: full-term explicit recall writes hit rows through the single writer, keyed by
+    // each entry's own stored project -- globals under GLOBAL_PROJECT, never the surfacing
+    // project -- deduped per day by the PK.
+    let f = Fixture::new();
+    let p = record_project(&f, "pk", "alpha projhit");
+    let g = record_global(&f, "gk", "alpha globhit").unwrap();
+    let foreign = "f".repeat(64);
+    let mut alias_global = g.clone();
+    alias_global.id = "foreignglobal1".into();
+    alias_global.key = "gk2".into();
+    alias_global.claim = "alpha globhit two".into();
+    // A global entry whose origin is a foreign project still keys under GLOBAL_PROJECT.
+    alias_global.origin_project = Some(foreign.clone());
+    f.insert(memory_store::global_project(), &alias_global);
+
+    let report = counted(&f, "alpha", &[], false, false);
+    assert_eq!(report.global_hits, 2);
+    assert_eq!(report.hits_written.failed, 0);
+    assert_eq!(report.hits_written.written, 3);
+    let rows = use_rows(&f);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let keyed = |entry: &str| rows.iter().find(|r| r.1 == entry).cloned();
+    assert_eq!(keyed(&p.id).unwrap().0, f.project());
+    assert_eq!(keyed(&g.id).unwrap().0, memory_store::global_project());
+    assert_eq!(
+        keyed(&alias_global.id).unwrap().0,
+        memory_store::global_project()
+    );
+    for row in &rows {
+        assert_eq!(row.3, "hit");
+        assert_eq!(row.2.len(), 10, "YYYY-MM-DD day: {row:?}");
+        assert!(row.2.contains('-'));
+    }
+    // Repeat same-day recall: one row per entry still (PK dedup).
+    let again = counted(&f, "alpha", &[], false, false);
+    assert_eq!(again.hits_written.failed, 0);
+    assert_eq!(use_rows(&f).len(), 3);
+
+    // Keys never calls the writer; a partial-only recall writes nothing.
+    let keys_fixture = Fixture::new();
+    record_project(&keys_fixture, "pk", "alpha beta gamma");
+    record_global(&keys_fixture, "gk", "alpha beta gamma").unwrap();
+    let keys = counted(&keys_fixture, "k", &[], true, false);
+    assert_eq!(keys.global_hits, 1);
+    assert_eq!(keys.hits_written.written, 0);
+    assert!(use_rows(&keys_fixture).is_empty());
+    let partial = counted(&keys_fixture, "alpha delta epsilon zeta", &[], false, false);
+    assert_eq!(partial.hits_written.written, 0);
+    assert!(use_rows(&keys_fixture).is_empty());
+}
+
+#[test]
+fn hit_writer_skips_wide_full_term_and_hidden_selections() {
+    // 2c's bound checked in the writer: a full-term selection over 5 hits for a scope
+    // writes nothing for that scope; an --all recall surfacing a hidden entry does not
+    // strengthen it.
+    let f = Fixture::new();
+    for n in 0..6 {
+        record_project(&f, &format!("wide{n}"), "alpha wide");
+    }
+    let report = counted(&f, "alpha wide", &[], false, false);
+    assert_eq!(report.value["hits"].as_array().unwrap().len(), 6);
+    assert_eq!(report.hits_written.written, 0);
+    assert!(use_rows(&f).is_empty());
+
+    let g = Fixture::new();
+    let live = record_project(&g, "live", "alpha live");
+    let shelved = record_project(&g, "shelved", "alpha shelved");
+    cort::lifecycle_store::switch_with(g.root(), &g.ledger, true, None).unwrap();
+    cort::lifecycle_store::act_with(
+        g.root(),
+        &g.ledger,
+        cort::lifecycle_store::Verb::Archive,
+        &shelved.id,
+        cort::lifecycle_store::Release {
+            superseded_by: None,
+            quote: Some("release evidence".into()),
+        },
+        None,
+    )
+    .unwrap();
+    let report = counted(&g, "alpha", &[], false, true);
+    let hits = report.value["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "--all shows the archived entry labelled");
+    let rows = use_rows(&g);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, live.id);
+}
+
+#[test]
+fn also_multi_query_merges_globals_per_query() {
+    let f = Fixture::new();
+    let p1 = record_project(&f, "p1", "alphaone proj");
+    let p2 = record_project(&f, "p2", "alphatwo proj");
+    let g1 = record_global(&f, "g1", "alphaone glob").unwrap();
+    let g2 = record_global(&f, "g2", "alphatwo glob").unwrap();
+    let queries = vec!["alphaone".to_string(), "alphatwo".to_string()];
+    let report = memory_store::recall_many_with(f.root(), &queries, &f.ledger, false).unwrap();
+    let q0 = &report["queries"][0];
+    assert_eq!(q0["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(q0["hits"][0]["id"], p1.id);
+    assert_eq!(q0["hits"][1]["id"], g1.id);
+    assert_eq!(q0["global_match_kind"], "all");
+    let q1 = &report["queries"][1];
+    assert_eq!(q1["hits"][1]["id"], g2.id);
+    let top: Vec<_> = report["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        top,
+        [p1.id.clone(), g1.id.clone(), p2.id.clone(), g2.id.clone()]
+    );
+    assert_eq!(report["hits"][1]["scope"], "global");
+    assert_eq!(report["hits"][1]["origin_project"], f.project());
+    assert!(report.get("global_omitted").is_none());
+}
+
+#[test]
+fn keys_layer1_global_rows_carry_scope_origin_and_lean_prefix() {
+    let f = Fixture::new();
+    let p = record_project(&f, "projkey", "alpha proj");
+    let g = record_global(&f, "globkey", "alpha glob").unwrap();
+    let report =
+        memory_store::recall_keys_with(f.root(), &["key".to_string()], &f.ledger, false).unwrap();
+    let hits = report["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["id"], p.id);
+    assert!(hits[0].get("scope").is_none());
+    assert_eq!(hits[1]["id"], g.id);
+    assert_eq!(hits[1]["scope"], "global");
+    assert_eq!(hits[1]["origin"], f.project()[..8].to_string());
+    assert_eq!(report["queries"][0]["global_match_kind"], "all");
+    let lean = memory_store::render_keys_lean(&report);
+    let lines: Vec<&str> = lean.lines().collect();
+    assert!(lines[0].starts_with("projkey\t"), "{}", lines[0]);
+    assert!(lines[1].starts_with("global:globkey\t"), "{}", lines[1]);
+    assert_eq!(
+        lines[1].split('\t').count(),
+        5,
+        "exactly five fields survive lean"
+    );
+}
+
+#[test]
+fn global_search_failure_degrades_to_project_only_recall() {
+    // An undecodable global ledger (a suspect screen row that the whole read cannot decode)
+    // must not fail project recall: the project answer stands alone.
+    let f = Fixture::new();
+    let p = record_project(&f, "pk", "alpha projonly");
+    let global = memory_store::global_project().to_string();
+    // The chain index's json_extract refuses malformed JSON at INSERT; drop it like the
+    // legacy-duplicate fixtures do, so the undecodable row lands.
+    f.sql("DROP INDEX IF EXISTS project_memory_chain");
+    f.sql(&format!(
+        "INSERT INTO project_memory VALUES ('{global}', 'badrow', '{{not json')"
+    ));
+    let recall = memory_store::recall_with(f.root(), "alpha", &f.ledger).unwrap();
+    assert_eq!(recall.hits.len(), 1);
+    assert_eq!(recall.hits[0].entry.id, p.id);
+    assert!(recall.global_match_kind.is_none());
+    assert!(recall.global_omitted.is_none());
+    let report = counted(&f, "alpha", &[], false, false);
+    assert_eq!(report.global_hits, 0);
+    let rows = use_rows(&f);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, p.id);
+}
+
+#[test]
+fn recalled_with_wake_path_stays_project_only_and_writes_nothing() {
+    // a19/a18 (wake arm): the shared recalled_with both explicit recall and hook-wake's
+    // related-memory use answers project-only, sends no global search trip, and writes no
+    // use rows -- while explicit recall over the same topic finds the global.
+    let f = Fixture::new();
+    record_project(&f, "pk", "beta projwords");
+    let g = record_global(&f, "gk", "globtopic onlyglobal").unwrap();
+    let before = f.control.lock().unwrap().posts;
+    let (recalled, _searched) = memory_store::recalled_with(
+        f.root(),
+        &["globtopic".to_string()],
+        &f.ledger,
+        false,
+        cort::memory::Haystack::KeyClaim,
+        false,
+    )
+    .unwrap();
+    let posts = f.control.lock().unwrap().posts - before;
+    match recalled {
+        memory_store::Recalled::Hits(recalls) => {
+            assert_eq!(recalls.len(), 1);
+            assert!(
+                recalls[0].hits.is_empty(),
+                "wake related-memory is project-only"
+            );
+        }
+        memory_store::Recalled::Suspect { .. } => panic!("a clean screen answers hits"),
+    }
+    assert_eq!(posts, 1, "one project search trip, no global trip: {posts}");
+    assert!(use_rows(&f).is_empty(), "recalled_with writes no use rows");
+
+    let explicit = memory_store::recall_with(f.root(), "globtopic", &f.ledger).unwrap();
+    assert_eq!(explicit.hits.len(), 1);
+    assert_eq!(explicit.hits[0].entry.id, g.id);
+    assert_eq!(explicit.hits[0].scope.as_deref(), Some("global"));
+}
+
+#[test]
+fn a_failing_use_write_still_returns_the_full_recall_and_counts_the_failure() {
+    // a18: recall latency and success stay independent of the use write; the writer's
+    // counts reach the caller for the usage row with no emission code in main.
+    let f = Fixture::new();
+    record_project(&f, "pk", "alpha projhit");
+    record_global(&f, "gk", "alpha globhit").unwrap();
+    // Post 1 is the project search, post 2 the global search, post 3 the writer's pipeline.
+    f.arm(3, Action::Fail(503));
+    let report = counted(&f, "alpha", &[], false, false);
+    assert_eq!(report.value["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(report.global_hits, 1);
+    assert_eq!(report.hits_written.written, 0);
+    assert_eq!(report.hits_written.failed, 2);
+    assert!(use_rows(&f).is_empty());
+
+    // A missing use table is provisioned by the writer's own pipeline and retried once.
+    let g = Fixture::new();
+    record_project(&g, "pk", "alpha projhit");
+    g.sql("DROP TABLE project_memory_use");
+    let report = counted(&g, "alpha", &[], false, false);
+    assert_eq!(report.hits_written.written, 1);
+    assert_eq!(report.hits_written.failed, 0);
+    assert_eq!(use_rows(&g).len(), 1);
 }

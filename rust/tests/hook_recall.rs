@@ -1319,6 +1319,8 @@ fn render_orders_and_caps_entries() {
             source_line_status: None,
             source_line_now: None,
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1328,6 +1330,8 @@ fn render_orders_and_caps_entries() {
         hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert!(text.len() <= 6000);
@@ -1369,6 +1373,8 @@ fn render_orders_and_caps_entries() {
             source_line_status: (i == 29).then(|| "moved".into()),
             source_line_now: (i == 29).then_some(7),
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -1378,6 +1384,8 @@ fn render_orders_and_caps_entries() {
         hits: short_hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert_eq!(count, 20);
@@ -1406,6 +1414,8 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         hits: Vec::new(),
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     };
     let session = cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
@@ -1517,6 +1527,8 @@ fn empty_recall() -> cort::memory::MemoryRecall {
         hits: Vec::new(),
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     }
 }
 fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
@@ -2468,6 +2480,8 @@ fn every_block_full_stays_within_9500_bytes() {
             source_line_status: None,
             source_line_now: None,
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -2513,6 +2527,8 @@ fn every_block_full_stays_within_9500_bytes() {
             hits,
             lifecycle_unreadable: None,
             lifecycle_hint: None,
+            global_match_kind: None,
+            global_omitted: None,
         },
         omitted: 0,
         notes,
@@ -3085,6 +3101,8 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         source_line_status: None,
         source_line_now: None,
         lifecycle: state.map(str::to_string),
+        scope: None,
+        origin_project: None,
     }
 }
 fn hand_session(
@@ -3340,6 +3358,8 @@ fn render_orders_by_the_hit_lifecycle_label_alone() {
         hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert_eq!(count, 3);

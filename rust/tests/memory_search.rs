@@ -1856,7 +1856,11 @@ mod search {
         let answer = assert_same(&f, "café 部署", false);
         assert_eq!(answer["match"], "partial");
         assert_eq!(ids(&answer), ["k1000001", "k1000002"]);
-        assert_eq!(f.trips("café 部署", false), 1);
+        assert_eq!(
+            f.trips("café 部署", false),
+            2,
+            "one search trip per scope (#20 t3)"
+        );
         assert_eq!(f.search_trips("café 部署", false), 1);
     }
 
@@ -1872,21 +1876,29 @@ mod search {
         let answer = assert_same(&f, "deploy plan", false);
         assert_eq!(answer["match"], "partial");
         assert_eq!(ids(&answer), ["d1000002", "d1000003"]);
-        assert_eq!(f.trips("deploy plan", false), 2);
+        assert_eq!(
+            f.trips("deploy plan", false),
+            3,
+            "two project trips, then one global (#20 t3)"
+        );
         assert_eq!(f.search_trips("deploy plan", false), 2);
         // With hidden entries kept the dropped one is the full match, in one trip.
         let all = assert_same(&f, "deploy plan", true);
         assert_eq!(ids(&all), ["d1000001"]);
-        assert_eq!(f.trips("deploy plan", true), 1);
+        assert_eq!(
+            f.trips("deploy plan", true),
+            2,
+            "one project trip, then one global"
+        );
     }
 
     #[test]
     fn no_match_costs_one_trip() {
         let f = rich();
         assert_same(&f, "zzz qqq", false);
-        assert_eq!(f.trips("zzz qqq", false), 1);
-        assert_eq!(f.trips("zzz qqq", true), 1);
-        assert_eq!(f.trips("deploy", false), 1);
+        assert_eq!(f.trips("zzz qqq", false), 2, "one trip per scope (#20 t3)");
+        assert_eq!(f.trips("zzz qqq", true), 2);
+        assert_eq!(f.trips("deploy", false), 2);
     }
 
     #[test]
@@ -1923,7 +1935,11 @@ mod search {
             f.life_body("l3", body);
             let answer = assert_same(&f, "alpha", false);
             assert!(!ids(&answer).is_empty(), "{name}");
-            assert_eq!(f.trips("alpha", false), 2, "{name}");
+            assert_eq!(
+                f.trips("alpha", false),
+                3,
+                "{name}: two project trips, then one global"
+            );
             assert_eq!(f.search_trips("alpha", false), 2, "{name}");
         }
     }
@@ -2348,22 +2364,30 @@ mod search {
         assert_eq!(found, ["   ", "s1000001"]);
         assert_eq!(
             f.trips("deploy", false),
-            2,
-            "the search, then the whole read"
+            3,
+            "the search, then the whole read, then the global search (#20 t3)"
         );
         let (ledger, sql) = f.logging();
         memory_store::recall_all_with(f.root(), "deploy", &ledger, false).unwrap();
         let sent: Vec<String> = sql.lock().unwrap().drain(..).collect();
         memory_store::recall_whole_with(f.root(), "deploy", &ledger, false).unwrap();
         let whole: Vec<String> = sql.lock().unwrap().drain(..).collect();
-        assert_eq!(sent.len(), 1 + whole.len(), "{sent:?}");
+        assert_eq!(sent.len(), 2 + whole.len(), "{sent:?}");
         assert!(sent[0].contains("instr("), "the search first");
-        assert_eq!(sent[1..], whole[..], "then exactly the whole read");
-        // `--also` and `--keys` answer over the whole read too, in the same two requests.
+        assert_eq!(
+            sent[1..1 + whole.len()],
+            whole[..],
+            "then exactly the whole read"
+        );
+        assert!(
+            sent[1 + whole.len()].contains(memory_store::global_project()),
+            "then the global search, bound to GLOBAL_PROJECT"
+        );
+        // `--also` and `--keys` answer over the whole read too, plus the global search.
         let queries = strings(&["deploy", "nuc"]);
         let before = f.posts.load(Ordering::SeqCst);
         let v = memory_store::recall_many_with(f.root(), &queries, &f.ledger, false).unwrap();
-        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 3);
         for (i, query) in queries.iter().enumerate() {
             let alone = f.old_recall(query, false).unwrap();
             assert_eq!(query_ids(&v["queries"][i]), ids(&alone), "{query}");
@@ -2371,7 +2395,7 @@ mod search {
         let before = f.posts.load(Ordering::SeqCst);
         let v = memory_store::recall_keys_with(f.root(), &strings(&["deploy"]), &f.ledger, false)
             .unwrap();
-        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 3);
         assert_eq!(query_ids(&v), ["s1000001"]);
         // The eval's replay selects as the whole read does and counts both reads.
         let project = f.project();
@@ -2718,8 +2742,8 @@ mod search {
         let new = memory_store::recall_all_with(f.root(), "deploy plan", &ledger, false).unwrap();
         assert_eq!(
             posts.load(Ordering::SeqCst),
-            3,
-            "two search trips, then the whole read"
+            4,
+            "two search trips, then the whole read, then the global search (#20 t3)"
         );
         let old = f.old_recall("deploy plan", false).unwrap();
         assert_eq!(serde_json::to_value(new).unwrap(), old);
@@ -2812,7 +2836,11 @@ mod search {
         let queries = strings(&["部署", "deploy"]);
         let before = f.posts.load(Ordering::SeqCst);
         let v = memory_store::recall_many_with(f.root(), &queries, &f.ledger, false).unwrap();
-        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 1, "one search");
+        assert_eq!(
+            f.posts.load(Ordering::SeqCst) - before,
+            2,
+            "one search per scope (#20 t3)"
+        );
         assert_eq!(report(&f, &request("部署", &queries[1..], false, false)), v);
         assert_eq!(v["ledger_status"], "present");
         assert!(v.get("match").is_none(), "{v}");
@@ -3341,8 +3369,8 @@ mod search {
         let before = f.posts.load(Ordering::SeqCst);
         assert_eq!(f.search_trips("deploy", false), 1);
         assert_eq!(f.posts.load(Ordering::SeqCst) - before, 3);
-        // Afterwards one round trip, as a provisioned database always spent.
-        assert_eq!(f.trips("deploy", false), 1);
+        // Afterwards one round trip per scope, as a provisioned database always spent.
+        assert_eq!(f.trips("deploy", false), 2);
         let (ledger, sql) = f.logging();
         memory_store::recall_all_with(f.root(), "deploy", &ledger, false).unwrap();
         assert!(sql
@@ -3375,7 +3403,20 @@ mod search {
             serde_json::to_value(new).unwrap(),
             serde_json::to_value(old).unwrap()
         );
-        assert_eq!(searched, whole, "the same requests as the whole read");
+        assert_eq!(
+            searched[..whole.len()],
+            whole[..],
+            "the project whole read first, exactly as before"
+        );
+        assert_eq!(
+            searched.len(),
+            whole.len() + 1,
+            "then the global whole read"
+        );
+        assert!(
+            searched[whole.len()].contains(memory_store::global_project()),
+            "the global whole read, bound to GLOBAL_PROJECT"
+        );
         assert!(searched.iter().all(|s| !s.contains("instr(")));
         // The eval's replay selects through the same read recall ships.
         let now = now_ns();

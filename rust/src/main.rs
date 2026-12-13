@@ -4659,7 +4659,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             }
             usage.args_summary = row.to_string();
             let ledger = cort::memory_store::Ledger::open().map_err(memory_read_error)?;
-            let mut report = cort::memory_store::recall_report_with(
+            let counted = cort::memory_store::recall_report_counted_with(
                 &root,
                 &cort::memory_store::RecallRequest {
                     query: &query,
@@ -4670,6 +4670,21 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &ledger,
             )
             .map_err(memory_read_error)?;
+            let mut report = counted.value;
+            // §11: the writer's counts and the merge counts reach the usage row only —
+            // counts, never ids or text, and only when nonzero so a no-global, no-write
+            // recall's row is byte-identical to before. No emission code lives here.
+            if counted.hits_written.written > 0 || counted.hits_written.failed > 0 {
+                row["use_hits_written"] = json!(counted.hits_written.written);
+                row["use_hits_failed"] = json!(counted.hits_written.failed);
+            }
+            if counted.global_hits > 0 {
+                row["global_hits"] = json!(counted.global_hits);
+            }
+            if counted.global_omitted > 0 {
+                row["global_omitted"] = json!(counted.global_omitted);
+            }
+            usage.args_summary = row.to_string();
             if lean {
                 // Stdout stays hit lines, status lines and `next`; the disclosure goes to stderr.
                 if let Some(line) = cort::memory_store::lifecycle_unreadable_line(&report) {

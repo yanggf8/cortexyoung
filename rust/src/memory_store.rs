@@ -27,12 +27,16 @@ pub(crate) const CREATE_HANDOFFS: &str = "CREATE TABLE IF NOT EXISTS project_han
 pub(crate) const CREATE_WAKE_CHECKS: &str = "CREATE TABLE IF NOT EXISTS project_wake_checks (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_PRESENCE: &str = "CREATE TABLE IF NOT EXISTS supervisor_presence (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, at_ns TEXT NOT NULL, until_ns TEXT, note TEXT, quote TEXT, host TEXT, session TEXT, harness TEXT, prompt_sha256 TEXT)";
+/// 2c §1's use table, landed here with #20 t3's writer (2c t2 has not shipped yet; see
+/// `write_hit_rows`): one row per `(entry's own project, entry, day, kind)`, provisioned on
+/// write exactly as the other tables are.
+pub(crate) const CREATE_USE: &str = "CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))";
 
 /// Every table the ledger, questions, reminders, roles, handoffs, wake checks, lifecycle,
 /// supervisor presence and aliases commands read or write. Sent only when a statement meets a
 /// missing table (`pipeline_provisioned`): a `CREATE TABLE IF NOT EXISTS` is a write to the
 /// server, and a read that carries one waits behind any open writer.
-pub(crate) const SCHEMA: [&str; 9] = [
+pub(crate) const SCHEMA: [&str; 10] = [
     CREATE_TABLE,
     CREATE_ALIASES,
     CREATE_QUESTIONS,
@@ -42,6 +46,7 @@ pub(crate) const SCHEMA: [&str; 9] = [
     CREATE_WAKE_CHECKS,
     CREATE_LIFECYCLE,
     CREATE_PRESENCE,
+    CREATE_USE,
 ];
 
 /// The error a statement gets from a table that does not exist. SQLite says `no such table: x`;
@@ -399,11 +404,20 @@ impl Ledger {
     fn read_with_lifecycle_counted(&self, project: &str) -> Result<WholeRead, LedgerError> {
         let read = self.read_bodies_with(project, true)?;
         let (memory_rows, server_rows_read) = (read.memory_rows, read.server_rows_read);
+        // Per entry id, the stored project of the row that supplied the winning body (#20 t3,
+        // 2c §2.3 threading): the hit writer keys use rows by the entry's own project.
+        let mut projects = HashMap::new();
+        for (stored, body) in &read.projected {
+            let entry: MemoryEntry = serde_json::from_str(body)
+                .map_err(|e| LedgerError::Message(format!("invalid remote memory row: {e}")))?;
+            projects.insert(entry.id, stored.clone());
+        }
         Ok(WholeRead {
             ledger: ledger_for_read(read.bodies)?,
             rows: lifecycle_rows(read.lifecycle.unwrap_or_default()),
             memory_rows,
             server_rows_read,
+            projects,
         })
     }
 }
@@ -415,6 +429,8 @@ struct WholeRead {
     rows: LifecycleRows,
     memory_rows: usize,
     server_rows_read: Option<u64>,
+    /// Entry id → the stored project of the row that supplied its winning body.
+    projects: HashMap<String, String>,
 }
 
 /// The server's `rows_read` summed over `results`, or `None` when any result lacks it: a sum
@@ -2251,27 +2267,102 @@ pub fn recall_with(root: &Path, query: &str, ledger: &Ledger) -> Result<MemoryRe
     recall_all_with(root, query, ledger, false)
 }
 
+/// The whole-ledger recall over the caller's project, with each hit's stored project beside
+/// it (for the hit writer's keying). `recall_whole_with`'s body, factored for `recall_all_with`.
+fn recall_whole_counted(
+    root: &Path,
+    query: &str,
+    ledger: &Ledger,
+    include_hidden: bool,
+) -> Result<(MemoryRecall, HashMap<String, String>, String), LedgerError> {
+    let caller = project(root)?;
+    let read = ledger.read_with_lifecycle_counted(&caller)?;
+    let entries = read.ledger;
+    let present = !entries.entries.is_empty();
+    let unreadable = read.rows.unreadable;
+    let now_ns = crate::remind_store::now_ns()?;
+    let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
+    let mut recall = memory::recall_ledger_view(
+        root,
+        query,
+        &entries,
+        present,
+        None,
+        Some(&view),
+        include_hidden,
+        None,
+    );
+    if unreadable > 0 {
+        recall.lifecycle_unreadable = Some(unreadable);
+        recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
+    }
+    Ok((recall, read.projects, caller))
+}
+
 /// Folds the project's lifecycle events at the current time. On an enabled project hidden entries
 /// are left out unless `include_hidden`; a project that never switched lifecycle on answers
 /// exactly as before the lifecycle table existed. Reads only the rows the query can match, plus
 /// the whole-ledger facts recall needs (`search_with`), and answers exactly as
 /// `recall_whole_with` -- through `recall_whole_with` itself when the integrity screen finds a
 /// suspect row.
+///
+/// Explicit recall also merges matching global-lessons hits beside the project hits (#20 §4.1):
+/// a second, separately capped (5/query) selection over `GLOBAL_PROJECT`, appended labelled
+/// after the project hits, which keep their order, `match` and conflicts unchanged. A global
+/// selection that fails degrades to the project-only answer. The shared `recalled_with` below
+/// stays single-scope — hook-wake's related-memory never merges and never emits.
 pub fn recall_all_with(
     root: &Path,
     query: &str,
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<MemoryRecall, LedgerError> {
-    if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
-        return recall_whole_with(root, query, ledger, include_hidden);
+    Ok(recall_all_internal(root, query, ledger, include_hidden)?.0)
+}
+
+/// `recall_all_with` with the per-scope selections the hit writer needs beside the answer.
+fn recall_all_internal(
+    root: &Path,
+    query: &str,
+    ledger: &Ledger,
+    include_hidden: bool,
+) -> Result<(MemoryRecall, Vec<ScopeSelection>), LedgerError> {
+    let (mut recall, projects, caller) =
+        recall_project_single(root, query, ledger, include_hidden)?;
+    let mut selections = vec![project_selection(&recall, &projects, &caller)];
+    if let Some(global) = global_many(
+        root,
+        &[query.to_string()],
+        ledger,
+        include_hidden,
+        Haystack::KeyClaim,
+    ) {
+        let omitted = global.omitted.first().copied().unwrap_or(0);
+        if let Some(grec) = global.recalls.into_iter().next() {
+            selections.push(global_selection(&grec));
+            merge_global_into(&mut recall, grec, omitted);
+        }
     }
-    let project = project(root)?;
+    Ok((recall, selections))
+}
+
+/// The project-only single-query selection `recall_all_with` merges globals around: the search
+/// trip, or the whole read past the term cap and after a suspect screen, exactly as before #20.
+fn recall_project_single(
+    root: &Path,
+    query: &str,
+    ledger: &Ledger,
+    include_hidden: bool,
+) -> Result<(MemoryRecall, HashMap<String, String>, String), LedgerError> {
+    if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
+        return recall_whole_counted(root, query, ledger, include_hidden);
+    }
+    let caller = project(root)?;
     let now_ns = crate::remind_store::now_ns()?;
     let queries = [query.to_string()];
     let searched = match search_with(
         ledger,
-        &project,
+        &caller,
         &SearchRequest {
             queries: &queries,
             haystack: Haystack::KeyClaim,
@@ -2281,7 +2372,7 @@ pub fn recall_all_with(
     )? {
         SearchOutcome::Searched(searched) => *searched,
         SearchOutcome::Suspect { .. } => {
-            return recall_whole_with(root, query, ledger, include_hidden)
+            return recall_whole_counted(root, query, ledger, include_hidden)
         }
     };
     let mut recall = memory::recall_ledger_view(
@@ -2298,37 +2389,305 @@ pub fn recall_all_with(
         recall.lifecycle_unreadable = Some(searched.unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
     }
-    Ok(recall)
+    Ok((recall, searched.projects, caller))
 }
 
-/// Today's whole-ledger recall: every row read and decoded, then the same decision. Kept as the
-/// oracle `recall_all_with` is tested against, and as the eval's baseline.
+/// Today's whole-ledger, project-only recall: every row read and decoded, then the same
+/// decision. Kept as the oracle the merged answer is tested against when no global matches,
+/// and as the eval's baseline. It never merges globals and never emits.
 pub fn recall_whole_with(
     root: &Path,
     query: &str,
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<MemoryRecall, LedgerError> {
-    let (entries, rows) = ledger.read_with_lifecycle(&project(root)?)?;
-    let present = !entries.entries.is_empty();
-    let unreadable = rows.unreadable;
-    let now_ns = crate::remind_store::now_ns()?;
-    let view = crate::memory_lifecycle::fold(&entries, rows.events, unreadable, now_ns, None);
-    let mut recall = memory::recall_ledger_view(
-        root,
-        query,
-        &entries,
-        present,
-        None,
-        Some(&view),
-        include_hidden,
-        None,
-    );
-    if unreadable > 0 {
-        recall.lifecycle_unreadable = Some(unreadable);
-        recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
+    Ok(recall_whole_counted(root, query, ledger, include_hidden)?.0)
+}
+
+/// One query's global selection, capped and labelled, beside the lifecycle view `--keys`
+/// states its rows from. `None` when the global read failed in any way (#20 §4.1 failure
+/// isolation: a dropped global selection degrades to the project-only answer).
+struct GlobalMany {
+    recalls: Vec<MemoryRecall>,
+    omitted: Vec<usize>,
+    view: crate::memory_lifecycle::LifecycleView,
+}
+
+/// The global-lessons selection over the same queries a project selection ran (#20 §4.1): a
+/// second `search_with` trip bound to `GLOBAL_PROJECT` (its component is itself alone), the
+/// whole-ledger read past the term cap or after a suspect screen. Any failure — SQL error,
+/// undecodable global row — is `None`, never an error: globals are an optional read here.
+fn global_many(
+    root: &Path,
+    queries: &[String],
+    ledger: &Ledger,
+    include_hidden: bool,
+    haystack: Haystack,
+) -> Option<GlobalMany> {
+    let global = global_project();
+    let over_cap = queries
+        .iter()
+        .any(|q| q.split_whitespace().count() > memory_search::MAX_QUERY_TERMS);
+    let (raw, view) = if over_cap {
+        let read = ledger.read_with_lifecycle_counted(global).ok()?;
+        let entries = read.ledger;
+        let present = !entries.entries.is_empty();
+        let unreadable = read.rows.unreadable;
+        let now_ns = crate::remind_store::now_ns().ok()?;
+        let view =
+            crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
+        let recalls = queries
+            .iter()
+            .map(|q| {
+                memory::recall_ledger_view_in(
+                    root,
+                    q,
+                    &entries,
+                    present,
+                    None,
+                    Some(&view),
+                    include_hidden,
+                    None,
+                    haystack,
+                )
+            })
+            .collect::<Vec<_>>();
+        (recalls, view)
+    } else {
+        let now_ns = crate::remind_store::now_ns().ok()?;
+        let searched = match search_with(
+            ledger,
+            global,
+            &SearchRequest {
+                queries,
+                haystack,
+                include_hidden,
+            },
+            now_ns,
+        )
+        .ok()?
+        {
+            SearchOutcome::Searched(searched) => *searched,
+            SearchOutcome::Suspect {
+                trips,
+                server_rows_read,
+            } => whole_searched(ledger, global, now_ns, trips, server_rows_read).ok()?,
+        };
+        let recalls = queries
+            .iter()
+            .map(|q| {
+                memory::recall_ledger_view_in(
+                    root,
+                    q,
+                    &searched.ledger,
+                    searched.present,
+                    None,
+                    Some(&searched.view),
+                    include_hidden,
+                    Some(&searched.conflicts),
+                    haystack,
+                )
+            })
+            .collect::<Vec<_>>();
+        let view = searched.view.clone();
+        (recalls, view)
+    };
+    let mut omitted = Vec::with_capacity(raw.len());
+    let mut recalls = Vec::with_capacity(raw.len());
+    for mut recall in raw {
+        omitted.push(cap_global_hits(&mut recall));
+        recalls.push(recall);
     }
-    Ok(recall)
+    Some(GlobalMany {
+        recalls,
+        omitted,
+        view,
+    })
+}
+
+/// The 5-per-query global cap (#20 §4.1/D2): a full-term selection is chosen by recorded_at
+/// desc then id desc (SessionStart's order) and then displayed in key/id order; a partial
+/// selection keeps the partial ranking `select_terms` already capped it in. Every kept hit is
+/// labelled `scope: "global"` with its `origin_project`. Returns the omitted count.
+fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
+    for hit in &mut recall.hits {
+        hit.scope = Some("global".into());
+        hit.origin_project = hit.entry.origin_project.clone();
+    }
+    if recall.hits.is_empty() {
+        return 0;
+    }
+    let partial = recall.match_kind.is_some();
+    recall.global_match_kind = Some(if partial { "partial" } else { "all" }.into());
+    const CAP: usize = 5;
+    if recall.hits.len() <= CAP {
+        return 0;
+    }
+    let omitted = recall.hits.len() - CAP;
+    if partial {
+        recall.hits.truncate(CAP);
+        return omitted;
+    }
+    let mut hits = std::mem::take(&mut recall.hits);
+    hits.sort_by(|a, b| {
+        b.entry
+            .recorded_at
+            .cmp(&a.entry.recorded_at)
+            .then(b.entry.id.cmp(&a.entry.id))
+    });
+    hits.truncate(CAP);
+    hits.sort_by(|a, b| {
+        a.entry
+            .key
+            .cmp(&b.entry.key)
+            .then(a.entry.id.cmp(&b.entry.id))
+    });
+    recall.hits = hits;
+    omitted
+}
+
+/// Appends one capped global selection after the project hits (#20 §4.1): the project hits,
+/// their order and the project `match` are untouched; the global selection's kind and the
+/// omitted count ride beside them.
+fn merge_global_into(project: &mut MemoryRecall, global: MemoryRecall, omitted: usize) {
+    if omitted > 0 {
+        project.global_omitted = Some(omitted);
+    }
+    if global.global_match_kind.is_some() {
+        project.global_match_kind = global.global_match_kind.clone();
+    }
+    project.hits.extend(global.hits);
+}
+
+/// One scope selection for one query, as `write_hit_rows` consumes it: the scope's own
+/// full/partial status computed inside that selection, and each hit's entry-own stored
+/// project with whether the lifecycle fold hides it.
+struct ScopeSelection {
+    full_term: bool,
+    hits: Vec<(String, String, bool)>,
+}
+
+fn hit_hidden(hit: &memory::MemoryHit) -> bool {
+    hit.lifecycle
+        .as_deref()
+        .and_then(crate::memory_lifecycle::State::parse)
+        .is_some_and(|state| state.is_hidden())
+}
+
+fn project_selection(
+    recall: &MemoryRecall,
+    projects: &HashMap<String, String>,
+    caller: &str,
+) -> ScopeSelection {
+    ScopeSelection {
+        full_term: recall.match_kind.is_none(),
+        hits: recall
+            .hits
+            .iter()
+            .map(|hit| {
+                (
+                    projects
+                        .get(hit.entry.id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| caller.to_string()),
+                    hit.entry.id.clone(),
+                    hit_hidden(hit),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn global_selection(recall: &MemoryRecall) -> ScopeSelection {
+    ScopeSelection {
+        // The global selection's own status, never the project `match` field (#20 §6.5).
+        full_term: recall.global_match_kind.as_deref() != Some("partial")
+            && recall.match_kind.is_none(),
+        hits: recall
+            .hits
+            .iter()
+            .map(|hit| {
+                (
+                    global_project().to_string(),
+                    hit.entry.id.clone(),
+                    hit_hidden(hit),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// What the single hit writer wrote and failed to write, for the usage row (§11): counts
+/// only, never ids. Recall latency and success stay independent of the write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitCounts {
+    pub written: usize,
+    pub failed: usize,
+}
+
+/// The one hit writer (2c §2.3, adopted by #20 §6.5): the only code that writes `hit` use
+/// rows. One selection per query per scope; full-term selections of 1–5 hits write, hidden
+/// hits never do, duplicate `(project, entry)` pairs across queries write once, in one
+/// best-effort pipeline of `INSERT OR IGNORE` keyed by each entry's own stored project
+/// (`GLOBAL_PROJECT` for globals). Every failure is swallowed into the counts. Storage lands
+/// here with #20 t3 because 2c t2 has not shipped yet — when it does, it adopts this table
+/// and writer unchanged; there is no second hit path. No scoring reads this table in phase 1.
+fn write_hit_rows(ledger: &Ledger, selections: &[ScopeSelection]) -> HitCounts {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for selection in selections {
+        if !selection.full_term || selection.hits.is_empty() || selection.hits.len() > 5 {
+            continue;
+        }
+        for (stored, entry, hidden) in &selection.hits {
+            if *hidden {
+                continue;
+            }
+            let row = (stored.clone(), entry.clone());
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+    }
+    if rows.is_empty() {
+        return HitCounts::default();
+    }
+    let attempted = rows.len();
+    let day = match crate::remind_store::now_ns() {
+        Ok(ns) => {
+            let days = ns.div_euclid(1_000_000_000).div_euclid(86_400);
+            let (year, month, day) = crate::measure::civil_from_days(days as i64);
+            format!("{year:04}-{month:02}-{day:02}")
+        }
+        Err(_) => {
+            return HitCounts {
+                written: 0,
+                failed: attempted,
+            }
+        }
+    };
+    let stmts: Vec<Stmt> = rows
+        .iter()
+        .map(|(stored, entry)| {
+            Stmt::new(
+                "INSERT OR IGNORE INTO project_memory_use (project, entry, day, kind) VALUES (?, ?, ?, 'hit')",
+                vec![
+                    Cell::Text(stored.clone()),
+                    Cell::Text(entry.clone()),
+                    Cell::Text(day.clone()),
+                ],
+            )
+        })
+        .collect();
+    match pipeline_provisioned(&ledger.db, &stmts) {
+        Ok(_) => HitCounts {
+            written: attempted,
+            failed: 0,
+        },
+        Err(_) => HitCounts {
+            written: 0,
+            failed: attempted,
+        },
+    }
 }
 
 /// What `cort memory recall` was asked: the positional query, every `--also`, `--keys` and
@@ -2340,30 +2699,79 @@ pub struct RecallRequest<'a> {
     pub include_hidden: bool,
 }
 
+/// What `cort memory recall` answers, with the counts its usage row carries (#20 §11,
+/// 2c §2.3): the report value, the hit writer's counts, and how many global hits the merge
+/// showed and omitted. `main.rs` copies the counts into the usage row and changes nothing
+/// else — emission lives here, never in `main`.
+pub struct RecallReport {
+    pub value: Value,
+    pub hits_written: HitCounts,
+    pub global_hits: usize,
+    pub global_omitted: usize,
+}
+
 /// What `cort memory recall` answers. One query without `--also` or `--keys` is
 /// `recall_all_with`'s answer, exactly as before those flags existed; `--keys` is
 /// `recall_keys_with` and `--also` alone is `recall_many_with`, the positional query first.
+///
+/// This is the explicit-recall entry point: full-term hits emit `hit` use rows through the
+/// single writer (2c §2.3/#20 §6.5) after the selections are computed, best effort —
+/// `--keys` never calls the writer. `recall_all_with`/`recall_many_with` are the read-only
+/// selections underneath; `recalled_with` (wake) writes nothing.
 pub fn recall_report_with(
     root: &Path,
     req: &RecallRequest,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
+    Ok(recall_report_counted_with(root, req, ledger)?.value)
+}
+
+/// `recall_report_with`, with the usage-row counts (`RecallReport`).
+pub fn recall_report_counted_with(
+    root: &Path,
+    req: &RecallRequest,
+    ledger: &Ledger,
+) -> Result<RecallReport, LedgerError> {
     if !req.keys && req.also.is_empty() {
-        return Ok(serde_json::to_value(recall_all_with(
-            root,
-            req.query,
-            ledger,
-            req.include_hidden,
-        )?)
-        .unwrap_or(Value::Null));
+        let (recall, selections) =
+            recall_all_internal(root, req.query, ledger, req.include_hidden)?;
+        let global_hits = recall
+            .hits
+            .iter()
+            .filter(|hit| hit.scope.as_deref() == Some("global"))
+            .count();
+        let global_omitted = recall.global_omitted.unwrap_or(0);
+        let value = serde_json::to_value(&recall).unwrap_or(Value::Null);
+        let hits_written = write_hit_rows(ledger, &selections);
+        return Ok(RecallReport {
+            value,
+            hits_written,
+            global_hits,
+            global_omitted,
+        });
     }
     let queries: Vec<String> = std::iter::once(req.query.to_string())
         .chain(req.also.iter().cloned())
         .collect();
     if req.keys {
-        recall_keys_with(root, &queries, ledger, req.include_hidden)
+        let (value, global_hits, global_omitted) =
+            recall_keys_internal(root, &queries, ledger, req.include_hidden)?;
+        Ok(RecallReport {
+            value,
+            hits_written: HitCounts::default(),
+            global_hits,
+            global_omitted,
+        })
     } else {
-        recall_many_with(root, &queries, ledger, req.include_hidden)
+        let (value, selections, global_hits, global_omitted) =
+            recall_many_internal(root, &queries, ledger, req.include_hidden)?;
+        let hits_written = write_hit_rows(ledger, &selections);
+        Ok(RecallReport {
+            value,
+            hits_written,
+            global_hits,
+            global_omitted,
+        })
     }
 }
 
@@ -2563,6 +2971,7 @@ fn many_report(
     recalls: &[MemoryRecall],
     searched: &Searched,
     hits: Vec<Value>,
+    global_omitted: usize,
 ) -> Value {
     let per_query: Vec<Value> = queries
         .iter()
@@ -2579,11 +2988,17 @@ fn many_report(
                     row
                 })
                 .collect();
-            json!({
+            let mut entry = json!({
                 "query": query,
                 "match_kind": if recall.match_kind.is_some() { "partial" } else { "all" },
                 "hits": hits,
-            })
+            });
+            // The global selection's own kind per query (#20 §4.1), absent when it is empty;
+            // the query's `match_kind` above still describes the project selection.
+            if let Some(kind) = &recall.global_match_kind {
+                entry["global_match_kind"] = json!(kind);
+            }
+            entry
         })
         .collect();
     let mut report = json!({
@@ -2595,7 +3010,16 @@ fn many_report(
         report["lifecycle_unreadable"] = json!(searched.unreadable);
         report["lifecycle_hint"] = json!(memory::LIFECYCLE_UNREADABLE_HINT);
     }
+    if global_omitted > 0 {
+        report["global_omitted"] = json!(global_omitted);
+    }
     report
+}
+
+/// A global hit's origin in short form (#20 §4.1/§9): the first 8 characters of the opaque
+/// origin project digest — project ids are digests, and no name mapping exists to render.
+fn origin_short(origin: &str) -> String {
+    origin.chars().take(8).collect()
 }
 
 /// `cort memory recall "<q1>" --also "<q2>"`: every query in one search. Each top-level hit is
@@ -2607,9 +3031,37 @@ pub fn recall_many_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<Value, LedgerError> {
-    let (recalls, searched) =
+    Ok(recall_many_internal(root, queries, ledger, include_hidden)?.0)
+}
+
+/// `recall_many_with` with the writer selections and merge counts beside the report.
+fn recall_many_internal(
+    root: &Path,
+    queries: &[String],
+    ledger: &Ledger,
+    include_hidden: bool,
+) -> Result<(Value, Vec<ScopeSelection>, usize, usize), LedgerError> {
+    let (mut recalls, searched) =
         recall_each(root, queries, ledger, include_hidden, Haystack::KeyClaim)?;
-    let hits = first_occurrences(&recalls)
+    let caller = project(root)?;
+    let mut selections: Vec<ScopeSelection> = recalls
+        .iter()
+        .map(|recall| project_selection(recall, &searched.projects, &caller))
+        .collect();
+    let mut global_omitted = 0usize;
+    if let Some(global) = global_many(root, queries, ledger, include_hidden, Haystack::KeyClaim) {
+        for (recall, (grec, omitted)) in recalls.iter_mut().zip(
+            global
+                .recalls
+                .into_iter()
+                .zip(global.omitted.iter().copied()),
+        ) {
+            global_omitted += omitted;
+            selections.push(global_selection(&grec));
+            merge_global_into(recall, grec, omitted);
+        }
+    }
+    let hits: Vec<Value> = first_occurrences(&recalls)
         .into_iter()
         .map(|(hit, matched)| {
             let mut row = serde_json::to_value(hit).unwrap_or(Value::Null);
@@ -2620,7 +3072,12 @@ pub fn recall_many_with(
             row
         })
         .collect();
-    Ok(many_report(queries, &recalls, &searched, hits))
+    let global_hits = hits
+        .iter()
+        .filter(|row| row.get("scope").and_then(Value::as_str) == Some("global"))
+        .count();
+    let report = many_report(queries, &recalls, &searched, hits, global_omitted);
+    Ok((report, selections, global_hits, global_omitted))
 }
 
 /// `cort memory recall --keys "<q>"`: layer 1, the keys alone searched. Each hit is
@@ -2634,7 +3091,36 @@ pub fn recall_keys_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<Value, LedgerError> {
-    let (recalls, searched) = recall_each(root, queries, ledger, include_hidden, Haystack::Key)?;
+    Ok(recall_keys_internal(root, queries, ledger, include_hidden)?.0)
+}
+
+/// `recall_keys_with` with the merge counts beside the report. Layer 1 writes no hit rows
+/// (2c §2.3); §4.1's per-query global selection applies here exactly as in content recall:
+/// a global row carries `scope: "global"` and `origin` (the origin project in short form),
+/// its `state` is its global-fold state, and its conflicts are counted in the global scope.
+fn recall_keys_internal(
+    root: &Path,
+    queries: &[String],
+    ledger: &Ledger,
+    include_hidden: bool,
+) -> Result<(Value, usize, usize), LedgerError> {
+    let (mut recalls, searched) =
+        recall_each(root, queries, ledger, include_hidden, Haystack::Key)?;
+    let mut global_view: Option<crate::memory_lifecycle::LifecycleView> = None;
+    let mut global_omitted = 0usize;
+    if let Some(global) = global_many(root, queries, ledger, include_hidden, Haystack::Key) {
+        global_view = Some(global.view.clone());
+        for (recall, (grec, omitted)) in recalls.iter_mut().zip(
+            global
+                .recalls
+                .into_iter()
+                .zip(global.omitted.iter().copied()),
+        ) {
+            global_omitted += omitted;
+            merge_global_into(recall, grec, omitted);
+        }
+    }
+    let mut global_hits = 0usize;
     let hits = first_occurrences(&recalls)
         .into_iter()
         .map(|(hit, matched)| {
@@ -2644,11 +3130,28 @@ pub fn recall_keys_with(
             if let Some(utc) = memory::entry_view(&hit.entry).get("recorded_at_utc") {
                 row.insert("recorded_at_utc".into(), utc.clone());
             }
-            if let Some(state) = searched.view.state_of(&hit.entry.id) {
+            let is_global = hit.scope.as_deref() == Some("global");
+            let view = if is_global {
+                global_view.as_ref()
+            } else {
+                Some(&searched.view)
+            };
+            if let Some(state) = view.and_then(|v| v.state_of(&hit.entry.id)) {
                 row.insert("state".into(), json!(state.as_str()));
             }
             if hit.evidence_status == "conflict" {
                 row.insert("conflict".into(), json!(true));
+            }
+            if is_global {
+                global_hits += 1;
+                row.insert("scope".into(), json!("global"));
+                if let Some(origin) = hit
+                    .origin_project
+                    .as_deref()
+                    .or(hit.entry.origin_project.as_deref())
+                {
+                    row.insert("origin".into(), json!(origin_short(origin)));
+                }
             }
             if queries.len() > 1 {
                 row.insert("matched_queries".into(), json!(matched));
@@ -2656,9 +3159,9 @@ pub fn recall_keys_with(
             Value::Object(row)
         })
         .collect();
-    let mut report = many_report(queries, &recalls, &searched, hits);
+    let mut report = many_report(queries, &recalls, &searched, hits, global_omitted);
     report["next"] = json!(keys_next(queries, include_hidden));
-    Ok(report)
+    Ok((report, global_hits, global_omitted))
 }
 
 /// `--keys --lean`: one line per hit, `key id recorded_at_utc state conflict`, five
@@ -2675,8 +3178,21 @@ pub fn render_keys_lean(report: &Value) -> String {
         } else {
             "-"
         };
+        // A global row's key field is prefixed `global:` so the scope survives lean's five
+        // fields (#20 §4.1); project rows are unchanged.
+        let key = if hit.get("scope").and_then(Value::as_str) == Some("global") {
+            format!(
+                "global:{}",
+                hit.get("key").and_then(Value::as_str).unwrap_or("")
+            )
+        } else {
+            hit.get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let fields = [
-            text("key"),
+            lean_field(&key),
             text("id"),
             text("recorded_at_utc"),
             text("state"),
@@ -2723,6 +3239,10 @@ pub struct Searched {
     pub present: bool,
     pub conflicts: BTreeSet<String>,
     pub view: crate::memory_lifecycle::LifecycleView,
+    /// Entry id → the stored project of the row that supplied the winning body (2c §2.3
+    /// threading, landed with the #20 t3 hit writer): a hit keys its use row by this project,
+    /// never by the surfacing project.
+    pub projects: HashMap<String, String>,
     pub unreadable: usize,
     pub trips: usize,
     /// The server's `rows_read` over every statement of every trip, the first included when a
@@ -2863,6 +3383,7 @@ fn whole_searched(
         present: !entries.entries.is_empty(),
         ledger: entries,
         conflicts,
+        projects: read.projects,
         view,
         unreadable,
         trips: trips + 1,
@@ -3033,37 +3554,55 @@ impl Ledger {
         let lifecycle = lifecycle_rows(std::mem::take(&mut results[lifecycle_at].rows));
 
         let mut rows = 0;
-        let mut all_bodies = Vec::new();
+        let mut all_rows: Vec<(String, String)> = Vec::new();
         let mut first_bodies = Vec::with_capacity(stages.len());
         for (first, second, _) in &stages {
-            let ones = stage_bodies(&results[*first].rows)?;
+            let ones = stage_projected(&results[*first].rows)?;
             let twos = match second {
-                Some(at) => stage_bodies(&results[*at].rows)?,
+                Some(at) => stage_projected(&results[*at].rows)?,
                 None => Vec::new(),
             };
             rows += ones.len() + twos.len();
-            all_bodies.extend(ones.iter().cloned());
-            all_bodies.extend(twos);
-            first_bodies.push(ones);
+            all_rows.extend(ones.iter().cloned());
+            all_rows.extend(twos);
+            first_bodies.push(
+                ones.into_iter()
+                    .map(|(_, body)| body)
+                    .collect::<Vec<String>>(),
+            );
         }
         let excluded = match excluded_at {
-            Some(at) => stage_bodies(&results[at].rows)?,
+            Some(at) => stage_projected(&results[at].rows)?,
             None => Vec::new(),
         };
-        let subset = |bodies: Vec<String>| {
-            merge_bodies(bodies)
-                .and_then(|merged| ledger_from_bodies(merged, Scope::Subset))
-                .map_err(|message| LedgerError::Message(with_alias_hint(message)))
+        // The subset ledger plus, per entry id, the stored project of the row that supplied
+        // the winning body — `merge_projected_bodies`' dedup decides both (2c §2.3 threading).
+        let subset = |rows: Vec<(String, String)>| -> Result<(MemoryLedger, HashMap<String, String>), LedgerError> {
+            let merged = merge_projected_bodies(rows)
+                .map_err(|message| LedgerError::Message(with_alias_hint(message)))?;
+            let mut projects = HashMap::new();
+            for (stored, body) in &merged {
+                let entry: MemoryEntry = serde_json::from_str(body).map_err(|e| {
+                    LedgerError::Message(with_alias_hint(format!(
+                        "invalid remote memory row: {e}"
+                    )))
+                })?;
+                projects.insert(entry.id, stored.clone());
+            }
+            let bodies: Vec<String> = merged.into_iter().map(|(_, body)| body).collect();
+            let ledger = ledger_from_bodies(bodies, Scope::Subset)
+                .map_err(|message| LedgerError::Message(with_alias_hint(message)))?;
+            Ok((ledger, projects))
         };
-        let answer = subset(all_bodies.clone())?;
+        let (answer, answer_projects) = subset(all_rows.clone())?;
         // The excluded entries are folded with the rest, so the check sees the states the
         // answer's fold would give them.
         let checked = if excluded.is_empty() {
             None
         } else {
-            let mut union = all_bodies;
+            let mut union = all_rows;
             union.extend(excluded.iter().cloned());
-            Some(subset(union)?)
+            Some(subset(union)?.0)
         };
         let view = crate::memory_lifecycle::fold(
             checked.as_ref().unwrap_or(&answer),
@@ -3075,7 +3614,7 @@ impl Ledger {
         let hidden = |id: &str| view.state_of(id).is_some_and(|s| s.is_hidden());
 
         let mut resend = false;
-        for body in &excluded {
+        for (_, body) in &excluded {
             let entry: MemoryEntry = serde_json::from_str(body)
                 .map_err(|e| LedgerError::Message(format!("invalid remote memory row: {e}")))?;
             resend |= !hidden(&entry.id);
@@ -3107,6 +3646,7 @@ impl Ledger {
                 ledger: answer,
                 present,
                 conflicts,
+                projects: answer_projects,
                 unreadable: lifecycle.unreadable,
                 view,
                 trips: 0,
@@ -3118,11 +3658,14 @@ impl Ledger {
     }
 }
 
-/// The bodies of `(project, body)` stage rows.
-fn stage_bodies(rows: &[Vec<Cell>]) -> Result<Vec<String>, LedgerError> {
+/// The `(project, body)` pairs of stage rows: column 0 is the row's stored project, kept
+/// beside the body so a hit can be keyed by its entry's own project (2c §2.3 threading).
+fn stage_projected(rows: &[Vec<Cell>]) -> Result<Vec<(String, String)>, LedgerError> {
     rows.iter()
-        .map(|row| match row.get(1) {
-            Some(Cell::Text(body)) => Ok(body.clone()),
+        .map(|row| match (row.first(), row.get(1)) {
+            (Some(Cell::Text(project)), Some(Cell::Text(body))) => {
+                Ok((project.clone(), body.clone()))
+            }
             _ => Err(LedgerError::Message("invalid remote memory row".into())),
         })
         .collect()
@@ -3177,6 +3720,7 @@ pub fn select_whole_with(
         rows,
         memory_rows,
         server_rows_read,
+        projects: _,
     } = ledger.read_with_lifecycle_counted(project)?;
     let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
     let (ids, partial) = select_visible(query, &entries, &view, include_hidden);
