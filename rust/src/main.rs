@@ -76,7 +76,7 @@ fn usage_value() -> Value {
             "delete": "cort delete [root]",
             "impact": "cort impact --symbol <name> [--depth <n>] [--coverage] [-f json|lean]",
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
@@ -117,7 +117,7 @@ fn memory_usage_value() -> Value {
     verbs_usage_value(
         MemoryArgs::command(),
         "cort memory",
-        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes.",
+        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>.",
     )
 }
 
@@ -1126,6 +1126,9 @@ enum MemoryAction {
         replace: bool,
         /// `project` (default: this project's ledger) or `global` (the global-lessons
         /// namespace every project reads); an unknown value is refused before any read.
+        /// A global claim should carry the lesson shape: `Lesson: <what happened>.
+        /// Evidence: <concrete number, file or observation>. Why it recurred: <the cause
+        /// that let it happen twice>. Rule: <the transferable imperative>.`
         #[arg(long, default_value = "project", value_parser = ["project", "global"])]
         scope: String,
     },

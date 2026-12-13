@@ -407,6 +407,9 @@ alone, where no other machine or harness can read it, until the user asked why.
   4 of 4 times in the memory answer trial); when the source is missing, say the claim could
   not be re-checked rather than asserting it. The label follows the cited line only, so when
   a claim depends on its section and `source_file_changed` is true, read the section too.
+  Explicit recall also merges global lessons (#20) after the project hits, labelled
+  `scope: "global"` with `origin_project`, at most 5 per query; `match` still describes the
+  project selection, and the wake brief's related-memory stays project-only.
 - **Record** with `cort memory record --key <key> --claim <claim>` when a decision is made or
   changed, when the user corrects a working assumption, and when a deployment changes what a machine
   runs. Cite a naturally existing line with `--source <repo file> --line <n>` when it states the
@@ -415,7 +418,14 @@ alone, where no other machine or harness can read it, until the user asked why.
   `--supersedes <id>` (a unique lowercase hex prefix of at least 8 characters works); repeat
   `--supersedes` for every active id to resolve a conflict, only after the user has said which
   claim holds. If record reports `memory_key_taken`, another entry for the key landed first and
-  nothing was written: recall it and ask the user before superseding.
+  nothing was written: recall it and ask the user before superseding. Record across projects
+  with `--scope global` (default `--scope project`) when the lesson transfers — shape the claim
+  `Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred:
+  <the cause>. Rule: <the transferable imperative>.` — or lift an existing entry with
+  `cort memory globalize <id> [--claim <reshaped text>]`, origin untouched; globals surface
+  labelled in every project's recall and at session start. A claim discovered false is pruned
+  the same turn with `cort memory mark-wrong <id> --quote '<evidence>'` (`--scope global` for a
+  global), not superseded or archived; it vanishes from every recall surface at once.
 - A harness-private memory is for how one agent works, never the only copy of a project fact.
 
 - Questions for the human go to `cort question add`, never into a claim or a harness-private memory; the answer keeps the human's words (`--quote`) and the decision is then recorded with `cort memory record`. See `docs/memory.md`.
