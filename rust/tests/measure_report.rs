@@ -311,6 +311,31 @@ fn report_recall_counts_outcomes_stalls_and_net_timings() {
     assert!(render_report(&empty, false).contains("recall（最近 7 天）\n這段期間沒有 recall 列"));
 }
 
+/// #20 §11 added `globals`/`globals_omitted`/`globals_lifecycle` to the hook-recall usage
+/// row; the measure recall section aggregates runs/outcomes/stalls/net timings only, so the
+/// new fields move no count: the section reads identically with and without them.
+#[test]
+fn report_recall_ignores_the_global_lesson_fields() {
+    let now = MEASURE_START_MS + 10 * DAY_MS;
+    let recent = now - DAY_MS;
+    let run = |args: &str| {
+        let (_t, mut s) = store();
+        s.upsert_machine_host("m1", "host-one", 1).unwrap();
+        let ev = gate_event("1", "m1", recent, "hook-recall", args);
+        s.insert_events(&[ev]).unwrap();
+        report(&mut s, &inputs(now)).unwrap()
+    };
+    let plain = run(r#"{"v":6,"hook":"injected","harness":"claude-code"}"#);
+    let with_globals = run(
+        r#"{"v":6,"hook":"injected","harness":"claude-code","globals":3,"globals_omitted":1,"globals_lifecycle":{"due":1,"hidden":2,"unreadable":0},"globals_lifecycle_unreadable":0}"#,
+    );
+    assert_eq!(with_globals["recall"], plain["recall"]);
+    assert_eq!(
+        with_globals["recall"]["hosts"][0]["harnesses"][0]["runs"],
+        json!(1)
+    );
+}
+
 #[test]
 fn report_questions_counts_verbs_add_outcomes_and_sessions() {
     let (_t, mut s) = store();
