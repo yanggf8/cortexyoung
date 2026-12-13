@@ -442,6 +442,8 @@ mod tests {
             resolves: Vec::new(),
             recorded_machine: None,
             recorded_machine_source: None,
+            origin_project: None,
+            origin_entry: None,
         }
     }
 

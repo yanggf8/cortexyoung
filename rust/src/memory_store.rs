@@ -132,6 +132,9 @@ pub struct MemoryStatus {
     pub total_entries: usize,
     pub active_entries: usize,
     pub conflicts: Vec<MemoryConflict>,
+    /// Active entries under `GLOBAL_PROJECT` (#20 §10/§11): counted after the fold, in the
+    /// global namespace alone. `project_ids` keeps meaning this project's component.
+    pub global_entries: usize,
 }
 
 /// A search statement the server refused with an SQL error: which trip, which statement of it
@@ -580,6 +583,30 @@ pub(crate) fn read_config(path: &Path, label: &str, unconfigured: &str) -> Resul
 pub fn global_project() -> &'static str {
     static GLOBAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     GLOBAL.get_or_init(|| digest("cort-memory-global-lessons-v1"))
+}
+
+/// Which ledger a `record`/`resolve` writes (#20 §2): the caller's project (today's behaviour,
+/// byte-identical) or the global-lessons pseudo-project. The target id is threaded through
+/// `record_entry` and `resolve_entry` alike, so a global multi-supersede resolves inside the
+/// global namespace and never reads or writes the caller's ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordScope {
+    #[default]
+    Project,
+    Global,
+}
+
+impl RecordScope {
+    /// The `(target, caller)` pair: the namespace written and the caller's own project id,
+    /// which a global entry stamps as `origin_project`. For `Project` they are the same id.
+    fn target(self, root: &Path) -> Result<(String, String), LedgerError> {
+        let caller = project(root)?;
+        let target = match self {
+            Self::Project => caller.clone(),
+            Self::Global => global_project().to_string(),
+        };
+        Ok((target, caller))
+    }
 }
 
 pub fn project(root: &Path) -> Result<String, String> {
@@ -3522,6 +3549,17 @@ pub fn alias_remove(root: &Path, from: AliasFrom) -> Result<AliasOutcome, Ledger
     alias_remove_with(root, from, &Ledger::open()?)
 }
 
+/// #20 §1: no alias may touch the global namespace on either side, or the `COMPONENT` CTE
+/// could reach `GLOBAL_PROJECT` from a project seed (or dissolve a project into it).
+fn refuse_global_alias() -> LedgerError {
+    LedgerError::Refused {
+        code: "memory_alias_global",
+        message: "the global-lessons namespace cannot be aliased; globals are read by scope (`--scope global`), not by project alias; nothing was written"
+            .into(),
+        detail: json!({"project": global_project()}),
+    }
+}
+
 pub fn alias_add_with(
     root: &Path,
     from: AliasFrom,
@@ -3529,6 +3567,9 @@ pub fn alias_add_with(
 ) -> Result<AliasOutcome, LedgerError> {
     let current = project(root)?;
     let old = from.id();
+    if old == global_project() || current == global_project() {
+        return Err(refuse_global_alias());
+    }
     if old == current {
         return Err("cannot alias a project to itself".into());
     }
@@ -3607,6 +3648,9 @@ pub fn alias_remove_with(
 ) -> Result<AliasOutcome, LedgerError> {
     let current = project(root)?;
     let old = from.id();
+    if old == global_project() || current == global_project() {
+        return Err(refuse_global_alias());
+    }
     let snapshot = ledger.alias_snapshot(&current).map_err(not_recorded_read)?;
     let is_edge = |edge: &AliasRow| {
         (edge.old_project == old && edge.new_project == current)
@@ -3878,6 +3922,7 @@ pub fn status_with(
     let project = project(root)?;
     let entries = ledger.read(&project)?;
     let project_ids = ledger.project_ids(&project)?;
+    let globals = ledger.read(global_project())?;
     Ok(MemoryStatus {
         project_id: project,
         project_ids,
@@ -3887,6 +3932,7 @@ pub fn status_with(
         total_entries: entries.entries.len(),
         active_entries: memory::active_entries(&entries).len(),
         conflicts: conflicts(&entries),
+        global_entries: memory::active_entries(&globals).len(),
     })
 }
 
@@ -3920,11 +3966,35 @@ pub fn resolve_with(
     supersedes: &[String],
     ledger: &Ledger,
 ) -> Result<MemoryEntry, LedgerError> {
+    resolve_with_scope(
+        root,
+        key,
+        claim,
+        source,
+        line,
+        supersedes,
+        ledger,
+        RecordScope::Project,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_with_scope(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: &Path,
+    line: usize,
+    supersedes: &[String],
+    ledger: &Ledger,
+    scope: RecordScope,
+) -> Result<MemoryEntry, LedgerError> {
     if supersedes.len() < 2 {
         return Err("resolution needs at least two active ids".into());
     }
     let entry = make_entry(root, key, claim, Some((source, line)))?;
-    resolve_entry(root, entry, supersedes, ledger)
+    let (target, caller) = scope.target(root)?;
+    resolve_entry(entry, supersedes, ledger, &target, scope, &caller)
 }
 
 fn make_entry(
@@ -3950,21 +4020,38 @@ pub fn resolve_optional(
     source: Option<(&Path, usize)>,
     supersedes: &[String],
 ) -> Result<MemoryEntry, LedgerError> {
+    resolve_optional_scoped(root, key, claim, source, supersedes, RecordScope::Project)
+}
+
+pub fn resolve_optional_scoped(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    scope: RecordScope,
+) -> Result<MemoryEntry, LedgerError> {
     if supersedes.len() < 2 {
         return Err("resolution needs at least two active ids".into());
     }
     let entry = make_entry(root, key, claim, source)?;
-    resolve_entry(root, entry, supersedes, &Ledger::open()?)
+    let (target, caller) = scope.target(root)?;
+    resolve_entry(entry, supersedes, &Ledger::open()?, &target, scope, &caller)
 }
 
 fn resolve_entry(
-    root: &Path,
     mut entry: MemoryEntry,
     supersedes: &[String],
     ledger: &Ledger,
+    target: &str,
+    scope: RecordScope,
+    caller: &str,
 ) -> Result<MemoryEntry, LedgerError> {
-    let project = project(root)?;
-    let before = ledger.read(&project).map_err(not_recorded_read)?;
+    if scope == RecordScope::Global {
+        entry.origin_project = Some(caller.to_string());
+    }
+    let project = target;
+    let before = ledger.read(project).map_err(not_recorded_read)?;
     let mut supersedes = resolve_ids(&before, supersedes)?;
     // The chain slot compares the stored JSON, so one set of ids must have one spelling.
     supersedes.sort();
@@ -3981,11 +4068,11 @@ fn resolve_entry(
     }
     let placeholders = vec!["?"; supersedes.len()].join(", ");
     let sql = format!("INSERT OR IGNORE INTO project_memory (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(DISTINCT id) FROM project_memory WHERE project IN ({COMPONENT}) AND id IN ({placeholders})) = {}", supersedes.len());
-    let mut args = entry_args(&project, &entry)?;
-    args.push(Cell::Text(project.clone()));
+    let mut args = entry_args(project, &entry)?;
+    args.push(Cell::Text(project.to_string()));
     args.extend(supersedes.iter().cloned().map(Cell::Text));
     let _ = ledger.db.execute(CREATE_CHAIN_INDEX, vec![]);
-    ledger.write_checked(&project, &entry, &sql, args, &supersedes, true)?;
+    ledger.write_checked(project, &entry, &sql, args, &supersedes, true)?;
     Ok(entry)
 }
 
@@ -4147,7 +4234,27 @@ pub fn record_optional(
     supersedes: &[String],
     replace: bool,
 ) -> Result<MemoryEntry, LedgerError> {
-    record_optional_with(
+    record_optional_scoped(
+        root,
+        key,
+        claim,
+        source,
+        supersedes,
+        replace,
+        RecordScope::Project,
+    )
+}
+
+pub fn record_optional_scoped(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    scope: RecordScope,
+) -> Result<MemoryEntry, LedgerError> {
+    record_optional_with_scope(
         root,
         key,
         claim,
@@ -4155,6 +4262,7 @@ pub fn record_optional(
         supersedes,
         replace,
         &Ledger::open()?,
+        scope,
     )
 }
 
@@ -4167,31 +4275,58 @@ pub fn record_optional_with(
     replace: bool,
     ledger: &Ledger,
 ) -> Result<MemoryEntry, LedgerError> {
+    record_optional_with_scope(
+        root,
+        key,
+        claim,
+        source,
+        supersedes,
+        replace,
+        ledger,
+        RecordScope::Project,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_optional_with_scope(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    ledger: &Ledger,
+    scope: RecordScope,
+) -> Result<MemoryEntry, LedgerError> {
     if replace && !supersedes.is_empty() {
         return Err("--replace conflicts with --supersedes".into());
     }
-    let entry = make_entry(root, key, claim, source)?;
+    let mut entry = make_entry(root, key, claim, source)?;
+    let (target, caller) = scope.target(root)?;
+    if scope == RecordScope::Global {
+        entry.origin_project = Some(caller.clone());
+    }
     if supersedes.len() >= 2 {
-        return resolve_entry(root, entry, supersedes, ledger);
+        return resolve_entry(entry, supersedes, ledger, &target, scope, &caller);
     }
     record_entry(
-        root,
         entry,
         supersedes.first().map(String::as_str),
         replace,
         ledger,
+        &target,
     )
 }
 
 fn record_entry(
-    root: &Path,
     mut entry: MemoryEntry,
     supersedes: Option<&str>,
     replace: bool,
     ledger: &Ledger,
+    target: &str,
 ) -> Result<MemoryEntry, LedgerError> {
-    let project = project(root)?;
-    let before = ledger.read(&project).map_err(not_recorded_read)?;
+    let project = target;
+    let before = ledger.read(project).map_err(not_recorded_read)?;
     let active = memory::active_entries(&before);
     let same_key: Vec<_> = active.iter().filter(|e| e.key == entry.key).collect();
     if replace && same_key.is_empty() {
@@ -4236,10 +4371,10 @@ fn record_entry(
     }
     entry.supersedes = resolved;
     let supersedes = entry.supersedes.as_deref();
-    let mut args = entry_args(&project, &entry)?;
+    let mut args = entry_args(project, &entry)?;
     let (sql, old) = match supersedes {
         Some(id) => {
-            args.push(Cell::Text(project.clone()));
+            args.push(Cell::Text(project.to_string()));
             args.push(Cell::Text(id.into()));
             (format!("INSERT OR IGNORE INTO project_memory (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(DISTINCT id) FROM project_memory WHERE project IN ({COMPONENT}) AND id = ?) = 1"), vec![id.to_string()])
         }
@@ -4249,7 +4384,7 @@ fn record_entry(
         ),
     };
     let _ = ledger.db.execute(CREATE_CHAIN_INDEX, vec![]);
-    ledger.write_checked(&project, &entry, &sql, args, &old, false)?;
+    ledger.write_checked(project, &entry, &sql, args, &old, false)?;
     Ok(entry)
 }
 
@@ -4499,10 +4634,12 @@ mod tests {
         ids.sort();
         ids.reverse(); // The first writer must canonicalize an unsorted input too.
         let winner = resolve_entry(
-            root.path(),
             memory::new_unsourced_entry("choice", "winner").unwrap(),
             &ids,
             &ledger,
+            &project,
+            RecordScope::Project,
+            &project,
         )
         .unwrap();
         ids.reverse();
@@ -4510,10 +4647,12 @@ mod tests {
         snapshot.borrow_mut().replay = true;
         assert_eq!(
             resolve_entry(
-                root.path(),
                 memory::new_unsourced_entry("choice", "loser").unwrap(),
                 &ids,
-                &ledger
+                &ledger,
+                &project,
+                RecordScope::Project,
+                &project,
             )
             .unwrap_err(),
             LedgerError::ChainTaken {
@@ -4584,6 +4723,8 @@ mod tests {
             resolves: Vec::new(),
             recorded_machine: None,
             recorded_machine_source: None,
+            origin_project: None,
+            origin_entry: None,
         };
         let mut second = first.clone();
         second.id = "second".into();

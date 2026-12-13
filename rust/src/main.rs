@@ -1124,6 +1124,10 @@ enum MemoryAction {
         supersedes: Vec<String>,
         #[arg(long)]
         replace: bool,
+        /// `project` (default: this project's ledger) or `global` (the global-lessons
+        /// namespace every project reads); an unknown value is refused before any read.
+        #[arg(long, default_value = "project", value_parser = ["project", "global"])]
+        scope: String,
     },
     /// Alias for record with repeated --supersedes.
     ///
@@ -1143,6 +1147,10 @@ enum MemoryAction {
         line: Option<usize>,
         #[arg(long, required = true)]
         supersedes: Vec<String>,
+        /// `project` (default: this project's ledger) or `global` (the global-lessons
+        /// namespace); resolution adjudicates inside the named scope only.
+        #[arg(long, default_value = "project", value_parser = ["project", "global"])]
+        scope: String,
     },
     Recall {
         query: String,
@@ -4533,17 +4541,27 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             line,
             supersedes,
             replace,
-        } => cort::memory::entry_view(
-            &cort::memory_store::record_optional(
-                &root,
-                &key,
-                &claim,
-                source.as_deref().zip(line),
-                &supersedes,
-                replace,
+            scope,
+        } => {
+            let scope = record_scope(&scope);
+            if scope == cort::memory_store::RecordScope::Global {
+                // §11: the existing record row gains `scope: "global"`; absent for project.
+                usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
+                usage.project_id = Some(cort::memory_store::global_project().to_string());
+            }
+            cort::memory::entry_view(
+                &cort::memory_store::record_optional_scoped(
+                    &root,
+                    &key,
+                    &claim,
+                    source.as_deref().zip(line),
+                    &supersedes,
+                    replace,
+                    scope,
+                )
+                .map_err(memory_ledger_error)?,
             )
-            .map_err(memory_ledger_error)?,
-        ),
+        }
         MemoryAction::Resolve {
             root,
             key,
@@ -4551,16 +4569,25 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             source,
             line,
             supersedes,
-        } => cort::memory::entry_view(
-            &cort::memory_store::resolve_optional(
-                &root,
-                &key,
-                &claim,
-                source.as_deref().zip(line),
-                &supersedes,
+            scope,
+        } => {
+            let scope = record_scope(&scope);
+            if scope == cort::memory_store::RecordScope::Global {
+                usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
+                usage.project_id = Some(cort::memory_store::global_project().to_string());
+            }
+            cort::memory::entry_view(
+                &cort::memory_store::resolve_optional_scoped(
+                    &root,
+                    &key,
+                    &claim,
+                    source.as_deref().zip(line),
+                    &supersedes,
+                    scope,
+                )
+                .map_err(memory_ledger_error)?,
             )
-            .map_err(memory_ledger_error)?,
-        ),
+        }
         MemoryAction::Recall {
             query,
             root,
@@ -4857,6 +4884,16 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         format: Format::Json,
         payload: value,
     })
+}
+
+/// The `--scope` of `record`/`resolve` (#20 §2): clap's `value_parser` admits only these two
+/// spellings, so anything else is refused before this point.
+fn record_scope(scope: &str) -> cort::memory_store::RecordScope {
+    if scope == "global" {
+        cort::memory_store::RecordScope::Global
+    } else {
+        cort::memory_store::RecordScope::Project
+    }
 }
 
 /// The `--project <stored-id>` / `--scope global` binding of a lifecycle verb (2c §6.5).
@@ -7359,6 +7396,49 @@ mod tests {
     use cort::memory_store::LedgerError;
     use cort::remote::ErrorKind;
     use serde_json::json;
+
+    #[test]
+    fn record_and_resolve_scope_defaults_to_project_and_refuses_unknown_values() {
+        use clap::Parser as _;
+        let parse = |scope: Option<&str>| {
+            let mut args = vec!["record", "--key", "k", "--claim", "c"];
+            if let Some(scope) = scope {
+                args.push("--scope");
+                args.push(scope);
+            }
+            super::MemoryArgs::try_parse_from(args)
+        };
+        let scope_of = |parsed: super::MemoryArgs| match parsed.action {
+            super::MemoryAction::Record { scope, .. } => scope,
+            _ => panic!("expected a record action"),
+        };
+        assert_eq!(scope_of(parse(None).unwrap()), "project");
+        assert_eq!(scope_of(parse(Some("global")).unwrap()), "global");
+        assert_eq!(scope_of(parse(Some("project")).unwrap()), "project");
+        // An unknown --scope is a usage error before any read (§2).
+        assert!(parse(Some("everywhere")).is_err());
+        let resolve = super::MemoryArgs::try_parse_from([
+            "resolve",
+            "--key",
+            "k",
+            "--claim",
+            "c",
+            "--supersedes",
+            "aaaaaaaa",
+            "--supersedes",
+            "bbbbbbbb",
+            "--scope",
+            "global",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve.action,
+            super::MemoryAction::Resolve {
+                scope,
+                ..
+            } if scope == "global"
+        ));
+    }
 
     #[test]
     fn sleep_status_binds_to_each_item_by_index() {

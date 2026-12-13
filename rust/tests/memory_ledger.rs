@@ -739,6 +739,283 @@ fn replace_and_repeated_supersedes_resolve_conflict() {
 }
 
 #[test]
+fn global_record_lands_under_global_project_and_project_recall_misses_it() {
+    use memory_store::RecordScope;
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let g = memory_store::record_optional_with_scope(
+        f.root(),
+        "choice",
+        "G",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    assert_eq!(g.origin_project.as_deref(), Some(f.project().as_str()));
+    assert_eq!(g.origin_entry, None);
+    assert!(serde_json::to_value(&g)
+        .unwrap()
+        .get("origin_project")
+        .is_some());
+    // Read back under the stored global id (the `--project <stored-id>` spelling).
+    let rows = f.ledger.read(&global).unwrap();
+    assert_eq!(rows.entries.len(), 1);
+    assert_eq!(rows.entries[0].id, g.id);
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+    // a1: the same key in project scope is an independent entry, and project recall
+    // shows only the project one.
+    let p = f.record("choice", "P", None).unwrap();
+    assert!(serde_json::to_value(&p)
+        .unwrap()
+        .get("origin_project")
+        .is_none());
+    let recall = memory_store::recall_with(f.root(), "choice", &f.ledger).unwrap();
+    let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+    assert_eq!(ids, [p.id.as_str()]);
+    let status = memory_store::status_with(f.root(), &f.ledger, "test").unwrap();
+    assert_eq!(status.global_entries, 1);
+    assert_eq!(status.active_entries, 1);
+    assert!(!status.project_ids.contains(&global));
+}
+
+#[test]
+fn global_replace_and_key_taken_stay_in_global_scope() {
+    use memory_store::RecordScope;
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let write_global = |claim: &str, replace: bool| {
+        memory_store::record_optional_with_scope(
+            f.root(),
+            "choice",
+            claim,
+            None,
+            &[],
+            replace,
+            &f.ledger,
+            RecordScope::Global,
+        )
+    };
+    let p = f.record("choice", "P", None).unwrap();
+    let g = write_global("G", false).unwrap();
+    // The global key-taken refusal names the global entry, exactly as a project one does.
+    let Err(LedgerError::Message(message)) = write_global("G2", false) else {
+        panic!("expected the global key-taken refusal")
+    };
+    assert!(message.contains(&g.id) && message.contains("--replace"));
+    // --replace in global scope supersedes only the global entry.
+    let g2 = write_global("G2", true).unwrap();
+    assert_eq!(g2.supersedes.as_deref(), Some(g.id.as_str()));
+    let active = |project: &str| {
+        let ledger = f.ledger.read(project).unwrap();
+        let replaced: std::collections::HashSet<&str> = ledger
+            .entries
+            .iter()
+            .flat_map(|e| {
+                e.supersedes
+                    .iter()
+                    .chain(e.resolves.iter())
+                    .map(String::as_str)
+            })
+            .collect();
+        ledger
+            .entries
+            .iter()
+            .filter(|e| !replaced.contains(e.id.as_str()))
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(active(&global), vec![g2.id.clone()]);
+    assert_eq!(active(&f.project()), vec![p.id.clone()]);
+    // And a project --replace leaves the global ledger alone.
+    let p2 = memory_store::record_options_with(
+        f.root(),
+        "choice",
+        "P2",
+        Path::new("decision.md"),
+        1,
+        &[],
+        true,
+        &f.ledger,
+    )
+    .unwrap();
+    assert_eq!(p2.supersedes.as_deref(), Some(p.id.as_str()));
+    assert_eq!(active(&global), vec![g2.id.clone()]);
+    // global_entries counts active globals after the fold, not raw rows.
+    let status = memory_store::status_with(f.root(), &f.ledger, "test").unwrap();
+    assert_eq!(status.global_entries, 1);
+}
+
+#[test]
+fn cross_scope_supersede_is_refused_and_writes_nothing() {
+    use memory_store::RecordScope;
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let g = memory_store::record_optional_with_scope(
+        f.root(),
+        "choice",
+        "G",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    let p = f.record("choice", "P", None).unwrap();
+    // A project record cannot supersede a global id, nor the reverse (§5.2).
+    assert!(matches!(
+        f.record("choice", "X", Some(&g.id)),
+        Err(LedgerError::SupersedesMissing { .. })
+    ));
+    assert!(matches!(
+        memory_store::record_optional_with_scope(
+            f.root(),
+            "choice",
+            "X",
+            None,
+            std::slice::from_ref(&p.id),
+            false,
+            &f.ledger,
+            RecordScope::Global,
+        ),
+        Err(LedgerError::SupersedesMissing { .. })
+    ));
+    assert_eq!(f.ledger.read(&f.project()).unwrap().entries.len(), 1);
+    assert_eq!(f.ledger.read(&global).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn global_multi_supersede_resolves_in_global_scope_only() {
+    use memory_store::RecordScope;
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let g1 = memory_store::record_optional_with_scope(
+        f.root(),
+        "choice",
+        "G1",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    let mut other = g1.clone();
+    other.id = "b".repeat(64);
+    other.claim = "competing".into();
+    f.sql("DROP INDEX project_memory_chain");
+    f.insert(&global, &other);
+    let ids = vec![g1.id[..8].to_string(), other.id[..8].to_string()];
+    // The same ids named without global scope refuse in the caller's ledger (a15).
+    assert!(matches!(
+        memory_store::record_optional_with(
+            f.root(),
+            "choice",
+            "resolved",
+            None,
+            &ids,
+            false,
+            &f.ledger,
+        ),
+        Err(LedgerError::SupersedesMissing { .. })
+    ));
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+    // `cort memory resolve --scope global` resolves inside the global ledger only.
+    let resolved = memory_store::resolve_with_scope(
+        f.root(),
+        "choice",
+        "resolved",
+        Path::new("decision.md"),
+        1,
+        &ids,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    assert_eq!(resolved.resolves.len(), 2);
+    assert_eq!(
+        resolved.origin_project.as_deref(),
+        Some(f.project().as_str())
+    );
+    let globals = f.ledger.read(&global).unwrap();
+    assert_eq!(globals.entries.len(), 3);
+    assert!(resolved.resolves.contains(&g1.id) && resolved.resolves.contains(&other.id));
+    assert!(globals.entries.iter().any(|e| e.id == resolved.id));
+    let status = memory_store::status_with(f.root(), &f.ledger, "test").unwrap();
+    assert_eq!(status.global_entries, 1);
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+    // The record path's >=2 branch resolves in global scope too.
+    let s1 = memory_store::record_optional_with_scope(
+        f.root(),
+        "second",
+        "S1",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    let mut s_other = s1.clone();
+    s_other.id = "c".repeat(64);
+    s_other.claim = "competing".into();
+    f.insert(&global, &s_other);
+    let s_ids = vec![s1.id[..8].to_string(), s_other.id[..8].to_string()];
+    let s_resolved = memory_store::record_optional_with_scope(
+        f.root(),
+        "second",
+        "S resolved",
+        None,
+        &s_ids,
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    assert_eq!(s_resolved.resolves.len(), 2);
+    assert_eq!(
+        s_resolved.origin_project.as_deref(),
+        Some(f.project().as_str())
+    );
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+}
+
+#[test]
+fn alias_touching_global_project_is_refused() {
+    use memory_store::{AliasFrom, RecordScope};
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    memory_store::record_optional_with_scope(
+        f.root(),
+        "choice",
+        "G",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        RecordScope::Global,
+    )
+    .unwrap();
+    for refusal in [
+        memory_store::alias_add_with(f.root(), AliasFrom::Project(global.clone()), &f.ledger),
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project(global.clone()), &f.ledger),
+    ] {
+        assert!(matches!(
+            refusal,
+            Err(LedgerError::Refused {
+                code: "memory_alias_global",
+                ..
+            })
+        ));
+    }
+    // No component read reaches the global row from the project seed.
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+}
+
+#[test]
 fn alias_components_are_bidirectional_transitive_and_cycle_safe() {
     let f = Fixture::new();
     let a = f.project();
