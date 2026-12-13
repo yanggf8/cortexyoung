@@ -573,6 +573,15 @@ pub(crate) fn read_config(path: &Path, label: &str, unconfigured: &str) -> Resul
     serde_json::from_str(&body).map_err(|e| format!("invalid {label}: {e}"))
 }
 
+/// The global-lessons pseudo-project (#20): the namespace whose entries every project reads
+/// once #20's recall merge lands. Defined once here, ahead of #20 phase 1, because 2c t1's
+/// `--scope global` sugar (`lifecycle_store`) needs the digest verbatim; #20 adopts this
+/// helper rather than restating the digest.
+pub fn global_project() -> &'static str {
+    static GLOBAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    GLOBAL.get_or_init(|| digest("cort-memory-global-lessons-v1"))
+}
+
 pub fn project(root: &Path) -> Result<String, String> {
     for name in ["CORT_MEMORY_PROJECT", "CLAUDECAT_MEMORY_PROJECT"] {
         if let Ok(value) = std::env::var(name) {

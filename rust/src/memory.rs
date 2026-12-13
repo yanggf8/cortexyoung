@@ -1346,6 +1346,54 @@ mod tests {
     }
 
     #[test]
+    fn wrong_full_match_falls_back_to_partial_and_labels_under_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = fresh("x1", "kx", "alpha only");
+        let y = fresh("y1", "ky", "alpha beta");
+        let both = [x, y];
+        let view = lifecycle_view(&both, vec![("wrong", "y1", "")], true);
+        assert_eq!(
+            view.state_of("y1"),
+            Some(crate::memory_lifecycle::State::Wrong)
+        );
+        // The only full-term match is wrong: the answer falls through to the visible partial.
+        let recall = recall_ledger_view(
+            dir.path(),
+            "alpha beta",
+            &ledger_of(&both),
+            true,
+            None,
+            Some(&view),
+            false,
+            None,
+        );
+        assert_eq!(recall.match_kind.as_deref(), Some("partial"));
+        let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["x1"]);
+        // --all still shows it, labelled with its state.
+        let all = json_of(recall_ledger_view(
+            dir.path(),
+            "alpha beta",
+            &ledger_of(&both),
+            true,
+            None,
+            Some(&view),
+            true,
+            None,
+        ));
+        // Under --all the full-term selection is the wrong entry alone (no partial mixing),
+        // labelled with its state.
+        let hits = all["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"], "y1");
+        assert_eq!(hits[0]["lifecycle"], "wrong");
+        // The SessionStart view (the hook's read) excludes it too.
+        let (shown, _) = recall_ledger_for_hook(dir.path(), &ledger_of(&both), Some(&view));
+        let ids: Vec<_> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["x1"]);
+    }
+
+    #[test]
     fn hidden_high_scorers_do_not_crowd_out_visible_partial() {
         let dir = tempfile::tempdir().unwrap();
         let mut entries = vec![recall_fixture(

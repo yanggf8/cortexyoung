@@ -2,7 +2,8 @@
 //! only; no test touches the network or a shared database.
 
 use cort::lifecycle_store::{
-    act_with, render_lean, render_review_lean, review_with, switch_with, Release, Verb,
+    act_with, act_with_scope, render_lean, render_review_lean, review_with, switch_with,
+    switch_with_scope, Release, Scope, Verb,
 };
 use cort::memory_store::{self, Ledger, LedgerError};
 use cort::remote::{SqliteTransport, Transport};
@@ -205,6 +206,37 @@ impl Fixture {
         ));
     }
 
+    /// An entry stored under an explicit project id (a foreign namespace, or the global one).
+    fn entry_under(&self, project: &str, id: &str, key: &str, claim: &str, at_ns: i128) {
+        let entry = json!({"id":id,"key":key,"claim":claim,"source":format!(".cort-unsourced/{id}"),
+            "source_line":1,"source_sha256":"","unsourced":true,"recorded_at":at_ns.to_string()});
+        self.query(&format!(
+            "INSERT INTO project_memory VALUES ('{project}', '{id}', '{}')",
+            entry.to_string().replace('\'', "''")
+        ));
+    }
+
+    /// A lifecycle event stored under an explicit project id.
+    fn lifecycle_under(
+        &self,
+        project: &str,
+        id: &str,
+        kind: &str,
+        entry: Option<&str>,
+        at_ns: i128,
+    ) {
+        let event = json!({"id":id,"kind":kind,"entry":entry,"recorded_at":at_ns.to_string()});
+        self.query(&format!(
+            "INSERT INTO project_memory_lifecycle VALUES ('{project}', '{id}', '{}')",
+            event.to_string().replace('\'', "''")
+        ));
+    }
+
+    /// How many ledger posts have been sent so far (a pre-network refusal must not move it).
+    fn posts(&self) -> usize {
+        self.control.lock().unwrap().posts
+    }
+
     /// Recorded one day ago: short-term, not yet expired.
     fn short(&self, id: &str) {
         self.entry(id, &format!("k-{id}"), "plain claim", self.now - DAY);
@@ -263,6 +295,39 @@ impl Fixture {
     fn plain(&self, verb: Verb, id: &str) -> Result<Value, LedgerError> {
         self.act(verb, id, none(), None)
     }
+
+    fn act_scope(
+        &self,
+        verb: Verb,
+        id: &str,
+        release: Release,
+        note: Option<&str>,
+        scope: Scope,
+    ) -> Result<Value, LedgerError> {
+        act_with_scope(
+            self.root(),
+            &self.ledger,
+            verb,
+            id,
+            release,
+            note.map(str::to_string),
+            scope,
+        )
+    }
+}
+
+fn stored(id_clip: &str) -> Scope {
+    Scope {
+        project: Some(id_clip.to_string()),
+        global: false,
+    }
+}
+
+fn global() -> Scope {
+    Scope {
+        project: None,
+        global: true,
+    }
 }
 
 fn none() -> Release {
@@ -299,6 +364,15 @@ fn refusal(result: Result<Value, LedgerError>) -> (&'static str, Value) {
         Err(LedgerError::Refused { code, detail, .. }) => (code, detail),
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// The number in a one-cell count(*) answer (the transport may carry it as a number or text).
+fn count_of(v: &Value) -> u64 {
+    let cell = &v["results"][0]["response"]["result"]["rows"][0][0];
+    cell["value"]
+        .as_u64()
+        .or_else(|| cell["value"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or_else(|| panic!("count cell has no number: {cell} in {v}"))
 }
 
 fn state(v: &Value) -> &str {
@@ -458,7 +532,7 @@ fn refusals_write_nothing() {
     let (code, detail) = refusal(f.plain(Verb::Restore, "bbbbbbb1"));
     assert_eq!(code, "memory_lifecycle_not_allowed");
     assert_eq!(detail["state"], "long_term");
-    assert_eq!(detail["allowed"], json!(["archive"]));
+    assert_eq!(detail["allowed"], json!(["archive", "wrong"]));
     let (code, detail) = refusal(f.plain(Verb::Archive, "dddddd01"));
     assert_eq!(code, "memory_entry_superseded");
     assert_eq!(detail["successor"], "dddddd02");
@@ -1174,4 +1248,253 @@ fn a_lifecycle_write_that_never_left_is_not_recorded_with_no_read_back() {
     }
     assert_eq!(f.control.lock().unwrap().posts, before + 2);
     assert_eq!(f.count(), 0);
+}
+
+#[test]
+fn mark_wrong_needs_evidence_and_prunes_immediately() {
+    let f = Fixture::enabled();
+    f.short("aaaaaaa1f0");
+    let start = f.count();
+
+    // No evidence: refused from the arguments alone — no post, no write (a3).
+    let posts = f.posts();
+    let (code, _) = refusal(f.plain(Verb::Wrong, "aaaaaaa1"));
+    assert_eq!(code, "memory_wrong_needs_evidence");
+    assert_eq!(f.posts(), posts);
+    assert_eq!(f.count(), start);
+    // Both evidence forms at once: the same refusal, still pre-network.
+    let (code, _) = refusal(f.act(
+        Verb::Wrong,
+        "aaaaaaa1",
+        Release {
+            superseded_by: Some("aaaaaaa1".into()),
+            quote: Some("the source says otherwise".into()),
+        },
+        None,
+    ));
+    assert_eq!(code, "memory_wrong_needs_evidence");
+    assert_eq!(f.posts(), posts);
+    // A blank quote is refused by the shared quote rule before any write.
+    let (code, _) = refusal(f.act(Verb::Wrong, "aaaaaaa1", quoted("..."), None));
+    assert_eq!(code, "memory_quote_invalid");
+    // --note over 300 bytes: refused before any write (a18).
+    let (code, _) = refusal(f.act(
+        Verb::Wrong,
+        "aaaaaaa1",
+        quoted("the source says otherwise"),
+        Some(&"n".repeat(301)),
+    ));
+    assert_eq!(code, "memory_note_invalid");
+    assert_eq!(f.count(), start);
+
+    // With evidence it lands wrong, in one write, and the lean line names the state.
+    let v = f
+        .act(
+            Verb::Wrong,
+            "aaaaaaa1",
+            quoted("source line 3 contradicts this"),
+            Some("checked against decision.md"),
+        )
+        .unwrap();
+    assert_eq!(v["outcome"], "marked_wrong");
+    assert_eq!(state(&v), "wrong");
+    assert_eq!(f.count(), start + 1);
+    assert_eq!(
+        render_lean("mark-wrong", &v),
+        format!("marked_wrong aaaaaaa1f0 wrong\n")
+    );
+    let bodies = f.bodies();
+    let wrong = bodies.iter().find(|b| b["kind"] == "wrong").unwrap();
+    assert_eq!(wrong["quote"], "source line 3 contradicts this");
+    assert_eq!(wrong["note"], "checked against decision.md");
+
+    // Already wrong: unchanged, nothing written (a3).
+    let v = f
+        .act(Verb::Wrong, "aaaaaaa1", quoted("still wrong"), None)
+        .unwrap();
+    assert_eq!(v["outcome"], "unchanged");
+    assert_eq!(state(&v), "wrong");
+    assert_eq!(f.count(), start + 1);
+    assert_eq!(
+        render_lean("mark-wrong", &v),
+        "unchanged aaaaaaa1f0 wrong\n"
+    );
+
+    // Archive/drop/promote FROM wrong are refused, naming restore as the only way back (a4).
+    for verb in [Verb::Archive, Verb::Drop, Verb::Promote] {
+        let (code, detail) = refusal(f.plain(verb, "aaaaaaa1"));
+        assert_eq!(code, "memory_lifecycle_not_allowed", "{verb:?}");
+        assert_eq!(detail["state"], "wrong");
+        assert_eq!(detail["allowed"], json!(["restore"]));
+    }
+    assert_eq!(f.count(), start + 1);
+
+    // Restore is the deliberate way back; the wrong event stays in history (a4).
+    let v = f.plain(Verb::Restore, "aaaaaaa1").unwrap();
+    assert_eq!(state(&v), "short_term");
+    assert_eq!(f.count(), start + 2);
+    assert!(f.bodies().iter().any(|b| b["kind"] == "wrong"));
+}
+
+#[test]
+fn mark_wrong_successor_evidence_names_wrong_not_archive() {
+    let f = Fixture::enabled();
+    // A user-mentioning entry: archive would demand release evidence; mark-wrong demands
+    // evidence of every entry, and a bad successor names mark-wrong's own code (§6.1).
+    f.entry("d00d0001f0", "k-user", "the user chose A", f.now - DAY);
+    let (code, _) = refusal(f.act(Verb::Wrong, "d00d0001", by("d00d0001"), None));
+    assert_eq!(code, "memory_wrong_needs_evidence");
+    // A valid successor covers the entry: marked wrong with the successor filed.
+    f.short("bbbbbbb1f0");
+    let v = f
+        .act(Verb::Wrong, "d00d0001", by("bbbbbbb1"), None)
+        .unwrap();
+    assert_eq!(state(&v), "wrong");
+    assert_eq!(v["event"]["superseded_by"], "bbbbbbb1f0");
+}
+
+#[test]
+fn mark_wrong_from_archived_lands_wrong_and_review_all_shows_its_quote() {
+    let f = Fixture::enabled();
+    f.long("bbbbbbb1f0");
+    f.plain(Verb::Archive, "bbbbbbb1").unwrap();
+    // Discovering an archived entry was wrong, not merely old, reclassifies it (a4).
+    let v = f
+        .act(
+            Verb::Wrong,
+            "bbbbbbb1",
+            quoted("never true: see decision.md"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(state(&v), "wrong");
+
+    // review --all: the hidden section shows the wrong entry with its quote (a1, a18),
+    // and the counts name the wrong state.
+    let report = review_with(f.root(), &f.ledger, true, f.now).unwrap();
+    assert_eq!(report["counts"]["wrong"], 1);
+    let hidden = report["hidden"].as_array().unwrap();
+    assert_eq!(hidden.len(), 1);
+    assert_eq!(hidden[0]["id"], "bbbbbbb1f0");
+    assert_eq!(hidden[0]["state"], "wrong");
+    assert_eq!(hidden[0]["quote"], "never true: see decision.md");
+    let lean = render_review_lean(&report);
+    assert!(lean.contains(" wrong=1"), "{lean}");
+    assert!(lean.contains("hidden\tbbbbbbb1"), "{lean}");
+}
+
+#[test]
+fn mark_wrong_on_lifecycle_off_project_is_refused() {
+    let f = Fixture::new();
+    f.short("aaaaaaa1f0");
+    let (code, _) = refusal(f.act(Verb::Wrong, "aaaaaaa1", quoted("evidence"), None));
+    assert_eq!(code, "memory_lifecycle_off");
+    let m = message(f.act(Verb::Wrong, "aaaaaaa1", quoted("evidence"), None));
+    assert!(m.contains("lifecycle on"), "{m}");
+}
+
+#[test]
+fn project_scope_loads_a_foreign_namespace_verbatim() {
+    let f = Fixture::enabled();
+    // The global namespace under its one stored digest (a2' mechanism proof).
+    let g = memory_store::global_project().to_string();
+    assert_eq!(g.len(), 64);
+    assert!(
+        g.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{g}"
+    );
+    f.entry_under(
+        &g,
+        "610b0001f0",
+        "k-global",
+        "alpha global claim",
+        f.now - DAY,
+    );
+    f.lifecycle_under(&g, "gon000001", "on", None, f.now - 2 * DAY);
+
+    // From this (foreign) root, --project names the global namespace verbatim: the event
+    // lands under the stored digest, never a re-digest of it.
+    let v = f
+        .act_scope(
+            Verb::Wrong,
+            "610b0001",
+            quoted("wrong everywhere"),
+            None,
+            stored(&g),
+        )
+        .unwrap();
+    assert_eq!(state(&v), "wrong");
+    let stored_rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{g}' AND body LIKE '%\"wrong\"%'"
+    ));
+    assert_eq!(count_of(&stored_rows), 1, "{stored_rows}");
+
+    // --scope global is the same binding: restore through it brings the entry back.
+    let v = f
+        .act_scope(Verb::Restore, "610b0001", none(), None, global())
+        .unwrap();
+    assert_eq!(state(&v), "short_term");
+    // And archive through --project still works on the restored entry.
+    let v = f
+        .act_scope(Verb::Archive, "610b0001", none(), None, stored(&g))
+        .unwrap();
+    assert_eq!(state(&v), "archived");
+
+    // lifecycle on/off bind the named namespace the same way.
+    let other = "b".repeat(64);
+    let on = switch_with_scope(f.root(), &f.ledger, true, None, stored(&other)).unwrap();
+    assert_eq!(on["outcome"], "lifecycle_on");
+    let rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{other}' AND body LIKE '%\"on\"%'"
+    ));
+    assert_eq!(count_of(&rows), 1, "{rows}");
+    let off = switch_with_scope(f.root(), &f.ledger, false, None, global()).unwrap();
+    assert_eq!(off["outcome"], "lifecycle_off");
+
+    // Malformed digests and both-flags are refused from the arguments alone (a2'):
+    // no post leaves, nothing is written.
+    let posts = f.posts();
+    let (code, _) = refusal(f.act_scope(
+        Verb::Wrong,
+        "610b0001",
+        quoted("evidence"),
+        None,
+        stored("not-a-digest"),
+    ));
+    assert_eq!(code, "memory_project_invalid");
+    let (code, _) = refusal(f.act_scope(
+        Verb::Wrong,
+        "610b0001",
+        quoted("evidence"),
+        None,
+        Scope {
+            project: Some("A".repeat(64)),
+            global: false,
+        },
+    ));
+    assert_eq!(
+        code, "memory_project_invalid",
+        "uppercase is not a stored digest"
+    );
+    let (code, _) = refusal(f.act_scope(
+        Verb::Wrong,
+        "610b0001",
+        quoted("evidence"),
+        None,
+        Scope {
+            project: Some(g.clone()),
+            global: true,
+        },
+    ));
+    assert_eq!(code, "memory_scope_conflict");
+    let (code, _) = refusal(switch_with_scope(
+        f.root(),
+        &f.ledger,
+        true,
+        None,
+        stored("short"),
+    ));
+    assert_eq!(code, "memory_project_invalid");
+    assert_eq!(f.posts(), posts);
 }

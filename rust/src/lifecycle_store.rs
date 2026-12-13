@@ -1,9 +1,11 @@
-//! Write verbs of the memory lifecycle (issue #11, phase 1a): `promote`, `archive`, `drop`,
-//! `restore` and the per-project switch. Each reads the ledger and the lifecycle rows in one
-//! pipeline, folds them at the current time, checks the transition, and writes one event under
-//! the current project id with the ledger's checked-write rule (insert by id, read the id back
-//! when the response is lost). Every refusal is a `LedgerError::Message` that starts with its
-//! code word and names the next step; nothing is written on any of them.
+//! Write verbs of the memory lifecycle (issue #11, phase 1a; wrong-marking and `--project`
+//! binding from phase 2c t1): `promote`, `archive`, `drop`, `restore`, `mark-wrong` and the
+//! per-project switch. Each reads the ledger and the lifecycle rows in one pipeline, folds them
+//! at the current time, checks the transition, and writes one event under the bound project id
+//! (the caller's by default, a stored id verbatim under `--project`, the global namespace under
+//! `--scope global`) with the ledger's checked-write rule (insert by id, read the id back when
+//! the response is lost). Every refusal starts with its code word and names the next step;
+//! nothing is written on any of them.
 
 use crate::memory::{active_entries, MemoryEntry, MemoryLedger};
 use crate::memory_lifecycle::{
@@ -30,6 +32,7 @@ pub enum Verb {
     Archive,
     Drop,
     Restore,
+    Wrong,
 }
 
 impl Verb {
@@ -39,6 +42,7 @@ impl Verb {
             Self::Archive => Kind::Archive,
             Self::Drop => Kind::Drop,
             Self::Restore => Kind::Restore,
+            Self::Wrong => Kind::Wrong,
         }
     }
 
@@ -48,16 +52,83 @@ impl Verb {
             Self::Archive => "archived",
             Self::Drop => "dropped",
             Self::Restore => "restored",
+            Self::Wrong => "marked_wrong",
         }
     }
 
+    /// `archive`/`drop` release a user-mentioning entry only with evidence; `mark-wrong`
+    /// demands evidence for every entry, on its own arm in `act_inner`.
     fn releases(self) -> bool {
         matches!(self, Self::Archive | Self::Drop)
     }
+
+    /// The refusal code a bad `--superseded-by` target carries for this verb.
+    fn successor_code(self) -> &'static str {
+        if self == Self::Wrong {
+            "memory_wrong_needs_evidence"
+        } else {
+            "memory_archive_needs_release"
+        }
+    }
 }
 
-/// What lets `archive`/`drop` retire an entry that mentions the user: a newer entry that covers
-/// it, or the user's own words. At most one of the two.
+/// Which namespace a lifecycle verb binds (2c §6.5): the caller's project by default, a stored
+/// project id verbatim under `--project`, or the global namespace under `--scope global` (sugar
+/// for `--project <GLOBAL_PROJECT>`). The stored id is never re-digested.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub project: Option<String>,
+    pub global: bool,
+}
+
+impl Scope {
+    /// The bound namespace when it was named explicitly and validly: the usage row's project.
+    pub fn project_id(&self) -> Option<String> {
+        match (&self.project, self.global) {
+            (Some(p), false) if is_stored_project(p) => Some(p.clone()),
+            (None, true) => Some(crate::memory_store::global_project().to_string()),
+            _ => None,
+        }
+    }
+}
+
+fn is_stored_project(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `--project` > `--scope global` > `project(root)`. Both flags together, or a malformed
+/// `--project` digest, are refused from the arguments alone, before any round trip.
+fn resolve_scope(root: &Path, scope: &Scope) -> Result<String, LedgerError> {
+    if scope.project.is_some() && scope.global {
+        return Err(refuse(
+            "memory_scope_conflict",
+            "--project and --scope global name the same binding two ways; pass one, not both; nothing was written",
+            json!({"project": scope.project.clone().unwrap_or_default()}),
+        ));
+    }
+    if let Some(p) = &scope.project {
+        if !is_stored_project(p) {
+            return Err(refuse(
+                "memory_project_invalid",
+                format!(
+                    "--project {p:?} is not a stored project id (64 lowercase hex characters, as `cort memory status` prints in project_ids); nothing was written"
+                ),
+                json!({"project": p}),
+            ));
+        }
+        return Ok(p.clone());
+    }
+    if scope.global {
+        return Ok(crate::memory_store::global_project().to_string());
+    }
+    Ok(project(root)?)
+}
+
+/// What lets `archive`/`drop` retire an entry that mentions the user, and what `mark-wrong`
+/// demands of every entry: a newer entry that covers it, or the user's own words (for
+/// mark-wrong, the contradicting evidence). At most one of the two.
 #[derive(Clone, Debug, Default)]
 pub struct Release {
     pub superseded_by: Option<String>,
@@ -261,14 +332,21 @@ fn active_successor(data: &MemoryLedger, id: &str) -> Option<String> {
 }
 
 /// A `--superseded-by` target: another entry that is active and not hidden. Returns its full id.
-fn check_successor(loaded: &Loaded, entry: &MemoryEntry, raw: &str) -> Result<String, LedgerError> {
+/// `code`, `hint` and `hidden_why` are the calling verb's own refusal voice (archive's release
+/// guard vs mark-wrong's mandatory evidence), so a mark-wrong refusal never names archive's code.
+fn check_successor(
+    loaded: &Loaded,
+    entry: &MemoryEntry,
+    raw: &str,
+    code: &'static str,
+    hint: &str,
+    hidden_why: &str,
+) -> Result<String, LedgerError> {
     let target = resolve_one(&loaded.data, raw)?;
     let needs = |why: String| {
         refuse(
-            "memory_archive_needs_release",
-            format!(
-                "--superseded-by {target} {why}; name an active entry that covers it, or pass --quote with the user's words"
-            ),
+            code,
+            format!("--superseded-by {target} {why}; {hint}"),
             json!({"id": entry.id, "superseded_by": target}),
         )
     };
@@ -279,7 +357,7 @@ fn check_successor(loaded: &Loaded, entry: &MemoryEntry, raw: &str) -> Result<St
         return Err(needs("is itself superseded".into()));
     }
     if loaded.view.state_of(&target).is_some_and(State::is_hidden) {
-        return Err(needs("is archived or dropped".into()));
+        return Err(needs(hidden_why.into()));
     }
     Ok(target)
 }
@@ -292,7 +370,28 @@ pub fn act(
     note: Option<String>,
     harness: Option<String>,
 ) -> Result<Value, LedgerError> {
-    act_inner(root, &Ledger::open()?, verb, id, release, note, harness)
+    act_scoped(root, verb, id, release, note, harness, Scope::default())
+}
+
+pub fn act_scoped(
+    root: &Path,
+    verb: Verb,
+    id: &str,
+    release: Release,
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    act_inner(
+        root,
+        &Ledger::open()?,
+        verb,
+        id,
+        release,
+        note,
+        harness,
+        scope,
+    )
 }
 
 pub fn act_with(
@@ -303,9 +402,22 @@ pub fn act_with(
     release: Release,
     note: Option<String>,
 ) -> Result<Value, LedgerError> {
-    act_inner(root, ledger, verb, id, release, note, None)
+    act_with_scope(root, ledger, verb, id, release, note, Scope::default())
 }
 
+pub fn act_with_scope(
+    root: &Path,
+    ledger: &Ledger,
+    verb: Verb,
+    id: &str,
+    release: Release,
+    note: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    act_inner(root, ledger, verb, id, release, note, None, scope)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act_inner(
     root: &Path,
     ledger: &Ledger,
@@ -314,25 +426,43 @@ fn act_inner(
     release: Release,
     note: Option<String>,
     harness: Option<String>,
+    scope: Scope,
 ) -> Result<Value, LedgerError> {
     // Answerable from the arguments alone: refused before any network round trip.
     check_note(note.as_deref())?;
     check_quote(release.quote.as_deref())?;
-    if !verb.releases() && (release.superseded_by.is_some() || release.quote.is_some()) {
+    if verb == Verb::Wrong {
+        // Mark-wrong's evidence is mandatory for every entry (2c §6.1) and decidable here,
+        // apart from the mentions-user release guard below.
+        if release.superseded_by.is_some() && release.quote.is_some() {
+            return Err(refuse(
+                "memory_wrong_needs_evidence",
+                "pass --superseded-by or --quote, not both; nothing was written",
+                json!({}),
+            ));
+        }
+        if release.superseded_by.is_none() && release.quote.is_none() {
+            return Err(refuse(
+                "memory_wrong_needs_evidence",
+                "mark-wrong needs evidence: pass --quote '<the user's correcting words, or the contradicting text>' or --superseded-by <id of the entry that replaces it>; nothing was written",
+                json!({}),
+            ));
+        }
+    } else if !verb.releases() && (release.superseded_by.is_some() || release.quote.is_some()) {
         return Err(refuse(
             "memory_release_unexpected",
-            "--superseded-by and --quote belong to archive and drop",
+            "--superseded-by and --quote belong to archive, drop and mark-wrong",
             json!({}),
         ));
     }
-    if release.superseded_by.is_some() && release.quote.is_some() {
+    if verb != Verb::Wrong && release.superseded_by.is_some() && release.quote.is_some() {
         return Err(refuse(
             "memory_archive_needs_release",
             "pass --superseded-by or --quote, not both",
             json!({}),
         ));
     }
-    let project = project(root)?;
+    let project = resolve_scope(root, &scope)?;
     let loaded = load(ledger, &project)?;
     if !loaded.view.enabled {
         return Err(off_error());
@@ -343,7 +473,8 @@ fn act_inner(
         .state_of(&entry.id)
         .ok_or_else(|| LedgerError::Message(format!("{} has no lifecycle state", entry.id)))?;
     let kind = verb.kind();
-    if !allowed(state).contains(&kind) {
+    let already_wrong = verb == Verb::Wrong && state == State::Wrong;
+    if !already_wrong && !allowed(state).contains(&kind) {
         let verbs: Vec<&str> = allowed(state).iter().map(|k| kind_name(*k)).collect();
         return Err(refuse(
             "memory_lifecycle_not_allowed",
@@ -358,9 +489,32 @@ fn act_inner(
         ));
     }
     let superseded_by = match release.superseded_by.as_deref() {
-        Some(raw) => Some(check_successor(&loaded, entry, raw)?),
+        Some(raw) => Some(check_successor(
+            &loaded,
+            entry,
+            raw,
+            verb.successor_code(),
+            if verb == Verb::Wrong {
+                "name an active entry that covers it, or pass --quote with the evidence it is wrong"
+            } else {
+                "name an active entry that covers it, or pass --quote with the user's words"
+            },
+            if verb == Verb::Wrong {
+                "is archived, dropped or wrong"
+            } else {
+                "is archived or dropped"
+            },
+        )?),
         None => None,
     };
+    if already_wrong {
+        // Nothing to write: the entry already stands wrong (the switch's unchanged precedent).
+        let out = json!({
+            "outcome": "unchanged",
+            "entry": {"id": entry.id, "key": entry.key, "state": State::Wrong.as_str()},
+        });
+        return Ok(with_unreadable(out, loaded.unreadable));
+    }
     if verb.releases()
         && superseded_by.is_none()
         && release.quote.is_none()
@@ -395,7 +549,17 @@ pub fn switch(
     note: Option<String>,
     harness: Option<String>,
 ) -> Result<Value, LedgerError> {
-    switch_inner(root, &Ledger::open()?, on, note, harness)
+    switch_scoped(root, on, note, harness, Scope::default())
+}
+
+pub fn switch_scoped(
+    root: &Path,
+    on: bool,
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    switch_inner(root, &Ledger::open()?, on, note, harness, scope)
 }
 
 pub fn switch_with(
@@ -404,7 +568,17 @@ pub fn switch_with(
     on: bool,
     note: Option<String>,
 ) -> Result<Value, LedgerError> {
-    switch_inner(root, ledger, on, note, None)
+    switch_with_scope(root, ledger, on, note, Scope::default())
+}
+
+pub fn switch_with_scope(
+    root: &Path,
+    ledger: &Ledger,
+    on: bool,
+    note: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    switch_inner(root, ledger, on, note, None, scope)
 }
 
 fn switch_inner(
@@ -413,9 +587,10 @@ fn switch_inner(
     on: bool,
     note: Option<String>,
     harness: Option<String>,
+    scope: Scope,
 ) -> Result<Value, LedgerError> {
     check_note(note.as_deref())?;
-    let project = project(root)?;
+    let project = resolve_scope(root, &scope)?;
     let loaded = load(ledger, &project)?;
     if loaded.view.enabled == on {
         let mut out = json!({"outcome": "unchanged", "enabled": on});
@@ -445,13 +620,14 @@ fn switch_inner(
     Ok(with_unreadable(out, loaded.unreadable))
 }
 
-const STATES: [State; 6] = [
+const STATES: [State; 7] = [
     State::ShortTerm,
     State::ShortTermExpired,
     State::LongTerm,
     State::ForgettingCandidate,
     State::Archived,
     State::Dropped,
+    State::Wrong,
 ];
 
 pub fn review(root: &Path, all: bool) -> Result<Value, LedgerError> {
@@ -611,6 +787,7 @@ fn last_applied_release(state: State, history: &[LifecycleEvent]) -> Option<&Lif
     let kind = match state {
         State::Archived => Kind::Archive,
         State::Dropped => Kind::Drop,
+        State::Wrong => Kind::Wrong,
         _ => return None,
     };
     let mut hidden = false;

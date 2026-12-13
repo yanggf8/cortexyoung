@@ -436,6 +436,38 @@ fn json_invalid_row_does_not_fail_the_statement() {
 }
 
 #[test]
+fn wrong_entries_are_excluded_by_the_sql_condition() {
+    let fx = fixture();
+    fx.life("l1", "on", None, 1);
+    fx.life("l2", "wrong", Some("e01"), 2);
+    assert_eq!(
+        s1(&fx, "deploy-plan", Haystack::Key, true),
+        Vec::<String>::new()
+    );
+    assert_eq!(s1(&fx, "deploy-plan", Haystack::Key, false), vec!["e01"]);
+    assert_eq!(fx.ids(archived_excluded(PROJECT)), vec!["e01"]);
+    // A malformed wrong row (a numeric quote the fold cannot decode) is still read by the
+    // canonical SQL screen: the two disagree, which is what the resend machinery in
+    // `memory_store` exists to catch — the fold counts it unreadable and does not hide.
+    let fx = three_entries();
+    fx.life("l1", "on", None, 1);
+    fx.raw(
+        "project_memory_lifecycle",
+        "lw",
+        &json!({"id":"lw","kind":"wrong","entry":"e1","quote":5,"recorded_at":"100"}).to_string(),
+    );
+    assert_eq!(fx.ids(archived_excluded(PROJECT)), vec!["e1"]);
+    let (events, unreadable) = decode_rows(&fx.bodies("project_memory_lifecycle"));
+    assert_eq!(unreadable, 1);
+    let ledger = MemoryLedger {
+        schema: 1,
+        entries: fx.client_active(),
+    };
+    let view = fold(&ledger, events, unreadable, 10_000, None);
+    assert!(!view.state_of("e1").is_some_and(|s| s.is_hidden()));
+}
+
+#[test]
 fn stage1_applies_archived_condition_only_when_asked() {
     let fx = fixture();
     fx.life("l1", "on", None, 1);
@@ -546,6 +578,42 @@ fn archived_condition_agrees_with_the_fold() {
                 ("l1", "on", None, 1),
                 ("l2", "archive", Some("e2"), 2),
                 ("l3", "promote", Some("e3"), 3),
+            ],
+        ),
+        (
+            "wrong",
+            vec![("l1", "on", None, 1), ("l2", "wrong", Some("e1"), 2)],
+        ),
+        (
+            "restore after wrong",
+            vec![
+                ("l1", "on", None, 1),
+                ("l2", "wrong", Some("e1"), 2),
+                ("l3", "restore", Some("e1"), 3),
+            ],
+        ),
+        (
+            "wrong after archive (fold: wrong, SQL: excluded)",
+            vec![
+                ("l1", "on", None, 1),
+                ("l2", "archive", Some("e1"), 2),
+                ("l3", "wrong", Some("e1"), 3),
+            ],
+        ),
+        (
+            "archive after wrong (fold: wrong inert, SQL: excluded)",
+            vec![
+                ("l1", "on", None, 1),
+                ("l2", "wrong", Some("e1"), 2),
+                ("l3", "archive", Some("e1"), 3),
+            ],
+        ),
+        (
+            "wrong on a switched-off project",
+            vec![
+                ("l1", "on", None, 1),
+                ("l2", "wrong", Some("e1"), 2),
+                ("l3", "off", None, 3),
             ],
         ),
     ];

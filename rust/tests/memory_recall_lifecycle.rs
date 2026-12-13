@@ -162,6 +162,78 @@ fn recall_hides_archived_on_enabled_project() {
 }
 
 #[test]
+fn wrong_entry_absent_from_recall_partial_fallback_keys_and_all() {
+    let f = Fixture::new();
+    let now = now_ns();
+    // The wrong entry is the query's only full-term match; the live entry shares two of
+    // its three terms, so a correct answer falls through to the visible partial.
+    f.entry(
+        "wrong001",
+        "zephyr-key",
+        "quixotic zephyr lantern",
+        now - DAY,
+    );
+    f.entry(
+        "live0001",
+        "zephyr-live",
+        "quixotic lantern shiny",
+        now - DAY,
+    );
+    f.lifecycle("on000001", "on", None, now - 2 * DAY);
+    f.lifecycle("wrong001e", "wrong", Some("wrong001"), now - DAY / 2);
+
+    let shown = f.recall("quixotic zephyr lantern", false);
+    assert_eq!(ids(&shown), ["live0001"], "{shown}");
+
+    let all = f.recall("quixotic zephyr lantern", true);
+    let mut all_ids = ids(&all);
+    all_ids.sort();
+    assert_eq!(all_ids, ["live0001", "wrong001"]);
+    let wrong_hit = all["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "wrong001")
+        .unwrap();
+    assert_eq!(wrong_hit["lifecycle"], "wrong");
+
+    // Layer 1 (--keys): absent without --all, present labelled with --all.
+    let key_ids = |include_hidden: bool| {
+        let report = memory_store::recall_keys_with(
+            f.root(),
+            &["zephyr".to_string()],
+            &f.ledger,
+            include_hidden,
+        )
+        .unwrap();
+        let hits: Vec<String> = report["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap().to_string())
+            .collect();
+        (report, hits)
+    };
+    let (plain, plain_ids) = key_ids(false);
+    assert_eq!(plain_ids, ["live0001"], "{plain}");
+    let (with_all, all_key_ids) = key_ids(true);
+    let mut sorted = plain_ids.clone();
+    sorted.append(&mut all_key_ids.clone());
+    sorted.sort();
+    assert_eq!(sorted, ["live0001", "live0001", "wrong001"]);
+    let wrong_row = with_all["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "wrong001")
+        .unwrap();
+    assert_eq!(wrong_row["state"], "wrong");
+    assert!(with_all["next"]
+        .as_str()
+        .is_some_and(|n| n.contains("recall")));
+}
+
+#[test]
 fn disabled_project_ignores_archive_rows() {
     let f = Fixture::new();
     let now = now_ns();

@@ -474,6 +474,7 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "import-config",
                 "lifecycle",
                 "list",
+                "mark-wrong",
                 "notes",
                 "notes list",
                 "notes opt-in",
