@@ -764,7 +764,10 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   item. The full note form is `note (written <HH:MM>):` plus one line per prefixed text; the
   degraded form is `note: <first text> (+N more; cort zonein --session <id>)`. With no note,
   compact says `note: none written before this compact` and resume prints nothing; `cort zonein`
-  with no seed at all prints `note: none` and `zonein: no seed for this session`. With a stamp the
+  with no seed at all prints `note: none` and a `zonein: no local seed for this session under
+  <seeds dir> — ...` line naming the other-root and already-settled possibilities (and the compact
+  summary in the session transcript as the surviving copy of a pre-compact note), so a missing seed
+  does not read as lost data. With a stamp the
   seeded section becomes the zonein view -- header `zonein (since <HH:MM>):` (`continuing (no
   role)` stays first above it when no role is held), each item once in its state below, then the
   board part; with no items, `zonein (since <HH:MM>): no open background work at zoneout`. Without

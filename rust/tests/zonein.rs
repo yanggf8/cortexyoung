@@ -1009,7 +1009,8 @@ fn zonein_without_a_database_prints_local_and_roles_unavailable() {
 }
 
 /// `cort zonein` against the database with no seed anywhere (§6): `note: none` and the
-/// no-seed line, the board part still printed, no scan outcome (§12.11). Read-only: an
+/// no-seed line naming the seeds directory and the other-root / already-settled
+/// possibilities, the board part still printed, no scan outcome (§12.11). Read-only: an
 /// assigned role stays unclaimed (§12.7).
 #[test]
 fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
@@ -1036,13 +1037,28 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
         String::from_utf8_lossy(&out.stderr)
     );
     let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        payload["lines"],
-        json!([
-            "note: none",
-            "zonein: no seed for this session",
-            "board: 0 pending"
-        ])
+    let lines: Vec<&str> = payload["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert_eq!(lines.first(), Some(&"note: none"), "{lines:?}");
+    assert_eq!(lines.last(), Some(&"board: 0 pending"), "{lines:?}");
+    let no_seed = lines.get(1).copied().unwrap_or_default();
+    let seeds_dir = bin.data.join("seeds");
+    for needle in [
+        "zonein: no local seed for this session under ",
+        "another project root",
+        "already have been settled when the session ended",
+        "compact summary in the session transcript",
+    ] {
+        assert!(no_seed.contains(needle), "{no_seed}");
+    }
+    assert!(
+        no_seed.contains(&seeds_dir.display().to_string()),
+        "{no_seed} (seeds dir {})",
+        seeds_dir.display()
     );
     let counts = &payload["counts"];
     assert_eq!(counts["note"], json!(0));
@@ -1059,6 +1075,42 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
         "zonein must not claim: {:?}",
         cast.leases.keys().collect::<Vec<_>>()
     );
+}
+
+/// `cort zonein` with no database and no local seed (the degraded path): the lean output
+/// carries the same explanatory no-seed line as the JSON lines, naming the resolved
+/// seeds directory, and `counts.note` stays 0.
+#[test]
+fn zonein_lean_no_seed_line_explains_other_root_and_settled() {
+    let bin = Bin::new();
+    let out = bin.run(&["zonein", "--session", "s1", "-f", "lean"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lean = String::from_utf8_lossy(&out.stdout).into_owned();
+    let seeds_dir = bin.data.join("seeds");
+    for needle in [
+        "note: none",
+        "zonein: no local seed for this session under ",
+        "another project root",
+        "already have been settled when the session ended",
+        "compact summary in the session transcript",
+        "roles: unavailable (not_configured)",
+    ] {
+        assert!(lean.contains(needle), "{lean}");
+    }
+    assert!(
+        lean.contains(&seeds_dir.display().to_string()),
+        "{lean} (seeds dir {})",
+        seeds_dir.display()
+    );
+
+    let out = bin.run(&["zonein", "--session", "s1", "-f", "json"]);
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["counts"]["note"], json!(0), "{payload}");
 }
 
 /// `cort zonein` with a stamped local seed (§6, §12.7): every item lists (no 8 cap), and
