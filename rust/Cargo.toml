@@ -28,6 +28,12 @@ path = "src/bin/fake_gate.rs"
 name = "fake_aib"
 path = "src/bin/fake_aib.rs"
 
+# Dev-only stand-in for the external `ilogpipe` log-triage client (#22); never copied into the
+# installed payload, so no test ever reaches the real endpoint.
+[[bin]]
+name = "fake_ilogpipe"
+path = "src/bin/fake_ilogpipe.rs"
+
 # Repo-local upgrader: diagnoses an existing install and brings it to what THIS tree
 # requires. Never installed — it runs the new tree's code, so it belongs to the tree.
 [[bin]]

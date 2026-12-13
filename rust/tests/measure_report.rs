@@ -1353,3 +1353,184 @@ fn short_commit_keeps_dirty_and_unknown() {
     );
     assert_eq!(cort::short_commit("unknown"), "unknown");
 }
+
+// --- ilogpipe grading (#22): advisory, fail-open, fake only (no real endpoint) ---------------
+
+const PLANTED_SECRET: &str = "PLANTED-SECRET-DO-NOT-EXFILTRATE";
+
+/// A report with one warning (a host counted under two machine ids) and planted secret strings
+/// in places the report reads past: a compaction's session id and a gate event's args summary.
+fn report_with_warning_and_secrets() -> (tempfile::TempDir, Value) {
+    let (t, mut s) = store();
+    s.upsert_machine_host("m1", "shared-host", 1).unwrap();
+    s.upsert_machine_host("m2", "shared-host", 1).unwrap();
+    let now = MEASURE_START_MS + 10 * DAY_MS;
+    let recent = now - DAY_MS;
+    let mut secret_row = row("m1", "u1", recent, w(1, 0, 0, 0, 0), w(1, 0, 0, 0, 0));
+    secret_row.session_id = PLANTED_SECRET.into();
+    secret_row.project_id = Some(PLANTED_SECRET.into());
+    s.upsert_compaction(&secret_row).unwrap();
+    s.insert_events(&[gate_event(
+        "g1",
+        "m1",
+        recent,
+        "hook-suggest",
+        PLANTED_SECRET,
+    )])
+    .unwrap();
+    let v = report(&mut s, &inputs(now)).unwrap();
+    (t, v)
+}
+
+fn fake_ilogpipe_command(envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fake_ilogpipe"));
+    command.arg("--json").env_clear().envs(envs.iter().copied());
+    command
+}
+
+#[test]
+fn ilogpipe_input_carries_only_the_printed_aggregates_and_is_capped() {
+    let (_t, v) = report_with_warning_and_secrets();
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
+    let input = ilogpipe_input(&v);
+    assert!(input.contains("2 machine ids"), "{input}");
+    assert!(input.contains("shared-host"), "{input}");
+    assert!(input.contains("gate days=7"), "{input}");
+    assert!(input.contains("compactions days=30 total=1"), "{input}");
+    assert!(
+        !input.contains(PLANTED_SECRET),
+        "only the printed aggregates may reach ilogpipe: {input}"
+    );
+    assert!(input.len() <= ILOGPIPE_INPUT_CAP);
+    // The cap cuts at a char boundary even when a warning line is huge.
+    let huge = json!({"warnings": ["警告".repeat(5000)]});
+    let capped = ilogpipe_input(&huge);
+    assert!(capped.len() <= ILOGPIPE_INPUT_CAP, "{}", capped.len());
+}
+
+#[test]
+fn ilogpipe_happy_path_grades_the_report_and_only_the_aggregates_were_sent() {
+    let (t, v) = report_with_warning_and_secrets();
+    let answer = t.path().join("answer.json");
+    let stdin_seen = t.path().join("stdin.txt");
+    fs::write(
+        &answer,
+        r#"{"verdict":"ATTENTION","confidence":0.87,"probabilities":{"ATTENTION":0.87},"model":"fake-model","truncated":true,"reason":"two machine ids\non one host"}"#,
+    )
+    .unwrap();
+    let grading = run_ilogpipe_grade(
+        fake_ilogpipe_command(&[
+            ("FAKE_ILOGPIPE_JSON", answer.to_str().unwrap()),
+            ("FAKE_ILOGPIPE_STDIN", stdin_seen.to_str().unwrap()),
+        ]),
+        &ilogpipe_input(&v),
+        std::time::Duration::from_secs(5),
+    )
+    .expect("a judged answer grades");
+    assert!(grading.starts_with("ilogpipe: ATTENTION"), "{grading}");
+    assert!(grading.contains("confidence=0.87"), "{grading}");
+    assert!(grading.contains("truncated"), "{grading}");
+    assert!(
+        grading.contains("reason: two machine ids on one host"),
+        "{grading}"
+    );
+    let mut text = render_report(&v, false);
+    text.push_str(&grading);
+    text.push('\n');
+    assert!(text.contains("ilogpipe: ATTENTION"), "{text}");
+    let sent = fs::read_to_string(&stdin_seen).unwrap();
+    assert!(sent.contains("2 machine ids"), "{sent}");
+    assert!(
+        !sent.contains(PLANTED_SECRET),
+        "the fake received more than the aggregates: {sent}"
+    );
+}
+
+#[test]
+fn ilogpipe_every_failure_degrades_to_no_grading_line() {
+    let (_t, v) = report_with_warning_and_secrets();
+    let input = ilogpipe_input(&v);
+    let before = render_report(&v, false);
+    let bound = std::time::Duration::from_secs(5);
+    // Absent binary: spawn fails, like an ilogpipe that is not on PATH.
+    assert_eq!(
+        run_ilogpipe_grade(
+            Command::new("ilogpipe-no-such-binary-anywhere"),
+            &input,
+            bound
+        ),
+        None
+    );
+    // A caller with no grading line prints the report unchanged.
+    let unchanged = run_ilogpipe_grade(
+        Command::new("ilogpipe-no-such-binary-anywhere"),
+        &input,
+        bound,
+    )
+    .map_or_else(|| before.clone(), |g| format!("{before}{g}\n"));
+    assert_eq!(unchanged, before);
+    for (label, envs, body) in [
+        ("exit 3", vec![("FAKE_ILOGPIPE_EXIT", "3")], None),
+        ("bad json", vec![], Some("not json at all")),
+        ("missing verdict", vec![], Some(r#"{"confidence":0.5}"#)),
+        ("unknown verdict", vec![], Some(r#"{"verdict":"SHRUG"}"#)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owned: Vec<(String, String)> = envs
+            .iter()
+            .map(|(k, val)| (k.to_string(), val.to_string()))
+            .collect();
+        if let Some(body) = body {
+            let answer = dir.path().join("answer.json");
+            fs::write(&answer, body).unwrap();
+            owned.push(("FAKE_ILOGPIPE_JSON".into(), answer.to_str().unwrap().into()));
+        }
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, val)| (k.as_str(), val.as_str()))
+            .collect();
+        assert_eq!(
+            run_ilogpipe_grade(fake_ilogpipe_command(&refs), &input, bound),
+            None,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn ilogpipe_timeout_is_bounded_and_degrades() {
+    let (_t, v) = report_with_warning_and_secrets();
+    let started = std::time::Instant::now();
+    let grading = run_ilogpipe_grade(
+        fake_ilogpipe_command(&[("FAKE_ILOGPIPE_HANG", "1")]),
+        &ilogpipe_input(&v),
+        std::time::Duration::from_millis(200),
+    );
+    assert_eq!(grading, None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the bound was not honoured: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn ilogpipe_timeout_configuration_matches_the_board_call_shape() {
+    for raw in [
+        None,
+        Some("bad"),
+        Some("-1"),
+        Some("0"),
+        Some("18446744073709551616"),
+    ] {
+        assert_eq!(ilogpipe_timeout(raw), std::time::Duration::from_secs(10));
+    }
+    assert_eq!(
+        ilogpipe_timeout(Some("250")),
+        std::time::Duration::from_millis(250)
+    );
+    assert_eq!(
+        ilogpipe_timeout(Some("18446744073709551615")),
+        std::time::Duration::from_secs(10)
+    );
+}

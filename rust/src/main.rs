@@ -6829,10 +6829,17 @@ fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortErr
                 use std::io::IsTerminal;
                 let color =
                     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                // Advisory ilogpipe grading of the aggregate summary (#22), lean text only:
+                // any failure leaves the rendered report byte-identical.
+                let mut lean = cort::measure::render_report(&value, color);
+                if let Some(grading) = cort::measure::grade_report_warnings(&value) {
+                    lean.push_str(&grading);
+                    lean.push('\n');
+                }
                 return Ok(Emit {
                     render_command: Some("internal-shim-lean"),
                     format: Format::Json,
-                    payload: json!({"lean": cort::measure::render_report(&value, color)}),
+                    payload: json!({"lean": lean}),
                 });
             }
             value
