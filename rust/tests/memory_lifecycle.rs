@@ -381,6 +381,15 @@ impl Fixture {
             Scope::default(),
         )
     }
+
+    fn promote_parent_scope(
+        &self,
+        id: &str,
+        parent: &str,
+        scope: Scope,
+    ) -> Result<Value, LedgerError> {
+        promote_parent_with(self.root(), &self.ledger, id, parent, None, scope)
+    }
 }
 
 fn stored(id_clip: &str) -> Scope {
@@ -3011,6 +3020,11 @@ fn promote_parent_second_write_failure_is_named_partial_commit() {
                 message.contains("cort memory parent aaaaaaa1f0 bbbbbbb1f0"),
                 "{message}"
             );
+            // Caller-project promotions keep the bare completing command, unchanged.
+            assert!(
+                !message.contains("--scope") && !message.contains("--project"),
+                "{message}"
+            );
         }
         other => panic!("expected the named partial commit, got {other:?}"),
     }
@@ -3041,6 +3055,130 @@ fn promote_parent_second_write_failure_is_named_partial_commit() {
     let v = f.promote_parent("aaaaaaa2", "bbbbbbb2").unwrap();
     assert_eq!(v["events"].as_array().unwrap().len(), 2, "{v}");
     assert_eq!(f.count(), before + 2);
+}
+
+#[test]
+fn promote_parent_partial_completing_command_binds_global_scope() {
+    // The bug t7 found: under `--scope global` the named completing command must
+    // re-bind the global namespace — bare, it would bind the caller's project and
+    // fail (or parent an entry in the wrong ledger). Post 3 is the parent insert,
+    // lost exactly as in the caller-project partial test above.
+    let f = Fixture::new();
+    let g = memory_store::global_project().to_string();
+    f.lifecycle_under(&g, "gon000021", "on", None, f.now - 30 * DAY);
+    f.entry_under(&g, "610b0020f0", "k-global-child", "plain", f.now - DAY);
+    f.entry_under(
+        &g,
+        "610b0021f0",
+        "k-global-parent",
+        "plain",
+        f.now - 45 * DAY,
+    );
+    let before = f.count();
+    f.arm(3, Action::TimeoutOnly);
+    match f.promote_parent_scope("610b0020", "610b0021", global()) {
+        Err(LedgerError::Refused {
+            code,
+            message,
+            detail,
+        }) => {
+            assert_eq!(code, "memory_parent_not_recorded");
+            assert_eq!(detail["id"], "610b0020f0", "{detail}");
+            assert_eq!(detail["promoted"], true, "{detail}");
+            assert_eq!(detail["parent_written"], false, "{detail}");
+            assert!(
+                message.contains("cort memory parent 610b0020f0 610b0021f0 --scope global"),
+                "{message}"
+            );
+        }
+        other => panic!("expected the named partial commit, got {other:?}"),
+    }
+    assert_eq!(
+        f.count(),
+        before + 1,
+        "the promote landed, the parent did not"
+    );
+
+    // The completing command as printed lands, bound to the global namespace.
+    let v = f
+        .parent_scope("610b0020", Some("610b0021"), global())
+        .unwrap();
+    assert_eq!(v["outcome"], "parent_set", "{v}");
+    assert_eq!(v["entry"]["parent"], "610b0021f0", "{v}");
+    let rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{g}' AND body LIKE '%\"kind\":\"parent\"%'"
+    ));
+    assert_eq!(count_of(&rows), 1, "{rows}");
+}
+
+#[test]
+fn promote_parent_partial_completing_command_binds_explicit_project() {
+    // Under `--project <stored-id>` the completing command carries that digest
+    // verbatim (never re-digested), so it binds the foreign namespace the promote
+    // landed in rather than the caller's project.
+    let f = Fixture::new();
+    let foreign = "b".repeat(64);
+    f.lifecycle_under(&foreign, "bon000021", "on", None, f.now - 30 * DAY);
+    f.entry_under(
+        &foreign,
+        "620b0001f0",
+        "k-foreign-child",
+        "plain",
+        f.now - DAY,
+    );
+    f.entry_under(
+        &foreign,
+        "620b0002f0",
+        "k-foreign-parent",
+        "plain",
+        f.now - 45 * DAY,
+    );
+    let before = f.count();
+    f.arm(3, Action::TimeoutOnly);
+    match f.promote_parent_scope("620b0001", "620b0002", stored(&foreign)) {
+        Err(LedgerError::Refused {
+            code,
+            message,
+            detail,
+        }) => {
+            assert_eq!(code, "memory_parent_not_recorded");
+            assert_eq!(detail["id"], "620b0001f0", "{detail}");
+            assert_eq!(detail["promoted"], true, "{detail}");
+            assert_eq!(detail["parent_written"], false, "{detail}");
+            assert!(
+                message.contains(&format!(
+                    "cort memory parent 620b0001f0 620b0002f0 --project {foreign}"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected the named partial commit, got {other:?}"),
+    }
+    assert_eq!(
+        f.count(),
+        before + 1,
+        "the promote landed, the parent did not"
+    );
+
+    // The completing command as printed lands under the foreign project id.
+    let v = f
+        .parent_scope("620b0001", Some("620b0002"), stored(&foreign))
+        .unwrap();
+    assert_eq!(v["outcome"], "parent_set", "{v}");
+    assert_eq!(v["entry"]["parent"], "620b0002f0", "{v}");
+    let rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{foreign}' AND body LIKE '%\"kind\":\"parent\"%'"
+    ));
+    assert_eq!(count_of(&rows), 1, "{rows}");
+    let rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{}' AND body LIKE '%\"kind\":\"parent\"%'",
+        f.project()
+    ));
+    assert_eq!(
+        count_of(&rows),
+        0,
+        "the parent leaked to the caller: {rows}"
+    );
 }
 
 #[test]

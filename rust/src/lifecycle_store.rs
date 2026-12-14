@@ -731,18 +731,47 @@ pub(crate) fn parse_tag_filters(
     raws.iter().map(|raw| parse_tag_filter(raw)).collect()
 }
 
-/// The idempotent completing command a tag partial commit names (§3.1): `cort memory tag
-/// <id> [completion]`, binding the global namespace when the entry lives there — a bare
-/// command would bind the caller's project and tag nothing (or the wrong entry). One
-/// builder for both partial-commit sites (`record --tag` and the `tag` verb), so the scope
-/// suffix cannot exist at one and be forgotten at the other.
-fn tag_completion_command(project: &str, entry_id: &str, completion: &str) -> String {
-    let scope = if project == crate::memory_store::global_project() {
-        " --scope global"
+/// The binding suffix a completing command must carry so it re-binds the namespace the
+/// partial commit landed in (§6.5): `--scope global` for the global namespace, the stored
+/// id verbatim under an explicit `--project` (never re-digested), and bare for the
+/// caller's own project — a bare command there is today's byte-identical form. One
+/// suffix for every partial-commit site (`record --tag`, the `tag` verb, and
+/// `promote --parent`), so the binding cannot exist at one site and be forgotten at
+/// another (the parent site was missed in 2b t4 and is fixed beside this builder).
+fn binding_suffix(project: &str, scope: &Scope) -> String {
+    if scope.global || project == crate::memory_store::global_project() {
+        " --scope global".to_string()
+    } else if let Some(p) = &scope.project {
+        // `resolve_scope` has already refused a malformed digest before any write, so a
+        // partial commit only ever sees a stored id here; anything else stays bare
+        // rather than printing a `--project` the CLI would refuse.
+        if is_stored_project(p) {
+            format!(" --project {p}")
+        } else {
+            String::new()
+        }
     } else {
-        ""
-    };
-    format!("cort memory tag {entry_id}{scope} {completion}")
+        String::new()
+    }
+}
+
+/// The idempotent completing command a partial commit names (§3.1): `before_suffix`,
+/// then the same-`Scope` binding suffix, then `after_suffix` when the verb carries
+/// trailing arguments (the `tag` verb's sets/removals; `promote --parent`'s completing
+/// `parent` verb puts the suffix last, after its two positional ids, as `review`'s
+/// settling commands do). One builder for all partial-commit sites.
+fn completion_command(
+    before_suffix: &str,
+    after_suffix: &str,
+    project: &str,
+    scope: &Scope,
+) -> String {
+    let suffix = binding_suffix(project, scope);
+    if after_suffix.is_empty() {
+        format!("{before_suffix}{suffix}")
+    } else {
+        format!("{before_suffix}{suffix} {after_suffix}")
+    }
 }
 
 /// One name per call (§3.2, rev2 S8): the same (lowercased) name twice — two sets, or a
@@ -776,6 +805,7 @@ pub(crate) fn validate_tag_ops(ops: &[TagOp]) -> Result<(), LedgerError> {
 pub(crate) fn write_record_tags(
     ledger: &Ledger,
     project: &str,
+    scope: &Scope,
     entry_id: &str,
     ops: &[TagOp],
 ) -> Result<Vec<LifecycleEvent>, LedgerError> {
@@ -814,7 +844,12 @@ pub(crate) fn write_record_tags(
                 format!(
                     "entry {entry_id} was recorded but {landed}; {} was not recorded; nothing was rolled back; complete it with `{}`",
                     missing_names.join(", "),
-                    tag_completion_command(project, entry_id, &completion)
+                    completion_command(
+                        &format!("cort memory tag {entry_id}"),
+                        &completion,
+                        project,
+                        scope,
+                    )
                 ),
                 json!({
                     "id": entry_id,
@@ -1067,10 +1102,19 @@ fn act_inner(
         );
         parent_event.note = note;
         if write_event(ledger, &project, &parent_event).is_err() {
+            // The completing command binds the namespace this invocation resolved to
+            // (the shared `completion_command` builder): `--scope global` / the explicit
+            // `--project <stored-id>` verbatim, bare for the caller's project.
+            let completing = completion_command(
+                &format!("cort memory parent {} {target}", entry.id),
+                "",
+                &project,
+                &scope,
+            );
             return Err(refuse(
                 "memory_parent_not_recorded",
                 format!(
-                    "promoted {id} but its parent {target} was not recorded; nothing was rolled back; complete it with `cort memory parent {id} {target}`",
+                    "promoted {id} but its parent {target} was not recorded; nothing was rolled back; complete it with `{completing}`",
                     id = entry.id
                 ),
                 json!({"id": entry.id, "promoted": true, "parent_written": false}),
@@ -1382,7 +1426,12 @@ fn tag_inner(
                         entry.id,
                         written_names.join(", "),
                         missing_names.join(", "),
-                        tag_completion_command(&project, &entry.id, &completion)
+                        completion_command(
+                            &format!("cort memory tag {}", entry.id),
+                            &completion,
+                            &project,
+                            &scope,
+                        )
                     ),
                     json!({
                         "id": entry.id,
@@ -2396,18 +2445,68 @@ mod tests {
         ));
     }
 
-    /// The completing command a tag partial commit names binds the namespace the entry
-    /// lives in: `--scope global` exactly on the global namespace, at both sites that
-    /// share this builder (`record --tag` and the `tag` verb).
+    /// The completing command a partial commit names binds the namespace the entry
+    /// lives in, at every site that shares this builder (`record --tag`, the `tag`
+    /// verb, and `promote --parent`): `--scope global` on the global namespace, the
+    /// explicit `--project <stored-id>` verbatim, and bare for the caller's project.
     #[test]
-    fn tag_completion_command_binds_global_scope() {
+    fn completion_command_binds_scope() {
+        let global = crate::memory_store::global_project();
+        let global_scope = Scope {
+            project: None,
+            global: true,
+        };
         assert_eq!(
-            tag_completion_command(crate::memory_store::global_project(), "e1", "area=deploy"),
+            completion_command("cort memory tag e1", "area=deploy", global, &global_scope),
             "cort memory tag e1 --scope global area=deploy"
         );
         assert_eq!(
-            tag_completion_command("some-project", "e1", "--remove env"),
+            completion_command("cort memory parent e1 p1", "", global, &global_scope),
+            "cort memory parent e1 p1 --scope global"
+        );
+        // An explicit `--project <GLOBAL_PROJECT>` is the global namespace, so it
+        // prints the sugar, as `review`'s settling commands do.
+        let explicit_global = Scope {
+            project: Some(global.to_string()),
+            global: false,
+        };
+        assert_eq!(binding_suffix(global, &explicit_global), " --scope global");
+        let foreign = "b".repeat(64);
+        let foreign_scope = Scope {
+            project: Some(foreign.clone()),
+            global: false,
+        };
+        assert_eq!(
+            completion_command(
+                "cort memory tag e1",
+                "--remove env",
+                &foreign,
+                &foreign_scope
+            ),
+            format!("cort memory tag e1 --project {foreign} --remove env")
+        );
+        assert_eq!(
+            completion_command("cort memory parent e1 p1", "", &foreign, &foreign_scope),
+            format!("cort memory parent e1 p1 --project {foreign}")
+        );
+        // The caller's own project stays bare, byte-identical to the unbound form.
+        assert_eq!(
+            completion_command(
+                "cort memory tag e1",
+                "--remove env",
+                "some-project",
+                &Scope::default()
+            ),
             "cort memory tag e1 --remove env"
+        );
+        assert_eq!(
+            completion_command(
+                "cort memory parent e1 p1",
+                "",
+                "some-project",
+                &Scope::default()
+            ),
+            "cort memory parent e1 p1"
         );
     }
 

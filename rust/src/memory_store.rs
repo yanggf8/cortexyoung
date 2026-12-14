@@ -5818,8 +5818,19 @@ pub fn record_tagged_optional_with_scope(
             &target,
         )?
     };
-    // (3) Tags only after the insert landed.
-    crate::lifecycle_store::write_record_tags(ledger, &target, &entry.id, &ops)?;
+    // (3) Tags only after the insert landed. `RecordScope` binds only the caller's
+    // project or the global namespace, so the completing command's binding is the
+    // lifecycle `Scope` with `global` set exactly for a global record.
+    crate::lifecycle_store::write_record_tags(
+        ledger,
+        &target,
+        &crate::lifecycle_store::Scope {
+            project: None,
+            global: scope == RecordScope::Global,
+        },
+        &entry.id,
+        &ops,
+    )?;
     Ok(RecordedWithTags {
         tags_set: ops.iter().map(|op| op.name.clone()).collect(),
         entry,
