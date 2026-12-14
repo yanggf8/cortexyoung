@@ -121,10 +121,14 @@ fn gate_exit_modes_and_reason_shape() {
 fn timeout_reaps_direct_child() {
     let dir = TempDir::new().unwrap();
     let pid_file = dir.path().join("pid");
+    // 1000 ms (the product maximum), not 100: measured on MacBook-Pro.local (arm64, rustc 1.98.1,
+    // 2026-12-15) — direct spawn-to-pidfile is ~3-30 ms (one 236 ms spike under load), yet under
+    // `cargo test` this case exceeded 100 ms 6/6 runs while the same binary run directly passes.
+    // The cargo-context overhead is not isolated; the bound matches the sibling cases above.
     configure(
         &dir,
         &[fake_gate(), "sleep", "10000", pid_file.to_str().unwrap()],
-        100,
+        1000,
     );
     let (response, row, elapsed) = run(&dir, "Bash", "cargo test");
     assert_eq!(response, json!({}));
