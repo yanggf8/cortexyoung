@@ -3,7 +3,7 @@
 
 use cort::lifecycle_store::{
     act_with, act_with_scope, render_lean, render_review_lean, review_with, review_with_scope,
-    switch_with, switch_with_scope, Release, ReviewScope, Scope, Verb,
+    switch_with, switch_with_scope, use_with, Release, ReviewScope, Scope, Verb,
 };
 use cort::memory_store::{self, Ledger, LedgerError};
 use cort::remote::{SqliteTransport, Transport};
@@ -1763,4 +1763,175 @@ fn tier_verb_on_off_global_namespace_names_the_scope_global_switch() {
     assert_eq!(code, "memory_lifecycle_off");
     let m = message(f.act_scope(Verb::Archive, "610b0010", none(), None, global()));
     assert!(m.contains("lifecycle on --scope global"), "{m}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2c t2: `cort memory use <id>` — the cited channel. One `use` row per (entry's own project,
+// entry, UTC day) through the single memory_store writer; superseded and hidden entries
+// refuse; lifecycle on/off is irrelevant (2c §2.3). Temp transport only, never the ledger.
+// ---------------------------------------------------------------------------------------------
+
+/// The `project_memory_use` rows as `(project, entry, day, kind)` text tuples.
+fn use_rows(f: &Fixture) -> Vec<(String, String, String, String)> {
+    let v =
+        f.query("SELECT project, entry, day, kind FROM project_memory_use ORDER BY project, entry");
+    v["results"][0]["response"]["result"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let cell = |i: usize| row[i]["value"].as_str().unwrap_or_default().to_string();
+            (cell(0), cell(1), cell(2), cell(3))
+        })
+        .collect()
+}
+
+fn use_ok(f: &Fixture, id: &str) -> Value {
+    use_with(f.root(), &f.ledger, id, Scope::default()).unwrap()
+}
+
+#[test]
+fn use_writes_todays_row_and_a_same_day_repeat_reports_already() {
+    let f = Fixture::enabled();
+    f.short("aaaaaaa1");
+    let v = use_ok(&f, "aaaaaaa1");
+    assert_eq!(v["outcome"], "used");
+    assert_eq!(v["already"], false);
+    assert_eq!(v["entry"]["id"], "aaaaaaa1");
+    assert_eq!(v["project"], f.project());
+    assert_eq!(render_lean("use", &v), "used aaaaaaa1\n");
+    let rows = use_rows(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, f.project());
+    assert_eq!(rows[0].1, "aaaaaaa1");
+    assert_eq!(rows[0].2.len(), 10, "YYYY-MM-DD day: {rows:?}");
+    assert_eq!(rows[0].2, v["day"].as_str().unwrap());
+    assert_eq!(rows[0].3, "use");
+
+    // Same day again: still `used`, now with `already: true`, and still one row (PK dedup).
+    let again = use_ok(&f, "aaaaaaa1");
+    assert_eq!(again["outcome"], "used");
+    assert_eq!(again["already"], true);
+    assert_eq!(use_rows(&f).len(), 1);
+}
+
+#[test]
+fn use_works_on_a_lifecycle_off_project() {
+    // Lifecycle on/off is irrelevant to the write (2c §2.3): no `memory_lifecycle_off`.
+    let f = Fixture::new();
+    f.short("aaaaaaa1");
+    let v = use_ok(&f, "aaaaaaa1");
+    assert_eq!(v["outcome"], "used");
+    assert_eq!(use_rows(&f).len(), 1);
+}
+
+#[test]
+fn use_refuses_hidden_superseded_unknown_and_ambiguous_ids() {
+    let f = Fixture::enabled();
+    // Archived entry: hidden, refuses, and takes no trail.
+    f.short("aaaaaaa1");
+    f.lifecycle("arc00001", "archive", Some("aaaaaaa1"), f.now - DAY);
+    let (code, detail) = refusal(use_with(f.root(), &f.ledger, "aaaaaaa1", Scope::default()));
+    assert_eq!(code, "memory_entry_hidden");
+    assert_eq!(detail["state"], "archived");
+
+    // Wrong-marked entry: same refusal, naming its state.
+    f.short("bbbbbbb1");
+    f.act(Verb::Wrong, "bbbbbbb1", quoted("evidence"), None)
+        .unwrap();
+    let (code, detail) = refusal(use_with(f.root(), &f.ledger, "bbbbbbb1", Scope::default()));
+    assert_eq!(code, "memory_entry_hidden");
+    assert_eq!(detail["state"], "wrong");
+
+    // Superseded id: refused naming the successor (strengthening it silently would credit
+    // an entry the agent did not cite).
+    f.entry("ccccccc3aa", "k-chain", "plain claim", f.now - 2 * DAY);
+    f.entry_with(
+        "ccccccc3bb",
+        "k-chain",
+        "plain claim",
+        f.now - DAY,
+        json!({"supersedes": "ccccccc3aa"}),
+    );
+    let (code, detail) = refusal(use_with(
+        f.root(),
+        &f.ledger,
+        "ccccccc3aa",
+        Scope::default(),
+    ));
+    assert_eq!(code, "memory_entry_superseded");
+    assert_eq!(detail["successor"], "ccccccc3bb");
+
+    // Unknown and ambiguous prefixes name their refusals (1a's resolution rule).
+    let (code, _) = refusal(use_with(f.root(), &f.ledger, "eeeeeee8", Scope::default()));
+    assert_eq!(code, "memory_id_unknown");
+    f.entry("abcd1234aa", "k-a", "plain claim", f.now - DAY);
+    f.entry("abcd1234bb", "k-b", "plain claim", f.now - DAY);
+    let (code, _) = refusal(use_with(f.root(), &f.ledger, "abcd1234", Scope::default()));
+    assert_eq!(code, "memory_id_ambiguous");
+
+    assert!(use_rows(&f).is_empty(), "no refusal wrote a row");
+}
+
+#[test]
+fn use_scope_conflict_and_malformed_project_refuse_before_any_round_trip() {
+    let f = Fixture::enabled();
+    f.short("aaaaaaa1");
+    let before = f.posts();
+    let (code, _) = refusal(use_with(
+        f.root(),
+        &f.ledger,
+        "aaaaaaa1",
+        Scope {
+            project: Some("a".repeat(64)),
+            global: true,
+        },
+    ));
+    assert_eq!(code, "memory_scope_conflict");
+    let (code, _) = refusal(use_with(
+        f.root(),
+        &f.ledger,
+        "aaaaaaa1",
+        Scope {
+            project: Some("nope".into()),
+            global: false,
+        },
+    ));
+    assert_eq!(code, "memory_project_invalid");
+    assert_eq!(f.posts(), before, "both refusals are pre-network");
+    assert!(use_rows(&f).is_empty());
+}
+
+#[test]
+fn use_keys_the_row_by_the_entrys_own_project_alias_sibling_and_global() {
+    // Alias sibling (2c §1/D5): the entry lives under the sibling id; called from the
+    // caller's project through the alias, its row lands under the sibling's own project.
+    let f = Fixture::new();
+    let sibling = "siblingproj";
+    f.query(&format!(
+        "INSERT INTO project_aliases VALUES ('{sibling}', '{}', 'now', 'test')",
+        f.project()
+    ));
+    f.entry_under(sibling, "aaaaaaa1aa", "k-sib", "plain claim", f.now - DAY);
+    let v = use_ok(&f, "aaaaaaa1");
+    assert_eq!(v["project"], sibling);
+    let rows = use_rows(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, sibling);
+    assert_eq!(rows[0].1, "aaaaaaa1aa");
+
+    // Global (a8): `--scope global` resolves under `GLOBAL_PROJECT`, and the row lands
+    // there; the same id is unknown from the caller's own component.
+    let g = memory_store::global_project().to_string();
+    f.entry_under(&g, "ddddddd4aa", "k-glob", "plain claim", f.now - DAY);
+    let (code, _) = refusal(use_with(f.root(), &f.ledger, "ddddddd4", Scope::default()));
+    assert_eq!(code, "memory_id_unknown");
+    let v = use_with(f.root(), &f.ledger, "ddddddd4", global()).unwrap();
+    assert_eq!(v["outcome"], "used");
+    assert_eq!(v["project"], g);
+    let rows = use_rows(&f);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows
+        .iter()
+        .any(|r| r.0 == g && r.1 == "ddddddd4aa" && r.3 == "use"));
 }

@@ -27,9 +27,9 @@ pub(crate) const CREATE_HANDOFFS: &str = "CREATE TABLE IF NOT EXISTS project_han
 pub(crate) const CREATE_WAKE_CHECKS: &str = "CREATE TABLE IF NOT EXISTS project_wake_checks (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_LIFECYCLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_lifecycle (project TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (project, id))";
 pub(crate) const CREATE_PRESENCE: &str = "CREATE TABLE IF NOT EXISTS supervisor_presence (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, at_ns TEXT NOT NULL, until_ns TEXT, note TEXT, quote TEXT, host TEXT, session TEXT, harness TEXT, prompt_sha256 TEXT)";
-/// 2c §1's use table, landed here with #20 t3's writer (2c t2 has not shipped yet; see
-/// `write_hit_rows`): one row per `(entry's own project, entry, day, kind)`, provisioned on
-/// write exactly as the other tables are.
+/// 2c §1's use table, landed here with #20 t3's hit writer and completed by 2c t2's cited
+/// writer (see `write_hit_rows` and `write_use_row`): one row per `(entry's own project,
+/// entry, day, kind)`, provisioned on write exactly as the other tables are.
 pub(crate) const CREATE_USE: &str = "CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))";
 
 /// Every table the ledger, questions, reminders, roles, handoffs, wake checks, lifecycle,
@@ -377,6 +377,18 @@ impl Ledger {
     ) -> Result<(MemoryLedger, LifecycleRows), LedgerError> {
         self.read_with_lifecycle_counted(project)
             .map(|read| (read.ledger, read.rows))
+    }
+
+    /// `read_with_lifecycle`, plus entry id → the stored project of the row that supplied its
+    /// winning body (2c §2.3 threading): the `use` verb keys its row by the entry's own project —
+    /// an alias sibling's id for an entry that lives under the sibling, `GLOBAL_PROJECT` for a
+    /// global — never by the surfacing project.
+    pub fn read_with_lifecycle_and_projects(
+        &self,
+        project: &str,
+    ) -> Result<(MemoryLedger, LifecycleRows, HashMap<String, String>), LedgerError> {
+        self.read_with_lifecycle_counted(project)
+            .map(|read| (read.ledger, read.rows, read.projects))
     }
 
     /// The component read plus, per entry id, the stored project of the row that supplied the
@@ -1024,6 +1036,10 @@ pub struct SessionGlobals {
 pub struct SessionRecall {
     pub afk: crate::afk::PresenceRead,
     pub recall: MemoryRecall,
+    /// The full component ledger the recall was cut from, kept so the renderer can print each
+    /// shown entry's `id8` token (2c §2.2.1, owner ruling A2) — the shortest unique id prefix,
+    /// which only the whole ledger can vouch for. Read-only, like every other block here.
+    pub ledger: MemoryLedger,
     pub omitted: usize,
     pub notes: Vec<notes_upload::NoteBrief>,
     pub notes_total: usize,
@@ -1437,6 +1453,7 @@ pub fn session_recall_with(
     Ok(SessionRecall {
         afk,
         recall,
+        ledger,
         omitted,
         notes: briefs,
         notes_total: total,
@@ -2725,6 +2742,64 @@ pub struct HitCounts {
     pub failed: usize,
 }
 
+/// The UTC `YYYY-MM-DD` day an instant falls on: the `day` a use row carries (2c §1). One
+/// computation, shared by the hit writer and the cited writer below, so the two kinds can never
+/// disagree about which day a trail was laid on.
+fn utc_day(ns: i128) -> String {
+    let days = ns.div_euclid(1_000_000_000).div_euclid(86_400);
+    let (year, month, day) = crate::measure::civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The one cited writer (2c §2.2/§2.3): the only code that writes a `use` row — the row behind
+/// `cort memory use <id>`, where the agent itself asserts it relied on the entry. It shares
+/// `write_hit_rows`' table, keying and day with it: one row per `(entry's own project, entry,
+/// day, kind)`, `INSERT OR IGNORE`, deduped by the PK. Unlike the hit writer this write is the
+/// verb's whole purpose, so failures are reported, under the checked-write rule every write
+/// verb follows: a lost response is settled by reading the row back, and an unreadable answer
+/// is `OutcomeUnknown`. Returns `(already, day)`: `already` is true when today's row already
+/// stood (a same-day repeat, or a read-back that found the row).
+pub(crate) fn write_use_row(
+    ledger: &Ledger,
+    stored: &str,
+    entry: &str,
+) -> Result<(bool, String), LedgerError> {
+    let day = utc_day(crate::remind_store::now_ns()?);
+    let args = vec![
+        Cell::Text(stored.into()),
+        Cell::Text(entry.into()),
+        Cell::Text(day.clone()),
+    ];
+    match execute_provisioned(
+        ledger.db(),
+        "INSERT OR IGNORE INTO project_memory_use (project, entry, day, kind) VALUES (?, ?, ?, 'use')",
+        args,
+    ) {
+        Ok(result) if result.affected_row_count == 1 => Ok((false, day)),
+        Ok(result) if result.affected_row_count == 0 => Ok((true, day)),
+        Ok(_) => Err(LedgerError::Message(
+            "insert affected more than one row".into(),
+        )),
+        Err(error) if outcome_unknown(&error) => match ledger.db().execute(
+            "SELECT 1 FROM project_memory_use WHERE project = ? AND entry = ? AND day = ? AND kind = 'use'",
+            vec![
+                Cell::Text(stored.into()),
+                Cell::Text(entry.into()),
+                Cell::Text(day.clone()),
+            ],
+        ) {
+            Ok(found) if !found.rows.is_empty() => Ok((true, day)),
+            Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            Err(_) => Err(LedgerError::OutcomeUnknown {
+                id: entry.to_string(),
+                key: Some(entry.to_string()),
+                kind: error.kind,
+            }),
+        },
+        Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+    }
+}
+
 /// The one hit writer (2c §2.3, adopted by #20 §6.5): the only code that writes `hit` use
 /// rows. One selection per query per scope; full-term selections of 1–5 hits write, hidden
 /// hits never do, duplicate `(project, entry)` pairs across queries write once, in one
@@ -2753,11 +2828,7 @@ fn write_hit_rows(ledger: &Ledger, selections: &[ScopeSelection]) -> HitCounts {
     }
     let attempted = rows.len();
     let day = match crate::remind_store::now_ns() {
-        Ok(ns) => {
-            let days = ns.div_euclid(1_000_000_000).div_euclid(86_400);
-            let (year, month, day) = crate::measure::civil_from_days(days as i64);
-            format!("{year:04}-{month:02}-{day:02}")
-        }
+        Ok(ns) => utc_day(ns),
         Err(_) => {
             return HitCounts {
                 written: 0,

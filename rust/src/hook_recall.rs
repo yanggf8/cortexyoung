@@ -1,6 +1,6 @@
 //! Session-start context from the shared memory database.
 
-use crate::memory::{MemoryHit, MemoryRecall};
+use crate::memory::{MemoryHit, MemoryLedger, MemoryRecall};
 use crate::memory_lifecycle::State as LifecycleState;
 use crate::memory_store::{SessionGlobals, SessionRecall};
 use crate::notes_upload::NoteBrief;
@@ -68,7 +68,14 @@ pub fn render(recall: MemoryRecall) -> Option<(String, usize)> {
 }
 
 pub fn render_with_omitted(recall: MemoryRecall, pre_omitted: usize) -> Option<(String, usize)> {
-    render_with_budget(recall, pre_omitted, MAX_BYTES, MAX_ENTRIES)
+    // No caller's ledger at hand: the hits themselves are the uniqueness universe, which is
+    // enough to print a token that resolves inside this render. The session path passes the
+    // whole component ledger (`render_session`), as the globals block always has.
+    let ledger = MemoryLedger {
+        entries: recall.hits.iter().map(|hit| hit.entry.clone()).collect(),
+        ..MemoryLedger::default()
+    };
+    render_with_budget(recall, pre_omitted, MAX_BYTES, MAX_ENTRIES, &ledger)
 }
 
 /// One hit's evidence parenthesis, shared by the project ledger lines and the global-lessons
@@ -98,6 +105,22 @@ fn clean_text(s: &str) -> String {
         .collect()
 }
 
+/// The trailing token every surfaced ledger line carries (2c §2.2.1, owner ruling A2): a space,
+/// the entry's `id8` (`lifecycle_store::id_ref` — shortest unique prefix ≥8, else the full id),
+/// then any due ` [<state>]` suffix. One helper for the project ledger lines and the global
+/// lessons lines, so the two renderings can never drift apart; the token rides through the byte
+/// cut with the suffix, inside the same budget, never on top of it.
+fn ledger_suffix(ledger: &MemoryLedger, hit: &MemoryHit) -> String {
+    let due_suffix = match hit.lifecycle.as_deref() {
+        Some(state) if hit_is_due(hit) => format!(" [{state}]"),
+        _ => String::new(),
+    };
+    format!(
+        " {}{due_suffix}",
+        clean_text(&crate::lifecycle_store::id_ref(ledger, &hit.entry.id))
+    )
+}
+
 /// Whether a hit is due for review, from the label `recall_ledger_inner` set on it.
 fn hit_is_due(hit: &MemoryHit) -> bool {
     hit.lifecycle
@@ -113,6 +136,7 @@ fn render_with_budget(
     pre_omitted: usize,
     max_bytes: usize,
     max_entries: usize,
+    ledger: &MemoryLedger,
 ) -> Option<(String, usize)> {
     if recall.hits.is_empty() {
         return None;
@@ -134,21 +158,19 @@ fn render_with_budget(
         if shown == max_entries {
             break;
         }
-        let due_suffix = match hit.lifecycle.as_deref() {
-            Some(state) if hit_is_due(hit) => format!(" [{state}]"),
-            _ => String::new(),
-        };
+        let suffix = ledger_suffix(ledger, hit);
         let head = format!(
             "\n- [{}] {} ({})",
             clean_text(&hit.entry.key),
             clean_text(&hit.entry.claim),
             evidence_text(hit)
         );
-        if out.len() + head.len() + due_suffix.len() > body_limit {
-            // A cut line keeps its due suffix: due entries sort last, so they are the ones the
-            // byte cut reaches, and without the suffix one would read as a current rule.
+        if out.len() + head.len() + suffix.len() > body_limit {
+            // A cut line keeps its id8 token and due suffix: due entries sort last, so they
+            // are the ones the byte cut reaches, and without the suffix one would read as a
+            // current rule — and without the token the shown entry could not be cited.
             let room = body_limit.saturating_sub(out.len());
-            let tail = 4 + due_suffix.len();
+            let tail = 4 + suffix.len();
             if room > tail {
                 let mut end = room - tail;
                 while !head.is_char_boundary(end) {
@@ -156,13 +178,13 @@ fn render_with_budget(
                 }
                 out.push_str(&head[..end]);
                 out.push_str(" ...");
-                out.push_str(&due_suffix);
+                out.push_str(&suffix);
                 shown += 1;
             }
             break;
         }
         out.push_str(&head);
-        out.push_str(&due_suffix);
+        out.push_str(&suffix);
         shown += 1;
     }
     let omitted = hits.len() - shown + pre_omitted;
@@ -214,17 +236,9 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
                 )
             })
             .unwrap_or_default();
-        let due_suffix = match hit.lifecycle.as_deref() {
-            Some(state) if hit_is_due(hit) => format!(" [{state}]"),
-            _ => String::new(),
-        };
-        let id8 = clean_text(&crate::lifecycle_store::id_ref(
-            &globals.ledger,
-            &hit.entry.id,
-        ));
         // Evidence parenthesis, then the id8 token, then any due suffix -- the 2c §2.2.1
-        // placement. The token and suffix ride through the byte cut together.
-        let suffix = format!(" {id8}{due_suffix}");
+        // placement, through the one suffix helper the project lines use as well.
+        let suffix = ledger_suffix(&globals.ledger, hit);
         let head = format!(
             "\n- [{}] {} (global{}, {})",
             clean_text(&hit.entry.key),
@@ -379,7 +393,13 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
         ),
         None => (MAX_BYTES.saturating_sub(reserve), MAX_ENTRIES),
     };
-    let ledger = render_with_budget(s.recall.clone(), s.omitted, project_bytes, project_entries);
+    let ledger = render_with_budget(
+        s.recall.clone(),
+        s.omitted,
+        project_bytes,
+        project_entries,
+        &s.ledger,
+    );
     if ledger.is_none() && !others && weekend.is_none() && globals.is_none() && afk_line.is_none() {
         return None;
     }

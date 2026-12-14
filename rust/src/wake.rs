@@ -3429,7 +3429,7 @@ fn run_related(
         Haystack::KeyClaim,
         mode.escalate_suspect(),
     ) {
-        Ok((Recalled::Hits(recalls), _searched)) => {
+        Ok((Recalled::Hits(recalls), searched)) => {
             let hits: Vec<&crate::memory::MemoryHit> = recalls
                 .first()
                 .map_or_else(Vec::new, |recall| recall.hits.iter().collect());
@@ -3440,31 +3440,43 @@ fn run_related(
                     outcome: "none",
                 };
             }
+            // Each line carries the entry's id8 token after its evidence parenthesis (2c
+            // §2.2.1, owner ruling A2), resolved against the searched ledger the hits were
+            // viewed over — the ledger `recalled_with` already read, no second read. The
+            // fallback covers the contract's unreachable `None` beside `Hits`.
+            let fallback = crate::memory::MemoryLedger::default();
+            let id_ledger = searched.as_ref().map_or(&fallback, |s| &s.ledger);
             let mut lines = vec![related_header(source).to_string()];
             let mut bytes = lines[0].len() + 1;
             let mut shown_hits = 0usize;
             for hit in hits.iter().take(MAX_RELATED_HITS) {
-                let line = format!(
+                let id8 = clean(&crate::lifecycle_store::id_ref(id_ledger, &hit.entry.id));
+                let head = format!(
                     "- {}: {} ({})",
                     clean(&hit.entry.key),
                     clean(first_bytes(&hit.entry.claim, RELATED_CLAIM_BYTES)),
                     clean(&hit.evidence_status)
                 );
+                let line = format!("{head} {id8}");
                 if bytes + line.len() + 1 > MAX_RELATED_BYTES {
                     if shown_hits > 0 {
                         break;
                     }
-                    // The first hit alone exceeds the section budget: cut its line at a
+                    // The first hit alone exceeds the section budget: cut its claim at a
                     // UTF-8 boundary to fit instead of reporting `none` for real hits
-                    // (`none` above is only for zero hits). The header is far under the
-                    // cap, so the cut is never empty.
-                    let avail = MAX_RELATED_BYTES.saturating_sub(bytes + 1);
-                    let cut = first_bytes(&line, avail);
+                    // (`none` above is only for zero hits), reserving the ` <id8>` suffix
+                    // first so the single most important hit never loses its id to its own
+                    // claim's length. The header is far under the cap, so the cut is never
+                    // empty.
+                    let avail = MAX_RELATED_BYTES
+                        .saturating_sub(bytes + 1)
+                        .saturating_sub(id8.len() + 1);
+                    let cut = first_bytes(&head, avail);
                     if cut.is_empty() {
                         break;
                     }
                     shown_hits += 1;
-                    lines.push(cut.to_string());
+                    lines.push(format!("{cut} {id8}"));
                     break;
                 }
                 bytes += line.len() + 1;

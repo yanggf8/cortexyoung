@@ -76,7 +76,7 @@ fn usage_value() -> Value {
             "delete": "cort delete [root]",
             "impact": "cort impact --symbol <name> [--depth <n>] [--coverage] [-f json|lean]",
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
@@ -1305,6 +1305,24 @@ enum MemoryAction {
         quote: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long)]
+        lean: bool,
+    },
+    /// Record that this entry was cited/applied in real work (2c §2.2's cited channel):
+    /// writes today's `use` row under the entry's own project; a same-day repeat answers
+    /// `already: true` and writes nothing new.
+    Use {
+        id: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         /// Bind the stored project id verbatim (never re-digested); default: this project.
@@ -4912,6 +4930,27 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 ),
             );
         }
+        MemoryAction::Use {
+            id,
+            root,
+            project,
+            scope,
+            harness,
+            lean,
+        } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
+            return lifecycle_emit(
+                usage,
+                "use",
+                &root,
+                &harness,
+                lean,
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::use_entry(&root, &id, binding),
+            );
+        }
         MemoryAction::Lifecycle {
             state,
             note,
@@ -5032,6 +5071,15 @@ fn lifecycle_emit(
     usage.args_summary = row.to_string();
     usage.project_id = bound_project.or_else(|| cort::memory_store::project(root).ok());
     let payload = result.map_err(|e| lifecycle_error(verb, e))?;
+    // 2c §9: the `use` row carries its outcome, and `already` when today's row already stood.
+    // Counts only — the entry id never enters the row, as on every verb here.
+    if verb == "use" {
+        row["outcome"] = json!("used");
+        if payload["already"] == true {
+            row["already"] = json!(true);
+        }
+        usage.args_summary = row.to_string();
+    }
     if lean {
         return Ok(Emit {
             render_command: Some("memory-list-lean"),

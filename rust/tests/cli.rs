@@ -490,6 +490,7 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "restore",
                 "review",
                 "status",
+                "use",
             ]
         );
         assert!(commands["notes upload"]

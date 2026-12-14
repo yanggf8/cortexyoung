@@ -1,6 +1,7 @@
 //! Write verbs of the memory lifecycle (issue #11, phase 1a; wrong-marking and `--project`
-//! binding from phase 2c t1): `promote`, `archive`, `drop`, `restore`, `mark-wrong` and the
-//! per-project switch. Each reads the ledger and the lifecycle rows in one pipeline, folds them
+//! binding from phase 2c t1; the cited `use` verb from phase 2c t2): `promote`, `archive`,
+//! `drop`, `restore`, `mark-wrong`, `use` and the per-project switch.
+//! Each reads the ledger and the lifecycle rows in one pipeline, folds them
 //! at the current time, checks the transition, and writes one event under the bound project id
 //! (the caller's by default, a stored id verbatim under `--project`, the global namespace under
 //! `--scope global`) with the ledger's checked-write rule (insert by id, read the id back when
@@ -141,10 +142,15 @@ struct Loaded {
     unreadable: usize,
     now: i128,
     view: LifecycleView,
+    /// Entry id → the stored project of its winning row (2c §2.3 threading): the `use` verb
+    /// keys its row by the entry's own project, which the merged ledger alone no longer knows.
+    projects: std::collections::HashMap<String, String>,
 }
 
 fn load(ledger: &Ledger, project: &str) -> Result<Loaded, LedgerError> {
-    let (data, rows) = ledger.read_with_lifecycle(project).map_err(not_recorded)?;
+    let (data, rows, projects) = ledger
+        .read_with_lifecycle_and_projects(project)
+        .map_err(not_recorded)?;
     let now = now_ns()?;
     let view = fold(&data, rows.events.clone(), rows.unreadable, now, None);
     Ok(Loaded {
@@ -153,6 +159,7 @@ fn load(ledger: &Ledger, project: &str) -> Result<Loaded, LedgerError> {
         unreadable: rows.unreadable,
         now,
         view,
+        projects,
     })
 }
 
@@ -544,6 +551,71 @@ fn act_inner(
         "outcome": verb.outcome(),
         "entry": entry_after(&loaded, entry, &event),
         "event": serde_json::to_value(&event).unwrap_or(Value::Null),
+    });
+    Ok(with_unreadable(out, loaded.unreadable))
+}
+
+/// `cort memory use <id>`: the agent asserts it relied on this entry in real work, and today's
+/// `use` row is that assertion's record (2c §2.2's cited channel). Unlike `hit` rows the write
+/// is the verb's whole purpose, so failures are reported normally, under the checked-write rule.
+pub fn use_entry(root: &Path, id: &str, scope: Scope) -> Result<Value, LedgerError> {
+    use_with(root, &Ledger::open()?, id, scope)
+}
+
+pub fn use_with(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    use_inner(root, ledger, id, scope)
+}
+
+fn use_inner(root: &Path, ledger: &Ledger, id: &str, scope: Scope) -> Result<Value, LedgerError> {
+    // The namespace binding is §6.5's, exactly as on mark-wrong (`resolve_scope` is the one
+    // place that resolution lives): `--project` > `--scope global` > the caller's project,
+    // with both-flags and malformed-digest refusals before any round trip.
+    let project = resolve_scope(root, &scope)?;
+    let loaded = load(ledger, &project)?;
+    // Full id or unique ≥8-hex prefix, over the bound component's ledger (`resolve_one` names
+    // unknown and ambiguous ids); a superseded id is refused naming its successor, so the
+    // trail never credits an entry the agent did not cite (2c §2.3).
+    let entry = find_active(&loaded.data, id)?;
+    // A hidden entry (archived, dropped or wrong) accepts no new trail: a pruned entry must
+    // not buy its way back with use rows. On a lifecycle-off project there is no fold state
+    // (`state_of` is `None`) and nothing is hidden — lifecycle on/off is irrelevant to this
+    // write (2c §2.3), so no `off_error` here.
+    let state = loaded.view.state_of(&entry.id);
+    if let Some(state) = state.filter(|s| s.is_hidden()) {
+        return Err(refuse(
+            "memory_entry_hidden",
+            format!(
+                "{} is {} (hidden); restore it first, then record the use; nothing was written",
+                entry.id,
+                state.as_str()
+            ),
+            json!({"id": entry.id, "state": state.as_str()}),
+        ));
+    }
+    // The row lands under the entry's own stored project (§1/D5): an alias sibling's id when
+    // the entry lives under the sibling, `GLOBAL_PROJECT` for a global — never the surfacing
+    // project, so the trail dedups fleet-wide per (entry, day).
+    let stored = loaded
+        .projects
+        .get(&entry.id)
+        .cloned()
+        .unwrap_or_else(|| project.clone());
+    let (already, day) = crate::memory_store::write_use_row(ledger, &stored, &entry.id)?;
+    let mut entry_json = json!({"id": entry.id, "key": entry.key});
+    if let Some(state) = state {
+        entry_json["state"] = json!(state.as_str());
+    }
+    let out = json!({
+        "outcome": "used",
+        "already": already,
+        "day": day,
+        "project": stored,
+        "entry": entry_json,
     });
     Ok(with_unreadable(out, loaded.unreadable))
 }
@@ -1070,6 +1142,13 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
         } else {
             outcome
         }
+    } else if verb == "use" {
+        // 2c §2.3's lean shape: `used <id>` (no state — the trail, not a lifecycle decision).
+        let entry = &payload["entry"];
+        format!(
+            "{outcome} {}",
+            lean_field(entry["id"].as_str().unwrap_or(""))
+        )
     } else {
         let entry = &payload["entry"];
         format!(

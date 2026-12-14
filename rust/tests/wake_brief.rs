@@ -497,6 +497,8 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
     assert!(section.len() <= 1200, "{} bytes: {section}", section.len());
     for n in 1..=5 {
         assert!(t.contains(&format!("dw-key-{n:02}")), "{t}");
+        // 2c §2.2.1: every related line carries its entry's id token after the evidence.
+        assert!(t.contains(&format!("(unsourced) dw{n:02}")), "{t}");
     }
     assert!(!t.contains("dw-key-06") && !t.contains("dw-key-07"), "{t}");
     assert!(
@@ -507,11 +509,12 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
         .lines()
         .find(|line| line.starts_with("- dw-key-01:"))
         .expect("the first hit line");
+    // 2c §2.2.1: the line ends ` (<evidence>) <id8>` — here the full non-hex id.
     let claim = first_line
         .strip_prefix("- dw-key-01: ")
         .unwrap()
-        .strip_suffix(" (unsourced)")
-        .expect("the evidence label");
+        .strip_suffix(" (unsourced) dw01")
+        .expect("the evidence label and id token");
     assert_eq!(claim.len(), 120, "{claim}");
     assert_eq!(result.related_outcome, Some("hits"));
     assert_eq!(result.related_hits, 5);
@@ -938,7 +941,7 @@ fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
             source.as_str()
         );
         assert!(
-            t.contains("- offered-key: newest beta words explained (unsourced)"),
+            t.contains("- offered-key: newest beta words explained (unsourced) hb01"),
             "{t}"
         );
         assert_eq!(result.related_outcome, Some("hits"));
@@ -966,6 +969,12 @@ fn a_first_hit_alone_over_the_related_cap_is_cut_instead_of_reported_none() {
     let section = section.split("\nmore:").next().unwrap();
     assert!(section.len() <= 1200, "{} bytes: {section}", section.len());
     assert!(t.contains("- longkey-"), "the first hit shows, cut: {t}");
+    // 2c §2.2.1: the first-hit-alone cut reserves the token first, so the cut line still
+    // ends with its ` <id8>` (the full non-hex id here).
+    assert!(
+        t.contains(" long01"),
+        "the cut line keeps its id token: {t}"
+    );
     assert!(!t.contains("none for"), "{t}");
     assert_eq!(result.related_outcome, Some("hits"));
     assert_eq!(result.related_hits, 1);

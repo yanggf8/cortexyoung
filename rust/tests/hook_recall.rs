@@ -1420,6 +1420,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
     let session = cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall,
+        ledger: cort::memory::MemoryLedger::default(),
         omitted: 0,
         notes,
         notes_total: 20,
@@ -1541,6 +1542,7 @@ fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
     cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall: empty_recall(),
+        ledger: cort::memory::MemoryLedger::default(),
         omitted: 0,
         notes: Vec::new(),
         notes_total: 0,
@@ -1564,6 +1566,7 @@ fn remind_session(reminders: Vec<cort::remind::Reminder>) -> cort::memory_store:
     cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
         recall: empty_recall(),
+        ledger: cort::memory::MemoryLedger::default(),
         omitted: 0,
         notes: Vec::new(),
         notes_total: 0,
@@ -2533,6 +2536,7 @@ fn every_block_full_stays_within_9500_bytes() {
             global_match_kind: None,
             global_omitted: None,
         },
+        ledger: cort::memory::MemoryLedger::default(),
         omitted: 0,
         notes,
         notes_total: 20,
@@ -3114,6 +3118,8 @@ fn hand_session(
     lifecycle: Option<cort::memory_lifecycle::LifecycleView>,
 ) -> cort::memory_store::SessionRecall {
     let mut session = remind_session(Vec::new());
+    // The ledger the id8 tokens resolve against (2c §2.2.1) is the hits' own entries.
+    session.ledger.entries = hits.iter().map(|hit| hit.entry.clone()).collect();
     session.recall.hits = hits;
     session.lifecycle = lifecycle;
     session
@@ -3336,12 +3342,14 @@ fn due_suffix() {
     let text = cort::hook_recall::render_session(&session, FRI_EARLY)
         .unwrap()
         .text;
+    // 2c §2.2.1 placement: evidence parenthesis, then the id8 token (here the full non-hex
+    // id, `id_ref`'s fallback), then the due suffix.
     assert!(
-        text.contains("\n- [aaa] due (missing.md:1, source_missing) [short_term_expired]"),
+        text.contains("\n- [aaa] due (missing.md:1, source_missing) aaa [short_term_expired]"),
         "{text}"
     );
     assert!(
-        text.contains("\n- [bbb] fresh (missing.md:1, source_missing)\n"),
+        text.contains("\n- [bbb] fresh (missing.md:1, source_missing) bbb\n"),
         "{text}"
     );
     assert_eq!(text.matches("[short_term_expired]").count(), 1);
@@ -3627,8 +3635,110 @@ fn byte_cut_due_entry_keeps_its_suffix() {
         .find(|line| line.contains(" ..."))
         .expect("a line cut by the byte budget");
     assert!(cut.starts_with("- [d"), "{cut}");
-    assert!(cut.ends_with(" ... [short_term_expired]"), "{cut}");
+    // The cut keeps its whole trailing token (2c §2.2.1): ` <id8> [<state>]` after the ` ...`.
+    assert!(
+        ["d0", "d1", "d2", "d3"]
+            .iter()
+            .any(|id| cut.ends_with(&format!(" ... {id} [short_term_expired]"))),
+        "{cut}"
+    );
     assert!(text.len() <= 6000, "{}", text.len());
+}
+
+#[test]
+fn project_lines_carry_id8_tokens_inside_the_6000_byte_budget() {
+    // 2c §2.2.1 arithmetic (a20): 20 lines × (1 space + 8 token bytes) = 180 bytes spent
+    // inside the ledger's existing 6000-byte budget, never on top of it. Sized exactly: the
+    // claims fill the 5920-byte body (6000 less the omitted-tail reserve) to the byte with
+    // tokens included, so every line renders whole; nine more claim bytes per line (180 in
+    // all — the size the tokens would have cost on top) overflow the body by exactly the
+    // token spend, and the last line yields 162 claim bytes to the cut (184 dropped head
+    // bytes = 180 tokens + 4-byte ` ...` marker, 22 of which were evidence text) while
+    // keeping its token after the cut. Each line is claim + 49 bytes: 4 (`\n- [`) + 12 (key)
+    // + 2 (`] `) + 2 (` (`) + 19 (`x:1, source_missing`) + 1 (`)`) + 9 (` <id8>`).
+    let ids: Vec<String> = (0..20).map(|i| format!("{i:02}abcdef{i:04}")).collect();
+    let hits = |extra: usize| {
+        let avail = 5920 - cort::hook_recall::HEADER.len();
+        let base = avail / 20 - 49 + extra;
+        let rest = avail - 20 * (avail / 20);
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let claim = "x".repeat(if i == 19 { base + rest } else { base });
+                hand_hit(id, &claim, &format!("{:020}", 100 - i), None)
+            })
+            .collect::<Vec<_>>()
+    };
+    let exact = cort::hook_recall::render_session(&hand_session(hits(0), None), FRI_EARLY).unwrap();
+    assert_eq!(exact.entries, 20);
+    assert_eq!(exact.text.len(), 5920, "{}", exact.text);
+    assert!(!exact.text.contains(" ..."), "{}", exact.text);
+    for id in &ids {
+        assert!(exact.text.contains(&format!(" {}", &id[..8])), "{id}");
+    }
+
+    let total_x: usize = {
+        let avail = 5920 - cort::hook_recall::HEADER.len();
+        20 * (avail / 20 - 49 + 9) + (avail - 20 * (avail / 20))
+    };
+    let over = cort::hook_recall::render_session(&hand_session(hits(9), None), FRI_EARLY).unwrap();
+    assert_eq!(over.entries, 20);
+    assert!(over.text.len() <= 6000, "{}", over.text.len());
+    let cut = over
+        .text
+        .lines()
+        .find(|line| line.contains(" ..."))
+        .expect("the last line, cut by the token spend");
+    assert!(cut.ends_with(" 19abcdef"), "{cut}");
+    // Rendered x's: every claim but the 162 the cut took, plus one evidence `x` on each of
+    // the 19 whole lines (the cut line's evidence is in the dropped 184 head bytes).
+    assert_eq!(over.text.matches('x').count(), total_x - 162 + 19);
+}
+
+#[test]
+fn session_start_surfacing_writes_no_use_rows() {
+    // Shown is not a kind (2c §2.2): a SessionStart read + render leaves the use table
+    // exactly as it stood. The read runs under the read-only transport, which panics on any
+    // non-SELECT statement, so a write anywhere in the surfacing path fails here outright.
+    let (db, read_only, _) = database();
+    seed_ledger(&db);
+    seed_alias(&db);
+    seed_notes(&db);
+    seed_questions(&db, "ledger", &[]);
+    seed_reminders(&db, "ledger", &[]);
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES ('ledger', 'id-00', '2026-01-01', 'hit')",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, now_ns());
+    let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
+    assert!(rendered.entries > 0, "{rendered:?}");
+    // The shown entries carry their id tokens (2c §2.2.1; the seed ids are non-hex, so the
+    // token is the full id) — shown, and still nothing written.
+    assert!(
+        rendered
+            .text
+            .contains("(missing.md:1, source_missing) id-24"),
+        "{}",
+        rendered.text
+    );
+    read_only.store(false, Ordering::SeqCst);
+    let rows = db
+        .execute(
+            "SELECT project, entry, day, kind FROM project_memory_use ORDER BY entry",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 1, "{:?}", rows.rows);
+    assert_eq!(rows.rows[0][1], cort::remote::Cell::Text("id-00".into()));
+    assert_eq!(rows.rows[0][3], cort::remote::Cell::Text("hit".into()));
 }
 
 #[test]
