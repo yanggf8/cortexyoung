@@ -76,7 +76,7 @@ fn usage_value() -> Value {
             "delete": "cort delete [root]",
             "impact": "cort impact --symbol <name> [--depth <n>] [--coverage] [-f json|lean]",
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|parent|tag|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
@@ -214,8 +214,10 @@ fn verbs_usage_value(command: clap::Command, prefix: &str, note: &str) -> Value 
     }
     fn command_usage(verb: &clap::Command, prefix: &str) -> String {
         let mut parts = vec![format!("{prefix} {}", verb.get_name())];
-        // A required one-of group prints as `(--a <A> | --b <B>)`; its members are not optional.
-        let mut grouped = Vec::new();
+        // A required one-of group prints as `(--a <A> | --b <B>)` at its first member's
+        // position (after `<ID>` on `memory parent`, never before it); its members are
+        // not optional.
+        let mut required_groups: Vec<(Vec<clap::Id>, String)> = Vec::new();
         // An optional group whose members must come together prints as one optional unit,
         // `[--a <A> --b <B>]`, so the pairing is visible before the parser rejects half of it.
         let mut paired = Vec::new();
@@ -244,11 +246,18 @@ fn verbs_usage_value(command: clap::Command, prefix: &str, note: &str) -> Value 
                 .filter(|arg| members.contains(&arg.get_id()))
                 .map(arg_text)
                 .collect();
-            parts.push(format!("({})", texts.join(" | ")));
-            grouped.extend(members);
+            let members: Vec<clap::Id> = members.into_iter().cloned().collect();
+            required_groups.push((members, format!("({})", texts.join(" | "))));
         }
         for arg in verb.get_arguments() {
-            if grouped.contains(&arg.get_id()) {
+            if let Some((members, text)) = required_groups
+                .iter()
+                .find(|(m, _)| m.contains(arg.get_id()))
+            {
+                // Print the group once, at its first member's position.
+                if members.first() == Some(arg.get_id()) {
+                    parts.push(text.clone());
+                }
                 continue;
             }
             if let Some((members, text)) = paired.iter().find(|(m, _)| m.contains(&arg.get_id())) {
@@ -1216,9 +1225,14 @@ enum MemoryAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Short-term entry to long-term (needs `lifecycle on`).
+    /// Short-term entry to long-term (needs `lifecycle on`); --parent also declares its
+    /// parent after the promotion lands (a failed parent write is the named partial
+    /// commit `memory_parent_not_recorded`).
     Promote {
         id: String,
+        /// The declared parent's full id or unique prefix; checked before any write.
+        #[arg(long = "parent", value_name = "ID")]
+        parent_target: Option<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1324,6 +1338,57 @@ enum MemoryAction {
     /// `already: true` and writes nothing new.
     Use {
         id: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long)]
+        lean: bool,
+    },
+    /// Set an entry's declared parent, or clear it with --none (2b; needs `lifecycle on`
+    /// and a visible entry; the target must be long_term or forgetting_candidate).
+    #[command(group(clap::ArgGroup::new("parent_target").args(["parent_id", "none"]).required(true).multiple(false)))]
+    Parent {
+        id: String,
+        /// The declared parent's full id or unique lowercase-hex prefix (at least 8 characters).
+        #[arg(value_name = "PARENT-ID", conflicts_with = "none")]
+        parent_id: Option<String>,
+        /// Clear the declared parent.
+        #[arg(long = "none")]
+        none: bool,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long)]
+        lean: bool,
+    },
+    /// Set or remove an entry's tags (2b): positional <name>=<value> sets and
+    /// --remove <name> removals may appear together; one event per name that changes.
+    Tag {
+        id: String,
+        /// One or more <name>=<value> to set (name 1-32 bytes, value 1-64 bytes).
+        #[arg(value_name = "NAME=VALUE")]
+        sets: Vec<String>,
+        /// One or more tag names to remove.
+        #[arg(long = "remove", value_name = "NAME", num_args = 1..)]
+        removes: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         /// Bind the stored project id verbatim (never re-digested); default: this project.
@@ -4769,6 +4834,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         }
         MemoryAction::Promote {
             id,
+            parent_target,
             note,
             root,
             project,
@@ -4778,15 +4844,18 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         } => {
             let binding = lifecycle_scope(&project, &scope);
             let bound = binding.project_id();
-            return lifecycle_emit(
-                usage,
-                "promote",
-                &root,
-                &harness,
-                lean,
-                bound,
-                scope.is_some(),
-                cort::lifecycle_store::act_scoped(
+            // Without --parent this is the 1a promote byte for byte; with it, the
+            // sequenced promote-then-parent of 2b §3.1.
+            let result = match &parent_target {
+                Some(parent) => cort::lifecycle_store::promote_parent_scoped(
+                    &root,
+                    &id,
+                    parent,
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
+                None => cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Promote,
                     &id,
@@ -4795,6 +4864,16 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     harness.clone(),
                     binding,
                 ),
+            };
+            return lifecycle_emit(
+                usage,
+                "promote",
+                &root,
+                &harness,
+                lean,
+                bound,
+                scope.is_some(),
+                result,
             );
         }
         MemoryAction::Restore {
@@ -4953,6 +5032,72 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 cort::lifecycle_store::use_entry(&root, &id, binding),
             );
         }
+        MemoryAction::Parent {
+            id,
+            parent_id,
+            none,
+            note,
+            root,
+            project,
+            scope,
+            harness,
+            lean,
+        } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
+            // The required parent_target group admits exactly one of an id or --none;
+            // --none is the clear (`None` in the library), an id is the set.
+            let parent = if none { None } else { parent_id.as_deref() };
+            return lifecycle_emit(
+                usage,
+                "parent",
+                &root,
+                &harness,
+                lean,
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::set_parent_scoped(
+                    &root,
+                    &id,
+                    parent,
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
+            );
+        }
+        MemoryAction::Tag {
+            id,
+            sets,
+            removes,
+            note,
+            root,
+            project,
+            scope,
+            harness,
+            lean,
+        } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
+            return lifecycle_emit(
+                usage,
+                "tag",
+                &root,
+                &harness,
+                lean,
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::tag_scoped(
+                    &root,
+                    &id,
+                    &sets,
+                    &removes,
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
+            );
+        }
         MemoryAction::Lifecycle {
             state,
             note,
@@ -5092,6 +5237,18 @@ fn lifecycle_emit(
     // from refusals. The quote never enters the row, as on every verb here.
     if verb == "mark-wrong" {
         row["outcome"] = payload["outcome"].clone();
+        usage.args_summary = row.to_string();
+    }
+    // 2b §7: the parent row carries its outcome; the tag row its outcome and the counts
+    // actually changed (an `unchanged` call reports 0/0). Counts only, never names.
+    if verb == "parent" {
+        row["outcome"] = payload["outcome"].clone();
+        usage.args_summary = row.to_string();
+    }
+    if verb == "tag" {
+        row["outcome"] = payload["outcome"].clone();
+        row["tags_set"] = payload["tags_set"].clone();
+        row["tags_removed"] = payload["tags_removed"].clone();
         usage.args_summary = row.to_string();
     }
     if lean {

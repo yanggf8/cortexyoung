@@ -386,42 +386,57 @@ pub fn active_successor(data: &MemoryLedger, id: &str) -> Option<String> {
     None
 }
 
-/// 2b §2.2's refusal test for one candidate `child -> parent` event, against the declared
-/// map built so far in fold order: refused when the walk from `parent` — following
-/// supersession successors at each step before the declared parent built so far — reaches
-/// `child` (a cycle, including the self-parent), or when the child would have more than
-/// [`MAX_ANCESTORS`] ancestors (the walk meets a 17th ancestor node). A parent absent from
-/// the ledger counts as one ancestor and ends the walk: nothing beyond it is known, and it
-/// cannot reach the child.
+/// Why a candidate `child -> parent` link is refused, with the ancestor chain the walk
+/// found (resolved ids in walk order; a cycle's chain ends at the child it closes on).
+/// The write verbs (2b §3.2) name these apart — `memory_parent_cycle` for a cycle,
+/// `memory_parent_invalid` for depth — while the fold's §2.2 pass only needs refused-or-not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParentRefusal {
+    Cycle(Vec<String>),
+    Depth(Vec<String>),
+}
+
+/// 2b §3.2's write-time walk, shared with the fold's §2.2 pass: from `parent`, following
+/// supersession successors at each step before the declared parent built so far, the walk
+/// refuses when it reaches `child` (a cycle) or meets a 17th ancestor (the child would
+/// have more than [`MAX_ANCESTORS`] ancestors). A parent absent from the ledger counts as
+/// one ancestor and ends the walk: nothing beyond it is known, and it cannot reach the
+/// child. A loop among the ancestors that never reaches the child is not a refusal — it
+/// cannot be followed further, and the built-so-far invariant makes it unreachable on a
+/// whole-ledger fold (belt-and-braces termination, as §2.3 asks of read walks).
+pub fn parent_link_refusal(
+    declared: &HashMap<String, Option<String>>,
+    ledger: &MemoryLedger,
+    child: &str,
+    parent: &str,
+) -> Option<ParentRefusal> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut cur = parent.to_string();
+    let mut chain: Vec<String> = Vec::new();
+    loop {
+        let resolved = active_successor(ledger, &cur).unwrap_or_else(|| cur.clone());
+        if resolved == child {
+            chain.push(resolved);
+            return Some(ParentRefusal::Cycle(chain));
+        }
+        if !visited.insert(resolved.clone()) {
+            return None;
+        }
+        chain.push(resolved.clone());
+        if chain.len() > MAX_ANCESTORS {
+            return Some(ParentRefusal::Depth(chain));
+        }
+        cur = declared.get(&resolved).and_then(|p| p.clone())?;
+    }
+}
+
 fn parent_event_refused(
     declared: &HashMap<String, Option<String>>,
     ledger: &MemoryLedger,
     child: &str,
     parent: &str,
 ) -> bool {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut cur = parent.to_string();
-    let mut ancestors = 0usize;
-    loop {
-        let resolved = active_successor(ledger, &cur).unwrap_or_else(|| cur.clone());
-        if resolved == child {
-            return true;
-        }
-        if !visited.insert(resolved.clone()) {
-            // A loop among the ancestors that never reaches the child: it cannot be
-            // followed further, and the built-so-far invariant makes it unreachable on a
-            // whole-ledger fold. Belt-and-braces termination, as §2.3 asks of read walks.
-            return false;
-        }
-        ancestors += 1;
-        if ancestors > MAX_ANCESTORS {
-            return true;
-        }
-        match declared.get(&resolved).and_then(|p| p.clone()) {
-            None => return false,
-            Some(next) => cur = next,
-        }
-    }
+    parent_link_refusal(declared, ledger, child, parent).is_some()
 }
 
 /// The effective parent of `id` (2b §2.3): nearest visible ancestor, derived at read time

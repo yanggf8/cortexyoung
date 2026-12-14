@@ -1,6 +1,7 @@
 //! Write verbs of the memory lifecycle (issue #11, phase 1a; wrong-marking and `--project`
-//! binding from phase 2c t1; the cited `use` verb from phase 2c t2): `promote`, `archive`,
-//! `drop`, `restore`, `mark-wrong`, `use` and the per-project switch.
+//! binding from phase 2c t1; the cited `use` verb from phase 2c t2; `parent`/`tag` and
+//! `promote --parent` from phase 2b t2): `promote`, `archive`, `drop`, `restore`,
+//! `mark-wrong`, `use`, `parent`, `tag` and the per-project switch.
 //! Each reads the ledger and the lifecycle rows in one pipeline, folds them
 //! at the current time, checks the transition, and writes one event under the bound project id
 //! (the caller's by default, a stored id verbatim under `--project`, the global namespace under
@@ -10,7 +11,8 @@
 
 use crate::memory::{active_entries, MemoryEntry, MemoryLedger};
 use crate::memory_lifecycle::{
-    active_successor, allowed, fold, kind_name, stamp, Kind, LifecycleEvent, LifecycleView, State,
+    active_successor, allowed, fold, kind_name, parent_link_refusal, stamp, Kind, LifecycleEvent,
+    LifecycleView, ParentRefusal, State, MAX_ANCESTORS,
 };
 use crate::memory_store::{
     execute_provisioned, outcome_unknown, project, resolve_one, Ledger, LedgerError,
@@ -30,6 +32,15 @@ const INSERT: &str =
 const FIND: &str = "SELECT 1 FROM project_memory_lifecycle WHERE project = ? AND id = ?";
 const MAX_QUOTE: usize = 600;
 const MAX_NOTE: usize = 300;
+
+/// 2b §3.2's tag bounds — unmeasured placeholders in the `--note` (300) / `--quote` (600)
+/// family, frozen only under spec §10/D6's measurement rule. One place each: the `tag`
+/// verb validates here and `record --tag` (t3) reuses the same constants.
+pub(crate) const MAX_TAG_NAME_BYTES: usize = 32;
+pub(crate) const MAX_TAG_VALUE_BYTES: usize = 64;
+/// 2b §3.2: derived-tag names (§4.2's `machine`/`source`, plus `harness` reserved against
+/// a future harness stamp) are refused for user tags.
+const RESERVED_TAG_NAMES: [&str; 3] = ["machine", "source", "harness"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
@@ -348,8 +359,16 @@ fn with_unreadable(mut out: Value, unreadable: usize) -> Value {
 
 /// The entry as the fold leaves it once `written` has landed.
 fn entry_after(loaded: &Loaded, entry: &MemoryEntry, written: &LifecycleEvent) -> Value {
+    entry_snapshot(loaded, entry, std::slice::from_ref(written))
+}
+
+/// The entry as the fold leaves it with `written` applied on top of the loaded events
+/// (empty for an `unchanged` answer). From 2b (§3.3) the object also carries the declared
+/// `parent` id and the user `tags` when set; a pre-2b entry has neither, so every 1a
+/// answer over a pre-2b ledger is byte-identical to before.
+fn entry_snapshot(loaded: &Loaded, entry: &MemoryEntry, written: &[LifecycleEvent]) -> Value {
     let mut events = loaded.events.clone();
-    events.push(written.clone());
+    events.extend(written.iter().cloned());
     let view = fold(&loaded.data, events, loaded.unreadable, loaded.now, None);
     let mut out = json!({"id": entry.id, "key": entry.key});
     if let Some(s) = view.entries.get(&entry.id) {
@@ -358,8 +377,34 @@ fn entry_after(loaded: &Loaded, entry: &MemoryEntry, written: &LifecycleEvent) -
             out["due_at"] = json!(due.to_string());
             out["due_at_utc"] = json!(crate::memory_tiers::utc_iso(due));
         }
+        if let Some(parent) = &s.parent {
+            out["parent"] = json!(parent);
+        }
+        if !s.tags.is_empty() {
+            out["tags"] = json!(s.tags);
+        }
     }
     out
+}
+
+/// The 1a allowed-transition refusal, shared by the tier verbs and the 2b `parent`/`tag`
+/// verbs (§3.2: a hidden entry takes neither, refused exactly as 1a refuses).
+fn allowed_or_refuse(entry: &MemoryEntry, state: State, kind: Kind) -> Result<(), LedgerError> {
+    if allowed(state).contains(&kind) {
+        return Ok(());
+    }
+    let verbs: Vec<&str> = allowed(state).iter().map(|k| kind_name(*k)).collect();
+    Err(refuse(
+        "memory_lifecycle_not_allowed",
+        format!(
+            "{} cannot {} from state={}; allowed: {}",
+            entry.id,
+            kind_name(kind),
+            state.as_str(),
+            verbs.join(", ")
+        ),
+        json!({"id": entry.id, "state": state.as_str(), "allowed": verbs}),
+    ))
 }
 
 /// The entry named by `id` (a full id or unique hex prefix over all ledger entries), or why it
@@ -414,6 +459,218 @@ fn check_successor(
     Ok(target)
 }
 
+/// A `parent` target check (2b §3.2), run before any write: the target resolves as 1a
+/// resolves ids (unknown/ambiguous named by `resolve_one`, a superseded id refused
+/// `memory_entry_superseded` naming its successor by `find_active`), is not the child
+/// itself, is active and visible in a long-term base state (`long_term` or
+/// `forgetting_candidate`), and the link closes no cycle and keeps the child within
+/// [`MAX_ANCESTORS`] ancestors — the walk itself is `memory_lifecycle`'s
+/// `parent_link_refusal`, the one owner the fold's §2.2 pass shares. Returns the target's
+/// full id. Resolution is over the bound component's ledger, like every 1a successor
+/// check: a target in another namespace is not named here; bind that namespace instead.
+fn check_parent_target(
+    loaded: &Loaded,
+    entry: &MemoryEntry,
+    raw: &str,
+) -> Result<String, LedgerError> {
+    let target = find_active(&loaded.data, raw)?.id.clone();
+    if target == entry.id {
+        return Err(refuse(
+            "memory_parent_invalid",
+            format!(
+                "parent target {target} is the entry itself; an entry cannot be its own parent; nothing was written"
+            ),
+            json!({"id": entry.id, "parent": target}),
+        ));
+    }
+    let state = loaded
+        .view
+        .state_of(&target)
+        .ok_or_else(|| LedgerError::Message(format!("{target} has no lifecycle state")))?;
+    if !matches!(state, State::LongTerm | State::ForgettingCandidate) {
+        return Err(refuse(
+            "memory_parent_invalid",
+            format!(
+                "{target} is {}; a parent must be long_term or forgetting_candidate; nothing was written",
+                state.as_str()
+            ),
+            json!({"id": entry.id, "parent": target, "parent_state": state.as_str()}),
+        ));
+    }
+    let declared: std::collections::HashMap<String, Option<String>> = loaded
+        .view
+        .entries
+        .iter()
+        .map(|(id, s)| (id.clone(), s.parent.clone()))
+        .collect();
+    match parent_link_refusal(&declared, &loaded.data, &entry.id, &target) {
+        None => Ok(target),
+        Some(ParentRefusal::Cycle(chain)) => Err(refuse(
+            "memory_parent_cycle",
+            format!(
+                "parent {target} would close a cycle: {} reaches {}; nothing was written",
+                chain.join(" > "),
+                entry.id
+            ),
+            json!({"id": entry.id, "parent": target, "chain": chain}),
+        )),
+        Some(ParentRefusal::Depth(chain)) => Err(refuse(
+            "memory_parent_invalid",
+            format!(
+                "parent {target} would give {} more than {MAX_ANCESTORS} ancestors: {}; nothing was written",
+                entry.id,
+                chain.join(" > ")
+            ),
+            json!({"id": entry.id, "parent": target, "chain": chain}),
+        )),
+    }
+}
+
+/// One validated tag change (§3.1's delta per name, D1): set `name` to `value`, or remove
+/// `name` when `value` is `None`. `name` is the stored form (trimmed, lowercased).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TagOp {
+    pub(crate) name: String,
+    pub(crate) value: Option<String>,
+}
+
+fn tag_refuse(code: &'static str, message: impl Into<String>, detail: Value) -> LedgerError {
+    refuse(code, message, detail)
+}
+
+/// A tag name, whole-argument form (`--remove`, and the name half of a set): after
+/// trimming, 1–[`MAX_TAG_NAME_BYTES`] bytes, no whitespace, no control characters, no
+/// `=`; stored lowercased (Rust `to_lowercase`, §3.2). Caps are refusals naming the
+/// bound and the limit, never truncations — `--note`'s pattern.
+fn check_tag_name(raw: &str) -> Result<String, LedgerError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            "tag name is empty after trimming; give a name of 1-32 bytes",
+            json!({"bytes": name.len(), "field": "name"}),
+        ));
+    }
+    if name.len() > MAX_TAG_NAME_BYTES {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!(
+                "tag name is {} bytes; the limit is {MAX_TAG_NAME_BYTES}",
+                name.len()
+            ),
+            json!({"bytes": name.len(), "limit": MAX_TAG_NAME_BYTES, "field": "name"}),
+        ));
+    }
+    if name.contains('=') {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!("tag name {name:?} contains `=`; a name cannot contain `=`"),
+            json!({"bytes": name.len(), "field": "name"}),
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!(
+                "tag name {name:?} contains whitespace or a control character; nothing was written"
+            ),
+            json!({"bytes": name.len(), "field": "name"}),
+        ));
+    }
+    let lowered = name.to_lowercase();
+    if RESERVED_TAG_NAMES.contains(&lowered.as_str()) {
+        return Err(tag_refuse(
+            "memory_tag_reserved",
+            format!(
+                "tag `{lowered}` is reserved: machine, source and harness are derived tags, not user tags; nothing was written"
+            ),
+            json!({"tag": lowered}),
+        ));
+    }
+    Ok(lowered)
+}
+
+/// A tag value, set form: after trimming, 1–[`MAX_TAG_VALUE_BYTES`] bytes, no control
+/// characters (whitespace inside is allowed and kept); case preserved (§3.2).
+fn check_tag_value(name: &str, raw: &str) -> Result<String, LedgerError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!(
+                "tag value for `{name}` is empty; a value is 1-{MAX_TAG_VALUE_BYTES} bytes (remove the tag with --remove {name} instead)"
+            ),
+            json!({"bytes": value.len(), "field": "value"}),
+        ));
+    }
+    if value.len() > MAX_TAG_VALUE_BYTES {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!(
+                "tag value for `{name}` is {} bytes; the limit is {MAX_TAG_VALUE_BYTES}",
+                value.len()
+            ),
+            json!({"bytes": value.len(), "limit": MAX_TAG_VALUE_BYTES, "field": "value"}),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            format!("tag value for `{name}` contains a control character; nothing was written"),
+            json!({"bytes": value.len(), "field": "value"}),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// One `<name>=<value>` set argument, split at the first `=`.
+pub(crate) fn parse_tag_set(raw: &str) -> Result<TagOp, LedgerError> {
+    match raw.split_once('=') {
+        Some((name, value)) => {
+            let name = check_tag_name(name)?;
+            let value = check_tag_value(&name, value)?;
+            Ok(TagOp {
+                name,
+                value: Some(value),
+            })
+        }
+        None => Err(tag_refuse(
+            "memory_tag_invalid",
+            format!("tag {raw:?} is not <name>=<value>; nothing was written"),
+            json!({"bytes": raw.trim().len(), "field": "name"}),
+        )),
+    }
+}
+
+/// One `--remove <name>` argument, validated whole as a name.
+pub(crate) fn parse_tag_remove(raw: &str) -> Result<TagOp, LedgerError> {
+    Ok(TagOp {
+        name: check_tag_name(raw)?,
+        value: None,
+    })
+}
+
+/// One name per call (§3.2, rev2 S8): the same (lowercased) name twice — two sets, or a
+/// set and a `--remove` together — is refused before any write, so no fold-order coin
+/// flip and no event-id tie is left for the digest framing to break.
+pub(crate) fn validate_tag_ops(ops: &[TagOp]) -> Result<(), LedgerError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for op in ops {
+        if seen.contains(&op.name.as_str()) {
+            return Err(tag_refuse(
+                "memory_tag_invalid",
+                format!(
+                    "tag `{}` named twice in one call; pass each name once, as a set or a --remove, not both; nothing was written",
+                    op.name
+                ),
+                json!({"tag": op.name}),
+            ));
+        }
+        seen.push(op.name.as_str());
+    }
+    Ok(())
+}
+
 pub fn act(
     root: &Path,
     verb: Verb,
@@ -443,6 +700,7 @@ pub fn act_scoped(
         note,
         harness,
         scope,
+        None,
     )
 }
 
@@ -466,7 +724,53 @@ pub fn act_with_scope(
     note: Option<String>,
     scope: Scope,
 ) -> Result<Value, LedgerError> {
-    act_inner(root, ledger, verb, id, release, note, None, scope)
+    act_inner(root, ledger, verb, id, release, note, None, scope, None)
+}
+
+/// `cort memory promote <id> --parent <parent-id>` (2b §3.1): the 1a `promote` with a
+/// parent applied after it, sequenced — every check (promotability, parent target,
+/// cycle/depth) runs before the first write, so a refused parent writes neither event;
+/// a failed second write is the named partial commit `memory_parent_not_recorded`.
+pub fn promote_parent_scoped(
+    root: &Path,
+    id: &str,
+    parent: &str,
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    act_inner(
+        root,
+        &Ledger::open()?,
+        Verb::Promote,
+        id,
+        Release::default(),
+        note,
+        harness,
+        scope,
+        Some(parent),
+    )
+}
+
+pub fn promote_parent_with(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    parent: &str,
+    note: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    act_inner(
+        root,
+        ledger,
+        Verb::Promote,
+        id,
+        Release::default(),
+        note,
+        None,
+        scope,
+        Some(parent),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -479,6 +783,7 @@ fn act_inner(
     note: Option<String>,
     harness: Option<String>,
     scope: Scope,
+    promote_parent: Option<&str>,
 ) -> Result<Value, LedgerError> {
     // Answerable from the arguments alone: refused before any network round trip.
     check_note(note.as_deref())?;
@@ -528,19 +833,8 @@ fn act_inner(
         .ok_or_else(|| LedgerError::Message(format!("{} has no lifecycle state", entry.id)))?;
     let kind = verb.kind();
     let already_wrong = verb == Verb::Wrong && state == State::Wrong;
-    if !already_wrong && !allowed(state).contains(&kind) {
-        let verbs: Vec<&str> = allowed(state).iter().map(|k| kind_name(*k)).collect();
-        return Err(refuse(
-            "memory_lifecycle_not_allowed",
-            format!(
-                "{} cannot {} from state={}; allowed: {}",
-                entry.id,
-                kind_name(kind),
-                state.as_str(),
-                verbs.join(", ")
-            ),
-            json!({"id": entry.id, "state": state.as_str(), "allowed": verbs}),
-        ));
+    if !already_wrong {
+        allowed_or_refuse(entry, state, kind)?;
     }
     let superseded_by = match release.superseded_by.as_deref() {
         Some(raw) => Some(check_successor(
@@ -583,16 +877,374 @@ fn act_inner(
             json!({"id": entry.id}),
         ));
     }
+    // promote --parent (§3.1/§3.3): the parent target is checked here, with every other
+    // check, before the first write — a refused parent writes neither event.
+    let parent_target = match promote_parent {
+        Some(raw) if verb == Verb::Promote => Some(check_parent_target(&loaded, entry, raw)?),
+        _ => None,
+    };
     let at = stamp(loaded.now, &loaded.events, Some(&entry.id));
-    let mut event = new_event(kind, Some(&entry.id), at, harness);
+    let mut event = new_event(kind, Some(&entry.id), at, harness.clone());
     event.superseded_by = superseded_by;
     event.quote = release.quote;
-    event.note = note;
+    event.note = note.clone();
     write_event(ledger, &project, &event)?;
+    if let Some(target) = &parent_target {
+        // The parent second, after the promote landed (§3.1): parent-first could strand
+        // a pointer on an entry whose promote a race refused. The two writes are not one
+        // transaction, so a failed second write is the named partial commit — the entry
+        // ends promoted-but-parentless, never rolled back, with the completing command
+        // named. The parent event targets this same entry id (promotion changes only
+        // its tier), so it can never name a missing entry.
+        let mut so_far = loaded.events.clone();
+        so_far.push(event.clone());
+        let at_parent = stamp(loaded.now, &so_far, Some(&entry.id));
+        let mut parent_event = new_event_with(
+            Kind::Parent,
+            Some(&entry.id),
+            at_parent,
+            harness,
+            Some(target),
+            None,
+            None,
+        );
+        parent_event.note = note;
+        if write_event(ledger, &project, &parent_event).is_err() {
+            return Err(refuse(
+                "memory_parent_not_recorded",
+                format!(
+                    "promoted {id} but its parent {target} was not recorded; nothing was rolled back; complete it with `cort memory parent {id} {target}`",
+                    id = entry.id
+                ),
+                json!({"id": entry.id, "promoted": true, "parent_written": false}),
+            ));
+        }
+        let out = json!({
+            "outcome": verb.outcome(),
+            "entry": entry_snapshot(&loaded, entry, &[event.clone(), parent_event.clone()]),
+            "event": serde_json::to_value(&event).unwrap_or(Value::Null),
+            "events": [
+                serde_json::to_value(&event).unwrap_or(Value::Null),
+                serde_json::to_value(&parent_event).unwrap_or(Value::Null),
+            ],
+        });
+        return Ok(with_unreadable(out, loaded.unreadable));
+    }
     let out = json!({
         "outcome": verb.outcome(),
         "entry": entry_after(&loaded, entry, &event),
         "event": serde_json::to_value(&event).unwrap_or(Value::Null),
+    });
+    Ok(with_unreadable(out, loaded.unreadable))
+}
+
+/// Load the bound component and refuse on a lifecycle-off namespace, as every tier verb
+/// does (§3: `memory_lifecycle_off` via `off_error`, naming the bound switch command).
+fn load_enabled(
+    root: &Path,
+    ledger: &Ledger,
+    scope: &Scope,
+) -> Result<(String, Loaded), LedgerError> {
+    let project = resolve_scope(root, scope)?;
+    let loaded = load(ledger, &project)?;
+    if !loaded.view.enabled {
+        let global =
+            scope.global || scope.project.as_deref() == Some(crate::memory_store::global_project());
+        return Err(off_error(global));
+    }
+    Ok((project, loaded))
+}
+
+/// The entry's state in an enabled view, or the same no-state message the tier verbs use.
+fn entry_state(loaded: &Loaded, entry: &MemoryEntry) -> Result<State, LedgerError> {
+    loaded
+        .view
+        .state_of(&entry.id)
+        .ok_or_else(|| LedgerError::Message(format!("{} has no lifecycle state", entry.id)))
+}
+
+/// `cort memory parent <id> <parent-id>` / `--none` (2b §3.1, D4): set or clear the
+/// declared parent. Setting the pointer already declared (or clearing one already
+/// clear) is `unchanged`: nothing written, `--note` not recorded, said in the answer.
+pub fn set_parent_scoped(
+    root: &Path,
+    id: &str,
+    parent: Option<&str>,
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    set_parent_inner(root, &Ledger::open()?, id, parent, note, harness, scope)
+}
+
+pub fn set_parent_with(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    parent: Option<&str>,
+    note: Option<String>,
+) -> Result<Value, LedgerError> {
+    set_parent_with_scope(root, ledger, id, parent, note, Scope::default())
+}
+
+pub fn set_parent_with_scope(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    parent: Option<&str>,
+    note: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    set_parent_inner(root, ledger, id, parent, note, None, scope)
+}
+
+fn set_parent_inner(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    parent: Option<&str>,
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    check_note(note.as_deref())?;
+    let (project, loaded) = load_enabled(root, ledger, &scope)?;
+    let entry = find_active(&loaded.data, id)?;
+    let state = entry_state(&loaded, entry)?;
+    allowed_or_refuse(entry, state, Kind::Parent)?;
+    let declared = loaded
+        .view
+        .entries
+        .get(&entry.id)
+        .and_then(|s| s.parent.clone());
+    // An `unchanged` parent answer: no event, and a `--note` is said not to be recorded
+    // (the switch's precedent).
+    let unchanged = |message: &str| {
+        let mut out = json!({
+            "outcome": "unchanged",
+            "entry": entry_snapshot(&loaded, entry, &[]),
+        });
+        if note.is_some() {
+            out["note_recorded"] = json!(false);
+            out["message"] = json!(message);
+        }
+        with_unreadable(out, loaded.unreadable)
+    };
+    let (target, outcome) = match parent {
+        None => {
+            if declared.is_none() {
+                return Ok(unchanged(
+                    "no parent is declared; nothing was written, so --note was not recorded",
+                ));
+            }
+            (None, "parent_cleared")
+        }
+        Some(raw) => {
+            let target = check_parent_target(&loaded, entry, raw)?;
+            if declared.as_deref() == Some(target.as_str()) {
+                return Ok(unchanged(
+                    "the declared parent already stands there; nothing was written, so --note was not recorded",
+                ));
+            }
+            (Some(target), "parent_set")
+        }
+    };
+    let at = stamp(loaded.now, &loaded.events, Some(&entry.id));
+    let mut event = new_event_with(
+        Kind::Parent,
+        Some(&entry.id),
+        at,
+        harness,
+        target.as_deref(),
+        None,
+        None,
+    );
+    event.note = note;
+    write_event(ledger, &project, &event)?;
+    let out = json!({
+        "outcome": outcome,
+        "entry": entry_snapshot(&loaded, entry, &[event.clone()]),
+        "event": serde_json::to_value(&event).unwrap_or(Value::Null),
+    });
+    Ok(with_unreadable(out, loaded.unreadable))
+}
+
+/// `cort memory tag <id> <name>=<value>... --remove <name>...` (2b §3.1): one call may
+/// set and remove together; every name is validated together before any write, and one
+/// event is written per name that actually changes (delta per name, D1).
+pub fn tag_scoped(
+    root: &Path,
+    id: &str,
+    sets: &[String],
+    removes: &[String],
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    tag_inner(
+        root,
+        &Ledger::open()?,
+        id,
+        sets,
+        removes,
+        note,
+        harness,
+        scope,
+    )
+}
+
+pub fn tag_with(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    sets: &[String],
+    removes: &[String],
+    note: Option<String>,
+) -> Result<Value, LedgerError> {
+    tag_with_scope(root, ledger, id, sets, removes, note, Scope::default())
+}
+
+pub fn tag_with_scope(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    sets: &[String],
+    removes: &[String],
+    note: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    tag_inner(root, ledger, id, sets, removes, note, None, scope)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tag_inner(
+    root: &Path,
+    ledger: &Ledger,
+    id: &str,
+    sets: &[String],
+    removes: &[String],
+    note: Option<String>,
+    harness: Option<String>,
+    scope: Scope,
+) -> Result<Value, LedgerError> {
+    // Answerable from the arguments alone (like `--note`): every name validated, caps
+    // and reserved names refused, duplicates refused — before any round trip, so a
+    // refused call writes nothing on any name.
+    check_note(note.as_deref())?;
+    if sets.is_empty() && removes.is_empty() {
+        return Err(tag_refuse(
+            "memory_tag_invalid",
+            "tag needs at least one <name>=<value> or --remove <name>; nothing was written",
+            json!({}),
+        ));
+    }
+    let mut ops: Vec<TagOp> = Vec::with_capacity(sets.len() + removes.len());
+    for raw in sets {
+        ops.push(parse_tag_set(raw)?);
+    }
+    for raw in removes {
+        ops.push(parse_tag_remove(raw)?);
+    }
+    validate_tag_ops(&ops)?;
+    let (project, loaded) = load_enabled(root, ledger, &scope)?;
+    let entry = find_active(&loaded.data, id)?;
+    let state = entry_state(&loaded, entry)?;
+    allowed_or_refuse(entry, state, Kind::Tag)?;
+    let standing: std::collections::BTreeMap<String, String> = loaded
+        .view
+        .entries
+        .get(&entry.id)
+        .map(|s| s.tags.clone())
+        .unwrap_or_default();
+    // One event per name that actually changes: setting the pair that already stands,
+    // or removing a name the entry does not carry, changes nothing for that name.
+    let changed: Vec<&TagOp> = ops
+        .iter()
+        .filter(|op| match &op.value {
+            Some(value) => standing.get(&op.name) != Some(value),
+            None => standing.contains_key(&op.name),
+        })
+        .collect();
+    let tags_set = changed.iter().filter(|op| op.value.is_some()).count();
+    let tags_removed = changed.len() - tags_set;
+    if changed.is_empty() {
+        let mut out = json!({
+            "outcome": "unchanged",
+            "tags_set": 0,
+            "tags_removed": 0,
+            "entry": entry_snapshot(&loaded, entry, &[]),
+            "events": [],
+        });
+        if note.is_some() {
+            out["note_recorded"] = json!(false);
+            out["message"] =
+                json!("no tag changes; nothing was written, so --note was not recorded");
+        }
+        return Ok(with_unreadable(out, loaded.unreadable));
+    }
+    let outcome = if tags_set > 0 { "tagged" } else { "untagged" };
+    let mut written: Vec<LifecycleEvent> = Vec::new();
+    for op in &changed {
+        let mut so_far = loaded.events.clone();
+        so_far.extend(written.iter().cloned());
+        let at = stamp(loaded.now, &so_far, Some(&entry.id));
+        let mut event = new_event_with(
+            Kind::Tag,
+            Some(&entry.id),
+            at,
+            harness.clone(),
+            None,
+            Some(&op.name),
+            op.value.as_deref(),
+        );
+        event.note = note.clone();
+        match write_event(ledger, &project, &event) {
+            Ok(()) => written.push(event),
+            // A first-event failure wrote nothing: the checked-write error stands as
+            // itself. A later failure after some names landed is a named partial
+            // commit (§3.1's shape): the landed names stay, the missing ones are named
+            // with the idempotent completing command.
+            Err(error) if written.is_empty() => return Err(error),
+            Err(_) => {
+                let missing: Vec<&TagOp> = changed[written.len()..].to_vec();
+                let completion = missing
+                    .iter()
+                    .map(|op| match &op.value {
+                        Some(value) => format!("{}={value}", op.name),
+                        None => format!("--remove {}", op.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let written_names: Vec<&str> =
+                    written.iter().filter_map(|e| e.tag.as_deref()).collect();
+                let missing_names: Vec<&str> = missing.iter().map(|op| op.name.as_str()).collect();
+                return Err(refuse(
+                    "memory_tag_not_recorded",
+                    format!(
+                        "tags landed on {} ({}) but {} was not recorded; nothing was rolled back; complete it with `cort memory tag {} {completion}`",
+                        entry.id,
+                        written_names.join(", "),
+                        missing_names.join(", "),
+                        entry.id
+                    ),
+                    json!({
+                        "id": entry.id,
+                        "tags_written": written_names,
+                        "tags_missing": missing_names,
+                    }),
+                ));
+            }
+        }
+    }
+    let out = json!({
+        "outcome": outcome,
+        "tags_set": tags_set,
+        "tags_removed": tags_removed,
+        "entry": entry_snapshot(&loaded, entry, &written),
+        "events": written
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
     });
     Ok(with_unreadable(out, loaded.unreadable))
 }
@@ -1419,6 +2071,25 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
         format!(
             "{outcome} {}",
             lean_field(entry["id"].as_str().unwrap_or(""))
+        )
+    } else if verb == "parent" {
+        // 2b §3.3: `parent_set <id> <state> <parent-id>`, `-` when no parent stands.
+        let entry = &payload["entry"];
+        format!(
+            "{outcome} {} {} {}",
+            lean_field(entry["id"].as_str().unwrap_or("")),
+            lean_field(entry["state"].as_str().unwrap_or("")),
+            lean_field(entry["parent"].as_str().unwrap_or("-"))
+        )
+    } else if verb == "tag" {
+        // 2b §3.3: `tagged <id> <state> <set> <removed>` — both counts always.
+        let entry = &payload["entry"];
+        format!(
+            "{outcome} {} {} {} {}",
+            lean_field(entry["id"].as_str().unwrap_or("")),
+            lean_field(entry["state"].as_str().unwrap_or("")),
+            payload["tags_set"].as_u64().unwrap_or(0),
+            payload["tags_removed"].as_u64().unwrap_or(0)
         )
     } else {
         let entry = &payload["entry"];
