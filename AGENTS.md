@@ -235,7 +235,17 @@ scores there and in `list` are display-only `score_basis=unmeasured` placeholder
 filter and order nothing, with candidacy time-due + activity-veto only and θ inert until the
 freeze gate (≥500 real `use` rows and ≥4 weeks since t2 landed 2026-12-14, not met before
 2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
-surface that reads the fold at once and returns only via `restore`. It reads the shared database over the network in one pipeline (plus at most two retries, each
+surface that reads the fold at once and returns only via `restore`. Since 2b the same fold carries
+`parent`/`tag` events: the declared parent is stored verbatim, cycle-closing parent events are
+inert in fold order, a hidden entry's parent/tags freeze until `restore`, and the effective parent
+is derived at read time (supersession successors followed, at most 16 ancestors — a ratified guess
+with a revisit trigger, spec D6 2026-12-14) so archiving a parent re-parents its children with no
+write; review lists such children as `parentless`, distinct from `orphans` (events naming an entry
+the ledger lacks), and the tree statement that feeds `parent`/`children`/`path` display is a separate
+ledger inside the same ≤2 trips whose cost stays in `server_rows_read` (broad probe `deploy`: 174 rows,
+65,237 server rows-read on a 255-row component, 2026-12-14 on i51149R3050 — `TREE_DEPTH=256` is that
+measurement's frozen safety bound, not a semantic cap). Nothing flows along a parent edge and no score
+ranks by tree or tag. It reads the shared database over the network in one pipeline (plus at most two retries, each
 only with at least 200 ms remaining: under the unaliased project id when the ledger read fails with
 a SQL error, and without the notes -- and without any optional read that failed in the same answer --
 when a notes statement does) and never writes to it or takes a local lock. The
@@ -418,7 +428,12 @@ alone, where no other machine or harness can read it, until the user asked why.
   a claim depends on its section and `source_file_changed` is true, read the section too.
   Explicit recall also merges global lessons (#20) after the project hits, labelled
   `scope: "global"` with `origin_project`, at most 5 per query; `match` still describes the
-  project selection, and the wake brief's related-memory stays project-only.
+  project selection, and the wake brief's related-memory stays project-only. `--tag <name>[=<value>]`
+  (repeatable, AND-ed, in layer 1 and 2 alike) filters by user tags set at record time plus the
+  derived `machine=`/`source=` tags (`harness` reserved-unmatched; an unsourced entry's synthetic
+  source path never matches); hits carry `tags` when non-empty, the effective parent's key as
+  `parent`, a visible-`children` count when > 0, and layer-1 JSON a root-first `path` (`--keys --lean`
+  stays five fields) — see `docs/memory.md` Lifecycle.
 - **Record** with `cort memory record --key <key> --claim <claim>` when a decision is made or
   changed, when the user corrects a working assumption, and when a deployment changes what a machine
   runs. Cite a naturally existing line with `--source <repo file> --line <n>` when it states the

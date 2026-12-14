@@ -104,6 +104,9 @@ and no source status (the check still runs, but its result is not reported), plu
 above and `next`: the content search of the same queries as a shell command, each query in double
 quotes with `\`, `"`, `$` and backtick escaped -- one query asks for
 `--also "<the same words in the other language>"`, several repeat `--also`, and `--all` is kept.
+Since 2b a layer-1 row with an effective parent also carries `path` (ancestor keys root-first,
+own key last) and a `--tag` filter miss carries `tag_filtered: true` with the flags reproduced
+in `next` (Lifecycle, Recall `--tag` and Tree display below).
 `--lean`, accepted only with `--keys`, prints one line per hit with exactly five TAB-separated
 fields, `key`, `id` (the full id, unlike `list --lean`'s 8-character one), `recorded_at_utc`,
 `state` and `conflict`, `-` for no state or no conflict; a global row's key field is prefixed
@@ -328,7 +331,143 @@ from the events, the ledger and the clock on every read.
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
   `promote` (short-term to long-term), `archive` (hide a short- or long-term entry), `drop` (hide a
   short-term entry only), `restore` (bring a hidden entry back and restart its clock). A verb the state does not allow is refused with the
-  allowed list and writes nothing.
+  allowed list and writes nothing. Phase 2b adds `parent` and `tag` below; `promote --parent`
+  and `record --tag` ride the verbs they name.
+- **Parent (2b):** `cort memory parent <id> <parent-id>|--none` writes one `parent` event; the
+  latest applied one wins, and setting the standing pointer (or clearing a clear one) answers
+  `unchanged` and writes nothing. The fold stores the **declared** parent verbatim — a declared
+  parent since superseded stays as written; supersession is resolved at read time, never by
+  rewriting the event. A global pass over applied `parent` events in fold order refuses any
+  event that would close a cycle (following supersession successors at each step, so a cycle
+  through a superseded middle entry is refused too): the refused event is kept as inert history
+  and changes nothing, which is how two machines racing A→B and B→A settle deterministically —
+  the later event in fold order loses. No entry may have more than 16 ancestors: the write
+  verbs refuse a 17th ancestor, the fold skips a `parent` event that would create one, and every
+  read walk follows at most 16 ancestors and claims nothing beyond. The 16 is a ratified stated
+  guess, not a measurement (D6 below). The target must resolve, differ from the child, and be
+  active and visible in `long_term` or `forgetting_candidate`; the child must be active and
+  visible, so a hidden entry refuses `memory_lifecycle_not_allowed`. A `parent` or `tag` event
+  that lands while its entry is hidden (a race the write verbs refuse but cannot prevent across
+  machines) is inert in the fold forever: the entry's declared parent and tags freeze at their
+  hide-time values and a later `restore` re-exposes that frozen set — the inert event is never
+  replayed. `promote --parent <parent-id>` checks promotability, target and cycle **before any
+  write**, then writes promote first and parent second; a refused parent writes neither event,
+  and a failed second write is the named partial commit `memory_parent_not_recorded` (exit 1,
+  detail `{"id", "promoted": true, "parent_written": false}`) naming the completing command
+  `cort memory parent <id> <parent-id>` — the entry stands promoted and parentless, never rolled
+  back. The standalone `parent` verb exists because `promote` is allowed only from short-term
+  states: without it a long-term entry could never be re-parented.
+- **Effective parent (derived, never written):** the read-time walk from the declared parent
+  follows the supersession chain to its active successor, takes it if it is visible (active and
+  not archived/dropped/wrong), otherwise moves to that entry's declared parent and repeats, at
+  most 16 ancestors, terminating on a visited set. So archiving or dropping a parent re-parents
+  the child to the nearest visible ancestor, superseding a parent moves the child to the active
+  successor, restoring a parent reclaims its grandchildren — and no event is written by any of
+  it. Forgetting never cascades: hiding a parent hides only the parent. A child whose walk finds
+  no visible ancestor is **parentless** (review, below), not an orphan and not an error. On a
+  disabled project the fold carries no states, hence no declared parents and no user tags;
+  derived tags are the exception (below) — the same enabled/disabled contract as states.
+- **Tags (2b):** `cort memory tag <id> <name>=<value>... [--remove <name>...]` writes one `tag`
+  event per name that actually changes (delta semantics, D1): concurrent machines tagging
+  *different* names merge in the fold for free, and the only race is two writers on the same
+  name, where the latest in fold order wins. Setting the standing pair, or removing a name the
+  entry does not carry, changes nothing for that name, not an error; the outcome is `tagged`
+  when ≥1 name was set, else `untagged` when ≥1 was removed, else `unchanged`, with
+  `tags_set`/`tags_removed` counts always beside it. Names are stored lowercased (`to_lowercase`,
+  the folding recall uses): `Area=` and `area=` are one tag, and a recall filter lowercases its
+  name before matching. Values keep their case and match exactly. Validation refuses before any
+  write: a blank name, an empty value, whitespace in a name, or a control character
+  (`memory_tag_invalid`, detail naming bytes/limit/field); the same name twice in one call —
+  two sets, or a set and a `--remove` of one name — refuses `memory_tag_invalid` ("named twice"),
+  so no fold-order coin flip is left for the caller. `machine`, `source` and `harness` are
+  reserved for derived tags and refuse `memory_tag_reserved` as user tags. Caps are refusals,
+  never truncations: name 1–32 bytes, value 1–64 bytes after trimming (whitespace inside a value
+  is allowed and kept). These caps are ratified stated guesses with revisit triggers, not derived
+  limits (D6 below).
+- **`record --tag <name>=<value>...` (2b, gated entry-first):** repeatable sets at record time;
+  there is no `--tag-remove` on `record`, and `resolve` deliberately gains no `--tag` — tags for
+  a resolving entry are one `tag` verb afterwards. Tags and the lifecycle switch are validated
+  **before any write**: on a project whose lifecycle is off, `record --tag` refuses
+  `memory_lifecycle_off` and writes **no entry either**. Tag events land only after the entry
+  insert has landed (including its lost-response-found-the-row path), never before the entry
+  exists and never in the same blind batch, so a tag event can never name a missing entry and
+  become an orphan; an ignored insert (chain taken) writes zero tag events. A failure after the
+  entry landed is the named partial commit `memory_tag_not_recorded` (detail `{"id",
+  "tags_written", "tags_missing"}`, the completing `cort memory tag <id> ...` command named —
+  with `--scope global` bound when the entry lives in the global namespace); the entry stands and
+  the completing command is idempotent. `record` without `--tag` is byte-identical to before,
+  and its JSON gains `tags_set` only when `--tag` was given. All of `parent`/`tag`/`promote
+  --parent`/`record --tag` refuse `memory_lifecycle_off` on a namespace never switched on.
+- **Recall `--tag` (2b):** `cort memory recall "<q>" --tag <name>[=<value>]...` (repeatable,
+  bare name = carries the name at any value, `name=value` = exact value) is AND-ed over the
+  positional query and every `--also`, in layer 1 (`--keys`) and layer 2 alike — D2: a filter
+  narrows, it never ranks; full-term and partial ordering are unchanged, and a partial candidate
+  must carry the tags too. The filter cuts the pool after the fold and before selection (the
+  same place hidden entries are cut, so `--all` keeps hidden entries filterable by their frozen
+  tags), on the client in the one fold owner `tag_matches` — never in cloud SQL, so `--tag`
+  does not reduce server rows read; `cort-evals recall-sql` keeps reporting rows-read so that
+  cost stays visible. Because the cut rides in the search request, a query whose stage-1 rows
+  are all tag-excluded still resends ungated and can return a tagged partial candidate
+  (at most two trips per scope, as before). Derived tags cost no row and work on a disabled
+  project too: `machine=<recorded_machine>` (absent on rows written before the machine stamp;
+  such a row matches no `machine=` filter) and `source=<cited path>`, present only when the
+  entry is sourced — an unsourced entry's stored synthetic `.cort-unsourced/{id}` path never
+  matches a `source=` filter nor a bare `--tag source`. `harness` is reserved-but-unmatched:
+  no harness field exists on an entry to derive from, so a `harness` filter currently matches
+  nothing. User tags do not match on a disabled project (no fold states). A miss caused only by
+  the filter is sayable: layer 1 carries `tag_filtered: true` only when `--tag` was given and
+  the filtered selection is empty, lean prints `no hits with tag filter` in place of `no hits`,
+  and the `next:` line reproduces the `--tag` flags shell-quoted so the suggested layer-2
+  command keeps the filter byte for byte. Globals are tag-filtered before the ≤5-per-query cap,
+  so a filtered-out global never spends a slot. Hits carry `tags` (the user tags as a sorted
+  object) only when non-empty; derived tags are filters only and are not shown — `machine` and
+  `source` already appear as `recorded_machine`/`source` where they apply. Nothing here flows
+  along a parent edge or ranks by tag: no strength propagation and no tree/tag score ranking
+  (2c owns ordering and explicitly does not propagate along links — see the Strength bullet
+  below; displaying a parent never credits it).
+- **Tree display (2b):** layer-2 hits gain `parent` (the effective parent's **key**, never the
+  declared parent whose key would mislead) when one exists, and `children` (count of visible
+  entries whose effective parent is this hit) only when > 0 — a child re-parented past this hit
+  counts at the ancestor it actually attaches to. `--all` hidden hits carry `parent`/`children`
+  by the same walk and count. Layer-1 (`--keys`) JSON gains `path` — ancestor keys root-first
+  joined with `" > "`, ending in the hit's own key — only when the hit has an effective parent;
+  a root hit has no `path`. `--keys --lean` is unchanged: exactly five TAB-separated fields, so
+  `path` is JSON-only. The search trip reads the tree neighbourhood (`tree` statement: stage
+  rows' ancestor chains, children, and full supersession chains) into a **separate** ledger
+  (`Searched.tree`); display folds answer ∪ tree once more, selection never sees the tree rows,
+  so a superseded ancestor fetched alone cannot read as active or enter the selection pool.
+  When a narrow trip's walk stops at a declared parent neither answer nor tree contains, the
+  trip resends wide (tree ungated, component-wide) — still at most two trips per scope. Cost,
+  stated honestly (D6 below): the broad probe `deploy` on the cortexyoung component (255 memory
+  rows, 0 lifecycle rows then) returned 174 rows at 65,237 server `rows_read` through the
+  shipped tree statement, the wide form 0 rows at 1,667; with no `parent` events the statement
+  returns zero rows. `TREE_DEPTH = 256` is the frozen SQL-side hard stop inside the recursive
+  CTE (a safety bound >2× the longest observed chain, not a semantic cap — the semantic cap is
+  the 16 ancestors above); revisit when a component's observed chain approaches it or the tree
+  statement's rows-read regresses. SessionStart (`hook-recall`) is deliberately unchanged: no
+  tag filter, no parent path, no cap change — tags and parents are targeted-recall instruments.
+- **D6 measurement and ratified guesses (2026-12-14):** both tag caps (32/64 bytes) and the
+  16-ancestor cap are ratified as stated guesses with revisit triggers at their constants, and
+  `TREE_DEPTH = 256` was frozen from a measurement — all read-only on i51149R3050 against the
+  shared TursoDB, cortexyoung component 255 memory rows / 0 lifecycle rows, zero `tag` events
+  then (longest stored name/value 0/0 bytes, so nothing neared either cap): generated recursive
+  chains survived to 128 edges, a synthetic 32-edge tree traversal ran clean (33 rows-read), the
+  longest directed supersession path observed was 94 edges, and two first-cut tree shapes were
+  measured and rejected (unmaterialized edges 4,921,388 server rows-read; dedup-on-`(id, depth)`
+  recursion 1,013,107) for the materialized, path-guarded form that shipped. Revisit triggers:
+  the 16-ancestor cap when a real declared depth approaches it (12+ ancestors observed) or the
+  tree statement's rows-read regresses; either tag cap at the first stored tag past half the cap
+  or any `memory_tag_invalid` cap refusal in practice; `TREE_DEPTH` when an observed chain
+  approaches it. No number here is presented as derived beyond that reading. Design:
+  `docs/superpowers/specs/2026-12-13-memory-tiers-phase2b-tree-tags-design.md`.
+- **Replay (2b t6):** `cort-evals recall-sql` threads tags and tree through both selectors
+  (per-scope trips ≤2, plus the tree trip inside it; `server_rows_read` includes the tree
+  statement's cost). The real-transcript replay on the surviving corpus read 14/14 equal
+  (project and global, trips max 1) — the 114-query transcripts have since aged out on this
+  machine, so the earlier 114/114 baseline cannot be re-read here; do not quote 114/114 as
+  reproduced on this machine. Seeded whole-vs-search groups grade the tag/tree selections
+  (AND, derived tags incl. the unsourced exclusion, frozen hidden tags, the gated-stage-2
+  resend, the two-step supersession chain) on a throwaway ledger.
 - **`mark-wrong <id> --quote '<evidence>' | --superseded-by <id>`** retracts an entry that was
   never true — distinct from `archive` (was true, no longer current): evidence is mandatory for
   every entry (`--quote` at most 600 bytes, or the successor's id; both or neither refuse
@@ -412,13 +551,23 @@ from the events, the ledger and the clock on every read.
   and lean item lines carry no score. The report counts `candidates`, `components` and
   `use_rows_read` (use rows are read only for due entries; a failed use read fails the review
   rather than presenting a partial queue as whole), and `globals_due` appears when the global
-  namespace holds entries. `--all` adds `hidden` (with the last event's quote, `superseded_by`
+  namespace holds entries. A due item gains `parent` (the effective parent's key) when one
+  exists (Tree display above); the settling `promote` is still suggested bare — review settles
+  dues, it does not reorganise the tree. `--all` adds `hidden` (with the last event's quote, `superseded_by`
   and note; a `wrong` entry shows here with its quote), `superseded` (events naming an entry
-  that has since been superseded) and `orphans` (events whose entry the ledger does not have),
-  over the same whole-system read. `--lean --all` adds one `hidden`, `superseded` or `orphan`
-  line per entry.
+  that has since been superseded), `orphans` (events whose entry the ledger does not have) and
+  `parentless` (2b: visible, active entries with a declared parent but no visible ancestor —
+  `{id, id_ref, key, state, declared_parent}` sorted by id; a hidden parentless entry appears
+  only under `hidden`, a superseded one cannot be an entry-state at all, and **parentless is
+  not folded into `orphans`**, which means events naming an entry the ledger lacks),
+  over the same whole-system read. `--lean --all` adds one `hidden`, `superseded`, `orphan`
+  or `parentless` (`parentless\t<id_ref>\t<state>\t<key>\t<declared_parent id_ref>`) line per entry.
 - **Recall:** `cort memory recall` leaves hidden entries out and labels due ones with `lifecycle`;
   `cort memory recall --all` includes the hidden ones, each labelled `archived`, `dropped` or `wrong`.
+  `--tag` filters in both layers (Recall `--tag` above): AND-ed user tags plus the derived
+  `machine=`/`source=` filters, cutting the pool — full-term and partial candidates alike —
+  before selection, with hits carrying `tags`/`parent`/`children` (`path` on layer-1 JSON)
+  when they apply and every field absent otherwise.
   `cort memory list` shows the state as its `tier` column once the switch is on; with the switch
   off it is unchanged, and `--epoch` on an enabled project replaces only the epoch.
 - **Session start:** `hook-recall` reads the lifecycle table as one more optional statement, like
@@ -442,7 +591,9 @@ from the events, the ledger and the clock on every read.
 - **Older builds** never read the lifecycle table: they keep showing archived, dropped and
   wrong entries as active (a `wrong` row decodes as inert history to them; the evidence stays
   readable in `review --all` on a current build), and an older build's review never queries
-  use rows at all.
+  use rows at all. A current build on rows written before 2b reads them as roots and untagged
+  (no migration, no backfill — migration is a read rule); an older build decodes `parent`/`tag`
+  rows as `Unknown`, inert and kept in history, losing only the reading.
 - **Measure:** `cort measure report` carries a forgetting section built from usage rows only
   (never a ledger read): per host, hit writes attempted and failed, `use` writes (same-day
   `already` repeats counted apart), mark-wrong landings (unchanged apart), and review runs
