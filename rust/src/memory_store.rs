@@ -2639,6 +2639,7 @@ fn recall_whole_counted(
         memory::Haystack::KeyClaim,
         tag_filters,
     );
+    decorate_hits(&mut recall, &entries, &view);
     if unreadable > 0 {
         recall.lifecycle_unreadable = Some(unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -2738,6 +2739,8 @@ fn recall_project_single(
         Haystack::KeyClaim,
         tag_filters,
     );
+    let display = display_union(&searched);
+    decorate_hits(&mut recall, &display, &searched.display_view);
     if searched.unreadable > 0 {
         recall.lifecycle_unreadable = Some(searched.unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -2807,6 +2810,10 @@ fn global_many(
                 )
             })
             .collect::<Vec<_>>();
+        let mut recalls = recalls;
+        for recall in &mut recalls {
+            decorate_hits(recall, &entries, &view);
+        }
         (recalls, view)
     } else {
         let now_ns = crate::remind_store::now_ns().ok()?;
@@ -2846,6 +2853,11 @@ fn global_many(
                 )
             })
             .collect::<Vec<_>>();
+        let display = display_union(&searched);
+        let mut recalls = recalls;
+        for recall in &mut recalls {
+            decorate_hits(recall, &display, &searched.display_view);
+        }
         let view = searched.view.clone();
         (recalls, view)
     };
@@ -2922,6 +2934,79 @@ fn merge_global_into(project: &mut MemoryRecall, global: MemoryRecall, omitted: 
 struct ScopeSelection {
     full_term: bool,
     hits: Vec<(String, String, bool)>,
+}
+
+/// The display ledger of a searched answer: the selection ledger plus any tree row it does
+/// not already hold (§4.3's answer ∪ tree union; normally the tree row is the same body the
+/// answer would carry for that id, so the answer's copy wins).
+fn display_union(searched: &Searched) -> MemoryLedger {
+    let mut entries = searched.ledger.entries.clone();
+    let held: std::collections::HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+    for entry in &searched.tree.entries {
+        if !held.contains(&entry.id) {
+            entries.push(entry.clone());
+        }
+    }
+    MemoryLedger {
+        schema: searched.ledger.schema,
+        entries,
+    }
+}
+
+/// 2b §5.1/§5.2 display decoration: fill each hit's `parent` (effective parent's key),
+/// `children` (visible effective children, only when > 0) and `path` (layer-1 ancestor keys,
+/// root-first) from the display fold — over the whole ledger on a whole read, over answer ∪
+/// tree on a search. Runs after selection, over hits selection already chose; it can narrow
+/// nothing. A disabled view carries no states, hence no decoration (§2.1).
+fn decorate_hits(
+    recall: &mut MemoryRecall,
+    display: &MemoryLedger,
+    view: &crate::memory_lifecycle::LifecycleView,
+) {
+    use crate::memory_lifecycle::{effective_parent, MAX_ANCESTORS};
+    let mut tally: HashMap<String, usize> = HashMap::new();
+    for entry in memory::active_entries(display) {
+        let visible = view
+            .entries
+            .get(&entry.id)
+            .is_some_and(|s| !s.state.is_hidden());
+        if visible {
+            if let Some(parent_id) = effective_parent(view, display, &entry.id) {
+                *tally.entry(parent_id).or_default() += 1;
+            }
+        }
+    }
+    let key_of: HashMap<&str, &str> = display
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.key.as_str()))
+        .collect();
+    for hit in &mut recall.hits {
+        if let Some(parent_id) = effective_parent(view, display, &hit.entry.id) {
+            hit.parent = key_of.get(parent_id.as_str()).map(|k| (*k).to_string());
+            // The ancestor chain by repeated effective-parent steps, at most
+            // `MAX_ANCESTORS` ancestors (§2.2's one wording), root-first, own key last.
+            let mut chain: Vec<String> = vec![hit.entry.key.clone()];
+            let mut cur = hit.entry.id.clone();
+            for _ in 0..MAX_ANCESTORS {
+                let Some(pid) = effective_parent(view, display, &cur) else {
+                    break;
+                };
+                let Some(key) = key_of.get(pid.as_str()) else {
+                    break;
+                };
+                chain.push((*key).to_string());
+                cur = pid;
+            }
+            if chain.len() > 1 {
+                chain.reverse();
+                hit.path = Some(chain.join(" > "));
+            }
+        }
+        if let Some(n) = tally.get(&hit.entry.id).filter(|n| **n > 0) {
+            hit.children = Some(*n);
+        }
+    }
 }
 
 fn hit_hidden(hit: &memory::MemoryHit) -> bool {
@@ -3356,6 +3441,11 @@ fn recalled_with_tags(
             )
         })
         .collect();
+    let display = display_union(&searched);
+    let mut recalls = recalls;
+    for recall in &mut recalls {
+        decorate_hits(recall, &display, &searched.display_view);
+    }
     Ok((Recalled::Hits(recalls), Some(searched)))
 }
 
@@ -3632,6 +3722,11 @@ fn recall_keys_internal(
             if hit.evidence_status == "conflict" {
                 row.insert("conflict".into(), json!(true));
             }
+            // 2b §5.2: the ancestor path is layer-1 JSON only (never lean), present only when
+            // the hit has an effective parent; a root hit carries none.
+            if let Some(path) = &hit.path {
+                row.insert("path".into(), json!(path));
+            }
             if is_global {
                 global_hits += 1;
                 row.insert("scope".into(), json!("global"));
@@ -3741,6 +3836,17 @@ pub struct SearchRequest<'a> {
 /// entry, superseded ones included.
 pub struct Searched {
     pub ledger: MemoryLedger,
+    /// 2b §4.3 (rev2 B3): the tree statement's rows in their own subset-decoded ledger —
+    /// ancestors, children and full supersession chains of the stage rows. Kept separate from
+    /// `ledger` on purpose: a superseded ancestor fetched alone reads active in a merged
+    /// subset, so tree rows must never enter selection. Display folds the union
+    /// (`ledger` ∪ `tree`) into `display_view`; selection keeps seeing `view` over `ledger`.
+    /// A whole-ledger `Searched` carries the whole ledger here too.
+    pub tree: MemoryLedger,
+    /// The display-only fold over `ledger` ∪ `tree` (2b §4.3): what `parent`/`children`/`path`
+    /// decoration and the canonical-disagreement resend check read. On a whole-ledger
+    /// `Searched` this is `view` itself.
+    pub display_view: crate::memory_lifecycle::LifecycleView,
     pub present: bool,
     pub conflicts: BTreeSet<String>,
     pub view: crate::memory_lifecycle::LifecycleView,
@@ -3886,6 +3992,9 @@ fn whole_searched(
     };
     Ok(Searched {
         present: !entries.entries.is_empty(),
+        // The whole read already holds every row: the tree is the ledger itself (§4.3).
+        tree: entries.clone(),
+        display_view: view.clone(),
         ledger: entries,
         conflicts,
         projects: read.projects,
@@ -3984,6 +4093,15 @@ impl Ledger {
             let gated = second.is_some() && q.stage2 == Stage2::Gated;
             stages.push((first, second, gated));
         }
+        // 2b §4.3: the tree statement rides every trip (zero rows while no `parent` events
+        // exist). The wide second trip runs its ungated form.
+        let tree_at = push(memory_search::tree(
+            project,
+            terms,
+            req.haystack,
+            archived_in_sql,
+            !narrow,
+        ));
         let mut labels: Vec<(&'static str, Option<usize>)> = vec![("", None); stmts.len()];
         labels[count_at].0 = "count";
         labels[conflicts_at].0 = "conflicts";
@@ -3998,6 +4116,7 @@ impl Ledger {
                 labels[*at] = ("stage2", Some(query));
             }
         }
+        labels[tree_at] = ("tree", None);
         let trip = if narrow { 1 } else { 2 };
         let mut results = match self.db.read_snapshot(&stmts) {
             // A table is missing: create them all (not a search trip, so `trips` does not count
@@ -4100,6 +4219,16 @@ impl Ledger {
             Ok((ledger, projects))
         };
         let (answer, answer_projects) = subset(all_rows.clone())?;
+        // 2b §4.3: the tree rows in their own subset ledger, and the display ledger = answer
+        // ∪ tree. Selection below never sees either; the display fold is a second read over
+        // rows already in hand, which is what makes a superseded ancestor inactive there
+        // (its full successor chain is present) instead of reading active alone.
+        let tree_rows = stage_projected(&results[tree_at].rows)?;
+        let (tree_ledger, _) = subset(tree_rows.clone())?;
+        let mut display_rows = all_rows.clone();
+        display_rows.extend(tree_rows.iter().cloned());
+        let (display_ledger, _) = subset(display_rows)?;
+        let display_events = lifecycle.events.clone();
         // The excluded entries are folded with the rest, so the check sees the states the
         // answer's fold would give them.
         let checked = if excluded.is_empty() {
@@ -4112,6 +4241,15 @@ impl Ledger {
         let view = crate::memory_lifecycle::fold(
             checked.as_ref().unwrap_or(&answer),
             lifecycle.events,
+            lifecycle.unreadable,
+            now_ns,
+            None,
+        );
+        // The display fold over answer ∪ tree (§4.3): same events, folded once more for
+        // display only. It changes no answer the selection path gave.
+        let display_view = crate::memory_lifecycle::fold(
+            &display_ledger,
+            display_events,
             lifecycle.unreadable,
             now_ns,
             None,
@@ -4153,10 +4291,25 @@ impl Ledger {
             let (selected, partial) = memory::recall_selection_in(query, &visible, req.haystack);
             resend |= partial || selected.is_empty();
         }
+        // 2b §4.3: a stage row whose display walk stops at a declared parent neither the
+        // answer nor the tree rows contain cannot be trusted (the SQL screen and the fold
+        // disagreed, or the depth stop cut the chain) — the wide trip answers instead, with
+        // the ungated tree. The wide trip itself never resends for this: at most two trips.
+        if narrow {
+            resend |= answer.entries.iter().any(|entry| {
+                crate::memory_lifecycle::walk_stops_at_missing_parent(
+                    &display_view,
+                    &display_ledger,
+                    &entry.id,
+                )
+            });
+        }
 
         Ok(Trip::Read(Box::new(TripRead {
             searched: Searched {
                 ledger: answer,
+                tree: tree_ledger,
+                display_view,
                 present,
                 conflicts,
                 projects: answer_projects,

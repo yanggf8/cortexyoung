@@ -33,9 +33,13 @@ const FIND: &str = "SELECT 1 FROM project_memory_lifecycle WHERE project = ? AND
 const MAX_QUOTE: usize = 600;
 const MAX_NOTE: usize = 300;
 
-/// 2b §3.2's tag bounds — unmeasured placeholders in the `--note` (300) / `--quote` (600)
-/// family, frozen only under spec §10/D6's measurement rule. One place each: the `tag`
-/// verb validates here and `record --tag` (t3) reuses the same constants.
+/// 2b §3.2's tag bounds — ratified under spec §10/D6 by t5's measurement (2026-12-14,
+/// i51149R3050, read-only against the shared TursoDB): this component held zero `tag`
+/// events then (longest stored name/value: 0/0 bytes), so no observed tag comes near either
+/// cap and nothing in the tree statement's cost turns on them. Ratified as a stated guess
+/// in the `--note` (300) / `--quote` (600) family, with this revisit trigger: the first
+/// stored tag past half a cap, or any `memory_tag_invalid` cap refusal in practice. One
+/// place each: the `tag` verb validates here and `record --tag` (t3) reuses the constants.
 pub(crate) const MAX_TAG_NAME_BYTES: usize = 32;
 pub(crate) const MAX_TAG_VALUE_BYTES: usize = 64;
 /// 2b §3.2: derived-tag names (§4.2's `machine`/`source`, plus `harness` reserved against
@@ -1594,6 +1598,7 @@ struct ComponentReview {
     hidden: Vec<Value>,
     superseded: Vec<Value>,
     orphans: Vec<Value>,
+    parentless: Vec<Value>,
     unreadable: usize,
     what_if: bool,
     included: bool,
@@ -1798,6 +1803,23 @@ pub fn review_with_scope(
                     if *due_at != i128::MAX {
                         item["due_at_utc"] = json!(crate::memory_tiers::utc_iso(*due_at));
                     }
+                    // 2b §5.3: a due item names its effective parent's key when one exists —
+                    // the reviewer settling a short-term expiry sees the subtree it would
+                    // promote into. The settling commands stay bare; review does not
+                    // reorganise the tree.
+                    if let Some(parent_id) =
+                        crate::memory_lifecycle::effective_parent(&view, &data.ledger, &entry.id)
+                    {
+                        if let Some(parent_key) = data
+                            .ledger
+                            .entries
+                            .iter()
+                            .find(|e| e.id == parent_id)
+                            .map(|e| e.key.clone())
+                        {
+                            item["parent"] = json!(parent_key);
+                        }
+                    }
                     let state_entry = view.entries.get(&entry.id).cloned().unwrap_or(
                         crate::memory_lifecycle::EntryState {
                             state: *state,
@@ -1816,7 +1838,8 @@ pub fn review_with_scope(
                 })
                 .collect();
         }
-        let (mut hidden, mut superseded, mut orphans) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut hidden, mut superseded, mut orphans, mut parentless) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if all && included {
             let mut hidden_entries: Vec<&MemoryEntry> = entries
                 .iter()
@@ -1879,6 +1902,47 @@ pub fn review_with_scope(
                     orphan
                 })
                 .collect::<Vec<_>>();
+            // 2b §5.3: `parentless` — visible, active entries with a declared parent but no
+            // visible ancestor (§2.3 walk finds none). Distinct from `orphans` (events naming
+            // an entry the ledger lacks, §10 contradiction 3): a hidden parentless entry is
+            // already under `hidden` and never here, and a superseded one has no entry state.
+            let mut parentless_entries: Vec<&MemoryEntry> = entries
+                .iter()
+                .copied()
+                .filter(|e| {
+                    let Some(s) = view.entries.get(&e.id) else {
+                        return false;
+                    };
+                    !s.state.is_hidden()
+                        && s.parent.is_some()
+                        && crate::memory_lifecycle::effective_parent(&view, &data.ledger, &e.id)
+                            .is_none()
+                })
+                .collect();
+            parentless_entries.sort_by(|a, b| a.id.cmp(&b.id));
+            parentless = parentless_entries
+                .iter()
+                .filter_map(|entry| {
+                    let s = view.entries.get(&entry.id)?;
+                    let declared = s.parent.clone()?;
+                    let mut item = json!({
+                        "id": entry.id,
+                        "id_ref": id_ref(&data.ledger, &entry.id),
+                        "key": entry.key,
+                        "state": s.state.as_str(),
+                        "declared_parent": declared,
+                        "declared_parent_ref": id_ref(&data.ledger, &declared),
+                        "project": stored_project(&entry.id),
+                    });
+                    if is_global {
+                        item["scope"] = json!("global");
+                        if let Some(origin) = &entry.origin_project {
+                            item["origin_project"] = json!(origin);
+                        }
+                    }
+                    Some(item)
+                })
+                .collect::<Vec<_>>();
         }
         if is_global && (scope == ReviewScope::Global || !data.ledger.entries.is_empty()) {
             // The scoped review always names its count; the default review names it when the
@@ -1894,6 +1958,7 @@ pub fn review_with_scope(
             hidden,
             superseded,
             orphans,
+            parentless,
             unreadable: data.unreadable,
             what_if,
             included,
@@ -1972,6 +2037,7 @@ pub fn review_with_scope(
     let mut hidden: Vec<Value> = Vec::new();
     let mut superseded: Vec<Value> = Vec::new();
     let mut orphans: Vec<Value> = Vec::new();
+    let mut parentless: Vec<Value> = Vec::new();
     let mut lifecycle_unreadable = 0usize;
     for review in reviews {
         if !review.included {
@@ -1987,6 +2053,7 @@ pub fn review_with_scope(
         hidden.extend(review.hidden);
         superseded.extend(review.superseded);
         orphans.extend(review.orphans);
+        parentless.extend(review.parentless);
         lifecycle_unreadable += review.unreadable;
     }
     // One queue, one order (A3): 1a `(due_at, id)` across every included component; the score
@@ -2003,6 +2070,7 @@ pub fn review_with_scope(
             .cmp(&b["id"].as_str())
             .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
     });
+    parentless.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let items: Vec<Value> = merged_due.into_iter().map(|(_, item)| item).collect();
     let components_folded = counts_by_project
         .values()
@@ -2040,6 +2108,7 @@ pub fn review_with_scope(
         out["hidden"] = json!(hidden);
         out["superseded"] = json!(superseded);
         out["orphans"] = json!(orphans);
+        out["parentless"] = json!(parentless);
     }
     Ok(with_unreadable(out, lifecycle_unreadable))
 }
@@ -2193,6 +2262,19 @@ pub fn render_review_lean(report: &Value) -> String {
             text(o, "id"),
             text(o, "kind"),
             text(o, "entry"),
+        ];
+        out.push_str(&fields.join("\t"));
+        out.push('\n');
+    }
+    // 2b §5.3: one line per parentless entry, five fields — the definition guarantees a
+    // declared parent, so no field can be empty.
+    for p in report["parentless"].as_array().into_iter().flatten() {
+        let fields = [
+            "parentless".to_string(),
+            text(p, "id_ref"),
+            text(p, "state"),
+            text(p, "key"),
+            text(p, "declared_parent_ref"),
         ];
         out.push_str(&fields.join("\t"));
         out.push('\n');

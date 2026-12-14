@@ -68,7 +68,9 @@ fn rust_lowercase_reaches_ascii_only_from_kelvin_and_dotted_i() {
 
 use cort::memory::{recall_selection_in, Haystack, MemoryEntry, MemoryLedger};
 use cort::memory_lifecycle::{decode_rows, fold, State};
-use cort::memory_search::{archived_excluded, stage1, stage2, Stage2, StageQuery};
+use cort::memory_search::{
+    archived_excluded, stage1, stage2, tree as tree_statement, Stage2, StageQuery, TREE_DEPTH,
+};
 use cort::remote::{Cell, RemoteDb, SqliteTransport, Stmt};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -214,6 +216,122 @@ fn s2(fx: &Fx, query: &str, h: Haystack, gate: Stage2) -> Option<Vec<String>> {
         },
     )
     .map(|s| fx.ids(s))
+}
+
+/// 2b §4.3: the tree statement's rows for one query (or, wide, every parent-event name).
+fn tree_ids(fx: &Fx, query: &str, archived: bool, wide: bool) -> Vec<String> {
+    let owned;
+    let terms: &[cort::memory_search::QueryTerms] = if wide {
+        &[]
+    } else {
+        owned = vec![query_terms(query)];
+        &owned
+    };
+    fx.ids(tree_statement(
+        PROJECT,
+        terms,
+        Haystack::KeyClaim,
+        archived,
+        wide,
+    ))
+}
+
+fn parent_event(fx: &Fx, id: &str, child: &str, parent: &str, at: u64) {
+    let body = json!({"id":id,"kind":"parent","entry":child,"parent":parent,
+        "recorded_at":at.to_string()});
+    fx.raw("project_memory_lifecycle", id, &body.to_string());
+}
+
+/// 2b §4.3/a12 at the SQL level: a declared parent superseded twice (P1→P2→P3) fetches the
+/// **full** chain for a seed that matches only the child — the fixture revision 1's one-step
+/// fetch got wrong.
+#[test]
+fn tree_fetches_the_full_two_step_supersession_chain() {
+    let fx = Fx::new();
+    fx.entry("p1", "parent-one", "first parent");
+    fx.entry_with(
+        "p2",
+        "parent-one",
+        "second parent",
+        json!({"supersedes":"p1"}),
+    );
+    fx.entry_with(
+        "p3",
+        "parent-one",
+        "third parent",
+        json!({"supersedes":"p2"}),
+    );
+    fx.entry("c1", "child-key", "needlechild unique claim");
+    fx.entry("x1", "unrelated", "nothing here");
+    parent_event(&fx, "pe1", "c1", "p1", 10);
+    let ids = tree_ids(&fx, "needlechild", false, false);
+    for want in ["c1", "p1", "p2", "p3"] {
+        assert!(ids.contains(&want.to_string()), "{want} in {ids:?}");
+    }
+    assert!(!ids.contains(&"x1".to_string()), "{ids:?}");
+}
+
+/// 2b §4.3 (2): children of a seed — and grandchildren below them — are fetched, so a child
+/// hidden under the seed still lets its own child be counted at the seed by the §2.3 walk.
+#[test]
+fn tree_fetches_children_and_grandchildren_of_a_seed() {
+    let fx = Fx::new();
+    fx.entry("h1", "hit-key", "needlehit unique claim");
+    fx.entry("c1", "mid-child", "middle child claim");
+    fx.entry("g1", "grandchild", "grandchild claim");
+    parent_event(&fx, "pe1", "c1", "h1", 10);
+    parent_event(&fx, "pe2", "g1", "c1", 11);
+    let ids = tree_ids(&fx, "needlehit", false, false);
+    for want in ["h1", "c1", "g1"] {
+        assert!(ids.contains(&want.to_string()), "{want} in {ids:?}");
+    }
+}
+
+/// 2b §4.3: the wide form seeds from every canonical parent event's two sides, query or not.
+#[test]
+fn tree_wide_seeds_from_parent_events_alone() {
+    let fx = Fx::new();
+    fx.entry("a1", "alpha-key", "alpha claim");
+    fx.entry("b1", "beta-key", "beta claim");
+    parent_event(&fx, "pe1", "a1", "b1", 10);
+    let ids = tree_ids(&fx, "", false, true);
+    assert!(ids.contains(&"a1".to_string()), "{ids:?}");
+    assert!(ids.contains(&"b1".to_string()), "{ids:?}");
+}
+
+/// 2b §4.3/D6: the recursion stops inside SQL at `TREE_DEPTH` edges — a chain longer than the
+/// bound terminates (no runaway), the ancestor exactly at the bound is fetched, the one
+/// beyond it is not.
+#[test]
+fn tree_recursion_stops_at_the_depth_bound() {
+    let fx = Fx::new();
+    let depth = TREE_DEPTH + 6;
+    for i in 0..=depth {
+        let claim = if i == depth {
+            "deepneedle unique claim"
+        } else {
+            "chain claim"
+        };
+        fx.entry(&format!("n{i:02}"), &format!("chain-{i}"), claim);
+    }
+    for i in 1..=depth {
+        parent_event(
+            &fx,
+            &format!("pe{i:02}"),
+            &format!("n{i:02}"),
+            &format!("n{:02}", i - 1),
+            10 + i as u64,
+        );
+    }
+    let ids = tree_ids(&fx, "deepneedle", false, false);
+    let at_bound = format!("n{:02}", depth - TREE_DEPTH);
+    let beyond = format!("n{:02}", depth - TREE_DEPTH - 1);
+    assert!(ids.contains(&at_bound), "at bound {at_bound} in {ids:?}");
+    assert!(
+        !ids.contains(&beyond),
+        "beyond {beyond} absent from {ids:?}"
+    );
+    assert!(!ids.contains(&"n00".to_string()), "{ids:?}");
 }
 
 fn fixture() -> Fx {
@@ -1851,6 +1969,213 @@ mod search {
         assert_eq!(report["hits"][0]["tags"], json!({"area": "deploy"}));
     }
 
+    /// 2b §4.3/a12/a17/a18: a child whose declared parent was superseded twice follows the
+    /// full chain to the active successor through the separate tree ledger — selection sees
+    /// only the stage row, the display fold resolves the chain, and `children` counts only
+    /// visible effective children (the hidden middle child excluded, its visible child
+    /// re-parented past it included).
+    #[test]
+    fn tree_display_two_step_chain_children_and_selection_parity() {
+        let f = fixture();
+        let now = now_ns();
+        let at = now - 20 * DAY;
+        // Two candidate roots: the dead first parent's root is the decoy a one-step fetch
+        // would name; the active successor's declared parent is the true root.
+        f.entry("gp100001", "grandparent-one", "firstroot claim", at);
+        f.entry("gp200001", "grandparent-two", "secondroot claim", at);
+        f.entry("p1000001", "parent-one", "first parent claim", at);
+        f.entry_with(
+            "p1000002",
+            "parent-one",
+            "second parent claim",
+            at + DAY,
+            json!({"supersedes":"p1000001"}),
+        );
+        f.entry_with(
+            "p1000003",
+            "parent-one",
+            "thirdparentword claim",
+            at + 2 * DAY,
+            json!({"supersedes":"p1000002"}),
+        );
+        f.entry("ch100001", "child-key", "needlechild claim here", at);
+        f.entry("hc100001", "hidden-child", "hidden child claim", at);
+        f.entry("vc100001", "visible-child", "visible child claim", at);
+        f.entry("gh100001", "grandchild-x", "grandchild claim", at);
+        f.life("on000001", "on", None, now - 30 * DAY);
+        let parent_event = |id: &str, child: &str, parent: &str, when: i128| {
+            f.life_body(
+                id,
+                &json!({"id":id,"kind":"parent","entry":child,"parent":parent,
+                        "recorded_at":when.to_string()})
+                .to_string(),
+            );
+        };
+        parent_event("pe000001", "p1000001", "gp100001", now - 25 * DAY);
+        parent_event("pe000002", "p1000003", "gp200001", now - 24 * DAY);
+        parent_event("pe000003", "ch100001", "p1000001", now - 23 * DAY);
+        parent_event("pe000004", "hc100001", "p1000003", now - 22 * DAY);
+        parent_event("pe000005", "vc100001", "p1000003", now - 22 * DAY);
+        parent_event("pe000006", "gh100001", "hc100001", now - 22 * DAY);
+        f.life("ar000001", "archive", Some("hc100001"), now - 21 * DAY);
+
+        // Selection parity (a18): the search answers exactly as the whole read, tree rows
+        // never entering the selection ledger or its hits.
+        let searched = f.search_many(&["needlechild"], false, now);
+        let selected: Vec<&str> = searched
+            .ledger
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            ["ch100001"],
+            "tree rows must not pollute selection"
+        );
+        let tree_ids: Vec<&str> = searched
+            .tree
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        for want in ["p1000001", "p1000002", "p1000003", "gp200001"] {
+            assert!(tree_ids.contains(&want), "{want} in tree {tree_ids:?}");
+        }
+        assert_eq!(f.search_trips("needlechild", false), 1);
+        let v = assert_same(&f, "needlechild", false);
+        let child = hit(&v, "ch100001").unwrap();
+        // a12: the declared parent is the dead p1000001; the shown parent is its active
+        // successor's key, and the path roots at the successor's own parent (gp2), not the
+        // decoy gp1 a merged one-step fetch would have named.
+        assert_eq!(child["parent"], "parent-one", "{child}");
+        // No serialised `path` on a layer-2 hit (§5.1): path is layer-1's (§5.2).
+        assert!(child.get("path").is_none(), "{child}");
+
+        // a17: p1000003's visible effective children are vc (declared), gh (declared under
+        // the hidden hc, re-parented past it) and ch (declared under the superseded p1,
+        // resolved here); the hidden hc itself never counts.
+        let v = assert_same(&f, "thirdparentword", false);
+        let parent = hit(&v, "p1000003").unwrap();
+        assert_eq!(parent["parent"], "grandparent-two", "{parent}");
+        assert_eq!(parent["children"], 3, "{parent}");
+        // The child hit itself carries no children field.
+        let v = f.new_recall("needlechild", false).unwrap();
+        assert!(
+            hit(&v, "ch100001").unwrap().get("children").is_none(),
+            "{v}"
+        );
+    }
+
+    /// 2b §5.2/a16: layer-1 `path` is root-first ancestor keys ending in the hit's key,
+    /// JSON-only; a root hit has none, and `--keys --lean` stays exactly five fields.
+    #[test]
+    fn keys_path_is_json_only_and_roots_have_none() {
+        let f = fixture();
+        let now = now_ns();
+        let at = now - 20 * DAY;
+        f.entry("gp300001", "deploy", "root claim", at);
+        f.entry("p3000001", "deploy option b", "option b claim", at);
+        f.entry("c3000001", "deploy option c", "option c claim", at);
+        f.life("on000001", "on", None, now - 30 * DAY);
+        for (id, child, parent) in [
+            ("pe300001", "p3000001", "gp300001"),
+            ("pe300002", "c3000001", "p3000001"),
+        ] {
+            f.life_body(
+                id,
+                &json!({"id":id,"kind":"parent","entry":child,"parent":parent,
+                        "recorded_at":(now - 25 * DAY).to_string()})
+                .to_string(),
+            );
+        }
+        let queries = strings(&["option c"]);
+        let v = memory_store::recall_keys_with(f.root(), &queries, &f.ledger, false).unwrap();
+        let child = hit(&v, "c3000001").expect("the child matches layer 1");
+        assert_eq!(
+            child["path"], "deploy > deploy option b > deploy option c",
+            "{child}"
+        );
+        // Lean: still exactly five TAB fields per hit line, and no path text rides it.
+        let lean = memory_store::render_keys_lean(&v);
+        assert_five_fields(&lean);
+        assert!(!lean.contains(" > "), "{lean}");
+        // A root hit has no `path` at all (byte-identical to before 2b).
+        let queries = strings(&["deploy"]);
+        let v = memory_store::recall_keys_with(f.root(), &queries, &f.ledger, false).unwrap();
+        assert!(hit(&v, "gp300001").unwrap().get("path").is_none(), "{v}");
+        assert_eq!(
+            hit(&v, "p3000001").unwrap()["path"],
+            "deploy > deploy option b",
+            "{v}"
+        );
+    }
+
+    /// 2b §4.3/a18: a parent event the SQL canonical screen rejects but the fold accepts
+    /// (a `+`-prefixed `recorded_at`) stops the narrow display walk at a parent neither the
+    /// answer nor the tree rows contain — the trip resends wide (two trips, never more).
+    #[test]
+    fn canonical_disagreement_on_a_parent_event_resends_wide() {
+        let f = fixture();
+        let now = now_ns();
+        let at = now - 20 * DAY;
+        f.entry("gp400001", "gp-key", "gp claim", at);
+        f.entry("ch400001", "child-key", "disagreeneedle claim", at);
+        f.life("on000001", "on", None, now - 30 * DAY);
+        f.life_body(
+            "pe400001",
+            &json!({"id":"pe400001","kind":"parent","entry":"ch400001","parent":"gp400001",
+                    "recorded_at":format!("+{}", now - 25 * DAY)})
+            .to_string(),
+        );
+        assert_eq!(f.search_trips("disagreeneedle", false), 2);
+        // The whole read's fold accepts the row and names the parent; the wide search trip,
+        // whose SQL screen is the same canonical test, claims nothing beyond the absent row.
+        let whole = f.old_recall("disagreeneedle", false).unwrap();
+        assert_eq!(
+            hit(&whole, "ch400001").unwrap()["parent"],
+            "gp-key",
+            "{whole}"
+        );
+        let searched = f.new_recall("disagreeneedle", false).unwrap();
+        assert!(hit(&searched, "ch400001").is_some(), "{searched}");
+        assert!(
+            hit(&searched, "ch400001").unwrap().get("parent").is_none(),
+            "{searched}"
+        );
+    }
+
+    /// 2b §5.1/a18 on the global scope: a global hit's effective parent resolves inside
+    /// `GLOBAL_PROJECT` through the global trip's own tree.
+    #[test]
+    fn global_hit_parent_resolves_in_the_global_namespace() {
+        let f = fixture();
+        let now = now_ns();
+        let at = now - 20 * DAY;
+        let global = memory_store::global_project();
+        f.entry_in(global, "gg100001", "global-root", "global root claim", at);
+        f.entry_in(global, "gc100001", "global-child", "globalneedle claim", at);
+        f.insert_in(
+            "project_memory_lifecycle",
+            global,
+            "gon00001",
+            &json!({"id":"gon00001","kind":"on","recorded_at":(now - 30 * DAY).to_string()})
+                .to_string(),
+        );
+        f.insert_in(
+            "project_memory_lifecycle",
+            global,
+            "gpe00001",
+            &json!({"id":"gpe00001","kind":"parent","entry":"gc100001","parent":"gg100001",
+                    "recorded_at":(now - 25 * DAY).to_string()})
+            .to_string(),
+        );
+        let v = f.new_recall("globalneedle", false).unwrap();
+        let child = hit(&v, "gc100001").expect("the global child matches");
+        assert_eq!(child["scope"], "global", "{child}");
+        assert_eq!(child["parent"], "global-root", "{child}");
+    }
+
     /// §4.2: a malformed `--tag` is refused from the arguments alone — no round trip.
     #[test]
     fn bad_tag_filter_is_refused_before_any_read() {
@@ -3409,7 +3734,8 @@ mod search {
     }
 
     /// The trip's statements: count 1, conflicts 2, screen 3, lifecycle 4, excluded 5 (unless
-    /// `--all`), then per query stage 1 and stage 2 (a snapshot's `BEGIN` is step 0).
+    /// `--all`), then per query stage 1 and stage 2, then the tree statement (2b §4.3; a
+    /// snapshot's `BEGIN` is step 0).
     #[test]
     fn a_refused_statement_is_named_with_the_server_message() {
         let f = fixture();
@@ -3420,6 +3746,9 @@ mod search {
             (5, false, "deploy", "excluded", None),
             (6, false, "deploy", "stage1", Some(0)),
             (7, false, "deploy plan", "stage2", Some(0)),
+            // 2b §4.3: the tree statement rides after every stage, labelled `tree`.
+            (7, false, "deploy", "tree", None),
+            (8, false, "deploy plan", "tree", None),
             (5, true, "deploy", "stage1", Some(0)),
             (3, false, "deploy", "screen", None),
         ] {

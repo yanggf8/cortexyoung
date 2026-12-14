@@ -78,8 +78,13 @@ const KNOWN_KINDS: [&str; 9] = [
 ];
 
 /// 2b §2.2's depth cap, one wording everywhere: no entry may have more than 16 ancestors.
-/// The sketch's number, unmeasured — a placeholder under spec §10/D6's freeze rule, not a
-/// measured value; t5's measurement step decides what it freezes at.
+/// Ratified under spec §10/D6 by t5's measurement (2026-12-14, i51149R3050, read-only
+/// against the shared TursoDB): recursive walks of 128 generated edges and of a synthetic
+/// 32-edge tree-shaped traversal ran clean (33 server rows for the latter), so a 16-ancestor
+/// bound sits far below any engine limit — it is a product cap, not a performance-derived
+/// one, ratified as a stated guess with this revisit trigger: a real declared depth
+/// approaching the cap (12+ ancestors observed), or the tree statement's rows_read
+/// regressing. The same measurement froze the SQL-side stop at `memory_search::TREE_DEPTH`.
 pub const MAX_ANCESTORS: usize = 16;
 
 enum Row {
@@ -463,6 +468,50 @@ pub fn effective_parent(view: &LifecycleView, ledger: &MemoryLedger, id: &str) -
         }
     }
     None
+}
+
+/// 2b §4.3's canonical-disagreement check for a search trip's display fold: true when the
+/// §2.3 walk from `id` stops at a declared parent a lifecycle row names but `ledger` (the
+/// answer ∪ tree reading) does not contain — the SQL canonical screen and the client fold
+/// disagreed about that parent row (a `+`-prefixed `recorded_at` parses in
+/// `parse_recorded_ns` but is not digits-only), or the tree statement's depth stop cut the
+/// chain. The trip then resends wide (§4.3). A walk that ends at a visible ancestor, runs
+/// out of declared parents, loops, or starts from an entry with no folded state (disabled
+/// project, superseded in this reading) claims nothing and is not a disagreement.
+pub(crate) fn walk_stops_at_missing_parent(
+    view: &LifecycleView,
+    ledger: &MemoryLedger,
+    id: &str,
+) -> bool {
+    let Some(state) = view.entries.get(id) else {
+        return false;
+    };
+    let Some(mut cur) = state.parent.clone() else {
+        return false;
+    };
+    let mut visited: HashSet<String> = HashSet::from([id.to_string()]);
+    for _ in 0..MAX_ANCESTORS {
+        if !ledger.entries.iter().any(|e| e.id == cur) {
+            return true;
+        }
+        let Some(resolved) = active_successor(ledger, &cur) else {
+            return false;
+        };
+        if !visited.insert(resolved.clone()) {
+            return false;
+        }
+        match view.entries.get(&resolved) {
+            Some(s) if !s.state.is_hidden() => return false,
+            Some(s) => {
+                let Some(next) = s.parent.clone() else {
+                    return false;
+                };
+                cur = next;
+            }
+            None => return false,
+        }
+    }
+    false
 }
 
 /// One `--tag` recall filter (2b §4.2): a bare `name` (`value: None`, the entry must carry
@@ -1711,6 +1760,32 @@ mod tests {
         assert_eq!(effective_parent(&view, &l, "m16"), Some("m0".to_string()));
         // m17's root would be the 17th ancestor: not claimed.
         assert_eq!(effective_parent(&view, &l, "m17"), None);
+    }
+
+    #[test]
+    fn walk_stops_at_missing_parent_names_only_a_missing_declared_parent() {
+        // 2b §4.3's resend trigger, fold level: the walk from `c` stops at `missing` (in a
+        // subset ledger that lacks it) — a disagreement to resend wide over. A visible
+        // parent, a parentless entry, and a disabled view are not disagreements.
+        let l = ledger(vec![
+            entry("c", &(EPOCH - 30 * DAY).to_string()),
+            entry("visible", &(EPOCH - 30 * DAY).to_string()),
+            entry("nested", &(EPOCH - 30 * DAY).to_string()),
+        ]);
+        let events = vec![
+            on("o", EPOCH),
+            parent_ev("p1", "c", Some("missing"), EPOCH + DAY),
+            parent_ev("p2", "nested", Some("visible"), EPOCH + DAY),
+        ];
+        let view = fold(&l, events, 0, EPOCH + 2 * DAY, None);
+        assert!(walk_stops_at_missing_parent(&view, &l, "c"));
+        assert!(!walk_stops_at_missing_parent(&view, &l, "nested"));
+        assert!(!walk_stops_at_missing_parent(&view, &l, "visible"));
+        let off = fold(&l, vec![], 0, EPOCH + 2 * DAY, None);
+        assert!(
+            !walk_stops_at_missing_parent(&off, &l, "c"),
+            "no states, no claim"
+        );
     }
 
     #[test]

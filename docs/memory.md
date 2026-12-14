@@ -185,7 +185,7 @@ so a single query that long is answered through the whole-ledger read instead, a
 query`, `i` counting from 0 for the positional query). When the server refuses a statement of the
 search, the `memory_remote_unavailable` error keeps `remote: sql` and adds `detail`: `trip`,
 `statement` (its index in the trip, absent outside the statements), `statement_kind` (`count`,
-`conflicts`, `screen`, `lifecycle`, `excluded`, `stage1`, `stage2`, or `create`, `begin`,
+`conflicts`, `screen`, `lifecycle`, `excluded`, `stage1`, `stage2`, `tree`, or `create`, `begin`,
 `commit`, `rollback`, `close`; `create` is a statement of the batch that creates the tables after
 the read found one missing, and `statement` is then its index in that batch), `query` (for a stage) and the server's `message`, flattened to one
 line and cut at 300 bytes; every user term in those statements is a bound parameter. The screen

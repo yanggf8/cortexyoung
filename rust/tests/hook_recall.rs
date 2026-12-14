@@ -1322,6 +1322,9 @@ fn render_orders_and_caps_entries() {
             scope: None,
             origin_project: None,
             tags: None,
+            parent: None,
+            children: None,
+            path: None,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1377,6 +1380,9 @@ fn render_orders_and_caps_entries() {
             scope: None,
             origin_project: None,
             tags: None,
+            parent: None,
+            children: None,
+            path: None,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -2491,6 +2497,9 @@ fn every_block_full_stays_within_9500_bytes() {
             scope: None,
             origin_project: None,
             tags: None,
+            parent: None,
+            children: None,
+            path: None,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -3119,6 +3128,9 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         scope: None,
         origin_project: None,
         tags: None,
+        parent: None,
+        children: None,
+        path: None,
     }
 }
 fn hand_session(

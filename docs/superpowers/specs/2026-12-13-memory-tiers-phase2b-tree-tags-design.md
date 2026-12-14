@@ -775,6 +775,20 @@ informed, not just recorded.
    revisit trigger. Cost of the freeze point: t5 grows a measurement step and the spec gets
    one amendment round. Cost of skipping it: limits tuned against nothing, which this repo
    has paid for before (AGENTS.md, time-budget paragraph).
+   **t5 verdict (2026-12-14, measured read-only on i51149R3050 against the shared TursoDB;
+   cortexyoung component: 255 memory rows, 0 lifecycle rows).** The shipped tree statement
+   (materialized edges, path-guarded recursion) at the frozen bound, broad probe `deploy`:
+   174 rows returned, 65,237 server `rows_read`; `deploy plan`: 179 rows, 67,030; wide form
+   (no parent events yet): 0 rows, 1,667. Generated recursive chains survive to 128 edges
+   (129 rows_read); a synthetic 32-edge tree-shaped traversal ran clean (33 rows_read); the
+   longest directed supersession path observed in the component is 94 edges. Two first-cut
+   shapes were measured and rejected en route: unmaterialized edges re-evaluated per step
+   (4,921,388 rows_read for the same broad probe) and dedup-on-`(id, depth)` recursion
+   re-expanding every node at every depth (1,013,107). Frozen: the tree depth stop is 256
+   (>2x the longest observed chain; a safety bound, not a semantic cap). Ratified as stated
+   guesses with revisit triggers at their constants: the 16-ancestor cap (engine headroom
+   is not the binding constraint) and the 32/64-byte tag caps (zero tag events observed, so
+   nothing nears either cap).
 
 Everything else above — caps, case rules, reserved names, lean shapes, usage fields, ticket
 cuts — is specified here as a position for external review to attack, in the usual way: a

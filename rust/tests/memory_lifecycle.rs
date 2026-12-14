@@ -1157,6 +1157,102 @@ fn review_all_adds_hidden_superseded_orphans() {
     );
 }
 
+/// 2b §5.3/a19: a due item names its effective parent's key; `--all`'s `parentless` lists
+/// exactly the visible active entries with a declared parent and no visible ancestor — a
+/// hidden parentless entry stays only under `hidden`, and nothing parentless is an orphan.
+#[test]
+fn review_due_item_parent_and_parentless_section() {
+    let f = Fixture::enabled();
+    // A long-term parent and a due child under it; a hidden middle parent with no parent of
+    // its own; a visible child left under it; a hidden child under it too.
+    f.entry("aa000001f0", "parent-key", "parent claim", f.now - 70 * DAY);
+    f.entry(
+        "bb000001f0",
+        "due-child",
+        "due child claim",
+        f.now - 70 * DAY,
+    );
+    f.entry("cc000001f0", "mid-key", "mid claim", f.now - 70 * DAY);
+    f.entry("dd000001f0", "left-key", "left claim", f.now - 3 * DAY);
+    f.entry("ee000001f0", "hid-key", "hid claim", f.now - 3 * DAY);
+    let parent_event = |id: &str, child: &str, parent: &str, at: i128| {
+        let body = json!({"id":id,"kind":"parent","entry":child,"parent":parent,
+            "recorded_at":at.to_string()});
+        f.query(&format!(
+            "INSERT INTO project_memory_lifecycle VALUES ('{}', '{}', '{}')",
+            f.project(),
+            id,
+            body.to_string().replace('\'', "''")
+        ));
+    };
+    parent_event("pp000001f0", "bb000001f0", "aa000001f0", f.now - 20 * DAY);
+    parent_event("pp000002f0", "dd000001f0", "cc000001f0", f.now - 20 * DAY);
+    parent_event("pp000003f0", "ee000001f0", "cc000001f0", f.now - 20 * DAY);
+    f.lifecycle(
+        "ar000001f0",
+        "archive",
+        Some("cc000001f0"),
+        f.now - 10 * DAY,
+    );
+    f.lifecycle(
+        "ar000002f0",
+        "archive",
+        Some("ee000001f0"),
+        f.now - 10 * DAY,
+    );
+    f.lifecycle(
+        "or000001f0",
+        "archive",
+        Some("nosuchentry"),
+        f.now - 10 * DAY,
+    );
+
+    let plain = review(&f, false);
+    assert!(plain.get("parentless").is_none(), "{plain}");
+    let v = review(&f, true);
+    let due_child = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "bb000001f0")
+        .expect("the due child is due");
+    assert_eq!(due_child["parent"], "parent-key", "{due_child}");
+    let parentless = v["parentless"].as_array().unwrap();
+    assert_eq!(parentless.len(), 1, "{v}");
+    let left = &parentless[0];
+    assert_eq!(left["id"], "dd000001f0", "{left}");
+    assert_eq!(left["id_ref"], "dd000001", "{left}");
+    assert_eq!(left["key"], "left-key", "{left}");
+    assert_eq!(left["state"], "short_term", "{left}");
+    assert_eq!(left["declared_parent"], "cc000001f0", "{left}");
+    // The hidden parentless entry is under `hidden` only; no parentless entry is an orphan.
+    let hidden_ids: Vec<&str> = v["hidden"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap())
+        .collect();
+    assert!(hidden_ids.contains(&"ee000001f0"), "{hidden_ids:?}");
+    assert!(!hidden_ids.contains(&"dd000001f0"), "{hidden_ids:?}");
+    let orphan_entries: Vec<&str> = v["orphans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["entry"].as_str())
+        .collect();
+    assert_eq!(orphan_entries, ["nosuchentry"], "{v}");
+    // Lean parentless line: the §5.3 five-field shape.
+    let lean = render_review_lean(&v);
+    let line = lean
+        .lines()
+        .find(|l| l.starts_with("parentless\t"))
+        .expect("one parentless lean line");
+    let fields: Vec<&str> = line.split('\t').collect();
+    assert_eq!(fields.len(), 5, "{line:?}");
+    assert_eq!(fields[1], "dd000001", "{line:?}");
+    assert_eq!(fields[4], "cc000001", "{line:?}");
+}
+
 #[test]
 fn review_commands_use_unique_id_refs() {
     let f = Fixture::enabled();

@@ -133,6 +133,19 @@ pub struct MemoryHit {
     /// to before 2b. Derived tags (`machine`/`source`) are filters only (§4.2) and never
     /// shown here — they already ride the hit as `recorded_machine`/`source` where they apply.
     pub tags: Option<BTreeMap<String, String>>,
+    /// 2b §5.1: the effective parent's **key** (§2.3 — after the supersession follow and the
+    /// visibility walk), present only when an effective parent exists. Serialized on layer-2
+    /// hits; layer 1 carries `path` instead (§5.2). Filled by the display decoration in
+    /// `memory_store` (over the search answer ∪ tree, or the whole ledger), never by the
+    /// selection fold itself — so a hook-recall hit, undecorated, stays byte-identical (§5.4).
+    pub parent: Option<String>,
+    /// 2b §5.1: the count of visible entries whose effective parent is this hit, present only
+    /// when > 0. A hidden child, and a child the walk re-parented past this hit, never count.
+    pub children: Option<usize>,
+    /// 2b §5.2: the layer-1 ancestor path — ancestor keys root-first joined with `" > "`,
+    /// ending in this hit's own key. Not serialized by `MemoryHit` (layer 2 has no `path`);
+    /// the `--keys` row builder emits it, JSON-only — `--keys --lean` stays five fields.
+    pub path: Option<String>,
 }
 
 impl Serialize for MemoryHit {
@@ -171,6 +184,15 @@ impl Serialize for MemoryHit {
                     .collect();
                 fields.insert("tags".into(), object.into());
             }
+        }
+        // 2b §5.1/§5.2: `parent` (the effective parent's key) and `children` (visible count,
+        // only when > 0) ride layer-2 hits; `path` is never serialized here — the layer-1 row
+        // builder emits it, JSON-only, so `--keys --lean` keeps exactly five fields.
+        if let Some(parent) = &self.parent {
+            fields.insert("parent".into(), parent.clone().into());
+        }
+        if let Some(children) = self.children.filter(|n| *n > 0) {
+            fields.insert("children".into(), children.into());
         }
         fields.serialize(serializer)
     }
@@ -761,6 +783,9 @@ fn recall_ledger_inner(
             scope: None,
             origin_project: None,
             tags,
+            parent: None,
+            children: None,
+            path: None,
         });
     }
     if !partial {
