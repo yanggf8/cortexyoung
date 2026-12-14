@@ -6623,10 +6623,18 @@ fn remind_validation_error(error: cort::remind::ValidationError) -> CortError {
 fn memory_read_error(error: cort::memory_store::LedgerError) -> CortError {
     use cort::memory_store::LedgerError;
     match error {
-        LedgerError::Remote(kind) => CortError::new(
-            "memory_remote_unavailable",
-            json!({"remote":kind.as_str(),"message":format!("remote: {}",kind.as_str())}),
-        ),
+        LedgerError::Remote(kind) => {
+            use cort::remote::ErrorKind;
+            let mut detail =
+                json!({"remote":kind.as_str(),"message":format!("remote: {}",kind.as_str())});
+            if matches!(
+                kind,
+                ErrorKind::Unreachable | ErrorKind::Timeout | ErrorKind::Blocked
+            ) {
+                detail["hint"] = json!("Check harness network restrictions. Try one read-only cort role who probe with approved network access before diagnosing an outage. Verify uncertain writes before retrying.");
+            }
+            CortError::new("memory_remote_unavailable", detail)
+        }
         // The same error, plus the statement the server refused.
         LedgerError::RemoteStatement(failure) => CortError::new(
             "memory_remote_unavailable",
@@ -7549,6 +7557,35 @@ mod tests {
     use cort::memory_store::LedgerError;
     use cort::remote::ErrorKind;
     use serde_json::json;
+
+    #[test]
+    fn read_error_guidance_is_limited_to_transport_and_access_failures() {
+        use ErrorKind::*;
+        for kind in [
+            Unreachable,
+            Timeout,
+            Blocked,
+            Unauthorized,
+            Busy,
+            Constraint,
+            Sql,
+        ] {
+            let error = super::memory_read_error(LedgerError::Remote(kind));
+            assert_eq!(error.code, "memory_remote_unavailable");
+            let mut detail = error.detail;
+            if matches!(kind, Unreachable | Timeout | Blocked) {
+                let hint = detail.as_object_mut().unwrap().remove("hint").unwrap();
+                let text = hint.as_str().unwrap();
+                assert!(text.contains("read-only cort role who"));
+                assert!(text.contains("approved network"));
+                assert!(!text.contains("://"));
+            }
+            assert_eq!(
+                detail,
+                json!({"remote":kind.as_str(),"message":format!("remote: {}",kind.as_str())})
+            );
+        }
+    }
 
     #[test]
     fn record_and_resolve_scope_defaults_to_project_and_refuses_unknown_values() {
