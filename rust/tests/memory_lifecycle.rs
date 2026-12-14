@@ -2183,3 +2183,276 @@ fn whole_system_review_excludes_wrong_entries_from_dues() {
     assert_eq!(v["candidates"], 0, "{v}");
     assert_eq!(v["use_rows_read"], 0, "{v}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// 2c t5: `list` score columns — per-entry unmeasured score display on a lifecycle-enabled
+// list, ordering untouched, bounded use read, §3 failure posture. Temp transport only.
+// ---------------------------------------------------------------------------------------------
+
+fn list_report(f: &Fixture) -> cort::memory_tiers::Report {
+    memory_store::list_report_with(f.root(), &f.ledger, None, f.now).unwrap()
+}
+
+fn list_entry<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} not listed: {v}"))
+}
+
+fn clear_sent(f: &Fixture) {
+    f.control.lock().unwrap().sent.clear();
+}
+
+/// Request bodies sent since the last clear that read the use table.
+fn use_read_bodies(f: &Fixture) -> Vec<String> {
+    f.control
+        .lock()
+        .unwrap()
+        .sent
+        .iter()
+        .filter(|b| b.contains("project_memory_use"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn list_scores_show_unmeasured_basis_and_never_reorder() {
+    let f = Fixture::enabled();
+    // Oldest first is list's order; the newer entry below will outscore the older one.
+    f.entry(
+        "11111111a1a1",
+        "k-old-quiet",
+        "plain claim",
+        f.now - 100 * DAY,
+    );
+    f.entry(
+        "22222222b2b2",
+        "k-new-used",
+        "plain claim",
+        f.now - 70 * DAY,
+    );
+    let before: Vec<Value> = list_report(&f).to_json()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    seed_use(&f, &f.project(), "22222222b2b2", f.now - DAY, "hit");
+    seed_use(&f, &f.project(), "22222222b2b2", f.now - 2 * DAY, "use");
+    let report = list_report(&f);
+    let v = report.to_json();
+    // Adding use rows must not move a single row: score never ranks list (A3, §4.3).
+    let after: Vec<Value> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    assert_eq!(before, after, "{v}");
+    assert_eq!(after, [json!("11111111a1a1"), json!("22222222b2b2")], "{v}");
+    assert_eq!(v["score_basis"], "unmeasured", "{v}");
+    assert!(v.get("use_unreadable").is_none(), "{v}");
+
+    let quiet = list_entry(&v, "11111111a1a1");
+    assert_eq!(quiet["score"], 0.0, "{quiet}");
+    assert_eq!(quiet["score_basis"], "unmeasured", "{quiet}");
+    assert!(quiet.get("last_used_utc").is_none(), "{quiet}");
+    assert!(quiet.get("last_hit_utc").is_none(), "{quiet}");
+    let recorded = cort::memory_tiers::utc_iso(f.now - 100 * DAY)[..10].to_string();
+    assert!(
+        quiet["last_activity_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&recorded),
+        "{quiet}"
+    );
+
+    let used = list_entry(&v, "22222222b2b2");
+    let score = used["score"].as_f64().unwrap();
+    assert!(score > 1.0, "fresh hit + fresh use: {used}");
+    assert_eq!(used["score_basis"], "unmeasured", "{used}");
+    let hit_day = cort::memory_tiers::utc_iso(f.now - DAY)[..10].to_string();
+    let use_day = cort::memory_tiers::utc_iso(f.now - 2 * DAY)[..10].to_string();
+    assert!(
+        used["last_hit_utc"].as_str().unwrap().starts_with(&hit_day),
+        "{used}"
+    );
+    assert!(
+        used["last_used_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&use_day),
+        "{used}"
+    );
+    // last_activity takes the trail's latest day either kind: the fresher hit.
+    assert!(
+        used["last_activity_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&hit_day),
+        "{used}"
+    );
+
+    let lean = report.lean();
+    let header = lean.lines().next().unwrap();
+    assert!(header.contains(" score_basis=unmeasured"), "{lean}");
+    // The TSV rows keep their pre-2c eight fields; the lean basis rides the header (t4).
+    for row in lean.lines().skip(1) {
+        assert_eq!(row.split('\t').count(), 8, "{row:?}");
+    }
+}
+
+#[test]
+fn list_use_read_is_bounded_to_listed_entries() {
+    let f = Fixture::enabled();
+    f.entry("33333333c3c3", "k-same", "plain claim", f.now - 20 * DAY);
+    f.entry_with(
+        "44444444d4d4",
+        "k-same",
+        "plain claim",
+        f.now - 10 * DAY,
+        json!({"supersedes": "33333333c3c3"}),
+    );
+    seed_use(&f, &f.project(), "44444444d4d4", f.now - DAY, "use");
+    // The superseded entry is not listed; §7.2's bound must keep its row unread.
+    seed_use(&f, &f.project(), "33333333c3c3", f.now - DAY, "use");
+    clear_sent(&f);
+    let v = list_report(&f).to_json();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1, "{v}");
+    let listed = list_entry(&v, "44444444d4d4");
+    assert!(listed["score"].as_f64().unwrap() > 0.9, "{listed}");
+    let bodies = use_read_bodies(&f);
+    assert!(!bodies.is_empty(), "the use read never asked");
+    let joined = bodies.join("\n");
+    assert!(joined.contains("44444444d4d4"), "{joined}");
+    assert!(
+        !joined.contains("33333333c3c3"),
+        "unlisted entry's use row was read: {joined}"
+    );
+}
+
+#[test]
+fn list_hidden_entries_carry_no_score() {
+    let f = Fixture::enabled();
+    f.entry("55555555e5e5", "k-arch", "plain claim", f.now - 70 * DAY);
+    f.entry("66666666f6f6", "k-wrong", "plain claim", f.now - 70 * DAY);
+    f.entry("77777777a7a7", "k-live", "plain claim", f.now - 70 * DAY);
+    for id in ["55555555e5e5", "66666666f6f6"] {
+        seed_use(&f, &f.project(), id, f.now - DAY, "use");
+    }
+    f.plain(Verb::Archive, "55555555").unwrap();
+    f.act(Verb::Wrong, "66666666", quoted("never true"), None)
+        .unwrap();
+    clear_sent(&f);
+    let v = list_report(&f).to_json();
+    assert_eq!(list_entry(&v, "55555555e5e5")["tier"], "archived", "{v}");
+    assert_eq!(list_entry(&v, "66666666f6f6")["tier"], "wrong", "{v}");
+    // §6.3: a hidden entry's trail is kept but inert — scoring skips it, so list shows
+    // no score for it (and never read its rows above).
+    for id in ["55555555e5e5", "66666666f6f6"] {
+        let hidden = list_entry(&v, id);
+        for field in ["score", "score_basis", "last_used_utc", "last_hit_utc"] {
+            assert!(hidden.get(field).is_none(), "{field}: {hidden}");
+        }
+    }
+    let live = list_entry(&v, "77777777a7a7");
+    assert_eq!(live["score"], 0.0, "{live}");
+    let joined = use_read_bodies(&f).join("\n");
+    assert!(joined.contains("77777777a7a7"), "{joined}");
+    assert!(!joined.contains("55555555e5e5"), "{joined}");
+    assert!(!joined.contains("66666666f6f6"), "{joined}");
+}
+
+#[test]
+fn list_use_read_failure_drops_scores_without_failing_the_list() {
+    let f = Fixture::enabled();
+    f.entry("88888888b8b8", "k-used", "plain claim", f.now - 70 * DAY);
+    seed_use(&f, &f.project(), "88888888b8b8", f.now - DAY, "use");
+    // Post 1 is the lifecycle read; post 2 is the bounded use read (§3's list posture).
+    f.arm(2, Action::TimeoutOnly);
+    let report = list_report(&f);
+    let v = report.to_json();
+    let entry = list_entry(&v, "88888888b8b8");
+    assert!(entry.get("score").is_none(), "{entry}");
+    assert!(v.get("score_basis").is_none(), "{v}");
+    assert_eq!(v["use_unreadable"], 1, "{v}");
+    let lean = report.lean();
+    let header = lean.lines().next().unwrap();
+    assert!(header.contains(" use_unreadable=1"), "{lean}");
+    assert!(!header.contains("score_basis"), "{lean}");
+}
+
+#[test]
+fn list_scores_report_unreadable_use_rows() {
+    let f = Fixture::enabled();
+    f.entry("99999999c9c9", "k-mixed", "plain claim", f.now - 70 * DAY);
+    seed_use(&f, &f.project(), "99999999c9c9", f.now - DAY, "use");
+    // A newer build's kind and a non-day: skipped and counted, never fatal (§3).
+    f.query(&format!(
+        "INSERT INTO project_memory_use VALUES ('{}', '99999999c9c9', '{}', 'peek')",
+        f.project(),
+        &cort::memory_tiers::utc_iso(f.now - DAY)[..10]
+    ));
+    f.query(&format!(
+        "INSERT INTO project_memory_use VALUES ('{}', '99999999c9c9', 'bogus', 'use')",
+        f.project()
+    ));
+    let report = list_report(&f);
+    let v = report.to_json();
+    let entry = list_entry(&v, "99999999c9c9");
+    assert!(entry["score"].as_f64().unwrap() > 0.9, "{entry}");
+    assert_eq!(v["score_basis"], "unmeasured", "{v}");
+    assert_eq!(v["use_unreadable"], 2, "{v}");
+    let lean = report.lean();
+    let header = lean.lines().next().unwrap();
+    assert!(header.contains(" use_unreadable=2"), "{lean}");
+    assert!(header.contains(" score_basis=unmeasured"), "{lean}");
+}
+
+#[test]
+fn list_epoch_override_scores_at_now_and_disabled_stays_scoreless() {
+    let f = Fixture::enabled();
+    f.entry("aaaaaaaa1a1a", "k-used", "plain claim", f.now - 70 * DAY);
+    seed_use(&f, &f.project(), "aaaaaaaa1a1a", f.now - DAY, "use");
+    // `--epoch` places tiers; the score is still at now, trail included in full.
+    let epoch_ns = f.now - 10 * DAY;
+    let report = memory_store::list_report_with(
+        f.root(),
+        &f.ledger,
+        Some(("override".to_string(), epoch_ns)),
+        f.now,
+    )
+    .unwrap();
+    let v = report.to_json();
+    let entry = list_entry(&v, "aaaaaaaa1a1a");
+    assert!(entry["score"].as_f64().unwrap() > 0.9, "{entry}");
+    assert_eq!(v["score_basis"], "unmeasured", "{v}");
+    assert_eq!(v["epoch_utc"], cort::memory_tiers::utc_iso(epoch_ns), "{v}");
+    assert!(
+        report
+            .lean()
+            .lines()
+            .next()
+            .unwrap()
+            .contains(" score_basis=unmeasured"),
+        "{}",
+        report.lean()
+    );
+
+    // Disabled, with or without `--epoch`: phase 0 bytes, no score anywhere (a13).
+    let g = Fixture::new();
+    g.entry("bbbbbbbb2b2b", "k-used", "plain claim", g.now - DAY);
+    seed_use(&g, &g.project(), "bbbbbbbb2b2b", g.now - DAY, "use");
+    for epoch in [None, Some(("2026-11-14".to_string(), g.now - 10 * DAY))] {
+        let report = memory_store::list_report_with(g.root(), &g.ledger, epoch, g.now).unwrap();
+        let v = report.to_json();
+        let entry = list_entry(&v, "bbbbbbbb2b2b");
+        assert!(entry.get("score").is_none(), "{entry}");
+        assert!(v.get("score_basis").is_none(), "{v}");
+        assert!(v.get("use_unreadable").is_none(), "{v}");
+        assert!(!report.lean().contains("score_basis"), "{}", report.lean());
+    }
+}

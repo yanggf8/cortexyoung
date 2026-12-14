@@ -6,7 +6,7 @@
 use crate::memory::MemoryRecall;
 use crate::memory_lifecycle::{LifecycleView, State};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const NS_PER_SEC: i128 = 1_000_000_000;
 pub(crate) const DAY_NS: i128 = 86_400 * NS_PER_SEC;
@@ -179,6 +179,18 @@ impl Row {
     }
 }
 
+/// One listed entry's pre-freeze strength display (2c §4.2/§11 t5), computed by
+/// `memory_store::list_report_with` through the single `memory_strength` owner and carried
+/// here for rendering only — this module computes no score. `last_use_ns`/`last_hit_ns` are
+/// the per-channel latest days (`last_used_utc`/`last_hit_utc`, absent when that channel
+/// never fired, §5.1); `last_activity_ns` is §5.1's use-extended max.
+pub struct ScoreFields {
+    pub score: f64,
+    pub last_activity_ns: Option<i128>,
+    pub last_use_ns: Option<i128>,
+    pub last_hit_ns: Option<i128>,
+}
+
 pub struct Report {
     project_id: String,
     epoch: String,
@@ -188,6 +200,14 @@ pub struct Report {
     lifecycle: bool,
     lifecycle_unreadable: usize,
     rows: Vec<Row>,
+    /// Per-entry scores by entry id, `Some` only on a lifecycle-enabled list whose bounded
+    /// use read succeeded (t5, §3's list posture). `None` is also a lifecycle-disabled list,
+    /// which stays byte-identical to pre-2c (§12 a13); a failed use read on an enabled list
+    /// is distinguished by `use_unreadable > 0` with no map.
+    scores: Option<HashMap<String, ScoreFields>>,
+    /// Use rows the score reader could not use, or — when the use read itself failed — the
+    /// number of listed entries left without a score (§3). Reported only when above zero.
+    use_unreadable: usize,
 }
 
 /// The placement a lifecycle state stands for, with the fold's own due time (events included);
@@ -267,6 +287,8 @@ pub fn build(
         lifecycle: view.is_some(),
         lifecycle_unreadable: 0,
         rows,
+        scores: None,
+        use_unreadable: 0,
     }
 }
 
@@ -274,6 +296,21 @@ impl Report {
     /// Lifecycle rows the read could not use; reported beside the listing when above zero.
     pub fn with_lifecycle_unreadable(mut self, unreadable: usize) -> Self {
         self.lifecycle_unreadable = unreadable;
+        self
+    }
+
+    /// Attach per-entry strength display (t5). `Some(map)` is a successful bounded use read:
+    /// every non-hidden listed entry carries a score (0 with no trail) and the unmeasured
+    /// basis marker, exactly as review's due items do (§4.2). `None` is the §3 failure
+    /// posture: score fields absent entirely, `use_unreadable` naming the listed entries
+    /// left scoreless — the listing itself never fails for use rows.
+    pub fn with_scores(
+        mut self,
+        scores: Option<HashMap<String, ScoreFields>>,
+        use_unreadable: usize,
+    ) -> Self {
+        self.scores = scores;
+        self.use_unreadable = use_unreadable;
         self
     }
 
@@ -336,6 +373,28 @@ impl Report {
                 e.insert("mentions_user".into(), json!(row.mentions_user));
                 e.insert("evidence_status".into(), json!(row.evidence_status));
                 e.insert("claim".into(), json!(row.claim));
+                // t5 (§4.2): pre-freeze scores are display-only and carry the unmeasured
+                // basis, per entry and on the report. Hidden entries are skipped by the
+                // scoring itself (§6.3: a wrong/archived trail is kept but inert) and
+                // this render skips them again, so no caller can show one by accident.
+                if !row.hidden() {
+                    if let Some(scored) = self.scores.as_ref().and_then(|m| m.get(&row.id)) {
+                        e.insert("score".into(), json!(scored.score));
+                        e.insert(
+                            "score_basis".into(),
+                            json!(crate::memory_strength::SCORE_BASIS_UNMEASURED),
+                        );
+                        if let Some(ns) = scored.last_activity_ns {
+                            e.insert("last_activity_utc".into(), json!(utc_parts(ns).1));
+                        }
+                        if let Some(ns) = scored.last_use_ns {
+                            e.insert("last_used_utc".into(), json!(utc_parts(ns).1));
+                        }
+                        if let Some(ns) = scored.last_hit_ns {
+                            e.insert("last_hit_utc".into(), json!(utc_parts(ns).1));
+                        }
+                    }
+                }
                 Value::Object(e)
             })
             .collect();
@@ -352,6 +411,12 @@ impl Report {
         if self.lifecycle_unreadable > 0 {
             out["lifecycle_unreadable"] = json!(self.lifecycle_unreadable);
             out["lifecycle_hint"] = json!(crate::memory::LIFECYCLE_UNREADABLE_HINT);
+        }
+        if self.scores.is_some() {
+            out["score_basis"] = json!(crate::memory_strength::SCORE_BASIS_UNMEASURED);
+        }
+        if self.use_unreadable > 0 {
+            out["use_unreadable"] = json!(self.use_unreadable);
         }
         out
     }
@@ -383,6 +448,14 @@ impl Report {
                 " lifecycle_unreadable={}",
                 self.lifecycle_unreadable
             ));
+        }
+        if self.use_unreadable > 0 {
+            out.push_str(&format!(" use_unreadable={}", self.use_unreadable));
+        }
+        // Pre-freeze (A3, §4.2): the placeholder scores' basis rides the lean header
+        // exactly as review's does, so a lean reader cannot mistake it for a reading.
+        if self.scores.is_some() {
+            out.push_str(" score_basis=unmeasured");
         }
         out.push('\n');
         for row in &self.rows {

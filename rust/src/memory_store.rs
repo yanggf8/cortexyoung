@@ -4218,10 +4218,67 @@ pub fn list_report_with(
             (label, ns, Some(real))
         }
     };
-    Ok(
-        build(&project, &label, epoch_ns, now_ns, &recall, view.as_ref())
-            .with_lifecycle_unreadable(unreadable),
-    )
+    let mut report = build(&project, &label, epoch_ns, now_ns, &recall, view.as_ref())
+        .with_lifecycle_unreadable(unreadable);
+    // t5 (§4.2/§11): on a lifecycle-enabled list — the real epoch, or `--epoch`'s
+    // override fold, whose events still apply — each listed non-hidden entry carries its
+    // display-only strength. Scores are computed at `now_ns` whoever supplied the epoch:
+    // `--epoch` places tiers, it does not time-travel the trail. Hidden entries are not
+    // scored (§6.3: their trail is kept but inert) and so are not read either.
+    // Bounded read (§7.2's time-due bound, list form): only the listed entries' ids go
+    // into the `entry IN (…)` read, chunked inside `read_use_rows` — never a use-table
+    // scan. §3's list posture: a failed use read strips the score fields and reports
+    // `use_unreadable=<listed entries>`; the listing itself never fails for use rows.
+    // Ordering is untouched: `build` sorted by recorded_at before any score existed,
+    // and scores attach afterwards, consulted by no sort, filter or placement (A3).
+    if let Some(view) = &view {
+        let listed: Vec<&MemoryEntry> = recall
+            .hits
+            .iter()
+            .map(|hit| &hit.entry)
+            .filter(|entry| {
+                view.entries
+                    .get(&entry.id)
+                    .is_some_and(|state| !state.state.is_hidden())
+            })
+            .collect();
+        let ids: Vec<String> = listed.iter().map(|entry| entry.id.clone()).collect();
+        report = match ledger.read_use_rows(&ids) {
+            Ok(raw) => {
+                let refs: Vec<crate::memory_strength::UseRow<'_>> = raw
+                    .iter()
+                    .map(|(entry, day, kind)| crate::memory_strength::UseRow { entry, day, kind })
+                    .collect();
+                let (decoded, use_unreadable) = crate::memory_strength::decode_use_rows(&refs);
+                let mut trails: HashMap<String, Vec<crate::memory_strength::DecodedUse>> =
+                    HashMap::new();
+                for row in decoded {
+                    trails.entry(row.entry.clone()).or_default().push(row);
+                }
+                let empty: Vec<crate::memory_strength::DecodedUse> = Vec::new();
+                let mut scores = HashMap::new();
+                for entry in &listed {
+                    let trail = trails.get(&entry.id).unwrap_or(&empty);
+                    let scored = crate::memory_strength::strength(trail, now_ns);
+                    let last_activity_ns = view.entries.get(&entry.id).and_then(|state| {
+                        crate::memory_strength::last_activity(entry, state, trail, now_ns)
+                    });
+                    scores.insert(
+                        entry.id.clone(),
+                        crate::memory_tiers::ScoreFields {
+                            score: scored.score,
+                            last_activity_ns,
+                            last_use_ns: scored.last_use_ns,
+                            last_hit_ns: scored.last_hit_ns,
+                        },
+                    );
+                }
+                report.with_scores(Some(scores), use_unreadable)
+            }
+            Err(_) => report.with_scores(None, listed.len()),
+        };
+    }
+    Ok(report)
 }
 
 fn conflicts(ledger: &MemoryLedger) -> Vec<MemoryConflict> {
