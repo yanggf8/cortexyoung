@@ -5085,6 +5085,13 @@ fn lifecycle_emit(
         }
         usage.args_summary = row.to_string();
     }
+    // 2c §9: the mark-wrong row carries its outcome (`marked_wrong`, or `unchanged` when the
+    // entry already stood wrong) so the measure forgetting section can count landings apart
+    // from refusals. The quote never enters the row, as on every verb here.
+    if verb == "mark-wrong" {
+        row["outcome"] = payload["outcome"].clone();
+        usage.args_summary = row.to_string();
+    }
     if lean {
         return Ok(Emit {
             render_command: Some("memory-list-lean"),

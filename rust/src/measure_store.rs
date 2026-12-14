@@ -100,6 +100,24 @@ pub struct QuestionRow {
     pub similar_count: Option<i64>,
 }
 
+/// One 2c forgetting-relevant `cort memory` usage row (spec §9): a `use`, `mark-wrong` or
+/// `review` verb row, or a `recall` row carrying `use_hits_written`/`use_hits_failed`. Every
+/// count is `None` when the row predates the field (or the summary is not JSON); a recall row
+/// with no hit-write fields is not selected at all, as it contributes zero either way. Counts
+/// only — ids and claim text never enter a usage row, so none can reach this struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgettingRow {
+    pub machine_id: String,
+    pub verb: Option<String>,
+    pub outcome: Option<String>,
+    pub already: bool,
+    pub use_hits_written: Option<i64>,
+    pub use_hits_failed: Option<i64>,
+    pub candidates: Option<i64>,
+    pub components: Option<i64>,
+    pub use_rows_read: Option<i64>,
+}
+
 pub trait MeasureStore {
     /// Insert, or replace the row with the same `(machine_id, boundary_uuid)`.
     fn upsert_compaction(&mut self, row: &CompactionRow) -> Result<(), String>;
@@ -109,6 +127,7 @@ pub trait MeasureStore {
     fn gate_rows_since(&mut self, since_ms: i64) -> Result<Vec<GateRow>, String>;
     fn recall_rows_since(&mut self, since_ms: i64) -> Result<Vec<RecallRow>, String>;
     fn question_rows_since(&mut self, since_ms: i64) -> Result<Vec<QuestionRow>, String>;
+    fn forgetting_rows_since(&mut self, since_ms: i64) -> Result<Vec<ForgettingRow>, String>;
     /// Record that `host` was seen for `machine_id`; the latest `seen_ms` wins.
     fn upsert_machine_host(
         &mut self,
@@ -365,6 +384,33 @@ SELECT machine_id,
   CAST(json_extract(args_summary, '$.outcome') AS TEXT),
   CAST(json_extract(args_summary, '$.similar_count') AS TEXT)
 FROM valid_args";
+/// 2c forgetting counters (spec §9): the `use`/`mark-wrong`/`review` verb rows plus any
+/// `recall` row that carried hit-write counts. Counts are cast to TEXT and parsed in Rust, as
+/// the question rows are, so a non-numeric value is dropped rather than failing the report.
+/// This statement touches `telemetry_events` only — the forgetting section never reads a ledger.
+const SELECT_FORGETTING_ROWS: &str = "WITH candidates AS (
+    SELECT machine_id, json_extract(payload, '$.args_summary') AS args_summary
+    FROM telemetry_events
+    WHERE source = 'cort_command' AND time_ms >= ?
+      AND json_extract(payload, '$.command') = 'memory'
+), valid_args AS (
+    SELECT machine_id,
+      CASE WHEN json_valid(args_summary) THEN args_summary END AS args_summary
+    FROM candidates
+)
+SELECT machine_id,
+  CAST(json_extract(args_summary, '$.verb') AS TEXT),
+  CAST(json_extract(args_summary, '$.outcome') AS TEXT),
+  CAST(json_extract(args_summary, '$.already') AS TEXT),
+  CAST(json_extract(args_summary, '$.use_hits_written') AS TEXT),
+  CAST(json_extract(args_summary, '$.use_hits_failed') AS TEXT),
+  CAST(json_extract(args_summary, '$.candidates') AS TEXT),
+  CAST(json_extract(args_summary, '$.components') AS TEXT),
+  CAST(json_extract(args_summary, '$.use_rows_read') AS TEXT)
+FROM valid_args
+WHERE json_extract(args_summary, '$.verb') IN ('use', 'mark-wrong', 'review')
+   OR json_extract(args_summary, '$.use_hits_written') IS NOT NULL
+   OR json_extract(args_summary, '$.use_hits_failed') IS NOT NULL";
 /// Events per transaction: a commit per row is minutes on a 130k-row first upload.
 const EVENT_CHUNK: usize = 2000;
 
@@ -528,6 +574,29 @@ fn question_from_cells(c: &[Cell]) -> Result<QuestionRow, String> {
     })
 }
 
+fn forgetting_from_cells(c: &[Cell]) -> Result<ForgettingRow, String> {
+    let optional_text = |cell: &Cell| match cell {
+        Cell::Null => Ok(None),
+        other => text(other).map(Some),
+    };
+    let ms = |cell: &Cell| -> Result<Option<i64>, String> {
+        Ok(optional_text(cell)?.and_then(|s| s.parse::<i64>().ok()))
+    };
+    Ok(ForgettingRow {
+        machine_id: text(&c[0])?,
+        verb: optional_text(&c[1])?,
+        outcome: optional_text(&c[2])?,
+        // The shared SQL casts the value to TEXT: `1` for a JSON `true`, `0`/NULL otherwise,
+        // the same reading the recall rows' `questions_dropped` uses.
+        already: matches!(optional_text(&c[3])?.as_deref(), Some("1" | "true")),
+        use_hits_written: ms(&c[4])?,
+        use_hits_failed: ms(&c[5])?,
+        candidates: ms(&c[6])?,
+        components: ms(&c[7])?,
+        use_rows_read: ms(&c[8])?,
+    })
+}
+
 fn event_cells(e: &TelemetryEvent) -> Vec<Cell> {
     vec![
         Cell::Text(e.source.clone()),
@@ -679,6 +748,13 @@ impl MeasureStore for SqliteStore {
         self.query(SELECT_QUESTION_ROWS, vec![Cell::Int(since_ms)], 5)?
             .iter()
             .map(|r| question_from_cells(r))
+            .collect()
+    }
+
+    fn forgetting_rows_since(&mut self, since_ms: i64) -> Result<Vec<ForgettingRow>, String> {
+        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 9)?
+            .iter()
+            .map(|r| forgetting_from_cells(r))
             .collect()
     }
 
@@ -1116,6 +1192,13 @@ impl MeasureStore for RemoteStore {
         self.query(SELECT_QUESTION_ROWS, vec![Cell::Int(since_ms)], 5)?
             .iter()
             .map(|r| question_from_cells(r))
+            .collect()
+    }
+
+    fn forgetting_rows_since(&mut self, since_ms: i64) -> Result<Vec<ForgettingRow>, String> {
+        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 9)?
+            .iter()
+            .map(|r| forgetting_from_cells(r))
             .collect()
     }
 

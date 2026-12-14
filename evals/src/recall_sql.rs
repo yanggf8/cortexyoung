@@ -20,6 +20,11 @@
 //! (#20 a5): uncapped selector equality here implies capped equality downstream. When the global
 //! ledger holds no rows the report gains no `global` key at all, byte-identical to the pre-#20
 //! baseline, and statement kinds name only on the error path, as they always have.
+//!
+//! The fixture also seeds the project scope's 2c groups (t7): a wrong-marked entry with a
+//! partial sibling, an archived-then-restored entry, and a malformed `wrong` row the fold
+//! cannot decode — search equals whole-ledger selection through all three (§6.2, a5/a16),
+//! the wrong exclusion in one trip and the malformed disagreement in at most two.
 
 use crate::recall_hits::{queries, Found};
 use cort::memory_store::{select_search_with, select_whole_with, Ledger};
@@ -740,6 +745,75 @@ mod tests {
                                            // matches are hidden (archived, wrong-marked) answer partial exactly as their
                                            // project-scope counterparts do.
         assert_eq!(partials, 3, "{global:#}");
+    }
+
+    /// Seed the project scope's 2c groups (t7, §6.2/a5/a16): a wrong-marked entry that is the
+    /// only full match of its query, a partial sibling sharing one term, and an entry archived
+    /// then restored. The wrong row carries its evidence quote like a real `mark-wrong` writes.
+    fn seed_project_wrong_and_restored(f: &Fixture) {
+        f.entry(
+            "w1000001",
+            "wrongpathproj",
+            "wrongpath evidence project wrong",
+        );
+        f.entry("p1000001", "wrongpath-partial", "wrongpath partial sibling");
+        f.entry("t1000001", "revived", "revived restored visible");
+        let wrong = json!({"id":"lw1","kind":"wrong","entry":"w1000001",
+            "recorded_at":(f.now - 10 * DAY).to_string(),"quote":"the claim is wrong"});
+        f.insert("project_memory_lifecycle", PROJECT, "lw1", wrong);
+        f.life("lt1", "archive", Some("t1000001"), 20);
+        f.life("lt2", "restore", Some("t1000001"), 10);
+    }
+
+    #[test]
+    fn project_wrong_restored_and_malformed_wrong_replay_equal() {
+        let f = fixture();
+        seed_project_wrong_and_restored(&f);
+        // a16: the query whose only full-term match is wrong-marked falls through to its
+        // partial sibling, the wrong entry still absent; with hidden entries included it is
+        // the full answer. The restored entry is visible again (a5's restored arm).
+        assert_eq!(
+            f.baseline("wrongpath evidence"),
+            (vec!["p1000001".to_string()], true)
+        );
+        assert_eq!(
+            f.baseline_with("wrongpath evidence", true),
+            (vec!["w1000001".to_string()], false)
+        );
+        assert_eq!(
+            f.baseline("revived restored"),
+            (vec!["t1000001".to_string()], false)
+        );
+
+        let queries = ["wrongpath evidence", "revived restored", "deploy"];
+        let r = f.report(&queries).unwrap();
+        assert_eq!(r["equal"], queries.len(), "{r:#}");
+        assert_eq!(r["mismatches"], json!([]));
+        // The SQL screen excludes the wrong entry in the same trip (2c §6.2): no resend.
+        assert_eq!(r["groups"]["english"]["trips"]["max"], 1, "{r:#}");
+
+        // a5's malformed arm: a `wrong` row whose quote is not a string. The SQL screen reads
+        // it as wrong and excludes the entry; the client fold counts it unreadable and leaves
+        // the entry visible — the disagreement resends (trips ≤ 2) and both sides then agree
+        // the entry is visible, fold being the authority.
+        f.entry("b1000001", "malformedcase", "malformedcase evidence here");
+        let bad = json!({"id":"lw2","kind":"wrong","entry":"b1000001",
+            "recorded_at":(f.now - 10 * DAY).to_string(),"quote":123});
+        f.insert("project_memory_lifecycle", PROJECT, "lw2", bad);
+        assert_eq!(
+            f.baseline("malformedcase evidence"),
+            (vec!["b1000001".to_string()], false)
+        );
+        let queries = [
+            "wrongpath evidence",
+            "revived restored",
+            "deploy",
+            "malformedcase evidence",
+        ];
+        let r = f.report(&queries).unwrap();
+        assert_eq!(r["equal"], queries.len(), "{r:#}");
+        assert_eq!(r["mismatches"], json!([]));
+        assert_eq!(r["groups"]["english"]["trips"]["max"], 2, "{r:#}");
     }
 
     #[test]

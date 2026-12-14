@@ -265,6 +265,7 @@ impl MeasureStore for SlowFirstWrite {
         gate_rows_since(since_ms: i64) -> Result<Vec<GateRow>, String>;
         recall_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::RecallRow>, String>;
         question_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::QuestionRow>, String>;
+        forgetting_rows_since(since_ms: i64) -> Result<Vec<cort::measure_store::ForgettingRow>, String>;
         machine_hosts() -> Result<Vec<MachineHost>, String>;
         machine_builds() -> Result<Vec<cort::measure_store::MachineBuild>, String>;
         insert_events(events: &[TelemetryEvent]) -> Result<usize, String>;

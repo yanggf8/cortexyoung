@@ -5,7 +5,8 @@
 use crate::data_dir::{data_dir, write_atomic};
 use crate::measure_progress::{self, Progress};
 use crate::measure_store::{
-    CompactionRow, GateRow, MachineBuild, MeasureStore, QuestionRow, RecallRow, RECALL_PHASES,
+    CompactionRow, ForgettingRow, GateRow, MachineBuild, MeasureStore, QuestionRow, RecallRow,
+    RECALL_PHASES,
 };
 use crate::memory_store::project_from_git_origin;
 use crate::telemetry::{
@@ -761,6 +762,49 @@ fn questions_host_section(
     json!({"host": host, "machine_ids": machine_ids, "harnesses": harnesses})
 }
 
+/// 2c forgetting counters for one host, from usage rows only (spec §9/a14): hit writes summed
+/// over recall rows, `use` writes by outcome, mark-wrong writes by outcome, and review runs
+/// with their queue sizes summed (`candidates`/`components`/`use_rows_read` as each run
+/// reported them). A verb row with no outcome was written before the outcome tag existed, or
+/// the verb refused — the two read the same in usage.db, so they share an `untagged` count
+/// rather than being guessed apart.
+fn forgetting_host_section(host: &str, machine_ids: &[String], rows: &[&ForgettingRow]) -> Value {
+    let sum = |pick: &dyn Fn(&ForgettingRow) -> Option<i64>| {
+        rows.iter().filter_map(|r| pick(r)).sum::<i64>()
+    };
+    let count = |verb: &str, outcome: Option<&str>| {
+        rows.iter()
+            .filter(|r| {
+                r.verb.as_deref() == Some(verb)
+                    && match outcome {
+                        Some(o) => r.outcome.as_deref() == Some(o),
+                        None => {
+                            r.outcome.as_deref() != Some("used")
+                                && r.outcome.as_deref() != Some("marked_wrong")
+                                && r.outcome.as_deref() != Some("unchanged")
+                        }
+                    }
+            })
+            .count()
+    };
+    json!({
+        "host": host,
+        "machine_ids": machine_ids,
+        "hit_writes": sum(&|r| r.use_hits_written),
+        "hit_failed": sum(&|r| r.use_hits_failed),
+        "use_writes": count("use", Some("used")),
+        "use_already": rows.iter().filter(|r| r.verb.as_deref() == Some("use") && r.already).count(),
+        "use_untagged": count("use", None),
+        "mark_wrong": count("mark-wrong", Some("marked_wrong")),
+        "mark_wrong_unchanged": count("mark-wrong", Some("unchanged")),
+        "mark_wrong_untagged": count("mark-wrong", None),
+        "review_runs": rows.iter().filter(|r| r.verb.as_deref() == Some("review")).count(),
+        "candidates": sum(&|r| r.candidates),
+        "components": sum(&|r| r.components),
+        "use_rows_read": sum(&|r| r.use_rows_read),
+    })
+}
+
 /// One entry per known machine, by host then id: the commit its binary was last seen with, when
 /// that commit was first seen (an upper bound on the upgrade, since it is the first `cort measure`
 /// run after it), and the commit before it. A machine with hosts but no build row ran only
@@ -971,6 +1015,32 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
             questions_host_section(host, &ids, cmd_rows, recall_for_host)
         })
         .collect();
+    // The forgetting section (2c §9/a14): usage rows only, never a ledger read, so the
+    // section costs what every other measure section costs.
+    let forgetting_rows = store.forgetting_rows_since(gate_since)?;
+    let mut forgetting_grouped: BTreeMap<String, (Vec<String>, Vec<&ForgettingRow>)> = grouped
+        .iter()
+        .map(|(host, (ids, _))| (host.clone(), (ids.clone(), Vec::new())))
+        .collect();
+    for row in &forgetting_rows {
+        let host = host_of
+            .get(&row.machine_id)
+            .cloned()
+            .unwrap_or_else(|| format!("machine {}", short(&row.machine_id)));
+        let entry = forgetting_grouped.entry(host).or_default();
+        if !entry.0.contains(&row.machine_id) {
+            entry.0.push(row.machine_id.clone());
+        }
+        entry.1.push(row);
+    }
+    let forgetting_sections: Vec<Value> = forgetting_grouped
+        .iter()
+        .map(|(host, (ids, rs))| {
+            let mut ids = ids.clone();
+            ids.sort();
+            forgetting_host_section(host, &ids, rs)
+        })
+        .collect();
     // A failed read (a database no v3 binary has written to yet has no table) leaves the rest of
     // the report standing and says so; it never reads as "no machine has a build".
     let builds = match store.machine_builds() {
@@ -994,6 +1064,11 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
             "days": input.days,
             "total": question_rows.len() + counted_recall,
             "hosts": questions_sections,
+        },
+        "forgetting": {
+            "days": input.days,
+            "total": forgetting_rows.len(),
+            "hosts": forgetting_sections,
         },
         "warnings": warnings,
     }))
@@ -1278,6 +1353,61 @@ fn render_questions(questions: &Value, p: &Paint, out: &mut String) {
     }
 }
 
+/// One line per host: the 2c forgetting counters, each printed only when nonzero (the
+/// questions section's rule), so a host with no use writes, mark-wrongs or reviews prints
+/// its header and nothing else.
+fn render_forgetting(forgetting: &Value, p: &Paint, out: &mut String) {
+    out.push('\n');
+    out.push_str(&p.bold(&format!(
+        "forgetting（最近 {} 天）",
+        forgetting["days"].as_i64().unwrap_or(0)
+    )));
+    out.push('\n');
+    let hosts = forgetting["hosts"].as_array().cloned().unwrap_or_default();
+    if hosts.is_empty() {
+        out.push_str("這段期間沒有 forgetting 列\n");
+    }
+    for host in &hosts {
+        let ids: Vec<&str> = host["machine_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push('\n');
+        out.push_str(&p.bold(&format!(
+            "{}  ({})",
+            host["host"].as_str().unwrap_or("?"),
+            ids.join(", ")
+        )));
+        out.push('\n');
+        let mut line = String::new();
+        for key in [
+            "hit_writes",
+            "hit_failed",
+            "use_writes",
+            "use_already",
+            "use_untagged",
+            "mark_wrong",
+            "mark_wrong_unchanged",
+            "mark_wrong_untagged",
+            "review_runs",
+            "candidates",
+            "components",
+            "use_rows_read",
+        ] {
+            let n = host[key].as_u64().unwrap_or(0);
+            if n > 0 {
+                line.push_str(&format!("  {key} {n}"));
+            }
+        }
+        if line.is_empty() {
+            out.push_str("  這段期間沒有 forgetting 列\n");
+        } else {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+}
+
 fn render_builds(builds: &Value, p: &Paint, out: &mut String) {
     out.push('\n');
     out.push_str(&p.bold("版本（cort measure 上傳時所跑的 binary）"));
@@ -1455,6 +1585,7 @@ pub fn render_report(v: &Value, color: bool) -> String {
     }
     render_recall(&v["recall"], &p, &mut out);
     render_questions(&v["questions"], &p, &mut out);
+    render_forgetting(&v["forgetting"], &p, &mut out);
     render_builds(&v["builds"], &p, &mut out);
     for w in v["warnings"].as_array().cloned().unwrap_or_default() {
         out.push_str(&p.yellow(&format!("警告：{}", w.as_str().unwrap_or(""))));

@@ -493,6 +493,141 @@ fn report_questions_counts_verbs_add_outcomes_and_sessions() {
     );
 }
 
+/// 2c §9/a14: the forgetting section counts use-writes by kind, mark-wrongs and review queue
+/// sizes from usage rows only — this store holds nothing but `telemetry_events` (no ledger
+/// table exists in it), so the section working at all is the no-ledger-read assertion.
+#[test]
+fn report_forgetting_counts_use_writes_mark_wrongs_and_review_queues() {
+    let (_t, mut s) = store();
+    s.upsert_machine_host("m1", "host-one", 1).unwrap();
+    s.upsert_machine_host("m2", "host-two", 1).unwrap();
+    s.upsert_machine_host("quiet", "quiet-host", 1).unwrap();
+    let now = MEASURE_START_MS + 10 * DAY_MS;
+    let recent = now - DAY_MS;
+    let m = |id: &str, machine: &str, args: &str| gate_event(id, machine, recent, "memory", args);
+    let events = vec![
+        // Recall hit writes: summed; the plain recall row carries no hit fields and is not
+        // selected at all (it contributes zero either way).
+        m(
+            "1",
+            "m1",
+            r#"{"v":1,"harness_declared":"claude-code","use_hits_written":3,"use_hits_failed":1}"#,
+        ),
+        m(
+            "2",
+            "m1",
+            r#"{"v":1,"harness_declared":"claude-code","use_hits_written":2}"#,
+        ),
+        m("3", "m1", r#"{"v":1,"harness_declared":"claude-code"}"#),
+        // `use` writes: two landed (one already standing), one untagged.
+        m("4", "m1", r#"{"v":1,"verb":"use","outcome":"used"}"#),
+        m(
+            "5",
+            "m1",
+            r#"{"v":1,"verb":"use","outcome":"used","already":true}"#,
+        ),
+        m("6", "m1", r#"{"v":1,"verb":"use"}"#),
+        // Mark-wrongs: two landed, one unchanged, one untagged (written before the tag).
+        m(
+            "7",
+            "m1",
+            r#"{"v":1,"verb":"mark-wrong","outcome":"marked_wrong"}"#,
+        ),
+        m(
+            "8",
+            "m1",
+            r#"{"v":1,"verb":"mark-wrong","outcome":"marked_wrong"}"#,
+        ),
+        m(
+            "9",
+            "m1",
+            r#"{"v":1,"verb":"mark-wrong","outcome":"unchanged"}"#,
+        ),
+        m("10", "m1", r#"{"v":1,"verb":"mark-wrong"}"#),
+        // Reviews: one carrying the 2c queue fields, one written before them.
+        m(
+            "11",
+            "m1",
+            r#"{"v":1,"verb":"review","candidates":5,"components":3,"use_rows_read":120}"#,
+        ),
+        m("12", "m1", r#"{"v":1,"verb":"review"}"#),
+        // host-two: one landed use, one review.
+        m("13", "m2", r#"{"v":1,"verb":"use","outcome":"used"}"#),
+        m(
+            "14",
+            "m2",
+            r#"{"v":1,"verb":"review","candidates":2,"components":1,"use_rows_read":40}"#,
+        ),
+        // Another command carrying a forgetting verb, a memory row with no verb and no hit
+        // fields, and a mark-wrong outside the window: none is selected.
+        gate_event(
+            "other",
+            "m1",
+            recent,
+            "question",
+            r#"{"v":1,"verb":"use","outcome":"used"}"#,
+        ),
+        m("status", "m1", r#"{"v":1}"#),
+        gate_event(
+            "old",
+            "m1",
+            MEASURE_START_MS - 1,
+            "memory",
+            r#"{"v":1,"verb":"mark-wrong","outcome":"marked_wrong"}"#,
+        ),
+    ];
+    s.insert_events(&events).unwrap();
+    let v = report(&mut s, &inputs(now)).unwrap();
+    assert_eq!(v["forgetting"]["days"], 7);
+    // 11 selected rows on host-one (the plain recall, status row, other command and old row
+    // excluded) plus 2 on host-two.
+    assert_eq!(v["forgetting"]["total"], 13);
+    let hosts = v["forgetting"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 3);
+    assert_eq!(
+        hosts[0],
+        json!({"host":"host-one","machine_ids":["m1"],
+            "hit_writes":5,"hit_failed":1,
+            "use_writes":2,"use_already":1,"use_untagged":1,
+            "mark_wrong":2,"mark_wrong_unchanged":1,"mark_wrong_untagged":1,
+            "review_runs":2,"candidates":5,"components":3,"use_rows_read":120})
+    );
+    assert_eq!(
+        hosts[1],
+        json!({"host":"host-two","machine_ids":["m2"],
+            "hit_writes":0,"hit_failed":0,
+            "use_writes":1,"use_already":0,"use_untagged":0,
+            "mark_wrong":0,"mark_wrong_unchanged":0,"mark_wrong_untagged":0,
+            "review_runs":1,"candidates":2,"components":1,"use_rows_read":40})
+    );
+    assert_eq!(
+        hosts[2],
+        json!({"host":"quiet-host","machine_ids":["quiet"],
+            "hit_writes":0,"hit_failed":0,
+            "use_writes":0,"use_already":0,"use_untagged":0,
+            "mark_wrong":0,"mark_wrong_unchanged":0,"mark_wrong_untagged":0,
+            "review_runs":0,"candidates":0,"components":0,"use_rows_read":0})
+    );
+    let text = render_report(&v, false);
+    assert!(
+        text.contains("forgetting（最近 7 天）\n\nhost-one  (m1)\n  hit_writes 5  hit_failed 1  use_writes 2  use_already 1  use_untagged 1  mark_wrong 2  mark_wrong_unchanged 1  mark_wrong_untagged 1  review_runs 2  candidates 5  components 3  use_rows_read 120\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("host-two  (m2)\n  use_writes 1  review_runs 1  candidates 2  components 1  use_rows_read 40\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("quiet-host  (quiet)\n  這段期間沒有 forgetting 列"),
+        "{text}"
+    );
+    let (_t2, mut fresh) = store();
+    let empty = report(&mut fresh, &inputs(now)).unwrap();
+    assert_eq!(empty["forgetting"], json!({"days":7,"total":0,"hosts":[]}));
+    assert!(render_report(&empty, false)
+        .contains("forgetting（最近 7 天）\n這段期間沒有 forgetting 列"));
+}
+
 #[test]
 fn report_first_section_shows_collection_state() {
     let (_t, mut s) = store();
