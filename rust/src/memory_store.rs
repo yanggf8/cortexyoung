@@ -432,6 +432,233 @@ impl Ledger {
             projects,
         })
     }
+
+    /// Whole-system review's one foreground read (2c §7.1/§7.2): every `project_memory` row,
+    /// every lifecycle row and every alias row in three statements of one pipeline — never one
+    /// statement per project — grouped client-side into alias components by union-find over the
+    /// alias rows. The namespace set is the union of the projects in the first two statements
+    /// plus `anchor` (the caller's project, or `GLOBAL_PROJECT` for a `--scope global` review),
+    /// which may hold no rows in either table yet (§7.1 step 1: a lifecycle-only namespace and
+    /// an empty caller are both visible). Each component's bodies are merged and decoded
+    /// separately (`Scope::Whole` per component, the rule every whole read uses), so a decode
+    /// failure is captured per component in its `Err` for the caller to isolate — never thrown
+    /// across components here. The global namespace is its own partition: an alias edge touching
+    /// it is ignored for grouping, since globals are read by scope, not by alias (#20).
+    pub fn read_review_components(
+        &self,
+        anchor: &str,
+    ) -> Result<Vec<ReviewComponent>, LedgerError> {
+        const MEMORY_SQL: &str = "SELECT project, body FROM project_memory";
+        const LIFECYCLE_SQL: &str = "SELECT project, body FROM project_memory_lifecycle";
+        const ALIASES_SQL: &str = "SELECT old_project, new_project FROM project_aliases";
+        let mut stmts = Vec::new();
+        let memory_at = stmts.len();
+        stmts.push(Stmt::new(MEMORY_SQL, vec![]));
+        let lifecycle_at = stmts.len();
+        stmts.push(Stmt::new(LIFECYCLE_SQL, vec![]));
+        let aliases_at = stmts.len();
+        stmts.push(Stmt::new(ALIASES_SQL, vec![]));
+        let results =
+            pipeline_provisioned(&self.db, &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
+        if results.len() != stmts.len() {
+            return Err(LedgerError::Message("missing remote memory result".into()));
+        }
+        let text = |row: &[Cell], index: usize| match row.get(index) {
+            Some(Cell::Text(value)) => Ok(value.clone()),
+            _ => Err(LedgerError::Message("invalid remote memory row".into())),
+        };
+        let mut bodies: Vec<(String, String)> = Vec::new();
+        let mut namespaces: BTreeSet<String> = BTreeSet::new();
+        for row in &results[memory_at].rows {
+            let project = text(row, 0)?;
+            namespaces.insert(project.clone());
+            bodies.push((project, text(row, 1)?));
+        }
+        // Raw lifecycle cells, kept per stored project: a non-text body counts unreadable in
+        // its own component below, exactly as `lifecycle_rows` counts it for one component.
+        let mut lifecycle: Vec<(String, Cell)> = Vec::new();
+        for row in &results[lifecycle_at].rows {
+            let project = text(row, 0)?;
+            namespaces.insert(project.clone());
+            let cell = row.get(1).cloned().unwrap_or(Cell::Null);
+            lifecycle.push((project, cell));
+        }
+        // The §7.1 enumeration proper: projects holding memory or lifecycle rows. Alias
+        // endpoints join the grouping below as connectors, but an alias-only component (no
+        // rows on either side) is not enumerated.
+        let row_projects = namespaces.clone();
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        for row in &results[aliases_at].rows {
+            let old = text(row, 0)?;
+            let new = text(row, 1)?;
+            namespaces.insert(old.clone());
+            namespaces.insert(new.clone());
+            aliases.push((old, new));
+        }
+        namespaces.insert(anchor.to_string());
+
+        // Union-find over the namespace set; the global namespace never merges (§7.1 step 4:
+        // `GLOBAL_PROJECT` is its own partition).
+        let global = global_project();
+        let mut parent: BTreeMap<String, String> =
+            namespaces.iter().map(|p| (p.clone(), p.clone())).collect();
+        fn root(parent: &mut BTreeMap<String, String>, mut p: String) -> String {
+            while parent[&p] != p {
+                let next = parent[&p].clone();
+                parent.insert(p, next.clone());
+                p = next;
+            }
+            p
+        }
+        for (old, new) in &aliases {
+            if old == global || new == global {
+                continue;
+            }
+            let (a, b) = (
+                root(&mut parent, old.clone()),
+                root(&mut parent, new.clone()),
+            );
+            if a != b {
+                let (keep, drop) = if a < b { (a, b) } else { (b, a) };
+                parent.insert(drop, keep);
+            }
+        }
+        let mut by_root: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in &namespaces {
+            let r = root(&mut parent, p.clone());
+            by_root.entry(r).or_default().push(p.clone());
+        }
+        let mut components: Vec<ReviewComponent> = Vec::new();
+        for (rep, mut members) in by_root {
+            members.sort();
+            if !members
+                .iter()
+                .any(|m| row_projects.contains(m) || m == anchor)
+            {
+                continue;
+            }
+            let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+            let component_bodies: Vec<(String, String)> = bodies
+                .iter()
+                .filter(|(project, _)| member_set.contains(project.as_str()))
+                .cloned()
+                .collect();
+            let component_lifecycle: Vec<Cell> = lifecycle
+                .iter()
+                .filter(|(project, _)| member_set.contains(project.as_str()))
+                .map(|(_, cell)| cell.clone())
+                .collect();
+            let data = review_component_data(component_bodies, component_lifecycle);
+            components.push(ReviewComponent {
+                projects: members,
+                representative: rep,
+                data,
+            });
+        }
+        // Deterministic order: the anchor's component first is the caller's business; sorted by
+        // representative here so two runs over one ledger fold in one order.
+        components.sort_by(|a, b| a.representative.cmp(&b.representative));
+        Ok(components)
+    }
+
+    /// The bounded use-row read whole-system review scores from (2c §7.2's stated bound): rows
+    /// for the entries the fold already called due — `entry IN (…)` over the due ids only, never
+    /// a full use-table scan. One pipeline however many chunks (400 ids per statement). Returns
+    /// `(entry, day, kind)` text triples; decoding is `memory_strength`'s job (§3).
+    pub fn read_use_rows(
+        &self,
+        entries: &[String],
+    ) -> Result<Vec<(String, String, String)>, LedgerError> {
+        let mut ids: Vec<&String> = entries.iter().collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stmts: Vec<Stmt> = ids
+            .chunks(400)
+            .map(|chunk| {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT entry, day, kind FROM project_memory_use WHERE entry IN ({placeholders})"
+                );
+                Stmt::new(
+                    &sql,
+                    chunk.iter().map(|id| Cell::Text((*id).clone())).collect(),
+                )
+            })
+            .collect();
+        let results =
+            pipeline_provisioned(&self.db, &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
+        if results.len() != stmts.len() {
+            return Err(LedgerError::Message("missing remote memory result".into()));
+        }
+        let mut rows = Vec::new();
+        for result in &results {
+            for row in &result.rows {
+                let texts = |index: usize| match row.get(index) {
+                    Some(Cell::Text(value)) => Ok(value.clone()),
+                    _ => Err(LedgerError::Message("invalid remote use row".into())),
+                };
+                rows.push((texts(0)?, texts(1)?, texts(2)?));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+/// One alias component of the whole-system review read (2c §7.1): its member project ids, a
+/// representative (the caller's id when the component is the caller's, else the smallest member;
+/// `GLOBAL_PROJECT` for the global partition), and the component's decoded ledger plus lifecycle
+/// events — or the decode error's message when this component alone failed to decode.
+pub struct ReviewComponent {
+    pub projects: Vec<String>,
+    pub representative: String,
+    pub data: Result<ReviewComponentData, String>,
+}
+
+/// A component that decoded: the merged ledger (`Scope::Whole` over its members), its lifecycle
+/// events with the unreadable count, and entry id → the stored project of its winning row (the
+/// `project` review labels items with and §6.5's `--project` commands name).
+pub struct ReviewComponentData {
+    pub ledger: MemoryLedger,
+    pub events: Vec<crate::memory_lifecycle::LifecycleEvent>,
+    pub unreadable: usize,
+    pub entry_projects: HashMap<String, String>,
+}
+
+/// Merge and decode one component's bodies exactly as a per-component read does —
+/// `merge_projected_bodies` dedup by id, then `ledger_from_bodies(.., Scope::Whole)` — with the
+/// alias hint on the failures that carry one. Any failure is this component's `Err` string;
+/// the caller isolates it unless the component is its own (§7.1 step 1).
+fn review_component_data(
+    bodies: Vec<(String, String)>,
+    lifecycle: Vec<Cell>,
+) -> Result<ReviewComponentData, String> {
+    let merged = merge_projected_bodies(bodies).map_err(with_alias_hint)?;
+    let body_strings: Vec<String> = merged.iter().map(|(_, body)| body.clone()).collect();
+    let ledger = ledger_from_bodies(body_strings, Scope::Whole).map_err(with_alias_hint)?;
+    let mut entry_projects = HashMap::new();
+    for (stored, body) in &merged {
+        let entry: MemoryEntry =
+            serde_json::from_str(body).map_err(|e| format!("invalid remote memory row: {e}"))?;
+        entry_projects.insert(entry.id, stored.clone());
+    }
+    let mut texts = Vec::new();
+    let mut not_text = 0;
+    for cell in lifecycle {
+        match cell {
+            Cell::Text(body) => texts.push(body),
+            _ => not_text += 1,
+        }
+    }
+    let (events, unreadable) = crate::memory_lifecycle::decode_rows(&texts);
+    Ok(ReviewComponentData {
+        ledger,
+        events,
+        unreadable: unreadable + not_text,
+        entry_projects,
+    })
 }
 
 /// `read_with_lifecycle`'s answer, and what the read cost: the `project_memory` rows returned

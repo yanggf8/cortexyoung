@@ -4994,13 +4994,18 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             usage.project_id = cort::memory_store::project(&root).ok();
             let report = cort::lifecycle_store::review_scoped(&root, all, review_scope)
                 .map_err(|e| lifecycle_error("review", e))?;
-            // #20 §11: the review usage row gains the global due count when the global
-            // namespace contributed (and the filter, when it was named). Whole-system
-            // `components` is 2c t4's enumeration field, not this ticket's.
+            // #20 §11 + 2c §9: the review usage row gains the global due count when the global
+            // namespace contributed (and the filter, when it was named), plus whole-system
+            // `candidates`, `components` and `use_rows_read` — counts only, never text.
             {
                 let mut row = json!({"v":1,"verb":"review"});
                 if let Some(n) = report["globals_due"].as_u64() {
                     row["globals_due"] = json!(n);
+                }
+                for field in ["candidates", "components", "use_rows_read"] {
+                    if let Some(n) = report[field].as_u64() {
+                        row[field] = json!(n);
+                    }
                 }
                 if scope.is_some() {
                     row["scope"] = json!("global");

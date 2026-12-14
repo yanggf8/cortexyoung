@@ -1082,10 +1082,14 @@ fn review_all_adds_hidden_superseded_orphans() {
     let dropped = hidden.iter().find(|h| h["id"] == "bbbbbbb1f0").unwrap();
     assert_eq!(dropped["state"], "dropped");
     assert!(dropped.get("quote").is_none());
-    assert_eq!(v["superseded"], json!([{"id":"ccccccc1f0","events":1}]));
+    // Whole-system review labels every `--all` section with its component project (§7.1).
+    assert_eq!(
+        v["superseded"],
+        json!([{"id":"ccccccc1f0","events":1,"project":f.project()}])
+    );
     assert_eq!(
         v["orphans"],
-        json!([{"id":"orph0001","kind":"archive","entry":"nosuchentry"}])
+        json!([{"id":"orph0001","kind":"archive","entry":"nosuchentry","project":f.project()}])
     );
     let lean = render_review_lean(&v);
     for prefix in ["hidden\t", "superseded\t", "orphan\t"] {
@@ -1934,4 +1938,248 @@ fn use_keys_the_row_by_the_entrys_own_project_alias_sibling_and_global() {
     assert!(rows
         .iter()
         .any(|r| r.0 == g && r.1 == "ddddddd4aa" && r.3 == "use"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2c t4: whole-system review — enumeration over every namespace, per-component decode
+// isolation, pre-freeze due_at order with display-only scores. Temp transport only.
+// ---------------------------------------------------------------------------------------------
+
+fn seed_use(f: &Fixture, project: &str, entry: &str, at_ns: i128, kind: &str) {
+    let day = cort::memory_tiers::utc_iso(at_ns)[..10].to_string();
+    f.query(&format!(
+        "INSERT INTO project_memory_use VALUES ('{project}', '{entry}', '{day}', '{kind}')"
+    ));
+}
+
+#[test]
+fn whole_system_review_lists_third_project_dues_once_with_project_commands() {
+    let f = Fixture::enabled();
+    let third = "c".repeat(64);
+    let sibling = "d".repeat(64);
+    f.lifecycle_under(&third, "ton000001", "on", None, f.now - 30 * DAY);
+    // An aliased sibling of the third project: one component, folded once (a11).
+    f.query(&format!(
+        "INSERT INTO project_aliases VALUES ('{sibling}', '{third}', 'now', 'test')"
+    ));
+    f.entry_under(
+        &third,
+        "33333331f0",
+        "k-third",
+        "plain third claim",
+        f.now - 70 * DAY,
+    );
+    f.entry_under(
+        &sibling,
+        "44444441f0",
+        "k-sibling",
+        "plain sibling claim",
+        f.now - 20 * DAY,
+    );
+    let v = review(&f, false);
+    let got = ids(&v, "items");
+    assert_eq!(got.iter().filter(|i| *i == "33333331f0").count(), 1, "{v}");
+    assert_eq!(got.iter().filter(|i| *i == "44444441f0").count(), 1, "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 1, "{v}");
+    assert_eq!(v["counts"]["short_term_expired"], 1, "{v}");
+    let items = v["items"].as_array().unwrap();
+    let third_item = items.iter().find(|i| i["id"] == "33333331f0").unwrap();
+    assert_eq!(third_item["project"], third);
+    assert_eq!(
+        third_item["commands"],
+        json!([format!("cort memory archive 33333331 --project {third}")])
+    );
+    assert_eq!(third_item["forgetting_candidate"], true);
+    assert_eq!(third_item["score_basis"], "unmeasured");
+    assert_eq!(third_item["score"], 0.0);
+    assert!(third_item["last_activity_utc"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
+    let sibling_item = items.iter().find(|i| i["id"] == "44444441f0").unwrap();
+    assert_eq!(sibling_item["project"], sibling);
+    assert_eq!(
+        sibling_item["commands"][0],
+        format!("cort memory promote 44444441 --project {sibling}")
+    );
+    // One component for the alias pair, tallied under its smallest member.
+    let tally = &v["counts_by_project"][&third];
+    assert_eq!(tally["enabled"], true, "{v}");
+    assert_eq!(tally["counts"]["forgetting_candidate"], 1);
+    assert_eq!(tally["counts"]["short_term_expired"], 1);
+    assert!(v["components"].as_u64().unwrap() >= 2, "{v}");
+    // The printed settling command runs as printed, from this foreign root.
+    f.act_scope(Verb::Archive, "33333331", none(), None, stored(&third))
+        .unwrap();
+    let again = review(&f, false);
+    assert!(!ids(&again, "items").contains(&"33333331f0".to_string()));
+}
+
+#[test]
+fn whole_system_review_isolates_corrupt_third_component_but_caller_corruption_aborts() {
+    let f = Fixture::enabled();
+    f.due("ddddddd9f0");
+    let corrupt = "e".repeat(64);
+    f.query(&format!(
+        "INSERT INTO project_memory VALUES ('{corrupt}', 'badentry01', 'not json')"
+    ));
+    let v = review(&f, false);
+    assert_eq!(ids(&v, "items"), ["ddddddd9f0"], "{v}");
+    let unreadable = v["unreadable_components"].as_array().unwrap();
+    assert_eq!(unreadable.len(), 1, "{v}");
+    assert_eq!(unreadable[0]["project"], corrupt);
+    assert!(
+        unreadable[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid remote memory row"),
+        "{v}"
+    );
+    assert_eq!(v["counts_by_project"][&corrupt]["unreadable"], true);
+
+    // The caller's own corrupt component still aborts, exactly as a caller-scoped read did.
+    f.query(&format!(
+        "INSERT INTO project_memory VALUES ('{}', 'badentry02', 'not json')",
+        f.project()
+    ));
+    match review_with(f.root(), &f.ledger, false, f.now) {
+        Err(LedgerError::Message(m)) => {
+            assert!(m.contains("invalid remote memory row"), "{m}")
+        }
+        other => panic!("expected the caller-corrupt review to abort, got {other:?}"),
+    }
+}
+
+#[test]
+fn whole_system_review_enumerates_lifecycle_only_project() {
+    let f = Fixture::enabled();
+    // No memory rows at all: invisible to a `project_memory`-only enumeration (§7.1 step 1).
+    let lifeonly = "f".repeat(64);
+    f.lifecycle_under(&lifeonly, "lon000001", "on", None, f.now - 30 * DAY);
+    f.lifecycle_under(
+        &lifeonly,
+        "lor000001",
+        "archive",
+        Some("nosuchentry"),
+        f.now - DAY,
+    );
+    let v = review(&f, true);
+    let tally = &v["counts_by_project"][&lifeonly];
+    assert_eq!(tally["enabled"], true, "{v}");
+    assert_eq!(tally["entries"], 0, "{v}");
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(
+        v["orphans"],
+        json!([{"id":"lor000001","kind":"archive","entry":"nosuchentry","project":lifeonly}])
+    );
+}
+
+#[test]
+fn whole_system_review_disabled_third_project_gives_no_dues_but_what_if_counts() {
+    let f = Fixture::enabled();
+    let third = "a".repeat(64);
+    f.entry_under(
+        &third,
+        "11111119f0",
+        "k-third-off",
+        "plain claim",
+        f.now - 70 * DAY,
+    );
+    let v = review(&f, false);
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 0, "{v}");
+    let tally = &v["counts_by_project"][&third];
+    assert_eq!(tally["enabled"], false, "{v}");
+    assert_eq!(tally["what_if"], true, "{v}");
+    assert_eq!(tally["counts"]["forgetting_candidate"], 1, "{v}");
+}
+
+#[test]
+fn whole_system_review_orders_by_due_at_not_score_and_shows_unmeasured_score() {
+    let f = Fixture::enabled();
+    // Due earlier (-40d) but scored high (used yesterday); due later (-10d), never used.
+    // Pre-freeze order is due_at (A3): score order would reverse these two.
+    f.entry("aaaaaaa9f0", "k-old-used", "plain claim", f.now - 100 * DAY);
+    seed_use(&f, &f.project(), "aaaaaaa9f0", f.now - DAY, "use");
+    f.entry("bbbbbbb9f0", "k-new-quiet", "plain claim", f.now - 70 * DAY);
+    let v = review(&f, false);
+    assert_eq!(ids(&v, "items"), ["aaaaaaa9f0", "bbbbbbb9f0"], "{v}");
+    let items = v["items"].as_array().unwrap();
+    let used = &items[0];
+    let quiet = &items[1];
+    let yesterday = cort::memory_tiers::utc_iso(f.now - DAY)[..10].to_string();
+    assert!(used["score"].as_f64().unwrap() > 0.9, "{used}");
+    assert_eq!(quiet["score"], 0.0);
+    assert_eq!(used["score_basis"], "unmeasured");
+    assert_eq!(quiet["score_basis"], "unmeasured");
+    assert_eq!(v["score_basis"], "unmeasured");
+    assert!(
+        used["last_used_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&yesterday),
+        "{used}"
+    );
+    assert!(
+        used["last_activity_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&yesterday),
+        "{used}"
+    );
+    assert!(quiet.get("last_used_utc").is_none(), "{quiet}");
+    assert!(quiet.get("last_hit_utc").is_none(), "{quiet}");
+    // The used entry is vetoed out of candidacy; the quiet one is the candidate (a10/a12).
+    assert_eq!(used["forgetting_candidate"], false);
+    assert_eq!(quiet["forgetting_candidate"], true);
+    assert_eq!(v["candidates"], 1);
+    let lean = render_review_lean(&v);
+    assert!(lean.contains(" score_basis=unmeasured"), "{lean}");
+}
+
+#[test]
+fn whole_system_review_activity_veto_and_bounded_use_read() {
+    let f = Fixture::enabled();
+    f.entry("ccccc999f0", "k-hit", "plain claim", f.now - 70 * DAY);
+    seed_use(&f, &f.project(), "ccccc999f0", f.now - DAY, "hit");
+    f.entry("ddddd999f0", "k-quiet", "plain claim", f.now - 70 * DAY);
+    // A use row on a not-due entry: the bounded read must not read it (§7.2).
+    f.short("eeeee999f0");
+    seed_use(&f, &f.project(), "eeeee999f0", f.now - DAY, "use");
+    let v = review(&f, false);
+    assert_eq!(ids(&v, "items"), ["ccccc999f0", "ddddd999f0"], "{v}");
+    let items = v["items"].as_array().unwrap();
+    let yesterday = cort::memory_tiers::utc_iso(f.now - DAY)[..10].to_string();
+    assert_eq!(items[0]["state"], "forgetting_candidate");
+    assert_eq!(items[0]["forgetting_candidate"], false, "{v}");
+    assert!(
+        items[0]["last_hit_utc"]
+            .as_str()
+            .unwrap()
+            .starts_with(&yesterday),
+        "{items:?}"
+    );
+    let score = items[0]["score"].as_f64().unwrap();
+    assert!(score > 0.4 && score < 0.6, "one fresh hit: {score}");
+    assert_eq!(items[1]["forgetting_candidate"], true);
+    assert_eq!(v["candidates"], 1);
+    assert_eq!(
+        v["use_rows_read"], 1,
+        "only due entries' rows are read: {v}"
+    );
+    // Reviewing wrote no use rows of its own.
+    assert_eq!(use_rows(&f).len(), 2);
+}
+
+#[test]
+fn whole_system_review_excludes_wrong_entries_from_dues() {
+    let f = Fixture::enabled();
+    f.entry("fffff999f0", "k-wrong", "plain claim", f.now - 70 * DAY);
+    f.act(Verb::Wrong, "fffff999", quoted("never true"), None)
+        .unwrap();
+    let v = review(&f, false);
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["counts"]["wrong"], 1, "{v}");
+    assert_eq!(v["candidates"], 0, "{v}");
+    assert_eq!(v["use_rows_read"], 0, "{v}");
 }

@@ -15,6 +15,10 @@ use crate::memory_lifecycle::{
 use crate::memory_store::{
     execute_provisioned, outcome_unknown, project, resolve_one, Ledger, LedgerError,
 };
+use crate::memory_strength::{
+    decode_use_rows, is_forgetting_candidate, last_activity, strength, DecodedUse, UseRow,
+    SCORE_BASIS_UNMEASURED,
+};
 use crate::memory_tiers::mentions_user;
 use crate::remind_store::{lean_field, not_recorded, now_ns};
 use crate::remote::Cell;
@@ -715,11 +719,10 @@ pub fn review_scoped(root: &Path, all: bool, scope: ReviewScope) -> Result<Value
     review_with_scope(root, &Ledger::open()?, all, now_ns()?, scope)
 }
 
-/// Which namespaces `cort memory review` lists (#20 §5.3/§6.3, t5): the caller's component
-/// merged with the global namespace's enabled dues (`Caller`, the default), or the global
-/// namespace alone (`Global`, the `--scope global` filter). Whole-system enumeration over
-/// every project is 2c t4's (§6.3's adoption pointer), not this ticket's: no `DISTINCT`
-/// namespace scan happens here, and when 2c t4 lands it generalises the merge below.
+/// Which namespaces `cort memory review` lists: the whole system — every enumerated component
+/// folded once (`Caller`, the default, generalised from #20 t5's caller+global merge by 2c t4;
+/// see `review_with_scope`), or the global namespace alone (`Global`, the `--scope global`
+/// filter).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReviewScope {
     #[default]
@@ -727,180 +730,56 @@ pub enum ReviewScope {
     Global,
 }
 
-/// One namespace's review, before any merge: the shape today's caller-scoped `review_with`
-/// computed for the caller's project, parameterised by the namespace it read. `due` items
-/// carry their numeric `due_at` beside the JSON so two namespaces merge in the one due order
-/// without re-parsing the rendered timestamps.
-struct NamespaceReview {
+/// One due item before scoring: the rendered JSON beside the entry and its fold state, so
+/// `memory_strength` (the one scoring owner, §3) can add score, `last_activity` and the
+/// candidacy flag from the same trail in one place.
+struct DueItem {
+    due_at: i128,
+    item: Value,
+    entry: MemoryEntry,
+    state_entry: crate::memory_lifecycle::EntryState,
+}
+
+/// One component's review, before the merge: counts over its fold (what-if when disabled and
+/// counted that way), its due items when it contributes to the queue, and its `--all` sections.
+struct ComponentReview {
+    projects: Vec<String>,
     enabled: bool,
     epoch_ns: Option<i128>,
     counts: serde_json::Map<String, Value>,
-    due: Vec<(i128, Value)>,
+    due: Vec<DueItem>,
     hidden: Vec<Value>,
     superseded: Vec<Value>,
     orphans: Vec<Value>,
     unreadable: usize,
-    entries: usize,
     what_if: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn review_namespace(
-    ledger: &Ledger,
-    project_id: &str,
-    all: bool,
-    now_ns: i128,
-    what_if_if_disabled: bool,
-    global: bool,
-) -> Result<NamespaceReview, LedgerError> {
-    let (data, rows) = ledger.read_with_lifecycle(project_id)?;
-    let unreadable = rows.unreadable;
-    let mut view = fold(&data, rows.events.clone(), unreadable, now_ns, None);
-    let enabled = view.enabled;
-    let what_if = !enabled && what_if_if_disabled;
-    if what_if {
-        view = fold(&data, rows.events, unreadable, now_ns, Some(now_ns));
-    }
-    let entries = active_entries(&data);
-    let mut counts = serde_json::Map::new();
-    for state in STATES {
-        let n = entries
-            .iter()
-            .filter(|e| view.entries.get(&e.id).is_some_and(|s| s.state == state))
-            .count();
-        counts.insert(state.as_str().to_string(), json!(n));
-    }
-    let recorded_utc = |entry: &MemoryEntry| {
-        crate::memory_tiers::parse_recorded_ns(&entry.recorded_at).map(crate::memory_tiers::utc_iso)
-    };
-    let label_global = |item: &mut Value, entry: &MemoryEntry| {
-        if global {
-            item["scope"] = json!("global");
-            if let Some(origin) = &entry.origin_project {
-                item["origin_project"] = json!(origin);
-            }
-        }
-    };
-    let mut due_raw: Vec<(i128, &MemoryEntry, State)> = entries
-        .iter()
-        .filter_map(|e| {
-            let s = view.entries.get(&e.id)?;
-            s.state
-                .is_due()
-                .then(|| (s.due_at_ns.unwrap_or(i128::MAX), *e, s.state))
-        })
-        .collect();
-    due_raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    let due: Vec<(i128, Value)> = due_raw
-        .iter()
-        .map(|(due_at, entry, state)| {
-            let mut item = json!({
-                "id": entry.id,
-                "key": entry.key,
-                "claim": entry.claim,
-                "state": state.as_str(),
-                "mentions_user": mentions_user(&entry.key, &entry.claim),
-                "id_ref": id_ref(&data, &entry.id),
-                "commands": if enabled {
-                    commands(&id_ref(&data, &entry.id), entry, *state, global)
-                } else {
-                    Vec::new()
-                },
-            });
-            label_global(&mut item, entry);
-            if let Some(at) = recorded_utc(entry) {
-                item["recorded_at_utc"] = json!(at);
-            }
-            if *due_at != i128::MAX {
-                item["due_at_utc"] = json!(crate::memory_tiers::utc_iso(*due_at));
-            }
-            (*due_at, item)
-        })
-        .collect();
-    let (mut hidden, mut superseded, mut orphans) = (Vec::new(), Vec::new(), Vec::new());
-    if all {
-        let mut hidden_entries: Vec<&MemoryEntry> = entries
-            .iter()
-            .copied()
-            .filter(|e| view.entries.get(&e.id).is_some_and(|s| s.state.is_hidden()))
-            .collect();
-        hidden_entries.sort_by(|a, b| a.id.cmp(&b.id));
-        hidden = hidden_entries
-            .iter()
-            .filter_map(|entry| {
-                let s = view.entries.get(&entry.id)?;
-                let mut item = json!({"id": entry.id, "id_ref": id_ref(&data, &entry.id), "key": entry.key, "state": s.state.as_str()});
-                label_global(&mut item, entry);
-                if let Some(at) = recorded_utc(entry) {
-                    item["recorded_at_utc"] = json!(at);
-                }
-                if let Some(last) = last_applied_release(s.state, &s.history) {
-                    for (field, value) in [
-                        ("quote", &last.quote),
-                        ("superseded_by", &last.superseded_by),
-                        ("note", &last.note),
-                    ] {
-                        if let Some(v) = value {
-                            item[field] = json!(v);
-                        }
-                    }
-                }
-                Some(item)
-            })
-            .collect::<Vec<_>>();
-        superseded = view
-            .superseded
-            .iter()
-            .map(|(id, events)| {
-                let mut item = json!({"id": id, "events": events.len()});
-                if global {
-                    item["scope"] = json!("global");
-                }
-                item
-            })
-            .collect::<Vec<_>>();
-        orphans = view
-            .orphans
-            .iter()
-            .map(|e| {
-                let mut orphan = json!({"id": e.id, "kind": kind_name(e.kind)});
-                if global {
-                    orphan["scope"] = json!("global");
-                }
-                if let Some(entry) = &e.entry {
-                    orphan["entry"] = json!(entry);
-                }
-                orphan
-            })
-            .collect::<Vec<_>>();
-    }
-    Ok(NamespaceReview {
-        enabled,
-        epoch_ns: view.epoch_ns,
-        counts,
-        due,
-        hidden,
-        superseded,
-        orphans,
-        unreadable,
-        entries: data.entries.len(),
-        what_if,
-    })
+    included: bool,
 }
 
 /// What is due for review, and how to settle each item. Read-only. A project whose lifecycle is
 /// off answers `lifecycle: "off"` with a what-if: the fold with the epoch set to `now_ns` and
 /// every existing event applied, which is what `cort memory lifecycle on` would place today.
 ///
-/// `ReviewScope::Caller` (the default) adds the global namespace's *enabled* dues to the
-/// caller's queue (#20 §6.3 steps 4–5, the review twin of t4's weekend line): each global
-/// item labelled `scope: "global"` with its `origin_project` and `--scope global` settling
-/// commands, merged in the one `(due_at, id)` order. A disabled global namespace contributes
-/// nothing — no what-if dues from beside the caller; the caller's own what-if survives as
-/// today. With no global entries the answer is byte-identical to the caller-only review.
-/// `ReviewScope::Global` lists the global namespace alone, its off state keeping the
-/// caller's what-if posture for the named namespace. Enumeration of every other project is
-/// 2c t4's, adopted by reference (§6.3); this function reads exactly two namespaces.
+/// Whole-system since 2c t4 (spec §7): the default scope enumerates every namespace in
+/// `project_memory` ∪ `project_memory_lifecycle` plus the caller's project, groups them into
+/// alias components and folds each once, so every due entry appears exactly once across the
+/// ledger. Enabled components contribute dues; a disabled non-caller component contributes
+/// none (its what-if tally rides in `counts_by_project`), while the caller's own component
+/// keeps the what-if behaviour above. A component whose ledger fails to decode is isolated in
+/// `unreadable_components` — unless it is the caller's own, which fails the review exactly as
+/// the caller-scoped review did. The global namespace is its own component: items labelled
+/// `scope: "global"` with `origin_project` and `--scope global` commands, counted in
+/// `globals_due` when it holds entries. `ReviewScope::Global` lists the global component alone,
+/// its off state keeping the caller's what-if posture for the named namespace.
+///
+/// Pre-freeze (A3, spec §4.2/§5.2): the queue merges in the one 1a `(due_at, id)` order and the
+/// score never orders it; each due item carries its unmeasured `score`, `last_activity_utc`,
+/// the told-apart `last_used_utc`/`last_hit_utc` channels when they fired, and the
+/// `forgetting_candidate` flag — time-due plus the activity veto, computed by
+/// `memory_strength` with `theta: None`, so a recently hit/used entry is present but flagged
+/// not-a-candidate. Use rows are read only for due entries (§7.2's bound) and counted in
+/// `use_rows_read`; nothing is written. The SessionStart weekend line is unchanged (§7.3):
+/// it still counts caller + global only.
 pub fn review_with(
     root: &Path,
     ledger: &Ledger,
@@ -918,61 +797,406 @@ pub fn review_with_scope(
     scope: ReviewScope,
 ) -> Result<Value, LedgerError> {
     let global_id = crate::memory_store::global_project();
-    let (base, globals_due, scoped_global) = match scope {
-        ReviewScope::Global => {
-            let ns = review_namespace(ledger, global_id, all, now_ns, true, true)?;
-            let due = ns.due.len();
-            (ns, Some(due), true)
-        }
-        ReviewScope::Caller => {
-            let caller = review_namespace(ledger, &project(root)?, all, now_ns, true, false)?;
-            let global = review_namespace(ledger, global_id, all, now_ns, false, true)?;
-            let due = global.due.len();
-            let globals_due = (global.entries > 0).then_some(due);
-            let mut merged = caller;
-            for (state, n) in &global.counts {
-                let current = merged.counts[state.as_str()].as_u64().unwrap_or(0);
-                merged.counts[state.as_str()] = json!(current + n.as_u64().unwrap_or(0));
-            }
-            merged.due.extend(global.due);
-            merged.due.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str()))
-            });
-            merged.hidden.extend(global.hidden);
-            merged
-                .hidden
-                .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            merged.superseded.extend(global.superseded);
-            merged.orphans.extend(global.orphans);
-            merged.unreadable += global.unreadable;
-            (merged, globals_due, false)
-        }
+    let anchor = match scope {
+        ReviewScope::Global => global_id.to_string(),
+        ReviewScope::Caller => project(root)?,
     };
-    let items: Vec<Value> = base.due.into_iter().map(|(_, item)| item).collect();
-    let mut out = json!({
-        "lifecycle": if base.enabled { "on" } else { "off" },
-        "epoch_utc": base.epoch_ns.map(crate::memory_tiers::utc_iso),
-        "counts": base.counts,
-        "items": items,
+    let components = ledger.read_review_components(&anchor)?;
+    let recorded_utc = |entry: &MemoryEntry| {
+        crate::memory_tiers::parse_recorded_ns(&entry.recorded_at).map(crate::memory_tiers::utc_iso)
+    };
+
+    let mut reviews: Vec<ComponentReview> = Vec::new();
+    let mut unreadable_components: Vec<Value> = Vec::new();
+    let mut counts_by_project = serde_json::Map::new();
+    let mut globals_due: Option<usize> = None;
+
+    for component in components {
+        // The display representative: the anchor's own id for the anchor component, else the
+        // smallest member (the global partition's only member is `GLOBAL_PROJECT` itself).
+        let representative = if component.projects.iter().any(|p| p == &anchor) {
+            anchor.clone()
+        } else {
+            component
+                .projects
+                .iter()
+                .min()
+                .cloned()
+                .unwrap_or_else(|| component.representative.clone())
+        };
+        let is_anchor = component.projects.iter().any(|p| p == &anchor);
+        let is_global = component.projects.iter().any(|p| p == global_id);
+        if scope == ReviewScope::Global && !is_global {
+            continue;
+        }
+        let data = match component.data {
+            Ok(data) => data,
+            Err(message) => {
+                // Decode isolation (§7.1 step 1): a foreign component never aborts the
+                // review; the anchor component (caller's own, or the named global namespace)
+                // still does, exactly as a caller-scoped read of it would today.
+                if is_anchor {
+                    return Err(LedgerError::Message(message));
+                }
+                let first_line = message.lines().next().unwrap_or(&message).to_string();
+                unreadable_components.push(json!({
+                    "project": representative,
+                    "projects": component.projects,
+                    "error": first_line,
+                }));
+                counts_by_project.insert(
+                    representative,
+                    json!({
+                        "projects": component.projects,
+                        "unreadable": true,
+                        "error": first_line,
+                    }),
+                );
+                continue;
+            }
+        };
+        let mut view = fold(
+            &data.ledger,
+            data.events.clone(),
+            data.unreadable,
+            now_ns,
+            None,
+        );
+        let enabled = view.enabled;
+        // Included in the queue: the anchor component always (its what-if when off), every
+        // other component only when enabled (§7.1 step 3). A disabled non-anchor component is
+        // still folded under the what-if epoch so `counts_by_project` can tally it.
+        let included = is_anchor || enabled;
+        let what_if = !enabled && is_anchor;
+        if !enabled {
+            view = fold(
+                &data.ledger,
+                data.events,
+                data.unreadable,
+                now_ns,
+                Some(now_ns),
+            );
+        }
+        let entries = active_entries(&data.ledger);
+        let mut counts = serde_json::Map::new();
+        for state in STATES {
+            let n = entries
+                .iter()
+                .filter(|e| view.entries.get(&e.id).is_some_and(|s| s.state == state))
+                .count();
+            counts.insert(state.as_str().to_string(), json!(n));
+        }
+        counts_by_project.insert(
+            representative.clone(),
+            json!({
+                "projects": component.projects,
+                "enabled": enabled,
+                "what_if": !enabled,
+                "entries": data.ledger.entries.len(),
+                "lifecycle_unreadable": data.unreadable,
+                "counts": counts.clone(),
+            }),
+        );
+        let stored_project = |id: &str| {
+            data.entry_projects
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| representative.clone())
+        };
+        let mut due: Vec<DueItem> = Vec::new();
+        if included {
+            let mut due_raw: Vec<(i128, &MemoryEntry, State)> = entries
+                .iter()
+                .filter_map(|e| {
+                    let s = view.entries.get(&e.id)?;
+                    s.state
+                        .is_due()
+                        .then(|| (s.due_at_ns.unwrap_or(i128::MAX), *e, s.state))
+                })
+                .collect();
+            due_raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            due = due_raw
+                .iter()
+                .map(|(due_at, entry, state)| {
+                    let stored = stored_project(&entry.id);
+                    // §6.5: bare commands inside the caller's component, `--scope global` for
+                    // globals, `--project <stored-id>` verbatim for every other component —
+                    // runnable as printed from any project.
+                    let suffix = if is_global {
+                        " --scope global".to_string()
+                    } else if is_anchor {
+                        String::new()
+                    } else {
+                        format!(" --project {stored}")
+                    };
+                    let mut item = json!({
+                        "id": entry.id,
+                        "key": entry.key,
+                        "claim": entry.claim,
+                        "state": state.as_str(),
+                        "mentions_user": mentions_user(&entry.key, &entry.claim),
+                        "id_ref": id_ref(&data.ledger, &entry.id),
+                        "project": stored,
+                        "commands": if enabled {
+                            commands(&id_ref(&data.ledger, &entry.id), entry, *state, &suffix)
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                    if is_global {
+                        item["scope"] = json!("global");
+                        if let Some(origin) = &entry.origin_project {
+                            item["origin_project"] = json!(origin);
+                        }
+                    }
+                    if let Some(at) = recorded_utc(entry) {
+                        item["recorded_at_utc"] = json!(at);
+                    }
+                    if *due_at != i128::MAX {
+                        item["due_at_utc"] = json!(crate::memory_tiers::utc_iso(*due_at));
+                    }
+                    let state_entry = view.entries.get(&entry.id).cloned().unwrap_or(
+                        crate::memory_lifecycle::EntryState {
+                            state: *state,
+                            due_at_ns: Some(*due_at),
+                            history: Vec::new(),
+                        },
+                    );
+                    DueItem {
+                        due_at: *due_at,
+                        item,
+                        entry: (*entry).clone(),
+                        state_entry,
+                    }
+                })
+                .collect();
+        }
+        let (mut hidden, mut superseded, mut orphans) = (Vec::new(), Vec::new(), Vec::new());
+        if all && included {
+            let mut hidden_entries: Vec<&MemoryEntry> = entries
+                .iter()
+                .copied()
+                .filter(|e| view.entries.get(&e.id).is_some_and(|s| s.state.is_hidden()))
+                .collect();
+            hidden_entries.sort_by(|a, b| a.id.cmp(&b.id));
+            hidden = hidden_entries
+                .iter()
+                .filter_map(|entry| {
+                    let s = view.entries.get(&entry.id)?;
+                    let mut item = json!({"id": entry.id, "id_ref": id_ref(&data.ledger, &entry.id), "key": entry.key, "state": s.state.as_str(), "project": stored_project(&entry.id)});
+                    if is_global {
+                        item["scope"] = json!("global");
+                        if let Some(origin) = &entry.origin_project {
+                            item["origin_project"] = json!(origin);
+                        }
+                    }
+                    if let Some(at) = recorded_utc(entry) {
+                        item["recorded_at_utc"] = json!(at);
+                    }
+                    if let Some(last) = last_applied_release(s.state, &s.history) {
+                        for (field, value) in [
+                            ("quote", &last.quote),
+                            ("superseded_by", &last.superseded_by),
+                            ("note", &last.note),
+                        ] {
+                            if let Some(v) = value {
+                                item[field] = json!(v);
+                            }
+                        }
+                    }
+                    Some(item)
+                })
+                .collect::<Vec<_>>();
+            superseded = view
+                .superseded
+                .iter()
+                .map(|(id, events)| {
+                    let mut item =
+                        json!({"id": id, "events": events.len(), "project": representative});
+                    if is_global {
+                        item["scope"] = json!("global");
+                    }
+                    item
+                })
+                .collect::<Vec<_>>();
+            orphans = view
+                .orphans
+                .iter()
+                .map(|e| {
+                    let mut orphan =
+                        json!({"id": e.id, "kind": kind_name(e.kind), "project": representative});
+                    if is_global {
+                        orphan["scope"] = json!("global");
+                    }
+                    if let Some(entry) = &e.entry {
+                        orphan["entry"] = json!(entry);
+                    }
+                    orphan
+                })
+                .collect::<Vec<_>>();
+        }
+        if is_global && (scope == ReviewScope::Global || !data.ledger.entries.is_empty()) {
+            // The scoped review always names its count; the default review names it when the
+            // global namespace holds entries at all (#20 t5's rule, preserved).
+            globals_due = Some(due.len());
+        }
+        reviews.push(ComponentReview {
+            projects: component.projects,
+            enabled,
+            epoch_ns: view.epoch_ns,
+            counts,
+            due,
+            hidden,
+            superseded,
+            orphans,
+            unreadable: data.unreadable,
+            what_if,
+            included,
+        });
+    }
+
+    // Bounded use read (§7.2): only the due entries just folded need scores and trails.
+    // A failure here fails the review (§3's review posture) — no partial queue as whole.
+    let due_ids: Vec<String> = reviews
+        .iter()
+        .flat_map(|r| r.due.iter().map(|d| d.entry.id.clone()))
+        .collect();
+    let raw_use = ledger.read_use_rows(&due_ids)?;
+    let use_rows_read = raw_use.len();
+    let use_refs: Vec<UseRow<'_>> = raw_use
+        .iter()
+        .map(|(entry, day, kind)| UseRow { entry, day, kind })
+        .collect();
+    let (decoded, use_unreadable) = decode_use_rows(&use_refs);
+    let mut trails: std::collections::HashMap<String, Vec<DecodedUse>> =
+        std::collections::HashMap::new();
+    for row in decoded {
+        trails.entry(row.entry.clone()).or_default().push(row);
+    }
+    let empty_trail: Vec<DecodedUse> = Vec::new();
+    let mut candidates = 0usize;
+    for review in &mut reviews {
+        for due_item in &mut review.due {
+            let trail = trails.get(&due_item.entry.id).unwrap_or(&empty_trail);
+            let scored = strength(trail, now_ns);
+            due_item.item["score"] = json!(scored.score);
+            due_item.item["score_basis"] = json!(scored.score_basis.as_str());
+            if let Some(last) = last_activity(&due_item.entry, &due_item.state_entry, trail, now_ns)
+            {
+                due_item.item["last_activity_utc"] = json!(crate::memory_tiers::utc_iso(last));
+            }
+            if let Some(last_use) = scored.last_use_ns {
+                due_item.item["last_used_utc"] = json!(crate::memory_tiers::utc_iso(last_use));
+            }
+            if let Some(last_hit) = scored.last_hit_ns {
+                due_item.item["last_hit_utc"] = json!(crate::memory_tiers::utc_iso(last_hit));
+            }
+            // A3: theta stays inert pre-freeze — time-due plus the activity veto only.
+            let candidate = is_forgetting_candidate(
+                &due_item.entry,
+                &due_item.state_entry,
+                trail,
+                now_ns,
+                None,
+            );
+            if candidate {
+                candidates += 1;
+            }
+            due_item.item["forgetting_candidate"] = json!(candidate);
+        }
+    }
+
+    // The anchor component speaks for the top-level lifecycle/epoch, as the caller's project
+    // did before whole-system review (and the global namespace does under `--scope global`).
+    let (anchor_enabled, anchor_epoch_ns, anchor_what_if) = {
+        let anchor_review = reviews
+            .iter()
+            .find(|r| r.projects.iter().any(|p| p == &anchor))
+            .expect("the anchor namespace is always enumerated");
+        (
+            anchor_review.enabled,
+            anchor_review.epoch_ns,
+            anchor_review.what_if,
+        )
+    };
+    let mut counts = serde_json::Map::new();
+    for state in STATES {
+        counts.insert(state.as_str().to_string(), json!(0));
+    }
+    let mut merged_due: Vec<(i128, Value)> = Vec::new();
+    let mut hidden: Vec<Value> = Vec::new();
+    let mut superseded: Vec<Value> = Vec::new();
+    let mut orphans: Vec<Value> = Vec::new();
+    let mut lifecycle_unreadable = 0usize;
+    for review in reviews {
+        if !review.included {
+            continue;
+        }
+        for state in STATES {
+            let key = state.as_str();
+            let current = counts[key].as_u64().unwrap_or(0);
+            let add = review.counts[key].as_u64().unwrap_or(0);
+            counts[key] = json!(current + add);
+        }
+        merged_due.extend(review.due.into_iter().map(|d| (d.due_at, d.item)));
+        hidden.extend(review.hidden);
+        superseded.extend(review.superseded);
+        orphans.extend(review.orphans);
+        lifecycle_unreadable += review.unreadable;
+    }
+    // One queue, one order (A3): 1a `(due_at, id)` across every included component; the score
+    // is display-only pre-freeze and never reorders this.
+    merged_due.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str()))
     });
-    if scoped_global {
+    hidden.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    superseded.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    orphans.sort_by(|a, b| {
+        a["id"]
+            .as_str()
+            .cmp(&b["id"].as_str())
+            .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
+    });
+    let items: Vec<Value> = merged_due.into_iter().map(|(_, item)| item).collect();
+    let components_folded = counts_by_project
+        .values()
+        .filter(|v| v.get("unreadable").is_none())
+        .count();
+    let mut out = json!({
+        "lifecycle": if anchor_enabled { "on" } else { "off" },
+        "epoch_utc": anchor_epoch_ns.map(crate::memory_tiers::utc_iso),
+        "counts": counts,
+        "items": items,
+        "score_basis": crate::memory_strength::SCORE_BASIS_UNMEASURED,
+        "use_rows_read": use_rows_read,
+        "candidates": candidates,
+        "components": components_folded,
+        "counts_by_project": counts_by_project,
+    });
+    if scope == ReviewScope::Global {
         out["scope"] = json!("global");
     }
     if let Some(due) = globals_due {
         out["globals_due"] = json!(due);
     }
-    if base.what_if {
+    if use_unreadable > 0 {
+        out["use_unreadable"] = json!(use_unreadable);
+    }
+    if !unreadable_components.is_empty() {
+        out["unreadable_components"] = json!(unreadable_components);
+    }
+    if anchor_what_if {
         out["what_if"] = json!(
             "epoch = now: what `cort memory lifecycle on` would place today; nothing is switched on or written"
         );
     }
     if all {
-        out["hidden"] = json!(base.hidden);
-        out["superseded"] = json!(base.superseded);
-        out["orphans"] = json!(base.orphans);
+        out["hidden"] = json!(hidden);
+        out["superseded"] = json!(superseded);
+        out["orphans"] = json!(orphans);
     }
-    Ok(with_unreadable(out, base.unreadable))
+    Ok(with_unreadable(out, lifecycle_unreadable))
 }
 
 /// What an `archive`/`drop` command names an entry by: the 8-character prefix when the id is
@@ -1021,12 +1245,11 @@ fn last_applied_release(state: State, history: &[LifecycleEvent]) -> Option<&Lif
 }
 
 /// The commands that settle an item, complete and runnable apart from the two placeholders
-/// (`<id>`, `<the user's words>`) an entry that mentions the user needs filled in. A global
-/// item's commands carry `--scope global` (#20 §5.3: once the sugar exists it is what
-/// `commands()` prints — the same binding as `--project <GLOBAL_PROJECT>` by the resolution
-/// order, runnable as printed from any project).
-fn commands(id8: &str, entry: &MemoryEntry, state: State, global: bool) -> Vec<String> {
-    let suffix = if global { " --scope global" } else { "" };
+/// (`<id>`, `<the user's words>`) an entry that mentions the user needs filled in. The caller
+/// passes the binding suffix whole (§6.5): bare inside the caller's component, `--scope global`
+/// for globals, `--project <stored-id>` verbatim for every other component — runnable as
+/// printed from any project.
+fn commands(id8: &str, entry: &MemoryEntry, state: State, suffix: &str) -> Vec<String> {
     let release = |verb: &str| {
         if mentions_user(&entry.key, &entry.claim) {
             vec![
@@ -1066,6 +1289,14 @@ pub fn render_review_lean(report: &Value) -> String {
     }
     if let Some(n) = report["lifecycle_unreadable"].as_u64().filter(|n| *n > 0) {
         out.push_str(&format!(" lifecycle_unreadable={n}"));
+    }
+    if let Some(n) = report["use_unreadable"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(" use_unreadable={n}"));
+    }
+    // Pre-freeze (A3, §4.2): the placeholder score's basis rides the lean header exactly as
+    // `lifecycle_unreadable` does, so a lean reader cannot mistake it for a reading.
+    if report["score_basis"] == SCORE_BASIS_UNMEASURED {
+        out.push_str(" score_basis=unmeasured");
     }
     if report["scope"] == "global" {
         out.push_str(" scope=global");
