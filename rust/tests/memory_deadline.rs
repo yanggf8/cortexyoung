@@ -231,7 +231,13 @@ fn silent_server_bounds_check_and_recall() {
     assert!(!output.status.success(), "{value}");
     assert!(elapsed < Duration::from_secs(10));
     assert_eq!(value["error"], "memory_remote_unavailable");
-    assert_eq!(value["detail"].as_object().unwrap().len(), 2);
+    assert_eq!(value["detail"].as_object().unwrap().len(), 3);
+    assert_eq!(value["detail"]["remote"], "timeout");
+    assert!(value["detail"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("approved network"));
+    assert!(!value.to_string().contains("127.0.0.1"));
     assert_eq!(
         value["detail"]["message"],
         format!("remote: {}", value["detail"]["remote"].as_str().unwrap())
