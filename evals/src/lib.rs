@@ -15,6 +15,7 @@ pub mod recall;
 pub mod recall_hits;
 pub mod recall_sql;
 pub mod stream;
+pub mod strength_replay;
 pub mod summary;
 pub mod time;
 pub mod uptake;

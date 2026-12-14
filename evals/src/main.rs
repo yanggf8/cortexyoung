@@ -18,6 +18,9 @@
 //!   cort-evals cost-collect  [--day YYYY-MM-DD] [--claude-dir DIR]
 //!                            [--out-dir DIR] [--force]
 //!   cort-evals cost-trial    --file PAIRS.json
+//!   cort-evals strength-replay --db SNAPSHOT.db [--source real|simulated] [--now YYYY-MM-DD]
+//!                            (2c §10: use-row distribution + exposure audit + freeze-gate verdict
+//!                            over a throwaway snapshot copy, read-only; never freezes a constant)
 
 use cort_evals::arms::{self, build_args, build_env, build_row, make_jail, AGENT_ARMS};
 use cort_evals::grade::{load_tasks, Task};
@@ -126,11 +129,14 @@ const UPTAKE_FLAGS: &[&str] = &[
     "--audit-seed",
 ];
 
+const STRENGTH_REPLAY_FLAGS: &[&str] = &["--db", "--source", "--now"];
+const USAGE_STRENGTH_REPLAY: &str = "usage: cort-evals strength-replay --db SNAPSHOT.db [--source real|simulated] [--now YYYY-MM-DD]  (2c §10 measurement over a throwaway snapshot copy of the shared database: use-row score/last-activity distributions scored by cort's memory_strength at its unmeasured placeholder constants, a simulated shown-only exposure contrast, and the freeze gate's verdict (>=500 real use-kind rows and >=4 weeks since t2 landed 2026-12-14). The snapshot is opened read-only and nothing is written; --source defaults to simulated, and simulated rows never count toward the gate. This tool never freezes a constant)";
+
 const RECALL_HITS_FLAGS: &[&str] = &["--dir", "--project", "--days", "--ledger"];
 const USAGE_RECALL_HITS: &str = "usage: cort-evals recall-hits [--dir DIR] [--project NAME] [--days N] [--ledger FILE]  (hit-count distribution of real `cort memory recall` results in Claude Code transcripts; read-only. --ledger FILE, the JSON of `cort memory list`, replays each recall's query against that ledger snapshot; the ledger belongs to one project, so --ledger without --project mixes projects. A command holding a `--keys` call is left out and its `--keys` calls are counted in `skipped_keys`)";
 
 const USAGE_TOP: &str =
-    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|gate> [options]";
+    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|strength-replay|gate> [options]";
 const USAGE_RUN_AGENTS: &str = "usage: cort-evals run-agents --venue DIR [--tasks FILE] [--only ID[,ID...]] [--arms a,b] [--max-turns N] [--config-dir DIR] [--cache-dir DIR] [--jail-dir DIR] [--jail] [--out DIR] [--concurrency N] [--delay-secs N]";
 const USAGE_VERIFY_IMPACT: &str =
     "usage: cort-evals verify-impact --repo DIR --symbols A,B [--depth N]";
@@ -1049,6 +1055,53 @@ fn recall_sql_main(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn strength_replay_main(argv: &[String]) -> Result<(), String> {
+    guard_options(argv, STRENGTH_REPLAY_FLAGS, USAGE_STRENGTH_REPLAY)?;
+    for (i, arg) in argv.iter().enumerate() {
+        if STRENGTH_REPLAY_FLAGS.contains(&arg.as_str())
+            && argv
+                .get(i + 1)
+                .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+        {
+            return Err(format!("{arg} needs a value\n{USAGE_STRENGTH_REPLAY}"));
+        }
+    }
+    if !has(argv, "--db") {
+        return Err(format!("--db is required\n{USAGE_STRENGTH_REPLAY}"));
+    }
+    let db_path = at(argv, "--db", "");
+    // Simulated is the default provenance: a forgotten flag must err toward "gate not met",
+    // never toward freezing the placeholder constants on a fixture (A3, §10.2).
+    let source_raw = at(argv, "--source", "simulated");
+    let provenance = cort_evals::strength_replay::Provenance::parse(&source_raw)
+        .ok_or_else(|| format!("--source {source_raw}: expected real or simulated"))?;
+    let now_ns = if has(argv, "--now") {
+        let raw = at(argv, "--now", "");
+        cort::memory_strength::parse_day_ns(&raw)
+            .ok_or_else(|| format!("--now {raw}: expected a UTC YYYY-MM-DD date"))?
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        i128::try_from(now.as_nanos()).map_err(|e| e.to_string())?
+    };
+    let (rows, table_present) =
+        cort_evals::strength_replay::read_snapshot_rows(Path::new(&db_path))?;
+    let mut report = cort_evals::strength_replay::report(&rows, provenance, now_ns);
+    if let Some(map) = report.as_object_mut() {
+        map.insert(
+            "input".to_string(),
+            json!({
+                "kind": "snapshot_db_read_only",
+                "path": db_path,
+                "use_table_present": table_present,
+            }),
+        );
+    }
+    print_report(&report);
+    Ok(())
+}
+
 fn uptake_main(argv: &[String]) -> Result<(), String> {
     guard_options(argv, UPTAKE_FLAGS, USAGE_UPTAKE)?;
     // Every uptake flag takes a value; a missing one would fall back to a default and change the
@@ -1271,6 +1324,7 @@ fn main() {
         Some("memory-uptake") => uptake_main(&argv[1..]),
         Some("recall-exp") => recall_exp_main(&argv[1..]),
         Some("gate-audit") => gate_audit_main(&argv[1..]),
+        Some("strength-replay") => strength_replay_main(&argv[1..]),
         Some("gate") => std::process::exit(gate::run(&argv[1..])),
         Some("cost-audit") => cost_audit_main(&argv[1..]),
         Some("cost-collect") => cost_collect_main(&argv[1..]),
@@ -1291,6 +1345,7 @@ fn main() {
                 println!("  {USAGE_UPTAKE}");
                 println!("  {USAGE_RECALL_EXP}");
                 println!("  {USAGE_GATE_AUDIT}");
+                println!("  {USAGE_STRENGTH_REPLAY}");
                 println!("  {}", gate::USAGE);
                 println!("  {USAGE_COST_AUDIT}");
                 println!("  {USAGE_COST_COLLECT}");
@@ -1378,6 +1433,24 @@ mod option_guard {
     #[test]
     fn positionals_stay_positionals() {
         assert!(check_flags(&v(&["a/b/rows.json"]), SUMMARIZE_FLAGS, USAGE_SUMMARIZE).is_ok());
+    }
+
+    #[test]
+    fn strength_replay_flags_are_whitelisted() {
+        for flag in STRENGTH_REPLAY_FLAGS {
+            assert!(check_flags(
+                &v(&[flag, "x"]),
+                STRENGTH_REPLAY_FLAGS,
+                USAGE_STRENGTH_REPLAY
+            )
+            .is_ok());
+        }
+        assert!(check_flags(
+            &v(&["--bogus"]),
+            STRENGTH_REPLAY_FLAGS,
+            USAGE_STRENGTH_REPLAY
+        )
+        .is_err());
     }
 }
 
@@ -1567,6 +1640,7 @@ mod whitelist_coverage {
                         .chain(COST_AUDIT_FLAGS.iter())
                         .chain(COST_COLLECT_FLAGS.iter())
                         .chain(COST_TRIAL_FLAGS.iter())
+                        .chain(STRENGTH_REPLAY_FLAGS.iter())
                         .any(|f| *f == name.as_str());
                     if !known {
                         orphans.push(format!("{name} (src/main.rs:{})", n + 1));
