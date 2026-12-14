@@ -465,6 +465,74 @@ pub fn effective_parent(view: &LifecycleView, ledger: &MemoryLedger, id: &str) -
     None
 }
 
+/// One `--tag` recall filter (2b §4.2): a bare `name` (`value: None`, the entry must carry
+/// the name) or `name=value` (exact value, byte-for-byte after the stored form). `name` is the
+/// lowercased stored form the write-side validation in `lifecycle_store` produces; parsing
+/// lives there (`parse_tag_filters`, the single implementation), matching lives here — the one
+/// fold owner decides what matched, for user tags and derived tags alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagFilter {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+impl TagFilter {
+    /// The flag's argument as given (modulo the parser's trim/lowercase): `name` or
+    /// `name=value`, for `keys_next` to carry through (§4.2).
+    pub fn render(&self) -> String {
+        match &self.value {
+            Some(value) => format!("{}={value}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Whether `entry` carries every filter (AND, §4.2 D2) — the one tag-matching decision,
+/// called by the search path (pool cut and the stage-2 resend decision, §4.1.3), the
+/// whole-ledger path, and the eval selectors, so nothing can disagree about what matched.
+///
+/// A user tag reads the fold's frozen set for the entry (`view.entries`): absent on a
+/// disabled project (no states are populated there, §2.1) and under `None` view, and present
+/// with its hide-time values on a hidden entry, so `--all` keeps hidden entries filterable
+/// by the tags they froze with. The derived names never read the fold: `machine` is
+/// `recorded_machine` (present and non-empty), `source` is the cited file, present only
+/// when the entry is sourced — `!unsourced && !source.is_empty()`, so an unsourced entry's
+/// synthetic `.cort-unsourced/{id}` path (§4.2, rev2 S5) matches no `source` filter — and
+/// `harness` is reserved-but-unmatched (no harness field exists on an entry to derive from,
+/// §10.1). Derived tags work on a disabled project; user tags do not.
+pub fn tag_matches(
+    view: Option<&LifecycleView>,
+    entry: &MemoryEntry,
+    filters: &[TagFilter],
+) -> bool {
+    filters.iter().all(|filter| {
+        let derived: Option<Option<&str>> = match filter.name.as_str() {
+            "machine" => Some(entry.recorded_machine.as_deref().filter(|m| !m.is_empty())),
+            "source" => Some(
+                (!entry.unsourced && !entry.source.is_empty()).then_some(entry.source.as_str()),
+            ),
+            // Reserved against a future harness stamp; nothing carries one today.
+            "harness" => return false,
+            _ => None,
+        };
+        match derived {
+            Some(present) => match (&filter.value, present) {
+                (None, present) => present.is_some(),
+                (Some(value), Some(actual)) => actual == value,
+                (Some(_), None) => false,
+            },
+            None => {
+                let tags = view.and_then(|v| v.entries.get(&entry.id)).map(|s| &s.tags);
+                match (tags, &filter.value) {
+                    (Some(tags), None) => tags.contains_key(&filter.name),
+                    (Some(tags), Some(value)) => tags.get(&filter.name) == Some(value),
+                    _ => false,
+                }
+            }
+        }
+    })
+}
+
 /// Fold `events` over the active entries of `ledger` at `now_ns`. With `epoch_override` the states
 /// are computed from that epoch even when the project is disabled; `enabled` still reports the
 /// real switch.
@@ -1295,6 +1363,102 @@ mod tests {
             BTreeMap::from([("area".to_string(), "staging".to_string())])
         );
         assert_eq!(s.history.len(), 5);
+    }
+
+    /// 2b §4.2/a14: `tag_matches` is the one matcher — user tags AND-ed with exact values
+    /// (names already lowercased by the parser), derived `machine`/`source` from ledger
+    /// fields (an unsourced entry's synthetic `.cort-unsourced/{id}` source matches no
+    /// `source` filter, rev2 S5), `harness` reserved-but-unmatched, and a disabled view
+    /// carrying no user tags while derived tags still match (§2.1/a21).
+    #[test]
+    fn tag_matches_user_and_derived_semantics() {
+        let mut sourced = entry("s", &(EPOCH - 30 * DAY).to_string());
+        sourced.unsourced = false;
+        sourced.source = "docs/decision.md".to_string();
+        sourced.recorded_machine = Some("test-machine".to_string());
+        let mut unsourced = entry("u", &(EPOCH - 30 * DAY).to_string());
+        unsourced.recorded_machine = Some("test-machine".to_string());
+        unsourced.source = ".cort-unsourced/u".to_string();
+        let legacy = entry("l", &(EPOCH - 30 * DAY).to_string());
+        let l = ledger(vec![sourced.clone(), unsourced.clone(), legacy.clone()]);
+        let events = vec![
+            on("o", EPOCH),
+            tag_ev("t1", "s", "area", Some("deploy"), EPOCH + DAY),
+            tag_ev("t2", "s", "env", Some("prod"), EPOCH + DAY),
+            tag_ev("t3", "u", "area", Some("deploy"), EPOCH + DAY),
+        ];
+        let view = fold(&l, events, 0, EPOCH + 2 * DAY, None);
+        let f = |name: &str, value: Option<&str>| TagFilter {
+            name: name.to_string(),
+            value: value.map(str::to_string),
+        };
+        // User tags: AND, bare presence, exact case-sensitive value.
+        assert!(tag_matches(
+            Some(&view),
+            &sourced,
+            &[f("area", Some("deploy")), f("env", Some("prod"))]
+        ));
+        assert!(!tag_matches(
+            Some(&view),
+            &unsourced,
+            &[f("area", Some("deploy")), f("env", Some("prod"))]
+        ));
+        assert!(tag_matches(Some(&view), &unsourced, &[f("area", None)]));
+        assert!(!tag_matches(
+            Some(&view),
+            &sourced,
+            &[f("area", Some("Deploy"))]
+        ));
+        assert!(tag_matches(Some(&view), &sourced, &[]));
+        // Derived machine: value and bare presence; legacy rows match neither.
+        assert!(tag_matches(
+            Some(&view),
+            &sourced,
+            &[f("machine", Some("test-machine"))]
+        ));
+        assert!(tag_matches(Some(&view), &sourced, &[f("machine", None)]));
+        assert!(!tag_matches(Some(&view), &legacy, &[f("machine", None)]));
+        assert!(!tag_matches(
+            Some(&view),
+            &legacy,
+            &[f("machine", Some("test-machine"))]
+        ));
+        // Derived source: sourced only; the unsourced synthetic path never matches.
+        assert!(tag_matches(
+            Some(&view),
+            &sourced,
+            &[f("source", Some("docs/decision.md"))]
+        ));
+        assert!(tag_matches(Some(&view), &sourced, &[f("source", None)]));
+        assert!(!tag_matches(Some(&view), &unsourced, &[f("source", None)]));
+        assert!(!tag_matches(
+            Some(&view),
+            &unsourced,
+            &[f("source", Some(".cort-unsourced/u"))]
+        ));
+        assert!(!tag_matches(Some(&view), &legacy, &[f("source", None)]));
+        // Harness is reserved-but-unmatched.
+        assert!(!tag_matches(Some(&view), &sourced, &[f("harness", None)]));
+        assert!(!tag_matches(
+            Some(&view),
+            &sourced,
+            &[f("harness", Some("claude-code"))]
+        ));
+        // A disabled view (no fold states) matches derived tags only.
+        let off = fold(&l, vec![], 0, EPOCH + 2 * DAY, None);
+        assert!(!off.enabled && off.entries.is_empty());
+        assert!(tag_matches(
+            Some(&off),
+            &sourced,
+            &[f("machine", Some("test-machine"))]
+        ));
+        assert!(!tag_matches(
+            Some(&off),
+            &sourced,
+            &[f("area", Some("deploy"))]
+        ));
+        assert!(!tag_matches(None, &sourced, &[f("area", None)]));
+        assert!(tag_matches(None, &sourced, &[f("source", None)]));
     }
 
     #[test]

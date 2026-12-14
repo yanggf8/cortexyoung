@@ -559,6 +559,13 @@ fn tag_refuse(code: &'static str, message: impl Into<String>, detail: Value) -> 
 /// `=`; stored lowercased (Rust `to_lowercase`, §3.2). Caps are refusals naming the
 /// bound and the limit, never truncations — `--note`'s pattern.
 fn check_tag_name(raw: &str) -> Result<String, LedgerError> {
+    check_tag_name_inner(raw, false)
+}
+
+/// `check_tag_name` with the reserved-name refusal lifted: a recall filter may name the
+/// derived tags (`machine`/`source`/`harness`, §4.2) it matches against, so `--tag` parsing
+/// shares this one validation and skips only that last check.
+fn check_tag_name_inner(raw: &str, allow_reserved: bool) -> Result<String, LedgerError> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(tag_refuse(
@@ -594,7 +601,7 @@ fn check_tag_name(raw: &str) -> Result<String, LedgerError> {
         ));
     }
     let lowered = name.to_lowercase();
-    if RESERVED_TAG_NAMES.contains(&lowered.as_str()) {
+    if !allow_reserved && RESERVED_TAG_NAMES.contains(&lowered.as_str()) {
         return Err(tag_refuse(
             "memory_tag_reserved",
             format!(
@@ -666,6 +673,74 @@ pub(crate) fn parse_tag_remove(raw: &str) -> Result<TagOp, LedgerError> {
     })
 }
 
+/// One `--tag` recall filter (§4.2): `name` (any value) or `name=value` (exact value),
+/// refused before any read on an empty name, an empty value after `=`, or a name with
+/// whitespace (`memory_tag_invalid`, §3.2's detail shape). The name goes through the write
+/// side's one validation (`check_tag_name_inner`) with the reserved refusal lifted — the
+/// derived names are exactly what a filter may match (`harness` matches nothing, §10.1).
+/// The value shares `check_tag_value`'s trim/empty/control rules but not its 64-byte write
+/// cap: a `source=` filter names a path, which no stored tag value bounds. Duplicate names
+/// across flags are not refused (that rule is §3.2's write-call rule): AND semantics make
+/// `a=1 --tag a=2` simply match nothing, and `a=1 --tag a=1` the same as one flag.
+pub(crate) fn parse_tag_filter(
+    raw: &str,
+) -> Result<crate::memory_lifecycle::TagFilter, LedgerError> {
+    match raw.split_once('=') {
+        Some((name, value)) => {
+            let name = check_tag_name_inner(name, true)?;
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(tag_refuse(
+                    "memory_tag_invalid",
+                    format!(
+                        "tag filter {raw:?} has an empty value for `{name}`; give <name>=<value> or just <name>"
+                    ),
+                    json!({"bytes": value.len(), "field": "value"}),
+                ));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(tag_refuse(
+                    "memory_tag_invalid",
+                    format!(
+                        "tag value for `{name}` contains a control character; nothing was read"
+                    ),
+                    json!({"bytes": value.len(), "field": "value"}),
+                ));
+            }
+            Ok(crate::memory_lifecycle::TagFilter {
+                name,
+                value: Some(value.to_string()),
+            })
+        }
+        None => Ok(crate::memory_lifecycle::TagFilter {
+            name: check_tag_name_inner(raw, true)?,
+            value: None,
+        }),
+    }
+}
+
+/// Every `--tag` flag of one recall, parsed from the arguments alone (`parse_tag_filter`
+/// each), so a refused filter is refused before any read.
+pub(crate) fn parse_tag_filters(
+    raws: &[String],
+) -> Result<Vec<crate::memory_lifecycle::TagFilter>, LedgerError> {
+    raws.iter().map(|raw| parse_tag_filter(raw)).collect()
+}
+
+/// The idempotent completing command a tag partial commit names (§3.1): `cort memory tag
+/// <id> [completion]`, binding the global namespace when the entry lives there — a bare
+/// command would bind the caller's project and tag nothing (or the wrong entry). One
+/// builder for both partial-commit sites (`record --tag` and the `tag` verb), so the scope
+/// suffix cannot exist at one and be forgotten at the other.
+fn tag_completion_command(project: &str, entry_id: &str, completion: &str) -> String {
+    let scope = if project == crate::memory_store::global_project() {
+        " --scope global"
+    } else {
+        ""
+    };
+    format!("cort memory tag {entry_id}{scope} {completion}")
+}
+
 /// One name per call (§3.2, rev2 S8): the same (lowercased) name twice — two sets, or a
 /// set and a `--remove` together — is refused before any write, so no fold-order coin
 /// flip and no event-id tie is left for the digest framing to break.
@@ -733,8 +808,9 @@ pub(crate) fn write_record_tags(
             return Err(refuse(
                 "memory_tag_not_recorded",
                 format!(
-                    "entry {entry_id} was recorded but {landed}; {} was not recorded; nothing was rolled back; complete it with `cort memory tag {entry_id} {completion}`",
-                    missing_names.join(", ")
+                    "entry {entry_id} was recorded but {landed}; {} was not recorded; nothing was rolled back; complete it with `{}`",
+                    missing_names.join(", "),
+                    tag_completion_command(project, entry_id, &completion)
                 ),
                 json!({
                     "id": entry_id,
@@ -1298,11 +1374,11 @@ fn tag_inner(
                 return Err(refuse(
                     "memory_tag_not_recorded",
                     format!(
-                        "tags landed on {} ({}) but {} was not recorded; nothing was rolled back; complete it with `cort memory tag {} {completion}`",
+                        "tags landed on {} ({}) but {} was not recorded; nothing was rolled back; complete it with `{}`",
                         entry.id,
                         written_names.join(", "),
                         missing_names.join(", "),
-                        entry.id
+                        tag_completion_command(&project, &entry.id, &completion)
                     ),
                     json!({
                         "id": entry.id,
@@ -2186,6 +2262,72 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2b §4.2: filter parsing shares the write side's name validation (trim, lowercase,
+    /// caps, whitespace/control refusals) with the reserved refusal lifted — derived names
+    /// are what a filter matches — and its value rules minus the 64-byte write cap (a
+    /// `source=` value is a path). Empty name/value are refused `memory_tag_invalid`.
+    #[test]
+    fn parse_tag_filters_shares_write_validation_and_allows_derived_names() {
+        let ok = parse_tag_filters(&[
+            "Area=Deploy".to_string(),
+            "env".to_string(),
+            "machine=test-machine".to_string(),
+            "source=docs/a/long/path/decision.md".to_string(),
+            "harness".to_string(),
+            "note=a b".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            ok.iter()
+                .map(|f| (f.name.as_str(), f.value.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("area", Some("Deploy")),
+                ("env", None),
+                ("machine", Some("test-machine")),
+                ("source", Some("docs/a/long/path/decision.md")),
+                ("harness", None),
+                ("note", Some("a b")),
+            ]
+        );
+        for raw in ["=x", "a=", "a b=1", "a b", ""] {
+            let err = parse_tag_filters(&[raw.to_string()]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    LedgerError::Refused {
+                        code: "memory_tag_invalid",
+                        ..
+                    }
+                ),
+                "{raw:?}: {err:?}"
+            );
+        }
+        // The write side still refuses the reserved names the filter side allows.
+        assert!(matches!(
+            parse_tag_set("machine=x"),
+            Err(LedgerError::Refused {
+                code: "memory_tag_reserved",
+                ..
+            })
+        ));
+    }
+
+    /// The completing command a tag partial commit names binds the namespace the entry
+    /// lives in: `--scope global` exactly on the global namespace, at both sites that
+    /// share this builder (`record --tag` and the `tag` verb).
+    #[test]
+    fn tag_completion_command_binds_global_scope() {
+        assert_eq!(
+            tag_completion_command(crate::memory_store::global_project(), "e1", "area=deploy"),
+            "cort memory tag e1 --scope global area=deploy"
+        );
+        assert_eq!(
+            tag_completion_command("some-project", "e1", "--remove env"),
+            "cort memory tag e1 --remove env"
+        );
+    }
 
     /// 2b §1/S8 digest framing, both halves: the new kinds' payload segments keep
     /// same-nanosecond events distinct, and every 1a kind's id is byte-identical to

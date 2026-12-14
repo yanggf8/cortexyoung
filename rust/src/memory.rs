@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -128,6 +128,11 @@ pub struct MemoryHit {
     /// The merged global hit's origin project (the entry's `origin_project`), repeated at hit
     /// level per §4.1; absent on project hits and on a global entry carrying no origin.
     pub origin_project: Option<String>,
+    /// The entry's user tags from the lifecycle fold (2b §5.1), keys sorted by the fold's
+    /// `BTreeMap`; present only when non-empty, so an untagged hit serializes byte-identically
+    /// to before 2b. Derived tags (`machine`/`source`) are filters only (§4.2) and never
+    /// shown here — they already ride the hit as `recorded_machine`/`source` where they apply.
+    pub tags: Option<BTreeMap<String, String>>,
 }
 
 impl Serialize for MemoryHit {
@@ -157,6 +162,15 @@ impl Serialize for MemoryHit {
         }
         if let Some(origin) = &self.origin_project {
             fields.insert("origin_project".into(), origin.clone().into());
+        }
+        if let Some(tags) = &self.tags {
+            if !tags.is_empty() {
+                let object: serde_json::Map<String, serde_json::Value> = tags
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone().into()))
+                    .collect();
+                fields.insert("tags".into(), object.into());
+            }
         }
         fields.serialize(serializer)
     }
@@ -447,6 +461,37 @@ pub(crate) fn recall_ledger_view_in(
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
 ) -> MemoryRecall {
+    recall_ledger_view_in_tags(
+        root,
+        query,
+        ledger,
+        present,
+        sync_status,
+        view,
+        include_hidden,
+        conflicts,
+        haystack,
+        &[],
+    )
+}
+
+/// `recall_ledger_view_in` under `--tag` filters (2b §4.2): the pool `select_terms` sees is
+/// cut by `tag_matches` after the hidden cut and before selection — partial candidates
+/// included — exactly as it is pre-filtered for hidden entries today. An empty filter set is
+/// the shipped answer, byte for byte.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_ledger_view_in_tags(
+    root: &Path,
+    query: &str,
+    ledger: &MemoryLedger,
+    present: bool,
+    sync_status: Option<String>,
+    view: Option<&crate::memory_lifecycle::LifecycleView>,
+    include_hidden: bool,
+    conflicts: Option<&BTreeSet<String>>,
+    haystack: Haystack,
+    tag_filters: &[crate::memory_lifecycle::TagFilter],
+) -> MemoryRecall {
     recall_ledger_inner(
         &source_root(root),
         query,
@@ -458,6 +503,7 @@ pub(crate) fn recall_ledger_view_in(
         include_hidden,
         conflicts,
         haystack,
+        tag_filters,
     )
     .0
 }
@@ -482,6 +528,7 @@ pub(crate) fn recall_ledger_for_hook(
         false,
         None,
         Haystack::KeyClaim,
+        &[],
     )
 }
 
@@ -613,6 +660,7 @@ fn recall_ledger_inner(
     include_hidden: bool,
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
+    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> (MemoryRecall, usize) {
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
     let mut active = active_entries(ledger);
@@ -631,6 +679,11 @@ fn recall_ledger_inner(
     let state_of = |id: &str| view.and_then(|v| v.state_of(id));
     if !include_hidden {
         active.retain(|entry| !state_of(&entry.id).is_some_and(|s| s.is_hidden()));
+    }
+    // 2b §4.2: the tag filter cuts the pool the hidden cut left, before `select_terms` —
+    // partial candidates included — decided by the fold's one `tag_matches`.
+    if !tag_filters.is_empty() {
+        active.retain(|entry| crate::memory_lifecycle::tag_matches(view, entry, tag_filters));
     }
     if limit.is_some() {
         // Entries due for review go last, so the cut drops them before any current rule; the
@@ -691,6 +744,12 @@ fn recall_ledger_inner(
         let lifecycle = state_of(&entry.id)
             .filter(|s| s.is_due() || s.is_hidden())
             .map(|s| s.as_str().to_string());
+        // 2b §5.1: the entry's folded user tags ride the hit when non-empty; on a disabled
+        // project the view carries no states, hence no tags (§2.1).
+        let tags = view
+            .and_then(|v| v.entries.get(&entry.id))
+            .map(|s| s.tags.clone())
+            .filter(|tags| !tags.is_empty());
         hits.push(MemoryHit {
             entry: entry.clone(),
             matched_terms,
@@ -701,6 +760,7 @@ fn recall_ledger_inner(
             lifecycle,
             scope: None,
             origin_project: None,
+            tags,
         });
     }
     if !partial {

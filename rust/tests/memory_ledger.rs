@@ -2858,6 +2858,7 @@ fn counted(
             also,
             keys,
             include_hidden: all,
+            tags: &[],
         },
         &f.ledger,
     )

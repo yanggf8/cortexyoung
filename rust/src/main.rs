@@ -1202,6 +1202,12 @@ enum MemoryAction {
         /// language; the answer lists each query's own hits under `queries`.
         #[arg(long, value_parser = also_query)]
         also: Vec<String>,
+        /// Filter hits by tag (2b): repeatable `name` (entry carries the name) or
+        /// `name=value` (exact value), AND-ed over the query and every `--also`, in layer 1
+        /// and layer 2 alike. Names are lowercased before matching; `machine=`/`source=`
+        /// match the entry's recorded machine / cited source file (derived tags, §4.2).
+        #[arg(long = "tag", value_name = "NAME[=VALUE]")]
+        tag: Vec<String>,
         /// Layer 1: search the keys alone; one compact row per hit, no claims.
         #[arg(long)]
         keys: bool,
@@ -4795,6 +4801,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             json: _,
             all,
             also,
+            tag,
             keys,
             lean,
         } => {
@@ -4803,6 +4810,10 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             let mut row = json!({"v":1,"harness_declared":harness});
             if !also.is_empty() {
                 row["also"] = json!(also.len());
+            }
+            // §7: the count of `--tag` flags only — never a name or a value.
+            if !tag.is_empty() {
+                row["tag_filters"] = json!(tag.len());
             }
             if keys {
                 row["keys"] = json!(true);
@@ -4819,6 +4830,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     also: &also,
                     keys,
                     include_hidden: all,
+                    tags: &tag,
                 },
                 &ledger,
             )
@@ -7914,6 +7926,32 @@ mod tests {
             "area",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn recall_tag_is_repeatable_bare_or_valued() {
+        // 2b t4 (§4.2): `recall --tag` is repeatable, bare or `name=value`, and a tagless
+        // recall parses with an empty list — the byte-identical no-flag path.
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from([
+            "recall",
+            "deploy",
+            "--tag",
+            "area=deploy",
+            "--tag",
+            "machine",
+            "--keys",
+        ])
+        .unwrap();
+        match parsed.action {
+            super::MemoryAction::Recall { tag, keys, .. } => {
+                assert_eq!(tag, ["area=deploy", "machine"]);
+                assert!(keys);
+            }
+            _ => panic!("expected a recall action"),
+        }
+        let plain = super::MemoryArgs::try_parse_from(["recall", "deploy"]).unwrap();
+        assert!(matches!(plain.action, super::MemoryAction::Recall { tag, .. } if tag.is_empty()));
     }
 
     #[test]

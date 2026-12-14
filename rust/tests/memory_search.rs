@@ -1388,6 +1388,7 @@ mod search {
                     queries: &queries,
                     haystack: Haystack::KeyClaim,
                     include_hidden,
+                    tags: &[],
                 },
                 now,
             )
@@ -1403,6 +1404,7 @@ mod search {
                     queries: &queries,
                     haystack: Haystack::KeyClaim,
                     include_hidden,
+                    tags: &[],
                 },
                 now_ns(),
             )
@@ -1783,6 +1785,107 @@ mod search {
         }
     }
 
+    /// 2b §4.1.3/a13 (rev2 B2): stage 1 holds a full-term hit, but the tag excludes it —
+    /// the resend decision must be computed on the tag-filtered visible set, so the trip
+    /// resends ungated (2 trips) and the tagged partial candidate is returned. The
+    /// untagged control stays at one trip on the stage-1 hit, proving the gate would
+    /// otherwise have stayed shut.
+    #[test]
+    fn tag_excluded_stage1_hits_resend_for_a_tagged_partial() {
+        let f = fixture();
+        let now = now_ns();
+        f.entry("full0001", "k-full", "alpha beta full", now - 20 * DAY);
+        f.entry("part0001", "k-part", "alpha gamma partial", now - 20 * DAY);
+        f.life("l1", "on", None, now - 30 * DAY);
+        f.life_body(
+            "ltag0001",
+            &json!({"id":"ltag0001","kind":"tag","entry":"part0001","tag":"area",
+                    "value":"deploy","recorded_at":(now - 10 * DAY).to_string()})
+            .to_string(),
+        );
+        assert_eq!(f.search_trips("alpha beta", false), 1, "untagged control");
+
+        let queries = ["alpha beta".to_string()];
+        let tags = [cort::memory_lifecycle::TagFilter {
+            name: "area".to_string(),
+            value: Some("deploy".to_string()),
+        }];
+        let searched = memory_store::search_with(
+            &f.ledger,
+            &f.project(),
+            &SearchRequest {
+                queries: &queries,
+                haystack: Haystack::KeyClaim,
+                include_hidden: false,
+                tags: &tags,
+            },
+            now_ns(),
+        )
+        .map(answered)
+        .unwrap();
+        assert_eq!(searched.trips, 2, "tag-excluded stage-1 hit must resend");
+
+        let report = serde_json::to_value(
+            memory_store::recall_report_with(
+                f.root(),
+                &memory_store::RecallRequest {
+                    query: "alpha beta",
+                    also: &[],
+                    keys: false,
+                    include_hidden: false,
+                    tags: &["area=deploy".to_string()],
+                },
+                &f.ledger,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["match"], "partial", "{report}");
+        let got: Vec<String> = report["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got, ["part0001"], "{report}");
+        assert_eq!(report["hits"][0]["tags"], json!({"area": "deploy"}));
+    }
+
+    /// §4.2: a malformed `--tag` is refused from the arguments alone — no round trip.
+    #[test]
+    fn bad_tag_filter_is_refused_before_any_read() {
+        let f = fixture();
+        f.entry("e1000001", "k", "alpha beta", now_ns() - DAY);
+        let before = f.posts.load(Ordering::SeqCst);
+        let err = memory_store::recall_report_with(
+            f.root(),
+            &memory_store::RecallRequest {
+                query: "alpha",
+                also: &[],
+                keys: false,
+                include_hidden: false,
+                tags: &["a b=1".to_string()],
+            },
+            &f.ledger,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LedgerError::Refused {
+                    code: "memory_tag_invalid",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            f.posts.load(Ordering::SeqCst),
+            before,
+            "no request was sent"
+        );
+    }
+
     #[test]
     fn select_search_equals_select_whole() {
         let f = rich();
@@ -2071,6 +2174,7 @@ mod search {
                 queries: &queries,
                 haystack: Haystack::KeyClaim,
                 include_hidden: false,
+                tags: &[],
             },
             at,
         )
@@ -2478,6 +2582,7 @@ mod search {
                 queries: &strings(&["deploy"]),
                 haystack: Haystack::KeyClaim,
                 include_hidden: false,
+                tags: &[],
             },
             now,
         )
@@ -2500,6 +2605,7 @@ mod search {
                 queries,
                 haystack: Haystack::KeyClaim,
                 include_hidden,
+                tags: &[],
             },
             now_ns(),
         )
@@ -2847,6 +2953,7 @@ mod search {
             also,
             keys,
             include_hidden,
+            tags: &[],
         }
     }
 
@@ -3518,6 +3625,7 @@ mod search {
                     also,
                     keys,
                     include_hidden: false,
+                    tags: &[],
                 },
                 &f.ledger,
             )
