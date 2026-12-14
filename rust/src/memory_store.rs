@@ -4357,12 +4357,82 @@ fn select_visible(
     memory::recall_selection_in(query, &visible, Haystack::KeyClaim)
 }
 
+/// One hit's 2b display decoration (2b t6, §4.4): what `decorate_hits` filled for the hit —
+/// the effective parent's key, the visible-children count and the layer-1 ancestor path. Aligned
+/// with `Selection::ids`; the replay grades it beside the ids so a tree statement that fetched
+/// the wrong rows cannot hide behind a matching selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HitDisplay {
+    pub parent: Option<String>,
+    pub children: Option<usize>,
+    pub path: Option<String>,
+}
+
+/// The decoration of `ids` (in order) over `display`/`view`, computed by the shipped
+/// `decorate_hits` over bare hits built from `pool`'s entries — no source checks, exactly as
+/// the selectors themselves run. An id the pool lacks is dropped from the result, so a result
+/// shorter than `ids` names a selector bug rather than hiding one.
+fn selection_display(
+    ids: &[String],
+    pool: &MemoryLedger,
+    display: &MemoryLedger,
+    view: &crate::memory_lifecycle::LifecycleView,
+) -> Vec<HitDisplay> {
+    let by_id: HashMap<&str, &MemoryEntry> = pool
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let hits: Vec<memory::MemoryHit> = ids
+        .iter()
+        .filter_map(|id| {
+            by_id.get(id.as_str()).map(|entry| memory::MemoryHit {
+                entry: (*entry).clone(),
+                matched_terms: None,
+                evidence_status: String::new(),
+                source_file_changed: None,
+                source_line_status: None,
+                source_line_now: None,
+                lifecycle: None,
+                scope: None,
+                origin_project: None,
+                tags: None,
+                parent: None,
+                children: None,
+                path: None,
+            })
+        })
+        .collect();
+    let mut recall = MemoryRecall {
+        ledger_status: String::new(),
+        sync_status: None,
+        match_kind: None,
+        hits,
+        lifecycle_unreadable: None,
+        lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
+    };
+    decorate_hits(&mut recall, display, view);
+    recall
+        .hits
+        .into_iter()
+        .map(|hit| HitDisplay {
+            parent: hit.parent,
+            children: hit.children,
+            path: hit.path,
+        })
+        .collect()
+}
+
 /// One query's selection as recall would print it, with no root and no source checks, and what
 /// reading it cost. The eval's unit of comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     /// Ids in output order.
     pub ids: Vec<String>,
+    /// `HitDisplay`s aligned with `ids` (2b t6): the shipped tree decoration of each hit.
+    pub display: Vec<HitDisplay>,
     /// Recall's partial flag: no entry matched every term.
     pub partial: bool,
     /// Memory rows the read returned, summed over trips, before deduplication: the search's stage
@@ -4383,6 +4453,7 @@ pub fn select_whole_with(
     project: &str,
     query: &str,
     include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
     let WholeRead {
@@ -4393,9 +4464,11 @@ pub fn select_whole_with(
         projects: _,
     } = ledger.read_with_lifecycle_counted(project)?;
     let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
-    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, &[]);
+    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, tags);
+    let display = selection_display(&ids, &entries, &entries, &view);
     Ok(Selection {
         ids,
+        display,
         partial,
         rows: memory_rows,
         trips: 1,
@@ -4411,17 +4484,18 @@ pub fn select_search_with(
     project: &str,
     query: &str,
     include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
     if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
-        return select_whole_with(ledger, project, query, include_hidden, now_ns);
+        return select_whole_with(ledger, project, query, include_hidden, tags, now_ns);
     }
     let queries = [query.to_string()];
     let req = SearchRequest {
         queries: &queries,
         haystack: Haystack::KeyClaim,
         include_hidden,
-        tags: &[],
+        tags,
     };
     let (outcome, rows) = search_counted(ledger, project, &req, now_ns)?;
     let searched = match outcome {
@@ -4430,7 +4504,7 @@ pub fn select_search_with(
             trips,
             server_rows_read,
         } => {
-            let whole = select_whole_with(ledger, project, query, include_hidden, now_ns)?;
+            let whole = select_whole_with(ledger, project, query, include_hidden, tags, now_ns)?;
             return Ok(Selection {
                 rows: rows + whole.rows,
                 trips: trips + whole.trips,
@@ -4439,10 +4513,24 @@ pub fn select_search_with(
             });
         }
     };
-    let (ids, partial) =
-        select_visible(query, &searched.ledger, &searched.view, include_hidden, &[]);
+    let (ids, partial) = select_visible(
+        query,
+        &searched.ledger,
+        &searched.view,
+        include_hidden,
+        tags,
+    );
+    // 2b t6 (§4.4): the hits' decoration over the display fold (answer ∪ tree), through the
+    // same `decorate_hits` recall ships — the replay grades what ships, tree rows included.
+    let display = selection_display(
+        &ids,
+        &searched.ledger,
+        &display_union(&searched),
+        &searched.display_view,
+    );
     Ok(Selection {
         ids,
+        display,
         partial,
         rows,
         trips: searched.trips,

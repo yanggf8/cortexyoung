@@ -25,6 +25,16 @@
 //! partial sibling, an archived-then-restored entry, and a malformed `wrong` row the fold
 //! cannot decode — search equals whole-ledger selection through all three (§6.2, a5/a16),
 //! the wrong exclusion in one trip and the malformed disagreement in at most two.
+//!
+//! 2b t6 (§4.4, a20): the transcript replay itself is tag-free and byte-identical to the
+//! 114/114 baseline — both selectors are called with `&[]` tags there. The seeded tag/tree
+//! groups live in the unit fixture below (a throwaway in-memory ledger, never the real one):
+//! tag-filtered selections (AND, derived `machine`/`source` incl. the unsourced exclusion,
+//! frozen hidden tags, wrong+tag) and tree selections (the a12 two-step chain, the a13
+//! gated-stage-2 resend, the canonical-disagreement resend) are graded whole-vs-search on
+//! ids, the partial flag and the shipped `parent`/`children`/`path` decoration, with trips
+//! ≤2 per scope and `server_rows_read` reported (the tree statement's cost stays visible,
+//! §4.4) — and no statement-kind field joins the report on the success path.
 
 use crate::recall_hits::{queries, Found};
 use cort::memory_store::{select_search_with, select_whole_with, Ledger};
@@ -147,11 +157,11 @@ pub fn report(
         };
         let group = group_of(query);
         let started = Instant::now();
-        let base = select_whole_with(ledger, project, query, false, now_ns)
+        let base = select_whole_with(ledger, project, query, false, &[], now_ns)
             .map_err(|e| failed("baseline", e, equal))?;
         let baseline_ms = elapsed_ms(started);
         let started = Instant::now();
-        let got = select_search_with(ledger, project, query, false, now_ns)
+        let got = select_search_with(ledger, project, query, false, &[], now_ns)
             .map_err(|e| failed("replay", e, equal))?;
         let ms = elapsed_ms(started);
         let g = groups.entry(group).or_default();
@@ -177,12 +187,12 @@ pub fn report(
         // whose component is itself alone. Trips are counted per scope, so ≤2 holds for the
         // global search exactly as for the project search.
         let started = Instant::now();
-        let gbase = select_whole_with(ledger, global, query, false, now_ns)
+        let gbase = select_whole_with(ledger, global, query, false, &[], now_ns)
             .map_err(|e| failed("global-baseline", e, equal))?;
         let gbaseline_ms = elapsed_ms(started);
         global_present |= gbase.rows > 0;
         let started = Instant::now();
-        let ggot = select_search_with(ledger, global, query, false, now_ns)
+        let ggot = select_search_with(ledger, global, query, false, &[], now_ns)
             .map_err(|e| failed("global-replay", e, equal))?;
         let gms = elapsed_ms(started);
         let g = global_groups.entry(group).or_default();
@@ -430,6 +440,7 @@ mod tests {
                 cort::memory_store::global_project(),
                 query,
                 false,
+                &[],
                 self.now,
             )
             .unwrap();
@@ -439,9 +450,42 @@ mod tests {
             self.baseline_with(query, false)
         }
         fn baseline_with(&self, query: &str, include_hidden: bool) -> (Vec<String>, bool) {
-            let s =
-                select_whole_with(&self.ledger, PROJECT, query, include_hidden, self.now).unwrap();
+            let s = select_whole_with(&self.ledger, PROJECT, query, include_hidden, &[], self.now)
+                .unwrap();
             (s.ids, s.partial)
+        }
+        /// A lifecycle event with a body beyond `life`'s shape (2b `parent`/`tag` rows,
+        /// a `+`-prefixed `recorded_at`, ...), inserted verbatim.
+        fn life_body(&self, id: &str, body: Value) {
+            self.insert("project_memory_lifecycle", PROJECT, id, body);
+        }
+        fn life_body_in(&self, project: &str, id: &str, body: Value) {
+            self.insert("project_memory_lifecycle", project, id, body);
+        }
+        /// Both selectors bound to `project` for one query under `tags` (2b t6): the seeded
+        /// groups grade exactly these, as the transcript replay grades the `&[]` pair.
+        fn tagged_pair(
+            &self,
+            project: &str,
+            query: &str,
+            include_hidden: bool,
+            tags: &[cort::memory_lifecycle::TagFilter],
+        ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
+            let whole =
+                select_whole_with(&self.ledger, project, query, include_hidden, tags, self.now)
+                    .unwrap();
+            let search =
+                select_search_with(&self.ledger, project, query, include_hidden, tags, self.now)
+                    .unwrap();
+            (whole, search)
+        }
+        fn tagged_pair_project(
+            &self,
+            query: &str,
+            include_hidden: bool,
+            tags: &[cort::memory_lifecycle::TagFilter],
+        ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
+            self.tagged_pair(PROJECT, query, include_hidden, tags)
         }
         fn report(&self, queries: &[&str]) -> Result<Value, String> {
             let queries: Vec<String> = queries.iter().map(|q| q.to_string()).collect();
@@ -565,6 +609,29 @@ mod tests {
         // No global rows were seeded: the report is byte-identical to the pre-#20 baseline,
         // no `global` object at all (#20 a13).
         assert!(r.get("global").is_none(), "{r:#}");
+        // 2b §4.4/a20: no statement-kind field joins the success-path report — trips and
+        // server_rows_read already carry the tree statement's presence and cost.
+        assert!(!r.to_string().contains("statement_kind"), "{r:#}");
+        for g in r["groups"].as_object().unwrap().values() {
+            let mut keys: Vec<&str> = g.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "baseline_hits",
+                    "baseline_ms",
+                    "baseline_server_rows_read",
+                    "equal",
+                    "ms",
+                    "partial",
+                    "queries",
+                    "rows",
+                    "server_rows_read",
+                    "trips"
+                ],
+                "{g}"
+            );
+        }
         let groups = r["groups"].as_object().unwrap();
         assert_eq!(
             groups.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -814,6 +881,447 @@ mod tests {
         assert_eq!(r["equal"], queries.len(), "{r:#}");
         assert_eq!(r["mismatches"], json!([]));
         assert_eq!(r["groups"]["english"]["trips"]["max"], 2, "{r:#}");
+    }
+
+    fn tf(name: &str, value: Option<&str>) -> cort::memory_lifecycle::TagFilter {
+        cort::memory_lifecycle::TagFilter {
+            name: name.to_string(),
+            value: value.map(str::to_string),
+        }
+    }
+
+    /// 2b t6 (§4.4/a20): seed the throwaway fixture with parent/tag events — a two-step
+    /// supersession chain under a decoy root (a12), a tagged child, the a13 gate pair
+    /// (an untagged full match, a tagged partial), derived-tag entries (a sourced one
+    /// beside an unsourced one carrying the synthetic path), a frozen-tags hidden entry
+    /// and a wrong-marked tagged entry with a tagged partial sibling. Lifecycle `on` is
+    /// the base fixture's.
+    fn seed_tag_tree(f: &Fixture) {
+        let recent = json!({"recorded_at": (f.now - 20 * DAY).to_string()});
+        f.entry_in(
+            PROJECT,
+            "root0001",
+            "tree-root",
+            "rootclaim word",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "decoy001",
+            "decoy-root",
+            "decoyroot word",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "dead0001",
+            "parent-one",
+            "deadparent word",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "mid00002",
+            "parent-one",
+            "midparent word",
+            json!({"recorded_at": (f.now - 19 * DAY).to_string(), "supersedes": "dead0001"}),
+        );
+        f.entry_in(
+            PROJECT,
+            "live0003",
+            "parent-one",
+            "thirdparentword claim",
+            json!({"recorded_at": (f.now - 18 * DAY).to_string(), "supersedes": "mid00002"}),
+        );
+        f.entry_in(
+            PROJECT,
+            "kid00001",
+            "needlechild-key",
+            "needlechild claim here",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "visx0001",
+            "visible-child",
+            "visiblekid claim",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "hidx0001",
+            "hidden-child",
+            "hiddenkid claim",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "grdx0001",
+            "grandchild-x",
+            "grandkid claim",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "gate0001",
+            "gate-full",
+            "alpha beta graphed",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "gate0002",
+            "gate-part",
+            "alpha gamma graphed",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "src00001",
+            "derived-src",
+            "derivedcase sourced here",
+            json!({"recorded_at": (f.now - 20 * DAY).to_string(), "unsourced": false,
+                   "source": "docs/deploy.md", "recorded_machine": "nuc1"}),
+        );
+        f.entry_in(
+            PROJECT,
+            "uns00001",
+            "derived-uns",
+            "derivedcase unsourced here",
+            json!({"recorded_at": (f.now - 20 * DAY).to_string(),
+                   "recorded_machine": "nuc1"}),
+        );
+        f.entry_in(
+            PROJECT,
+            "frz00001",
+            "frozen-key",
+            "frozencase hidden here",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "wrg00001",
+            "wrongtag-key",
+            "wrongtag evidence here",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "wrg00002",
+            "wrongtag-part",
+            "wrongtag partial here",
+            recent,
+        );
+        let parent_event = |id: &str, child: &str, parent: &str, days_ago: i128| {
+            f.life_body(
+                id,
+                json!({"id": id, "kind": "parent", "entry": child, "parent": parent,
+                       "recorded_at": (f.now - days_ago * DAY).to_string()}),
+            );
+        };
+        parent_event("pe000001", "dead0001", "decoy001", 25);
+        parent_event("pe000002", "live0003", "root0001", 24);
+        parent_event("pe000003", "kid00001", "dead0001", 23);
+        parent_event("pe000004", "hidx0001", "live0003", 22);
+        parent_event("pe000005", "visx0001", "live0003", 22);
+        parent_event("pe000006", "grdx0001", "hidx0001", 22);
+        let tag_event = |id: &str, entry_id: &str, name: &str, value: &str, days_ago: i128| {
+            f.life_body(
+                id,
+                json!({"id": id, "kind": "tag", "entry": entry_id, "tag": name,
+                       "value": value,
+                       "recorded_at": (f.now - days_ago * DAY).to_string()}),
+            );
+        };
+        tag_event("pt000001", "kid00001", "area", "deploy", 15);
+        tag_event("pt000002", "kid00001", "env", "prod", 15);
+        tag_event("pt000003", "gate0002", "area", "deploy", 15);
+        tag_event("pt000004", "frz00001", "area", "frozen", 19);
+        tag_event("pt000005", "wrg00001", "area", "deploy", 15);
+        tag_event("pt000006", "wrg00002", "area", "deploy", 15);
+        f.life("pa000001", "archive", Some("hidx0001"), 21);
+        f.life("pa000002", "archive", Some("frz00001"), 18);
+        f.life_body(
+            "pw000001",
+            json!({"id": "pw000001", "kind": "wrong", "entry": "wrg00001",
+                   "recorded_at": (f.now - 10 * DAY).to_string(), "quote": "the claim is wrong"}),
+        );
+    }
+
+    /// Whole-vs-search parity for one seeded 2b group (a20): ids, the partial flag and the
+    /// shipped display decoration all equal, trips ≤2 per scope, and the search's
+    /// `server_rows_read` reported (§4.4: rows-read is reported, not gated, and the tree
+    /// statement's cost must stay visible in it).
+    fn assert_tag_parity(
+        f: &Fixture,
+        query: &str,
+        include_hidden: bool,
+        tags: &[cort::memory_lifecycle::TagFilter],
+    ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
+        let (whole, search) = f.tagged_pair_project(query, include_hidden, tags);
+        assert_eq!(
+            (&search.ids, search.partial, &search.display),
+            (&whole.ids, whole.partial, &whole.display),
+            "{query:?} hidden={include_hidden} tags={tags:?}"
+        );
+        assert_eq!(whole.display.len(), whole.ids.len(), "{query:?}");
+        assert_eq!(whole.trips, 1, "{query:?}");
+        assert!(
+            (1..=2).contains(&search.trips),
+            "{query:?} search trips {}",
+            search.trips
+        );
+        assert!(
+            search.server_rows_read.is_some(),
+            "{query:?} search server_rows_read must be reported, not hidden"
+        );
+        (whole, search)
+    }
+
+    #[test]
+    fn tag_filter_groups_replay_equal_on_both_selectors() {
+        let f = fixture();
+        seed_tag_tree(&f);
+        // AND semantics (§4.2/D2): both tags stand on the child; one wrong value empties it.
+        let (w, _) = assert_tag_parity(
+            &f,
+            "needlechild",
+            false,
+            &[tf("area", Some("deploy")), tf("env", Some("prod"))],
+        );
+        assert_eq!(w.ids, ["kid00001"]);
+        let (w, _) = assert_tag_parity(
+            &f,
+            "needlechild",
+            false,
+            &[tf("area", Some("deploy")), tf("env", Some("staging"))],
+        );
+        assert!(w.ids.is_empty() && !w.partial, "{w:?}");
+        // Bare name matches any value; values match exactly (case included, a9's value arm).
+        let (w, _) = assert_tag_parity(&f, "needlechild", false, &[tf("area", None)]);
+        assert_eq!(w.ids, ["kid00001"]);
+        let (w, _) = assert_tag_parity(&f, "needlechild", false, &[tf("area", Some("Deploy"))]);
+        assert!(w.ids.is_empty(), "{w:?}");
+        // A filter matching nothing is a group with zero hits on both sides, still equal.
+        let (w, _) = assert_tag_parity(&f, "deploy", false, &[tf("area", Some("nope"))]);
+        assert!(w.ids.is_empty() && !w.partial, "{w:?}");
+        // Derived tags (a14): sourced `source=` and bare `source` match only the sourced
+        // entry; the unsourced entry's synthetic `.cort-unsourced/{id}` path never matches.
+        for tags in [
+            vec![tf("source", Some("docs/deploy.md"))],
+            vec![tf("source", None)],
+        ] {
+            let (w, _) = assert_tag_parity(&f, "derivedcase", false, &tags);
+            assert_eq!(w.ids, ["src00001"], "{tags:?}");
+        }
+        let (w, _) = assert_tag_parity(
+            &f,
+            "derivedcase",
+            false,
+            &[tf("source", Some(".cort-unsourced/uns00001"))],
+        );
+        assert!(w.ids.is_empty(), "{w:?}");
+        let (w, _) = assert_tag_parity(&f, "derivedcase", false, &[tf("machine", Some("nuc1"))]);
+        assert_eq!(w.ids, ["src00001", "uns00001"], "{w:?}");
+        // Frozen hidden tags (§2.1): tagged, then archived — filterable only with --all.
+        let (w, _) = assert_tag_parity(&f, "frozencase", true, &[tf("area", Some("frozen"))]);
+        assert_eq!(w.ids, ["frz00001"]);
+        let (w, _) = assert_tag_parity(&f, "frozencase", false, &[tf("area", Some("frozen"))]);
+        assert!(w.ids.is_empty(), "{w:?}");
+        // Wrong+tag composition: the wrong-marked full match stays out without --all, its
+        // tagged partial sibling answers; with --all the wrong entry is the full answer.
+        let (w, _) = assert_tag_parity(
+            &f,
+            "wrongtag evidence",
+            false,
+            &[tf("area", Some("deploy"))],
+        );
+        assert_eq!(
+            (w.ids.as_slice(), w.partial),
+            (["wrg00002".to_string()].as_slice(), true)
+        );
+        let (w, _) =
+            assert_tag_parity(&f, "wrongtag evidence", true, &[tf("area", Some("deploy"))]);
+        assert_eq!(w.ids, ["wrg00001"]);
+        assert!(!w.partial);
+    }
+
+    /// a13 (§4.4 gate case): stage 1's only full match is tag-excluded, so the trip must
+    /// resend ungated and return the tagged partial candidate — trips ≤2, where the
+    /// untagged control stays at one trip on the stage-1 hit.
+    #[test]
+    fn tag_gate_case_resends_ungated_for_a_tagged_partial() {
+        let f = fixture();
+        seed_tag_tree(&f);
+        let (whole, search) = f.tagged_pair_project("alpha beta", false, &[]);
+        assert_eq!(whole.ids, ["gate0001"]);
+        assert_eq!(search.trips, 1, "untagged control: the gate stays shut");
+        let (whole, search) =
+            assert_tag_parity(&f, "alpha beta", false, &[tf("area", Some("deploy"))]);
+        assert_eq!(whole.ids, ["gate0002"]);
+        assert!(whole.partial);
+        assert_eq!(search.trips, 2, "tag-excluded stage-1 hit must resend");
+    }
+
+    /// a12/a18 through the selectors: the child's declared parent is the dead first link
+    /// of a two-step supersession chain; the shown parent is the active successor's key
+    /// and the path roots at that successor's own parent — the decoy root a one-step or
+    /// merged-selection fetch would name. Tree rows never enter the selection, and the
+    /// parent's `children` counts visible effective children only (a17).
+    #[test]
+    fn tree_display_groups_replay_two_step_chain_parity() {
+        let f = fixture();
+        seed_tag_tree(&f);
+        let (whole, search) = assert_tag_parity(&f, "needlechild", false, &[]);
+        assert_eq!(
+            whole.ids,
+            ["kid00001"],
+            "tree rows must not pollute selection"
+        );
+        assert_eq!(search.trips, 1);
+        let d = &whole.display[0];
+        assert_eq!(d.parent.as_deref(), Some("parent-one"), "{d:?}");
+        assert_eq!(
+            d.path.as_deref(),
+            Some("tree-root > parent-one > needlechild-key"),
+            "{d:?}"
+        );
+        assert_eq!(d.children, None, "{d:?}");
+        let (whole, _) = assert_tag_parity(&f, "thirdparentword", false, &[]);
+        assert_eq!(whole.ids, ["live0003"]);
+        let d = &whole.display[0];
+        assert_eq!(d.parent.as_deref(), Some("tree-root"), "{d:?}");
+        assert_eq!(d.path.as_deref(), Some("tree-root > parent-one"), "{d:?}");
+        // Visible child + grandchild re-parented past the hidden middle + the needle
+        // child resolved through the chain; the hidden child itself never counts.
+        assert_eq!(d.children, Some(3), "{d:?}");
+        // A tag-filtered tree hit decorates identically (§4.4: a hit whose ancestor matches
+        // no term still gets its exact path through the selectors).
+        let (whole, _) = assert_tag_parity(&f, "needlechild", false, &[tf("area", Some("deploy"))]);
+        assert_eq!(
+            whole.display[0].path.as_deref(),
+            Some("tree-root > parent-one > needlechild-key")
+        );
+    }
+
+    /// §4.3 canonical disagreement: a `+`-prefixed `recorded_at` on a parent event parses
+    /// in the fold but not in the SQL canonical test, so the narrow tree walk stops at a
+    /// parent neither answer holds — the trip resends wide (two trips, never a third).
+    /// Selections still agree; only the wide answer's display claims nothing beyond the
+    /// absent row, exactly as the product shipped in t5.
+    #[test]
+    fn canonical_disagreement_replay_resends_wide() {
+        let f = fixture();
+        let recent = json!({"recorded_at": (f.now - 20 * DAY).to_string()});
+        f.entry_in(
+            PROJECT,
+            "canon001",
+            "canon-root",
+            "canonroot claim",
+            recent.clone(),
+        );
+        f.entry_in(
+            PROJECT,
+            "canon002",
+            "canon-key",
+            "disagreeneedle claim",
+            recent,
+        );
+        f.life_body(
+            "pe900001",
+            json!({"id": "pe900001", "kind": "parent", "entry": "canon002",
+                   "parent": "canon001",
+                   "recorded_at": format!("+{}", f.now - 25 * DAY)}),
+        );
+        let (whole, search) = f.tagged_pair_project("disagreeneedle", false, &[]);
+        assert_eq!(whole.ids, ["canon002"]);
+        assert_eq!(search.ids, whole.ids);
+        assert_eq!(search.partial, whole.partial);
+        assert_eq!(
+            search.trips, 2,
+            "canonical disagreement resends wide, never a third trip"
+        );
+        assert_eq!(whole.display[0].parent.as_deref(), Some("canon-root"));
+        assert_eq!(search.display[0].parent, None, "{search:?}");
+        assert!(search.server_rows_read.is_some());
+    }
+
+    /// #20 t6 pattern with tags/tree on (§4.4): the global scope's selectors, bound to
+    /// `GLOBAL_PROJECT`, grade the same way — a tagged global child resolves its parent
+    /// inside the global namespace through the global trip's own tree statement.
+    #[test]
+    fn global_tag_and_tree_groups_replay_equal() {
+        let f = fixture();
+        let global = cort::memory_store::global_project();
+        let recent = json!({"recorded_at": (f.now - 20 * DAY).to_string()});
+        f.entry_in(
+            global,
+            "groot001",
+            "global-root",
+            "globalroot claim",
+            recent.clone(),
+        );
+        f.entry_in(
+            global,
+            "gkid0001",
+            "global-child",
+            "globalneedle claim",
+            recent,
+        );
+        f.life_in(global, "gon00001", "on", None, 30);
+        f.life_body_in(
+            global,
+            "gpe00001",
+            json!({"id": "gpe00001", "kind": "parent", "entry": "gkid0001",
+                   "parent": "groot001",
+                   "recorded_at": (f.now - 25 * DAY).to_string()}),
+        );
+        f.life_body_in(
+            global,
+            "gtg00001",
+            json!({"id": "gtg00001", "kind": "tag", "entry": "gkid0001", "tag": "area",
+                   "value": "deploy",
+                   "recorded_at": (f.now - 15 * DAY).to_string()}),
+        );
+        let tags = [tf("area", Some("deploy"))];
+        let (whole, search) = f.tagged_pair(global, "globalneedle", false, &tags);
+        assert_eq!(whole.ids, ["gkid0001"]);
+        assert_eq!(
+            (&search.ids, search.partial, &search.display),
+            (&whole.ids, whole.partial, &whole.display)
+        );
+        assert!(
+            (1..=2).contains(&search.trips),
+            "global trips {}",
+            search.trips
+        );
+        assert_eq!(whole.display[0].parent.as_deref(), Some("global-root"));
+        assert_eq!(
+            whole.display[0].path.as_deref(),
+            Some("global-root > global-child")
+        );
+        // And untagged, the same pair is the pre-2b question.
+        let (whole2, search2) = f.tagged_pair(global, "globalneedle", false, &[]);
+        assert_eq!(whole2.ids, whole.ids);
+        assert_eq!(search2.ids, whole.ids);
+    }
+
+    /// 2b §4.4/a20: the `tree` statement is named on the replay's error path exactly as
+    /// the product names it (success-path kinds stay unreported — §4.4). One-term query:
+    /// BEGIN 0, count 1, conflicts 2, screen 3, lifecycle 4, excluded 5, stage1 6,
+    /// tree 7.
+    #[test]
+    fn a_refused_tree_statement_is_named_in_the_error() {
+        let f = fixture();
+        let queries = vec!["deploy".to_string()];
+        let ledger = f.tampered(1, Act::FailStep(7, "SQLITE_ERROR"));
+        let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
+        assert_eq!(
+            err,
+            "query 1 of 1 \"deploy\": replay failed after 0 equal: remote sql: \
+             {\"message\":\"SQLITE_ERROR\",\"statement\":6,\
+             \"statement_kind\":\"tree\",\"trip\":1}"
+        );
     }
 
     #[test]

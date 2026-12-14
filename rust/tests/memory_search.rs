@@ -1851,6 +1851,7 @@ mod search {
                         &project,
                         query,
                         include_hidden,
+                        &[],
                         now,
                     )
                     .unwrap();
@@ -1890,6 +1891,7 @@ mod search {
                     &project,
                     query,
                     include_hidden,
+                    &[],
                     now,
                 )
                 .unwrap();
@@ -2223,6 +2225,7 @@ mod search {
                     &project,
                     query,
                     include_hidden,
+                    &[],
                     now,
                 )
                 .unwrap();
@@ -2236,6 +2239,7 @@ mod search {
                     &project,
                     query,
                     include_hidden,
+                    &[],
                     now,
                 )
                 .unwrap();
@@ -2620,13 +2624,15 @@ mod search {
         // in-memory server reports returned rows, and `BEGIN`/`COMMIT` return none.
         let (ledger, reported) = f.recording(Strip::None);
         let search =
-            memory_store::select_search_with(&ledger, &project, "deploy plan", false, now).unwrap();
+            memory_store::select_search_with(&ledger, &project, "deploy plan", false, &[], now)
+                .unwrap();
         assert_eq!(search.trips, 2);
         let n = reported.swap(0, Ordering::SeqCst);
         assert!(n > 0);
         assert_eq!(search.server_rows_read, Some(n));
         let whole =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
+                .unwrap();
         let n = reported.swap(0, Ordering::SeqCst);
         // Three memory rows and two lifecycle rows came back.
         assert_eq!(n, 5);
@@ -2641,15 +2647,18 @@ mod search {
         // single statement's, since the sum would understate the read.
         let (ledger, _) = f.recording(Strip::All);
         let search =
-            memory_store::select_search_with(&ledger, &project, "deploy plan", false, now).unwrap();
+            memory_store::select_search_with(&ledger, &project, "deploy plan", false, &[], now)
+                .unwrap();
         assert_eq!(search.server_rows_read, None);
         assert_eq!(search.ids, whole.ids);
         let all =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
+                .unwrap();
         assert_eq!(all.server_rows_read, None);
         let (ledger, _) = f.recording(Strip::First);
         let one =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
+                .unwrap();
         assert_eq!(one.server_rows_read, None);
         assert_eq!(one.ids, whole.ids);
     }
@@ -2677,7 +2686,8 @@ mod search {
             rows,
             trips,
             ..
-        } = memory_store::select_search_with(&f.ledger, &project, "deploy", false, now).unwrap();
+        } = memory_store::select_search_with(&f.ledger, &project, "deploy", false, &[], now)
+            .unwrap();
         assert_eq!((ids.len(), partial, trips), (3, false, 1));
         assert!(rows <= 3, "{rows}");
         let memory_store::Selection {
@@ -2686,8 +2696,15 @@ mod search {
             rows,
             trips,
             ..
-        } = memory_store::select_search_with(&f.ledger, &project, "alpha beta gamma", false, now)
-            .unwrap();
+        } = memory_store::select_search_with(
+            &f.ledger,
+            &project,
+            "alpha beta gamma",
+            false,
+            &[],
+            now,
+        )
+        .unwrap();
         assert!(partial);
         assert_eq!(trips, 1);
         // Rows holding two or more of the three terms: n0000003..5 and n0000006.
@@ -2695,9 +2712,16 @@ mod search {
         assert_eq!(ids.len(), 4);
         assert_eq!(
             (ids, partial),
-            memory_store::select_whole_with(&f.ledger, &project, "alpha beta gamma", false, now)
-                .map(|s| (s.ids, s.partial))
-                .unwrap()
+            memory_store::select_whole_with(
+                &f.ledger,
+                &project,
+                "alpha beta gamma",
+                false,
+                &[],
+                now
+            )
+            .map(|s| (s.ids, s.partial))
+            .unwrap()
         );
     }
 
@@ -2798,8 +2822,9 @@ mod search {
                 assert_eq!(keys.expect_err(name), old, "{name} {query:?} --keys");
                 let now = now_ns();
                 let replay =
-                    memory_store::select_search_with(&f.ledger, &project, query, false, now);
-                let base = memory_store::select_whole_with(&f.ledger, &project, query, false, now);
+                    memory_store::select_search_with(&f.ledger, &project, query, false, &[], now);
+                let base =
+                    memory_store::select_whole_with(&f.ledger, &project, query, false, &[], now);
                 assert_eq!(replay.expect_err(name), base.expect_err(name), "{name}");
             }
         }
@@ -2889,9 +2914,10 @@ mod search {
         let project = f.project();
         let now = now_ns();
         let replay =
-            memory_store::select_search_with(&f.ledger, &project, "deploy", false, now).unwrap();
-        let base =
-            memory_store::select_whole_with(&f.ledger, &project, "deploy", false, now).unwrap();
+            memory_store::select_search_with(&f.ledger, &project, "deploy", false, &[], now)
+                .unwrap();
+        let base = memory_store::select_whole_with(&f.ledger, &project, "deploy", false, &[], now)
+            .unwrap();
         assert_eq!((&replay.ids, replay.partial), (&base.ids, base.partial));
         assert_eq!(replay.trips, 2);
         assert_eq!(
@@ -3018,6 +3044,7 @@ mod search {
                         &project,
                         query,
                         include_hidden,
+                        &[],
                         now,
                     );
                     let base = memory_store::select_whole_with(
@@ -3025,6 +3052,7 @@ mod search {
                         &project,
                         query,
                         include_hidden,
+                        &[],
                         now,
                     );
                     assert_eq!(replay.expect_err(name), base.expect_err(name), "{name}");
@@ -3916,10 +3944,11 @@ mod search {
         // The eval's replay selects through the same read recall ships.
         let now = now_ns();
         let replay =
-            memory_store::select_search_with(&ledger, &f.project(), &long, false, now).unwrap();
+            memory_store::select_search_with(&ledger, &f.project(), &long, false, &[], now)
+                .unwrap();
         let replayed: Vec<String> = sql.lock().unwrap().drain(..).collect();
         let base =
-            memory_store::select_whole_with(&ledger, &f.project(), &long, false, now).unwrap();
+            memory_store::select_whole_with(&ledger, &f.project(), &long, false, &[], now).unwrap();
         sql.lock().unwrap().clear();
         assert_eq!(replay, base);
         assert_eq!(replayed, whole);
