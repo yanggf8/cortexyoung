@@ -407,11 +407,20 @@ pub struct Lease {
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The harness the newest claim or renew carried (`--harness` or the hook payload),
+    /// when it carried one; machine-readable `role who` surfaces it verbatim (#23).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// ns since the epoch, as stored.
     pub claimed_at: String,
     pub last_seen: String,
+    /// The instant the lease goes stale (`last_seen + stale_after` under the definition
+    /// standing at the read, the default when none), ns as a decimal string like
+    /// `claimed_at`; `None` once released, when there is no expiry left to name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub state: LeaseState,
     pub ended_with_sleep: bool,
     /// `model` and `account` mismatches against the role's profile, for a live lease and only for
@@ -719,9 +728,11 @@ impl<'a> LeaseMachine<'a> {
                 session: h.session.to_string(),
                 host: seen.host.clone(),
                 model: seen.model.clone(),
+                harness: seen.harness.clone(),
                 account: seen.account.clone(),
                 claimed_at: ns(h.claim).to_string(),
                 last_seen: ns(seen).to_string(),
+                expires_at: Some((ns(seen) + stale_after_ns).to_string()),
                 state: if is_live {
                     LeaseState::Live
                 } else {
@@ -741,9 +752,11 @@ impl<'a> LeaseMachine<'a> {
             session: ended.session.to_string(),
             host: ended.last_seen.host.clone(),
             model: ended.last_seen.model.clone(),
+            harness: ended.last_seen.harness.clone(),
             account: ended.last_seen.account.clone(),
             claimed_at: ns(ended.claim).to_string(),
             last_seen: ns(ended.last_seen).to_string(),
+            expires_at: None,
             state: LeaseState::Released,
             ended_with_sleep: ended.why == Some("sleep"),
             drift: Vec::new(),

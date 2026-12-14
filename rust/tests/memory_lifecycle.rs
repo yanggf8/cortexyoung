@@ -1322,7 +1322,7 @@ fn mark_wrong_needs_evidence_and_prunes_immediately() {
     assert_eq!(f.count(), start + 1);
     assert_eq!(
         render_lean("mark-wrong", &v),
-        format!("marked_wrong aaaaaaa1f0 wrong\n")
+        "marked_wrong aaaaaaa1f0 wrong\n"
     );
     let bodies = f.bodies();
     let wrong = bodies.iter().find(|b| b["kind"] == "wrong").unwrap();

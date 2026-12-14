@@ -1856,8 +1856,8 @@ enum RoleAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
-    /// Every standing lease: role, session, host, model, account, claimed, last seen,
-    /// live|stale, drift.
+    /// Every standing lease: role, session, host, model, harness, account, claimed, last seen,
+    /// expiry, live|stale, drift. `-f json` (the default) is the machine-readable contract.
     Who {
         #[arg(long, default_value = ".")]
         root: PathBuf,

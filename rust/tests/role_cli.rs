@@ -218,6 +218,10 @@ fn unconfigured_verbs_report_the_memory_config_error() {
     f.assert_unconfigured(&["role", "show"]);
     f.assert_unconfigured(&["role", "show", "coordinator"]);
     f.assert_unconfigured(&["role", "who"]);
+    // #23: `-f json` is the machine-readable contract form (and the default); the flag is
+    // accepted on who exactly as on every other verb, so both spellings reach the config.
+    f.assert_unconfigured(&["role", "who", "-f", "json"]);
+    f.assert_unconfigured(&["role", "who", "--format", "json"]);
     f.assert_unconfigured(&["role", "who", "-f", "lean"]);
     f.assert_unconfigured(&[
         "role",

@@ -1339,3 +1339,53 @@ fn an_agent_define_after_an_undefine_is_accepted() {
     assert!(cast.proposed_definitions.contains("dev"));
     assert_eq!(cast.first_defined_at["dev"], (t0 + 30 * MIN).to_string());
 }
+
+#[test]
+fn a_lease_carries_the_harness_and_expiry_its_last_seen_event_knows() {
+    // The machine-readable `role who` contract (#23): a live lease names the harness the
+    // newest claim or renew carried and the instant it goes stale (`last_seen +
+    // stale_after`, default 30 minutes with no define).
+    let mut claimed = claim("a000000000000001", NOW - 10 * MIN, "dev", "s1");
+    claimed.harness = Some("claude-code".into());
+    let lease = &fold(vec![claimed], NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.harness.as_deref(), Some("claude-code"));
+    assert_eq!(lease.expires_at, Some((NOW + 20 * MIN).to_string()));
+
+    // Past the expiry the holder still stands, judged stale, expiry unchanged.
+    let mut claimed = claim("a000000000000002", NOW - 45 * MIN, "dev", "s1");
+    claimed.harness = Some("codex".into());
+    let lease = &fold(vec![claimed], NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Stale);
+    assert_eq!(lease.harness.as_deref(), Some("codex"));
+    assert_eq!(lease.expires_at, Some((NOW - 15 * MIN).to_string()));
+
+    // A renew re-bases both on the renew event; a claim that carried no harness leaves
+    // the first lease's harness unknown (None), never invented.
+    let mut claimed = claim("a000000000000003", NOW - 50 * MIN, "dev", "s1");
+    claimed.harness = Some("claude-code".into());
+    let mut renewed = renew("a000000000000004", NOW - 5 * MIN, "dev", "s1");
+    renewed.harness = Some("kimi".into());
+    let lease = &fold(vec![claimed, renewed], NOW).leases["dev"];
+    assert_eq!(lease.harness.as_deref(), Some("kimi"));
+    assert_eq!(lease.expires_at, Some((NOW + 25 * MIN).to_string()));
+
+    let plain = claim("a000000000000005", NOW - MIN, "dev", "s1");
+    let lease = &fold(vec![plain], NOW).leases["dev"];
+    assert_eq!(lease.harness, None);
+
+    // A definition's --stale-after moves the expiry the same way it moves live/stale.
+    let mut card = define("a000000000000006", NOW - 100 * MIN, "dev");
+    card.stale_after = Some(60);
+    let claimed = claim("a000000000000007", NOW - 45 * MIN, "dev", "s1");
+    let lease = &fold(vec![card, claimed], NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Live);
+    assert_eq!(lease.expires_at, Some((NOW + 15 * MIN).to_string()));
+
+    // A released lease has no expiry left to name.
+    let claimed = claim("a000000000000008", NOW - 10 * MIN, "dev", "s1");
+    let released = release("a000000000000009", NOW - 5 * MIN, "dev", "s1");
+    let lease = &fold(vec![claimed, released], NOW).leases["dev"];
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(lease.expires_at, None);
+}

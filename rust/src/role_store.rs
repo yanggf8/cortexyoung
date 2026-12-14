@@ -284,9 +284,11 @@ fn lease_json(lease: &Lease) -> Value {
         "session": lease.session,
         "host": lease.host,
         "model": lease.model,
+        "harness": lease.harness,
         "account": lease.account,
         "claimed_at": lease.claimed_at,
         "last_seen": lease.last_seen,
+        "expires_at": lease.expires_at,
         "state": lease.state,
         "ended_with_sleep": lease.ended_with_sleep,
     });
@@ -576,7 +578,9 @@ pub fn show_with(
     }
 }
 
-/// `cort role who`: every standing lease (live or stale), never a released one.
+/// `cort role who`: every standing lease (live or stale), never a released one. The `-f json`
+/// payload is the pinned machine contract (#23, `docs/memory.md` "Roles, placement and
+/// leases"): `{project_id, holders}`, holders sorted by role, unknown identity fields null.
 pub fn who(root: &Path) -> Result<Value, LedgerError> {
     who_with(root, &Ledger::open()?)
 }

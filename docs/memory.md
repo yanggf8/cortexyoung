@@ -626,6 +626,44 @@ cort role renew [--session S] [--background]   # one renew per role this session
 cort role who                          # role, session, host, model, account, live|stale, drift
 ```
 
+**Machine-readable `who` (`-f json`, the default; #23).** Every `cort role` verb takes
+`-f json|lean`; `who` without a flag already prints JSON, and `-f json` pins that form for a
+program consumer. The JSON payload is a stable contract — parse it, never the lean TSV (lean
+truncates the session id to 8 characters and prints `-` for an unknown field):
+
+```json
+{"project_id": "<project id>", "holders": [ <lease>, ... ]}
+```
+
+- `holders` is sorted by role name. A role with no standing lease — never claimed, released,
+  or not defined at all — is **absent** from it (an empty array when nothing is held anywhere);
+  `cort role show <role>` is the way to ask whether a card exists. Released leases never
+  appear. That absence is the "no holder" state; defined-ness is not `who`'s to say.
+- Each lease object has exactly these keys, always present (plus `drift`, below):
+  `role` (string), `session` (string, the full session id the claim or newest renew carried),
+  `host` (string | null — the claiming machine's hostname as that machine reported it),
+  `model` (string | null), `harness` (string | null), `account` (string | null),
+  `claimed_at` and `last_seen` (decimal-string nanoseconds since the epoch, as stored),
+  `expires_at` (decimal-string nanoseconds | null), `state` (`"live"` | `"stale"` in `who`),
+  and `ended_with_sleep` (boolean; always `false` in `who`, where no lease has ended — the key
+  is shared with the lease objects `claim` and `show` print, where it can be `true`).
+  A field cort does not know is `null`, never invented and never filled from another source:
+  `model` and `harness` are null unless the newest claim or renew carried them, `host` is null
+  unless it carried one. There is no tmux pane or session name in this data — cort knows the
+  harness session id and the hostname only, so a consumer maps its own pane to cort by the
+  session id it passed (or that its wake brief printed) at claim time.
+- **States.** `"live"`: held, and the read instant is before `expires_at`. `"stale"`: expired —
+  `expires_at` is `last_seen + stale_after` (the standing definition's `--stale-after`, default
+  30 minutes), judged at the read instant — but the holder still stands until a takeover claim
+  or a release, and its own renew revives it. `"released"` exists in the fold but `who` never
+  prints it. Judge expiry from `state`, not by comparing `expires_at` with your own clock:
+  the fold orders each writer's own wall clock, so clocks across machines skew.
+- `drift` is present only when non-empty: an array holding `"model"` and/or `"account"` when the
+  live lease disagrees with the role profile on a field the profile names. Absent means no
+  drift was found — including when the profile names nothing.
+- The contract is additive-only: a later cort may add keys, never rename, retype or remove
+  these, and consumers must ignore keys they do not know. `-f lean` output is unchanged.
+
 - **Identity.** Session from `--session` (the hook payload's `session_id` once wired), `default`
   when neither; host is the machine's hostname; model from `--model` (the payload's `model`);
   account from `--account`, else `CORT_ACCOUNT`, else the `CLAUDE_CONFIG_DIR` basename, else
