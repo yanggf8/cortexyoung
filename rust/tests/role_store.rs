@@ -2283,3 +2283,105 @@ fn an_agent_proposal_claim_that_races_a_second_live_role_is_withdrawn_and_refuse
     assert_eq!(holders.len(), 1, "{who}");
     assert_eq!(holders[0]["role"], "ops", "{who}");
 }
+
+#[test]
+fn who_json_is_the_pinned_machine_contract_for_none_live_and_stale() {
+    // #23: `cort role who -f json` prints this payload verbatim, so its shape is the stable
+    // contract a program consumer (claudecat's coordinator) parses instead of the lean TSV.
+    const MIN_NS: i128 = 60_000_000_000;
+    let f = Fixture::new();
+
+    // No holder anywhere: the pinned top level, an empty holders array.
+    let who = f.who();
+    let top: Vec<&String> = who.as_object().unwrap().keys().collect();
+    assert_eq!(top, ["holders", "project_id"], "{who}");
+    assert_eq!(who["holders"], json!([]), "{who}");
+
+    // Live: every field cort knows, null where it does not (this claim carried no harness).
+    f.claim("dev", "session-a").unwrap();
+    let stale_at = now_ns() - 45 * MIN_NS;
+    f.insert_event(&json!({
+        "id": "57b1000000000001", "kind": "claim", "role": "ops",
+        "session": "gone-session", "host": "old-host", "harness": "codex",
+        "recorded_at": stale_at.to_string(),
+    }));
+    let who = f.who();
+    let holders = who["holders"].as_array().unwrap();
+    // Sorted by role name (the cast map's order), never database order.
+    assert_eq!(
+        holders
+            .iter()
+            .map(|h| h["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["dev", "ops"],
+        "{who}"
+    );
+    let dev = &holders[0];
+    let dev_keys: Vec<&String> = dev.as_object().unwrap().keys().collect();
+    assert_eq!(
+        dev_keys,
+        [
+            "account",
+            "claimed_at",
+            "ended_with_sleep",
+            "expires_at",
+            "harness",
+            "host",
+            "last_seen",
+            "model",
+            "role",
+            "session",
+            "state",
+        ],
+        "{dev}"
+    );
+    assert_eq!(dev["session"], "session-a");
+    assert_eq!(dev["host"], cort::measure::host_name());
+    assert_eq!(dev["model"], "glm-5.3");
+    assert!(dev["harness"].is_null(), "{dev}");
+    assert_eq!(dev["state"], "live");
+    assert_eq!(dev["ended_with_sleep"], false);
+    let dev_last_seen: i128 = dev["last_seen"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        dev["expires_at"].as_str().unwrap().parse::<i128>().unwrap(),
+        dev_last_seen + 30 * MIN_NS,
+        "{dev}"
+    );
+    assert!(dev.get("drift").is_none(), "no drift, no drift key: {dev}");
+
+    // Stale (expired, not taken over): the holder still stands, state says stale, the
+    // expiry instant is in the past, and fields the claim never carried are null.
+    let ops = &holders[1];
+    assert_eq!(ops["session"], "gone-session");
+    assert_eq!(ops["state"], "stale", "{ops}");
+    assert_eq!(ops["harness"], "codex");
+    assert!(ops["model"].is_null(), "{ops}");
+    assert!(ops["account"].is_null(), "{ops}");
+    assert_eq!(ops["claimed_at"], stale_at.to_string());
+    assert_eq!(
+        ops["expires_at"].as_str().unwrap().parse::<i128>().unwrap(),
+        stale_at + 30 * MIN_NS,
+        "{ops}"
+    );
+
+    // Released: the role leaves `holders` entirely, so "no holder" and "released" read the
+    // same here by design — who lists standing leases only.
+    f.insert_event(&json!({
+        "id": "57b1000000000002", "kind": "release", "role": "ops",
+        "session": "gone-session", "why": "sleep",
+        "recorded_at": (stale_at + MIN_NS).to_string(),
+    }));
+    let who = f.who();
+    let roles: Vec<&str> = who["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["dev"], "{who}");
+
+    // The lean rendering of the same payload is unchanged: eight TSV fields, none empty.
+    let lean = role_store::render_lean("who", &who);
+    assert_eq!(lean.lines().count(), 1, "{lean}");
+    assert_eq!(lean.split('\t').count(), 8, "{lean:?}");
+}
