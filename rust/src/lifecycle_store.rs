@@ -218,7 +218,7 @@ fn check_quote(quote: Option<&str>) -> Result<(), LedgerError> {
     }
 }
 
-fn off_error(global: bool) -> LedgerError {
+pub(crate) fn off_error(global: bool) -> LedgerError {
     // #20 §5.1: a tier verb bound to the global namespace names the `--scope global` switch
     // command — the bare form would switch the caller's project, not the namespace it bound.
     let message = if global {
@@ -526,6 +526,22 @@ fn check_parent_target(
     }
 }
 
+/// Refuse `memory_lifecycle_off` when `project`'s switch is off (2b §3.1, entry-first
+/// gating for `record --tag`): the caller runs this before any write, so a switch-off
+/// namespace records no entry either. `global` only words the switch command.
+pub(crate) fn ensure_enabled(
+    ledger: &Ledger,
+    project: &str,
+    global: bool,
+) -> Result<(), LedgerError> {
+    let loaded = load(ledger, project)?;
+    if loaded.view.enabled {
+        Ok(())
+    } else {
+        Err(off_error(global))
+    }
+}
+
 /// One validated tag change (§3.1's delta per name, D1): set `name` to `value`, or remove
 /// `name` when `value` is `None`. `name` is the stored form (trimmed, lowercased).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,6 +685,67 @@ pub(crate) fn validate_tag_ops(ops: &[TagOp]) -> Result<(), LedgerError> {
         seen.push(op.name.as_str());
     }
     Ok(())
+}
+
+/// Write `record --tag`'s tag events for an entry that has just landed (2b §3.1 step 3):
+/// one checked `tag` event per pair, in flag order, under `project` (the namespace the
+/// entry was written to, `GLOBAL_PROJECT` included). Any failure here is a named partial
+/// commit — the entry already stands, so even a first-tag failure must name what landed
+/// (possibly nothing) and the idempotent completing command, because re-running `record`
+/// would meet the key taken, not write the missing tags. The detail shape is the `tag`
+/// verb's partial commit (§3.1): `{"id", "tags_written", "tags_missing"}`.
+pub(crate) fn write_record_tags(
+    ledger: &Ledger,
+    project: &str,
+    entry_id: &str,
+    ops: &[TagOp],
+) -> Result<Vec<LifecycleEvent>, LedgerError> {
+    let mut written: Vec<LifecycleEvent> = Vec::new();
+    for op in ops {
+        let at = stamp(now_ns()?, &written, Some(entry_id));
+        let event = new_event_with(
+            Kind::Tag,
+            Some(entry_id),
+            at,
+            None,
+            None,
+            Some(&op.name),
+            op.value.as_deref(),
+        );
+        if write_event(ledger, project, &event).is_err() {
+            let missing: Vec<&TagOp> = ops[written.len()..].iter().collect();
+            let completion = missing
+                .iter()
+                .map(|op| match &op.value {
+                    Some(value) => format!("{}={value}", op.name),
+                    None => format!("--remove {}", op.name),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let written_names: Vec<&str> =
+                written.iter().filter_map(|e| e.tag.as_deref()).collect();
+            let missing_names: Vec<&str> = missing.iter().map(|op| op.name.as_str()).collect();
+            let landed = if written_names.is_empty() {
+                "no tags landed".to_string()
+            } else {
+                format!("tags landed on {} ({})", entry_id, written_names.join(", "))
+            };
+            return Err(refuse(
+                "memory_tag_not_recorded",
+                format!(
+                    "entry {entry_id} was recorded but {landed}; {} was not recorded; nothing was rolled back; complete it with `cort memory tag {entry_id} {completion}`",
+                    missing_names.join(", ")
+                ),
+                json!({
+                    "id": entry_id,
+                    "tags_written": written_names,
+                    "tags_missing": missing_names,
+                }),
+            ));
+        }
+        written.push(event);
+    }
+    Ok(written)
 }
 
 pub fn act(

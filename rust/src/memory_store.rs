@@ -5371,6 +5371,99 @@ pub fn record_optional_with_scope(
     )
 }
 
+/// What a `record --tag` wrote (2b §3.1, D3): the entry as landed, and the tag names whose
+/// events landed with it, in flag order. `tags_set` is a name list here (the JSON field of
+/// the same name, §3.3); the usage row carries only its count (§7).
+#[derive(Debug)]
+pub struct RecordedWithTags {
+    pub entry: MemoryEntry,
+    pub tags_set: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_tagged_optional_scoped(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    scope: RecordScope,
+    tags: &[String],
+) -> Result<RecordedWithTags, LedgerError> {
+    record_tagged_optional_with_scope(
+        root,
+        key,
+        claim,
+        source,
+        supersedes,
+        replace,
+        &Ledger::open()?,
+        scope,
+        tags,
+    )
+}
+
+/// `record ... --tag <name>=<value>...` (2b §3.1, D3), **gated, entry first** (rev2 B1):
+/// (1) every tag is validated and the bound namespace's lifecycle switch checked **before
+/// any write** — a switch-off namespace refuses `memory_lifecycle_off` and stores no entry
+/// either (a8/a21); (2) the entry insert runs exactly as a tagless record's (including the
+/// multi-`--supersedes` resolution routing), so an ignored insert (`ChainTaken` /
+/// `SupersedesMissing`) is the ordinary error and writes **zero** tag events — never an
+/// orphan naming a missing entry; (3) only once that insert has landed does one checked
+/// `tag` event per pair follow, in flag order, under the same target (the global namespace
+/// for `--scope global`). A failure at (3) is the named partial commit
+/// `memory_tag_not_recorded` (§3.1). `resolve` has no `--tag` (§3.1): tags for a resolving
+/// entry are one `tag` verb after.
+#[allow(clippy::too_many_arguments)]
+pub fn record_tagged_optional_with_scope(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    ledger: &Ledger,
+    scope: RecordScope,
+    tags: &[String],
+) -> Result<RecordedWithTags, LedgerError> {
+    if replace && !supersedes.is_empty() {
+        return Err("--replace conflicts with --supersedes".into());
+    }
+    // (1) Validate from the arguments alone — the `tag` verb's one validation
+    // (`parse_tag_set`/`validate_tag_ops`: bounds, reserved names, duplicate names) —
+    // then the switch, both before any write.
+    let mut ops: Vec<crate::lifecycle_store::TagOp> = Vec::with_capacity(tags.len());
+    for raw in tags {
+        ops.push(crate::lifecycle_store::parse_tag_set(raw)?);
+    }
+    crate::lifecycle_store::validate_tag_ops(&ops)?;
+    let (target, caller) = scope.target(root)?;
+    crate::lifecycle_store::ensure_enabled(ledger, &target, scope == RecordScope::Global)?;
+    let mut entry = make_entry(root, key, claim, source)?;
+    if scope == RecordScope::Global {
+        entry.origin_project = Some(caller.clone());
+    }
+    // (2) The entry insert, exactly as today.
+    let entry = if supersedes.len() >= 2 {
+        resolve_entry(entry, supersedes, ledger, &target, scope, &caller)?
+    } else {
+        record_entry(
+            entry,
+            supersedes.first().map(String::as_str),
+            replace,
+            ledger,
+            &target,
+        )?
+    };
+    // (3) Tags only after the insert landed.
+    crate::lifecycle_store::write_record_tags(ledger, &target, &entry.id, &ops)?;
+    Ok(RecordedWithTags {
+        tags_set: ops.iter().map(|op| op.name.clone()).collect(),
+        entry,
+    })
+}
+
 fn record_entry(
     mut entry: MemoryEntry,
     supersedes: Option<&str>,

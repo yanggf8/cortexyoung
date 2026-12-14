@@ -214,6 +214,67 @@ impl Fixture {
             &self.ledger,
         )
     }
+    /// 2b t3: `record --tag` with raw `<name>=<value>` arguments, as the CLI collects them.
+    fn record_tagged(
+        &self,
+        key: &str,
+        claim: &str,
+        supersedes: &[String],
+        scope: memory_store::RecordScope,
+        tags: &[&str],
+    ) -> Result<memory_store::RecordedWithTags, LedgerError> {
+        let tags: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+        memory_store::record_tagged_optional_with_scope(
+            self.root(),
+            key,
+            claim,
+            Some((Path::new("decision.md"), 1)),
+            supersedes,
+            false,
+            &self.ledger,
+            scope,
+            &tags,
+        )
+    }
+    /// Switch `project`'s lifecycle on with a raw `on` row (the ingest half of
+    /// `cort memory lifecycle on`), at a fixed past instant.
+    fn lifecycle_on(&self, project: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let at: i128 = i128::try_from(now).unwrap() - 86_400_000_000_000;
+        lifecycle_row(
+            self,
+            project,
+            &json!({"id":"on-t3-row","kind":"on","recorded_at":at.to_string()}),
+        );
+    }
+    /// The entry's folded user tags under `project` (2b §2.1's fold, via the one owner).
+    fn folded_tags(&self, project: &str, id: &str) -> std::collections::BTreeMap<String, String> {
+        let (data, rows) = self.ledger.read_with_lifecycle(project).unwrap();
+        let now: i128 = i128::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let view = cort::memory_lifecycle::fold(&data, rows.events, rows.unreadable, now, None);
+        view.entries
+            .get(id)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+    }
+    /// How many `tag` lifecycle events stand under `project` in the raw table — the
+    /// orphan-leak probe: a refused or ignored insert must leave this at zero new rows.
+    fn tag_event_count(&self, project: &str) -> usize {
+        let (_, rows) = self.ledger.read_with_lifecycle(project).unwrap();
+        rows.events
+            .iter()
+            .filter(|e| e.kind == cort::memory_lifecycle::Kind::Tag)
+            .count()
+    }
 }
 
 #[test]
@@ -3209,4 +3270,286 @@ fn a_failing_use_write_still_returns_the_full_recall_and_counts_the_failure() {
     assert_eq!(report.hits_written.written, 1);
     assert_eq!(report.hits_written.failed, 0);
     assert_eq!(use_rows(&g).len(), 1);
+}
+
+/// Prime the lifecycle table and switch `project` on (2b t3 tests).
+fn enabled_project(f: &Fixture) -> String {
+    let project = f.project();
+    f.ledger.read_with_lifecycle(&project).unwrap();
+    f.lifecycle_on(&project);
+    project
+}
+
+#[test]
+fn record_tag_lands_tags_readable_via_fold() {
+    // 2b t3 happy path (a10's record half): two tags in flag order land after the entry,
+    // names stored lowercased, both readable through the one fold.
+    let f = Fixture::new();
+    let project = enabled_project(&f);
+    let recorded = f
+        .record_tagged(
+            "deploy-key",
+            "the deploy claim",
+            &[],
+            memory_store::RecordScope::Project,
+            &["Area=Deploy", "env=prod"],
+        )
+        .unwrap();
+    assert_eq!(recorded.tags_set, ["area", "env"]);
+    assert_eq!(f.tag_event_count(&project), 2);
+    let mut want = std::collections::BTreeMap::new();
+    want.insert("area".to_string(), "Deploy".to_string());
+    want.insert("env".to_string(), "prod".to_string());
+    assert_eq!(f.folded_tags(&project, &recorded.entry.id), want);
+}
+
+#[test]
+fn record_tag_switch_off_writes_no_entry() {
+    // a21 (t3 half): a switch-off project refuses `record --tag` with
+    // `memory_lifecycle_off` and writes NO entry either; a tagless record on the same
+    // project is unchanged (the switch gates only the tagged form).
+    let f = Fixture::new();
+    let project = f.project();
+    f.ledger.read_with_lifecycle(&project).unwrap();
+    let refused = f
+        .record_tagged(
+            "off-key",
+            "claim",
+            &[],
+            memory_store::RecordScope::Project,
+            &["area=deploy"],
+        )
+        .unwrap_err();
+    match refused {
+        LedgerError::Refused { code, .. } => assert_eq!(code, "memory_lifecycle_off"),
+        other => panic!("expected memory_lifecycle_off, got {other:?}"),
+    }
+    assert!(f.ledger.read(&project).unwrap().entries.is_empty());
+    assert_eq!(f.tag_event_count(&project), 0);
+    f.record("off-key", "claim", None).unwrap();
+    assert_eq!(f.ledger.read(&project).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn record_tag_ignored_insert_writes_no_tag_orphans() {
+    // a23, first half (rev2 B1's orphan leak): the entry insert is refused as today
+    // and ZERO tag events land — a tag event must never name an entry that does not exist.
+    let f = Fixture::new();
+    let project = enabled_project(&f);
+    // Chain taken: a rival with the same key/slot lands between the pre-read and the
+    // insert, so the insert is ignored and `write_checked` answers ChainTaken.
+    let rival = json!({"id":"rival","key":"choice","claim":"other","source":"decision.md",
+        "source_line":1,"source_sha256":"hash","recorded_at":"1"})
+    .to_string()
+    .replace('\'', "''");
+    // Posts: 1 enabled-check read, 2 pre-read, 3 the insert a rival precedes.
+    f.arm(
+        3,
+        Action::Sql(format!(
+            "INSERT INTO project_memory VALUES ('{project}', 'rival', '{rival}')"
+        )),
+    );
+    let refused = f
+        .record_tagged(
+            "choice",
+            "mine",
+            &[],
+            memory_store::RecordScope::Project,
+            &["area=deploy"],
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        LedgerError::ChainTaken {
+            key: "choice".into(),
+            existing_id: "rival".into(),
+            resolution: false,
+        }
+    );
+    assert_eq!(
+        f.tag_event_count(&project),
+        0,
+        "no tag orphans after ChainTaken"
+    );
+
+    // Supersedes missing: the predecessor id names nothing, refused as today, no tags.
+    let g = Fixture::new();
+    let gproject = enabled_project(&g);
+    let refused = g
+        .record_tagged(
+            "choice",
+            "mine",
+            &["deadbeef".to_string()],
+            memory_store::RecordScope::Project,
+            &["area=deploy"],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, LedgerError::SupersedesMissing { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(g.tag_event_count(&gproject), 0);
+    assert!(g.ledger.read(&gproject).unwrap().entries.is_empty());
+}
+
+#[test]
+fn record_tag_mid_tag_failure_is_named_partial_and_completes() {
+    // a23, second half: the entry landed, the second tag write is lost — the named
+    // partial commit `memory_tag_not_recorded` with written/missing names and the
+    // completing `tag` command, which then lands the rest idempotently.
+    let f = Fixture::new();
+    let project = enabled_project(&f);
+    // Posts: 1 enabled-check read, 2 pre-read, 3 entry insert, 4 verification read,
+    // 5 first tag write, 6 second tag write (lost), 7 the write's read-back.
+    f.arm(6, Action::Fail(504));
+    let refused = f
+        .record_tagged(
+            "partial-key",
+            "claim",
+            &[],
+            memory_store::RecordScope::Project,
+            &["area=deploy", "env=prod"],
+        )
+        .unwrap_err();
+    let (code, message, detail) = match refused {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => (code, message, detail),
+        other => panic!("expected a named partial commit, got {other:?}"),
+    };
+    assert_eq!(code, "memory_tag_not_recorded");
+    assert_eq!(detail["tags_written"], json!(["area"]));
+    assert_eq!(detail["tags_missing"], json!(["env"]));
+    let entry_id = detail["id"].as_str().unwrap().to_string();
+    assert!(
+        message.contains(&format!("cort memory tag {entry_id} env=prod")),
+        "completing command named: {message}"
+    );
+    // The entry stands, carrying only the landed tag.
+    let want: std::collections::BTreeMap<String, String> =
+        [("area".to_string(), "deploy".to_string())]
+            .into_iter()
+            .collect();
+    assert_eq!(f.folded_tags(&project, &entry_id), want);
+    // The named completing command lands the rest.
+    let done = cort::lifecycle_store::tag_with(
+        f.root(),
+        &f.ledger,
+        &entry_id,
+        &["env=prod".to_string()],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(done["outcome"], "tagged");
+    let want: std::collections::BTreeMap<String, String> = [
+        ("area".to_string(), "deploy".to_string()),
+        ("env".to_string(), "prod".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(f.folded_tags(&project, &entry_id), want);
+}
+
+#[test]
+fn record_tag_validation_refusals_write_nothing() {
+    // a8 as it applies to `record --tag` (§3.2, the one validation the `tag` verb
+    // shares): duplicate names (case-insensitive), reserved names, caps, blank name,
+    // empty value — each refused before any write, entry included.
+    let f = Fixture::new();
+    let project = enabled_project(&f);
+    let long_name = format!("{}=1", "n".repeat(33));
+    let long_value = format!("x={}", "v".repeat(65));
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["a=1", "A=2"], "memory_tag_invalid"),
+        (vec!["machine=x"], "memory_tag_reserved"),
+        (vec!["source=x"], "memory_tag_reserved"),
+        (vec!["harness=x"], "memory_tag_reserved"),
+        (vec!["=x"], "memory_tag_invalid"),
+        (vec!["x="], "memory_tag_invalid"),
+        (vec!["no-equals"], "memory_tag_invalid"),
+        (vec!["a b=1"], "memory_tag_invalid"),
+        (vec![long_name.as_str()], "memory_tag_invalid"),
+        (vec![long_value.as_str()], "memory_tag_invalid"),
+    ];
+    for (tags, want_code) in cases {
+        let refused = f
+            .record_tagged(
+                "valid-key",
+                "claim",
+                &[],
+                memory_store::RecordScope::Project,
+                &tags,
+            )
+            .unwrap_err();
+        match refused {
+            LedgerError::Refused { code, .. } => assert_eq!(code, want_code, "tags {tags:?}"),
+            other => panic!("expected {want_code} for {tags:?}, got {other:?}"),
+        }
+    }
+    assert!(f.ledger.read(&project).unwrap().entries.is_empty());
+    assert_eq!(f.tag_event_count(&project), 0);
+}
+
+#[test]
+fn record_tag_global_scope_lands_under_global() {
+    // §3.1 scope threading: `--scope global` writes entry and tags under
+    // GLOBAL_PROJECT, never the caller's namespace — and its switch is the global one.
+    let f = Fixture::new();
+    let caller = f.project();
+    f.ledger.read_with_lifecycle(caller.as_str()).unwrap();
+    let global = memory_store::global_project().to_string();
+    f.ledger.read_with_lifecycle(&global).unwrap();
+    f.lifecycle_on(&global);
+    let recorded = f
+        .record_tagged(
+            "global-key",
+            "Lesson: x. Evidence: y. Why it recurred: z. Rule: w.",
+            &[],
+            memory_store::RecordScope::Global,
+            &["area=deploy"],
+        )
+        .unwrap();
+    assert_eq!(
+        recorded.entry.origin_project.as_deref(),
+        Some(caller.as_str())
+    );
+    assert_eq!(f.tag_event_count(&global), 1);
+    assert_eq!(f.tag_event_count(&caller), 0);
+    let want: std::collections::BTreeMap<String, String> =
+        [("area".to_string(), "deploy".to_string())]
+            .into_iter()
+            .collect();
+    assert_eq!(f.folded_tags(&global, &recorded.entry.id), want);
+    assert!(f.folded_tags(&caller, &recorded.entry.id).is_empty());
+}
+
+#[test]
+fn record_tag_with_supersedes_gates_identically() {
+    // §3.1: `--supersedes` combined with `--tag` — entry-first gating applies
+    // identically (the new entry carries the tags; the superseded one does not).
+    let f = Fixture::new();
+    let project = enabled_project(&f);
+    let first = f.record("choice", "A", None).unwrap();
+    let recorded = f
+        .record_tagged(
+            "choice",
+            "B",
+            std::slice::from_ref(&first.id),
+            memory_store::RecordScope::Project,
+            &["area=deploy"],
+        )
+        .unwrap();
+    assert_eq!(
+        recorded.entry.supersedes.as_deref(),
+        Some(first.id.as_str())
+    );
+    let want: std::collections::BTreeMap<String, String> =
+        [("area".to_string(), "deploy".to_string())]
+            .into_iter()
+            .collect();
+    assert_eq!(f.folded_tags(&project, &recorded.entry.id), want);
+    assert!(f.folded_tags(&project, &first.id).is_empty());
 }

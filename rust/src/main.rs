@@ -1133,6 +1133,12 @@ enum MemoryAction {
         supersedes: Vec<String>,
         #[arg(long)]
         replace: bool,
+        /// Tag the new entry (2b): repeatable `<name>=<value>` (name 1-32 bytes, value
+        /// 1-64 bytes; names stored lowercased). Needs the bound namespace's lifecycle
+        /// switched on — validated, with the switch, before the entry is written; the tag
+        /// events land only after the entry does. `resolve` has no `--tag` (§3.1).
+        #[arg(long = "tag", value_name = "NAME=VALUE")]
+        tag: Vec<String>,
         /// `project` (default: this project's ledger) or `global` (the global-lessons
         /// namespace every project reads); an unknown value is refused before any read.
         /// A global claim should carry the lesson shape: `Lesson: <what happened>.
@@ -4652,15 +4658,34 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             supersedes,
             replace,
             scope,
+            tag,
         } => {
             let scope = record_scope(&scope);
-            if scope == cort::memory_store::RecordScope::Global {
+            let global = scope == cort::memory_store::RecordScope::Global;
+            if global {
                 // §11: the existing record row gains `scope: "global"`; absent for project.
                 usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
                 usage.project_id = Some(cort::memory_store::global_project().to_string());
             }
-            cort::memory::entry_view(
-                &cort::memory_store::record_optional_scoped(
+            if tag.is_empty() {
+                // Byte-identical to before 2b: no switch check, no tags, no `tags_set`.
+                cort::memory::entry_view(
+                    &cort::memory_store::record_optional_scoped(
+                        &root,
+                        &key,
+                        &claim,
+                        source.as_deref().zip(line),
+                        &supersedes,
+                        replace,
+                        scope,
+                    )
+                    .map_err(memory_ledger_error)?,
+                )
+            } else {
+                // 2b §3.1/§3.3/§7: today's record JSON plus `tags_set` (the names written);
+                // the usage row gains the count only. A partial commit names the landed
+                // names in its detail — the count that actually landed reaches the row.
+                let result = cort::memory_store::record_tagged_optional_scoped(
                     &root,
                     &key,
                     &claim,
@@ -4668,9 +4693,44 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     &supersedes,
                     replace,
                     scope,
-                )
-                .map_err(memory_ledger_error)?,
-            )
+                    &tag,
+                );
+                let recorded = match result {
+                    Ok(recorded) => recorded,
+                    Err(error) => {
+                        let mut row = usage
+                            .args_summary
+                            .parse::<serde_json::Value>()
+                            .unwrap_or_else(|_| json!({"v": 1}));
+                        if global {
+                            row["scope"] = json!("global");
+                        }
+                        if let cort::memory_store::LedgerError::Refused {
+                            code: "memory_tag_not_recorded",
+                            detail,
+                            ..
+                        } = &error
+                        {
+                            row["tags_set"] =
+                                json!(detail["tags_written"].as_array().map_or(0, Vec::len));
+                        }
+                        usage.args_summary = row.to_string();
+                        return Err(memory_ledger_error(error));
+                    }
+                };
+                let mut row = usage
+                    .args_summary
+                    .parse::<serde_json::Value>()
+                    .unwrap_or_else(|_| json!({"v": 1}));
+                if global {
+                    row["scope"] = json!("global");
+                }
+                row["tags_set"] = json!(recorded.tags_set.len());
+                usage.args_summary = row.to_string();
+                let mut payload = cort::memory::entry_view(&recorded.entry);
+                payload["tags_set"] = json!(recorded.tags_set);
+                payload
+            }
         }
         MemoryAction::Resolve {
             root,
@@ -7799,6 +7859,84 @@ mod tests {
                 ..
             } if scope == "global"
         ));
+    }
+
+    #[test]
+    fn record_tag_is_repeatable_and_resolve_refuses_it() {
+        // 2b t3 (§3.1, a23): `record --tag` is repeatable; `resolve` gains NO `--tag`
+        // in 2b, so clap refuses it there. A tagless record parses with an empty list,
+        // which is what keeps its path byte-identical to before 2b.
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from([
+            "record",
+            "--key",
+            "k",
+            "--claim",
+            "c",
+            "--tag",
+            "area=deploy",
+            "--tag",
+            "env=prod",
+        ])
+        .unwrap();
+        match parsed.action {
+            super::MemoryAction::Record { tag, .. } => {
+                assert_eq!(tag, ["area=deploy", "env=prod"]);
+            }
+            _ => panic!("expected a record action"),
+        }
+        let plain =
+            super::MemoryArgs::try_parse_from(["record", "--key", "k", "--claim", "c"]).unwrap();
+        assert!(matches!(plain.action, super::MemoryAction::Record { tag, .. } if tag.is_empty()));
+        assert!(super::MemoryArgs::try_parse_from([
+            "resolve",
+            "--key",
+            "k",
+            "--claim",
+            "c",
+            "--supersedes",
+            "aaaaaaaa",
+            "--supersedes",
+            "bbbbbbbb",
+            "--tag",
+            "area=deploy",
+        ])
+        .is_err());
+        // There is also no `--tag-remove` on record in 2b (§3.1 pins sets only there;
+        // mixed set+remove is the `tag` verb's grammar).
+        assert!(super::MemoryArgs::try_parse_from([
+            "record",
+            "--key",
+            "k",
+            "--claim",
+            "c",
+            "--tag-remove",
+            "area",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn record_tag_partial_commit_renders_through_the_refusal_shape() {
+        // 2b t3 (§3.1/§3.3): the partial commit rides the existing refusal machinery —
+        // code `memory_tag_not_recorded`, detail flattened beside the message, exit
+        // shape identical to every other refusal. Nothing is promised beyond what the
+        // detail says landed.
+        let error = super::memory_ledger_error(cort::memory_store::LedgerError::Refused {
+            code: "memory_tag_not_recorded",
+            message: "entry e1 was recorded but tags landed on e1 (area); env was not \
+                      recorded; nothing was rolled back; complete it with `cort memory tag e1 env=prod`"
+                .to_string(),
+            detail: json!({"id": "e1", "tags_written": ["area"], "tags_missing": ["env"]}),
+        });
+        assert_eq!(error.code, "memory_tag_not_recorded");
+        assert_eq!(error.detail["id"], "e1");
+        assert_eq!(error.detail["tags_written"], json!(["area"]));
+        assert_eq!(error.detail["tags_missing"], json!(["env"]));
+        assert!(error.detail["message"]
+            .as_str()
+            .unwrap()
+            .contains("cort memory tag e1 env=prod"));
     }
 
     #[test]
