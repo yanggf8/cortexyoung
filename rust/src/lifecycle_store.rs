@@ -10,7 +10,7 @@
 
 use crate::memory::{active_entries, MemoryEntry, MemoryLedger};
 use crate::memory_lifecycle::{
-    allowed, fold, kind_name, stamp, Kind, LifecycleEvent, LifecycleView, State,
+    active_successor, allowed, fold, kind_name, stamp, Kind, LifecycleEvent, LifecycleView, State,
 };
 use crate::memory_store::{
     execute_provisioned, outcome_unknown, project, resolve_one, Ledger, LedgerError,
@@ -218,21 +218,58 @@ fn off_error(global: bool) -> LedgerError {
     refuse("memory_lifecycle_off", message, json!({}))
 }
 
-fn new_event(
+/// 2b §1: `pub(crate)` so `record --tag` (t3) mints ids identically to the lifecycle verbs.
+pub(crate) fn new_event(
     kind: Kind,
     entry: Option<&str>,
     recorded_at: i128,
     harness: Option<String>,
 ) -> LifecycleEvent {
+    new_event_with(kind, entry, recorded_at, harness, None, None, None)
+}
+
+/// `new_event` with the 2b payload fields. The digest input is the 1a framing
+/// (`kind \0 entry \0 machine \0 recorded_at`) byte for byte for every 1a kind, so no
+/// already-written event id is reinterpreted; the `parent`/`tag` kinds append `\0`-joined
+/// payload segments after it, framed so absence cannot alias a present value: `parent=<id>`
+/// or `parent=` + `\x01`, and for a tag `tag=<name>` then `value=<value>` or `value=` +
+/// `\x01`. A stored value can never contain `\x01` — control characters are refused at
+/// write (§3.2) — so set-vs-remove and same-nanosecond multi-tag events mint distinct ids.
+pub(crate) fn new_event_with(
+    kind: Kind,
+    entry: Option<&str>,
+    recorded_at: i128,
+    harness: Option<String>,
+    parent: Option<&str>,
+    tag: Option<&str>,
+    value: Option<&str>,
+) -> LifecycleEvent {
     let machine = crate::usage::machine_id();
-    let digest = crate::memory::hash(
-        format!(
-            "{}\0{}\0{machine}\0{recorded_at}",
-            kind_name(kind),
-            entry.unwrap_or("")
-        )
-        .as_bytes(),
+    let mut input = format!(
+        "{}\0{}\0{machine}\0{recorded_at}",
+        kind_name(kind),
+        entry.unwrap_or("")
     );
+    match kind {
+        Kind::Parent => {
+            input.push_str(&format!(
+                "\0parent={}",
+                parent.map_or_else(|| "\x01".to_string(), str::to_string)
+            ));
+        }
+        Kind::Tag => {
+            input.push_str(&format!(
+                "\0tag={}",
+                tag.map_or_else(|| "\x01".to_string(), str::to_string)
+            ));
+            input.push_str(&format!(
+                "\0value={}",
+                value.map_or_else(|| "\x01".to_string(), str::to_string)
+            ));
+        }
+        _ => {}
+    }
+    let digest = crate::memory::hash(input.as_bytes());
     LifecycleEvent {
         id: digest[..16].to_string(),
         kind,
@@ -244,6 +281,21 @@ fn new_event(
         recorded_machine: Some(machine.to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
         harness,
+        parent: if kind == Kind::Parent {
+            parent.map(str::to_string)
+        } else {
+            None
+        },
+        tag: if kind == Kind::Tag {
+            tag.map(str::to_string)
+        } else {
+            None
+        },
+        value: if kind == Kind::Tag {
+            value.map(str::to_string)
+        } else {
+            None
+        },
     }
 }
 
@@ -328,22 +380,8 @@ fn find_active<'a>(data: &'a MemoryLedger, id: &str) -> Result<&'a MemoryEntry, 
     ))
 }
 
-/// Follow `supersedes`/`resolves` from `id` to the entry that is active now (a -> b -> c names c).
-fn active_successor(data: &MemoryLedger, id: &str) -> Option<String> {
-    let active = active_entries(data);
-    let mut current = id.to_string();
-    // A chain cannot be longer than the ledger; the bound only stops a malformed cycle.
-    for _ in 0..=data.entries.len() {
-        let next = data.entries.iter().find(|e| {
-            e.supersedes.as_deref() == Some(current.as_str()) || e.resolves.contains(&current)
-        })?;
-        if active.iter().any(|e| e.id == next.id) {
-            return Some(next.id.clone());
-        }
-        current = next.id.clone();
-    }
-    None
-}
+// The successor walk itself is `memory_lifecycle::active_successor`'s (2b §2.3 step 1:
+// one owner, called here by `find_active`).
 
 /// A `--superseded-by` target: another entry that is active and not hidden. Returns its full id.
 /// `code`, `hint` and `hidden_why` are the calling verb's own refusal voice (archive's release
@@ -960,6 +998,8 @@ pub fn review_with_scope(
                             state: *state,
                             due_at_ns: Some(*due_at),
                             history: Vec::new(),
+                            parent: None,
+                            tags: Default::default(),
                         },
                     );
                     DueItem {
@@ -1393,4 +1433,94 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
     }
     line.push('\n');
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2b §1/S8 digest framing, both halves: the new kinds' payload segments keep
+    /// same-nanosecond events distinct, and every 1a kind's id is byte-identical to
+    /// the pre-2b framing (`kind \0 entry \0 machine \0 recorded_at`), so no
+    /// already-written event id is reinterpreted.
+    #[test]
+    fn digest_framing_distinguishes_new_kinds_and_keeps_1a_ids() {
+        let at = 1_700_000_000_000_000_000i128;
+        let a1 = new_event_with(
+            Kind::Tag,
+            Some("entry1"),
+            at,
+            None,
+            None,
+            Some("a"),
+            Some("1"),
+        );
+        let b2 = new_event_with(
+            Kind::Tag,
+            Some("entry1"),
+            at,
+            None,
+            None,
+            Some("b"),
+            Some("2"),
+        );
+        assert_ne!(a1.id, b2.id, "same-nanosecond tag events mint distinct ids");
+        let remove = new_event_with(Kind::Tag, Some("entry1"), at, None, None, Some("a"), None);
+        assert_ne!(
+            a1.id, remove.id,
+            "set-vs-remove of one name at one instant differ"
+        );
+        let empty_value = new_event_with(
+            Kind::Tag,
+            Some("entry1"),
+            at,
+            None,
+            None,
+            Some("a"),
+            Some(""),
+        );
+        assert_ne!(
+            remove.id, empty_value.id,
+            "absence never aliases a present value"
+        );
+        let set_parent = new_event_with(
+            Kind::Parent,
+            Some("entry1"),
+            at,
+            None,
+            Some("parent9"),
+            None,
+            None,
+        );
+        let clear_parent = new_event_with(Kind::Parent, Some("entry1"), at, None, None, None, None);
+        assert_ne!(set_parent.id, clear_parent.id);
+        assert_eq!(set_parent.parent.as_deref(), Some("parent9"));
+        assert_eq!(clear_parent.parent, None);
+        assert_eq!(a1.tag.as_deref(), Some("a"));
+        assert_eq!(a1.value.as_deref(), Some("1"));
+        assert_eq!(remove.value, None);
+        // Back-compat: a 1a-kind event id computed the old way is unchanged.
+        let machine = crate::usage::machine_id();
+        for (kind, name, entry) in [
+            (Kind::On, "on", ""),
+            (Kind::Off, "off", ""),
+            (Kind::Promote, "promote", "entry1"),
+            (Kind::Archive, "archive", "entry1"),
+            (Kind::Drop, "drop", "entry1"),
+            (Kind::Restore, "restore", "entry1"),
+            (Kind::Wrong, "wrong", "entry1"),
+        ] {
+            let event = new_event(
+                kind,
+                if entry.is_empty() { None } else { Some(entry) },
+                at,
+                None,
+            );
+            let old = crate::memory::hash(format!("{name}\0{entry}\0{machine}\0{at}").as_bytes());
+            assert_eq!(event.id, old[..16].to_string(), "{name}");
+            assert_eq!(event.parent, None);
+            assert_eq!(event.tag, None);
+            assert_eq!(event.value, None);
+        }
+    }
 }

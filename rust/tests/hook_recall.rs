@@ -3062,6 +3062,8 @@ fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView 
                 state: State::ShortTermExpired,
                 due_at_ns: Some(0),
                 history: Vec::new(),
+                parent: None,
+                tags: Default::default(),
             },
         );
     }
@@ -3072,6 +3074,8 @@ fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView 
                 state: State::Archived,
                 due_at_ns: None,
                 history: Vec::new(),
+                parent: None,
+                tags: Default::default(),
             },
         );
     }

@@ -553,7 +553,11 @@ fn refusals_write_nothing() {
     let (code, detail) = refusal(f.plain(Verb::Restore, "bbbbbbb1"));
     assert_eq!(code, "memory_lifecycle_not_allowed");
     assert_eq!(detail["state"], "long_term");
-    assert_eq!(detail["allowed"], json!(["archive", "wrong"]));
+    // 2b §2.1: the visible-state allowed lists now name parent/tag too.
+    assert_eq!(
+        detail["allowed"],
+        json!(["archive", "wrong", "parent", "tag"])
+    );
     let (code, detail) = refusal(f.plain(Verb::Archive, "dddddd01"));
     assert_eq!(code, "memory_entry_superseded");
     assert_eq!(detail["successor"], "dddddd02");

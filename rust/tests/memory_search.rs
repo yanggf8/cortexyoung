@@ -706,6 +706,65 @@ fn archived_ignores_non_canonical_lifecycle_rows() {
 }
 
 #[test]
+fn parent_tag_rows_agree_between_sql_screen_and_fold() {
+    // 2b t1 (§1/S6): well-formed parent/tag rows are readable on both sides and touch
+    // no archived answer; malformed ones (wrong field types per §1's canonical rules)
+    // are unreadable in the fold and never reach the SQL screen. A `+`-prefixed
+    // recorded_at is the residual disagreement §4.3 reserves a resend for: the fold
+    // accepts it, SQL's digits-only screen does not, and the archived set is unmoved.
+    let fx = three_entries();
+    fx.life("l1", "on", None, 1);
+    fx.life("l2", "archive", Some("e1"), 100);
+    for (id, body) in [
+        (
+            "t1",
+            json!({"id":"t1","kind":"tag","entry":"e2","tag":"area","value":"deploy","recorded_at":"500"}),
+        ),
+        (
+            "p1",
+            json!({"id":"p1","kind":"parent","entry":"e2","parent":"e3","recorded_at":"501"}),
+        ),
+        (
+            "p2",
+            json!({"id":"p2","kind":"parent","entry":"e1","parent":"","recorded_at":"502"}),
+        ),
+        (
+            "t2",
+            json!({"id":"t2","kind":"tag","entry":"e2","value":"v","recorded_at":"503"}),
+        ),
+        (
+            "t3",
+            json!({"id":"t3","kind":"tag","entry":"e2","tag":"area","value":5,"recorded_at":"504"}),
+        ),
+        (
+            "p3",
+            json!({"id":"p3","kind":"parent","entry":"e2","parent":5,"recorded_at":"505"}),
+        ),
+        (
+            "p4",
+            json!({"id":"p4","kind":"parent","entry":"e2","parent":"e3","recorded_at":"+506"}),
+        ),
+    ] {
+        fx.raw("project_memory_lifecycle", id, &body.to_string());
+    }
+    assert_eq!(assert_agrees_with_fold(&fx, "parent/tag rows"), vec!["e1"]);
+    let ledger = MemoryLedger {
+        schema: 1,
+        entries: fx.client_active(),
+    };
+    let (events, unreadable) = decode_rows(&fx.bodies("project_memory_lifecycle"));
+    assert_eq!(unreadable, 4, "p2/t2/t3/p3 are the malformed four");
+    let view = fold(&ledger, events, unreadable, 10_000, None);
+    let e2 = &view.entries["e2"];
+    assert_eq!(e2.parent.as_deref(), Some("e3"));
+    assert_eq!(e2.tags["area"], "deploy");
+    assert_eq!(
+        view.entries["e1"].parent, None,
+        "the malformed p2 never applied"
+    );
+}
+
+#[test]
 fn aliases_widen_the_component_and_other_projects_stay_out() {
     let fx = Fx::new();
     fx.db

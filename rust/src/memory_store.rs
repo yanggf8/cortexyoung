@@ -4917,14 +4917,20 @@ pub fn alias_remove_with(
             crossing.insert(format!("wake check {check}"));
         }
     }
-    // A lifecycle event names the ledger entry it acts on in `entry` and the entry covering it in
-    // `superseded_by`: an id that exists somewhere must stay in its component, exactly as for a
-    // reminder. An id no component holds is an orphan and blocks nothing.
+    // A lifecycle event names the ledger entry it acts on in `entry`, the entry covering it in
+    // `superseded_by`, and (2b §1) its declared parent in `parent`: an id that exists somewhere
+    // must stay in its component, exactly as for a reminder. An id no component holds is an
+    // orphan and blocks nothing.
     for (project, event) in &snapshot.lifecycle {
         let component = components
             .get(project)
             .ok_or_else(|| LedgerError::Message("invalid alias component".into()))?;
-        for id in event.entry.iter().chain(event.superseded_by.iter()) {
+        for id in event
+            .entry
+            .iter()
+            .chain(event.superseded_by.iter())
+            .chain(event.parent.iter())
+        {
             if locations
                 .get(id.as_str())
                 .is_some_and(|places| !places.contains(component.as_str()))

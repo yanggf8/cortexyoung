@@ -2328,6 +2328,34 @@ fn alias_remove_crossing_superseded_by_alone_is_refused() {
 }
 
 #[test]
+fn alias_remove_crossing_parent_alone_is_refused() {
+    // 2b t1 (a24): `entry` stays in the current component; only the declared `parent`
+    // crosses, and removing the alias would separate the entry from its parent.
+    let f = Fixture::new();
+    let one = f.record("one", "A", None).unwrap();
+    f.insert("old", &old_entry("oldentry00", "other"));
+    f.alias(&f.project(), "old");
+    lifecycle_row(
+        &f,
+        &f.project(),
+        &json!({"id":"ev000013","kind":"parent","entry":one.id,"parent":"oldentry00","recorded_at":"9"}),
+    );
+    let refused = match remove_old(&f) {
+        Err(LedgerError::Message(message)) => message,
+        other => panic!("expected alias_in_use, got {other:?}"),
+    };
+    assert!(refused.starts_with("alias_in_use"), "{refused}");
+    assert!(refused.contains("oldentry00"), "{refused}");
+    assert!(!refused.contains(&one.id), "{refused}");
+    // With no parent event the same split is unremarkable, as today.
+    let g = Fixture::new();
+    g.record("one", "A", None).unwrap();
+    g.insert("old", &old_entry("oldentry00", "other"));
+    g.alias(&g.project(), "old");
+    assert_eq!(remove_old(&g).unwrap().outcome, "removed");
+}
+
+#[test]
 fn undecodable_lifecycle_row_blocks_neither_alias_add_nor_remove() {
     let f = Fixture::new();
     f.record("one", "A", None).unwrap();

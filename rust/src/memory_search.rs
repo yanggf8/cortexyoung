@@ -121,9 +121,13 @@ const ACTIVE_WHERE: &str =
 
 /// The lifecycle rows the SQL is willing to read, as columns `(kind, entry, rec, lid)`. A row is
 /// kept only in the form `memory_lifecycle::classify` also accepts as an event: valid JSON, a
-/// string `$.id`, a `$.recorded_at` that is a non-empty string of digits only, one of the seven
-/// known kinds, and for the per-entry kinds a non-empty string `$.entry`. Anything else is left
-/// to the client's fold (`archived_excluded` checks the two agree).
+/// string `$.id`, a `$.recorded_at` that is a non-empty string of digits only, one of the nine
+/// known kinds, and for the per-entry kinds a non-empty string `$.entry`. 2b §1 adds the new
+/// kinds in this same commit as `KNOWN_KINDS` — never split, so the SQL screen and the client
+/// fold cannot disagree about which rows are readable — with their typed fields: a `parent`
+/// row only when `$.parent` is absent, JSON `null`, or a non-empty string; a `tag` row only
+/// when `$.tag` is a non-empty string and `$.value` is absent, `null`, or a string. Anything
+/// else is left to the client's fold (`archived_excluded` checks the two agree).
 fn canonical_lifecycle_sql() -> String {
     let rec = jx("l.body", "$.recorded_at");
     let kind = jx("l.body", "$.kind");
@@ -132,14 +136,23 @@ fn canonical_lifecycle_sql() -> String {
          FROM project_memory_lifecycle l WHERE l.project IN ({c}) \
          AND json_valid(l.body) AND {id_t} = 'text' \
          AND {rec_t} = 'text' AND {rec} <> '' AND {rec} NOT GLOB '*[^0-9]*' \
-         AND {kind} IN ('on','off','promote','archive','drop','restore','wrong') \
-         AND ({kind} IN ('on','off') OR ({ent_t} = 'text' AND {ent} <> ''))",
+         AND {kind} IN ('on','off','promote','archive','drop','restore','wrong','parent','tag') \
+         AND ({kind} IN ('on','off') OR ({ent_t} = 'text' AND {ent} <> '')) \
+         AND ({kind} <> 'parent' OR {par_t} IS NULL OR {par_t} = 'null' \
+              OR ({par_t} = 'text' AND {par} <> '')) \
+         AND ({kind} <> 'tag' OR ({tag_t} = 'text' AND {tag} <> '' \
+              AND ({val_t} IS NULL OR {val_t} = 'null' OR {val_t} = 'text')))",
         c = COMPONENT,
         id = jx("l.body", "$.id"),
         id_t = jt("l.body", "$.id"),
         rec_t = jt("l.body", "$.recorded_at"),
         ent_t = jt("l.body", "$.entry"),
         ent = jx("l.body", "$.entry"),
+        par_t = jt("l.body", "$.parent"),
+        par = jx("l.body", "$.parent"),
+        tag_t = jt("l.body", "$.tag"),
+        tag = jx("l.body", "$.tag"),
+        val_t = jt("l.body", "$.value"),
     )
 }
 
@@ -437,5 +450,26 @@ mod tests {
         assert_eq!(active_with().matches('?').count(), 1);
         assert_eq!(active_from().matches('?').count(), 0);
         assert_eq!(ACTIVE_WHERE.matches('?').count(), 0);
+    }
+
+    /// 2b §1/S6: the canonical kind list and the `$.parent`/`$.tag`/`$.value` typing
+    /// landed with `KNOWN_KINDS` in t1, not in t5 — the SQL screen and the fold must
+    /// never disagree about which parent/tag rows are readable. The archived
+    /// condition's output cannot observe this (it reads only archive/drop/restore/
+    /// wrong), so the list itself is pinned here; the integration oracle in
+    /// `tests/memory_search.rs` pins the agreement on rows.
+    #[test]
+    fn canonical_sql_enumerates_parent_and_tag_with_typed_fields() {
+        let sql = canonical_lifecycle_sql();
+        assert!(sql.contains("'parent'"), "{sql}");
+        assert!(sql.contains("'tag'"), "{sql}");
+        for path in ["$.parent", "$.tag", "$.value"] {
+            assert!(sql.contains(path), "{path} missing from {sql}");
+        }
+        assert_eq!(
+            sql.matches('?').count(),
+            1,
+            "the one project binding: {sql}"
+        );
     }
 }

@@ -396,6 +396,8 @@ mod tests {
             state: State::ForgettingCandidate,
             due_at_ns: None,
             history,
+            parent: None,
+            tags: Default::default(),
         }
     }
 
@@ -411,6 +413,9 @@ mod tests {
             recorded_machine: None,
             recorded_machine_source: None,
             harness: None,
+            parent: None,
+            tag: None,
+            value: None,
         }
     }
 
