@@ -14,7 +14,7 @@ use crate::snap_seed::{ItemKind, Note, SeedItem};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,27 @@ pub const SCAN_JOIN_BOUND: Duration = Duration::from_millis(2_500);
 /// #19's `snap: none` line, named once: the brief and the zonein renderer suppress it under
 /// the same words (§4).
 pub const SNAP_NONE_LINE: &str = "snap: none for this session yet; run cort snap --item \"<text>\" for work the transcript cannot show";
+
+/// The manual `cort zonein` no-seed line: one bare line used to cover a seed that never
+/// existed, one belonging to another project root, and one already settled (removed) when
+/// the session ended, so it read as lost data. It names the seeds directory it looked
+/// under and the transcript summary that still carries a pre-compact note. Manual verb
+/// only: the hook brief keeps its own no-seed forms (`note: none written before this
+/// compact` on compact, nothing on resume) and never prints this line.
+pub fn no_seed_line(base: Option<&Path>) -> String {
+    let under = base.map_or_else(String::new, |base| {
+        format!(
+            " under {}",
+            crate::wake::clean(&crate::seed_store::seed_dir(base).display().to_string())
+        )
+    });
+    format!(
+        "zonein: no local seed for this session{under} — the seed may belong to another \
+         project root (re-run with that project's --root or from that project) or may \
+         already have been settled when the session ended; a note written before a \
+         compact is preserved in the compact summary in the session transcript"
+    )
+}
 
 /// What the transcript scan found for the zonein view: the task ends it saw, by task id to
 /// status (`Window.bg_ends`), and how the scan itself ended. `outcome` is `ok`, `timeout`
@@ -1194,16 +1215,13 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
 /// stored transcript path when a stamp is present, then the one `roles:` line.
 fn degraded(session: String, word: &str) -> Outcome {
     let call = BoardCall::start(None);
-    let local = crate::seed_store::read_seed(&crate::data_dir::data_dir(), &session)
-        .map(|(seed, _bytes)| seed);
+    let base = crate::data_dir::data_dir();
+    let local = crate::seed_store::read_seed(&base, &session).map(|(seed, _bytes)| seed);
     let roles_line = format!("roles: unavailable ({word})");
     match local {
         None => {
             let board = call.join(None);
-            let mut lines = vec![
-                "note: none".to_string(),
-                "zonein: no seed for this session".to_string(),
-            ];
+            let mut lines = vec!["note: none".to_string(), no_seed_line(Some(&base))];
             lines.extend(board_lines(&board, false));
             lines.push(roles_line);
             Outcome {

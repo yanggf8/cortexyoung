@@ -11,6 +11,15 @@
 //! Hidden entries are left out on both sides, as a plain `recall` leaves them out. Both reads
 //! create any of the five memory tables that are missing (`CREATE TABLE IF NOT EXISTS`) and write
 //! nothing else.
+//!
+//! The same replay runs a second time bound to `GLOBAL_PROJECT` (#20 t6): explicit recall merges
+//! global lessons through a second search trip over that pseudo-project, so the report carries
+//! `global` groups graded exactly as the project groups are (search-with-globals equal to
+//! whole-with-globals, hidden — archived or wrong-marked — globals excluded on both sides, trips
+//! ≤2 per scope). The product's 5-per-query cap and omission count are graded at the product level
+//! (#20 a5): uncapped selector equality here implies capped equality downstream. When the global
+//! ledger holds no rows the report gains no `global` key at all, byte-identical to the pre-#20
+//! baseline, and statement kinds name only on the error path, as they always have.
 
 use crate::recall_hits::{queries, Found};
 use cort::memory_store::{select_search_with, select_whole_with, Ledger};
@@ -49,6 +58,22 @@ struct Group {
     baseline_server_rows_read: Vec<Option<u64>>,
 }
 
+/// One group's figures, the shape both scopes' groups carry.
+fn group_value(g: &Group) -> Value {
+    json!({
+        "queries": g.queries,
+        "equal": g.equal,
+        "baseline_hits": g.baseline_hits,
+        "partial": g.partial,
+        "rows": sum_max(&g.rows),
+        "trips": sum_max(&g.trips),
+        "ms": p50_max(&g.ms),
+        "baseline_ms": p50_max(&g.baseline_ms),
+        "server_rows_read": known_sum_max(&g.server_rows_read),
+        "baseline_server_rows_read": known_sum_max(&g.baseline_server_rows_read),
+    })
+}
+
 fn sum_max(v: &[u64]) -> Value {
     json!({"sum": v.iter().sum::<u64>(), "max": v.iter().max().copied().unwrap_or(0)})
 }
@@ -72,7 +97,8 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 /// Replay `queries` against memory project `project` (its alias component is the product's to
-/// resolve) and build the report. Each occurrence counts; both sides fold the lifecycle at
+/// resolve) and, per query, against `GLOBAL_PROJECT` the same way, and build the report. Each
+/// occurrence counts; both sides fold the lifecycle at
 /// `now_ns`, so a state boundary cannot fall between them. A query either side fails on stops the
 /// report, naming its place, its side and how many were equal before it: an integrity error fails
 /// every query alike, and a figure computed past an outage would not describe the ledger. No
@@ -91,11 +117,18 @@ pub fn report(
         return Err("no recall queries to replay".into());
     }
     let n = queries.len();
+    let global = cort::memory_store::global_project();
     let mut groups: BTreeMap<&'static str, Group> = BTreeMap::new();
     let mut mismatches = Vec::new();
     let mut equal = 0u64;
+    let mut global_groups: BTreeMap<&'static str, Group> = BTreeMap::new();
+    let mut global_mismatches = Vec::new();
+    let mut global_equal = 0u64;
+    // The report gains a `global` object only when the global ledger holds rows: a database
+    // that has never seen a global replays byte-identically to the pre-#20 baseline (#20 a13).
+    let mut global_present = false;
     for (i, query) in queries.iter().enumerate() {
-        let failed = |side: &str, e: cort::memory_store::LedgerError| {
+        let failed = |side: &str, e: cort::memory_store::LedgerError, done: u64| {
             let why = match e {
                 cort::memory_store::LedgerError::RemoteStatement(f) => {
                     format!("remote sql: {}", f.to_json())
@@ -103,18 +136,18 @@ pub fn report(
                 other => format!("{other:?}"),
             };
             format!(
-                "query {} of {n} {query:?}: {side} failed after {equal} equal: {why}",
+                "query {} of {n} {query:?}: {side} failed after {done} equal: {why}",
                 i + 1
             )
         };
         let group = group_of(query);
         let started = Instant::now();
         let base = select_whole_with(ledger, project, query, false, now_ns)
-            .map_err(|e| failed("baseline", e))?;
+            .map_err(|e| failed("baseline", e, equal))?;
         let baseline_ms = elapsed_ms(started);
         let started = Instant::now();
         let got = select_search_with(ledger, project, query, false, now_ns)
-            .map_err(|e| failed("replay", e))?;
+            .map_err(|e| failed("replay", e, equal))?;
         let ms = elapsed_ms(started);
         let g = groups.entry(group).or_default();
         g.queries += 1;
@@ -135,6 +168,36 @@ pub fn report(
                 "baseline": base.ids, "baseline_partial": base.partial,
                 "got": got.ids, "partial": got.partial}));
         }
+        // The global scope (#20 §4.1/t6): the same two selectors bound to `GLOBAL_PROJECT`,
+        // whose component is itself alone. Trips are counted per scope, so ≤2 holds for the
+        // global search exactly as for the project search.
+        let started = Instant::now();
+        let gbase = select_whole_with(ledger, global, query, false, now_ns)
+            .map_err(|e| failed("global-baseline", e, equal))?;
+        let gbaseline_ms = elapsed_ms(started);
+        global_present |= gbase.rows > 0;
+        let started = Instant::now();
+        let ggot = select_search_with(ledger, global, query, false, now_ns)
+            .map_err(|e| failed("global-replay", e, equal))?;
+        let gms = elapsed_ms(started);
+        let g = global_groups.entry(group).or_default();
+        g.queries += 1;
+        g.baseline_hits += u64::from(!gbase.ids.is_empty());
+        g.partial += u64::from(gbase.partial);
+        g.rows.push(ggot.rows as u64);
+        g.trips.push(ggot.trips as u64);
+        g.ms.push(gms);
+        g.baseline_ms.push(gbaseline_ms);
+        g.server_rows_read.push(ggot.server_rows_read);
+        g.baseline_server_rows_read.push(gbase.server_rows_read);
+        if (&ggot.ids, ggot.partial) == (&gbase.ids, gbase.partial) {
+            g.equal += 1;
+            global_equal += 1;
+        } else {
+            global_mismatches.push(json!({"query": query, "group": group,
+                "baseline": gbase.ids, "baseline_partial": gbase.partial,
+                "got": ggot.ids, "partial": ggot.partial}));
+        }
     }
     if groups.values().all(|g| g.baseline_hits == 0) {
         return Err(
@@ -143,23 +206,9 @@ pub fn report(
     }
     let mut out = Map::new();
     for (name, g) in groups {
-        out.insert(
-            name.to_string(),
-            json!({
-                "queries": g.queries,
-                "equal": g.equal,
-                "baseline_hits": g.baseline_hits,
-                "partial": g.partial,
-                "rows": sum_max(&g.rows),
-                "trips": sum_max(&g.trips),
-                "ms": p50_max(&g.ms),
-                "baseline_ms": p50_max(&g.baseline_ms),
-                "server_rows_read": known_sum_max(&g.server_rows_read),
-                "baseline_server_rows_read": known_sum_max(&g.baseline_server_rows_read),
-            }),
-        );
+        out.insert(name.to_string(), group_value(&g));
     }
-    Ok(json!({
+    let mut doc = json!({
         "report": "recall-sql",
         "memory_project": project,
         "now_ns": i64::try_from(now_ns).map_err(|e| format!("now_ns {now_ns}: {e}"))?,
@@ -168,7 +217,21 @@ pub fn report(
         "equal": equal,
         "groups": Value::Object(out),
         "mismatches": mismatches,
-    }))
+    });
+    if global_present {
+        let mut gout = Map::new();
+        for (name, g) in global_groups {
+            gout.insert(name.to_string(), group_value(&g));
+        }
+        doc["global"] = json!({
+            "global_project": global,
+            "queries": n,
+            "equal": global_equal,
+            "groups": Value::Object(gout),
+            "mismatches": global_mismatches,
+        });
+    }
+    Ok(doc)
 }
 
 /// The queries `recall-hits` would replay, in transcript order, one per call, and how many `--keys`
@@ -340,9 +403,32 @@ mod tests {
             self.entry_in(PROJECT, id, key, claim, json!({}));
         }
         fn life(&self, id: &str, kind: &str, entry: Option<&str>, days_ago: i128) {
+            self.life_in(PROJECT, id, kind, entry, days_ago);
+        }
+        fn life_in(
+            &self,
+            project: &str,
+            id: &str,
+            kind: &str,
+            entry: Option<&str>,
+            days_ago: i128,
+        ) {
             let body = json!({"id":id,"kind":kind,"entry":entry,
                 "recorded_at":(self.now - days_ago * DAY).to_string()});
-            self.insert("project_memory_lifecycle", PROJECT, id, body);
+            self.insert("project_memory_lifecycle", project, id, body);
+        }
+        /// The global scope's ids for `query` through the whole read (the baseline the
+        /// global replay is graded against), hidden entries left out.
+        fn global_baseline(&self, query: &str) -> (Vec<String>, bool) {
+            let s = select_whole_with(
+                &self.ledger,
+                cort::memory_store::global_project(),
+                query,
+                false,
+                self.now,
+            )
+            .unwrap();
+            (s.ids, s.partial)
         }
         fn baseline(&self, query: &str) -> (Vec<String>, bool) {
             self.baseline_with(query, false)
@@ -471,6 +557,9 @@ mod tests {
         assert_eq!(r["equal"], QUERIES.len());
         assert_eq!(r["now_ns"], json!(i64::try_from(f.now).unwrap()));
         assert_eq!(r["mismatches"], json!([]), "{r:#}");
+        // No global rows were seeded: the report is byte-identical to the pre-#20 baseline,
+        // no `global` object at all (#20 a13).
+        assert!(r.get("global").is_none(), "{r:#}");
         let groups = r["groups"].as_object().unwrap();
         assert_eq!(
             groups.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -534,6 +623,142 @@ mod tests {
         assert!(g["server_rows_read"]["sum"].as_u64().unwrap() >= 1);
     }
 
+    /// Seed the global namespace: a visible lesson, an archived one and a wrong-marked one,
+    /// each the only full match of its query inside the global scope, plus six more sharing
+    /// "deploy" (the product caps merged global hits at 5/query; the replay grades the
+    /// uncapped selectors, whose equality implies capped equality downstream). Returns the
+    /// seeded global ids.
+    fn seed_globals(f: &Fixture) -> Vec<String> {
+        let global = cort::memory_store::global_project();
+        let origin = json!({"origin_project": PROJECT});
+        f.entry_in(
+            global,
+            "g1000001",
+            "global-deploy",
+            "deploy global lesson",
+            origin.clone(),
+        );
+        f.entry_in(
+            global,
+            "g1000002",
+            "shelved-global",
+            "shelved gamma global archived",
+            origin.clone(),
+        );
+        f.entry_in(
+            global,
+            "g1000003",
+            "wrong-global",
+            "wrongpath evidence global wrong",
+            origin,
+        );
+        let mut ids = vec![
+            "g1000001".to_string(),
+            "g1000002".to_string(),
+            "g1000003".to_string(),
+        ];
+        for i in 1..=6 {
+            let id = format!("g200000{i}");
+            f.entry_in(
+                global,
+                &id,
+                &format!("deploy-extra-{i}"),
+                &format!("deploy extra global number {i}"),
+                json!({}),
+            );
+            ids.push(id);
+        }
+        f.life_in(global, "gl1", "on", None, 30);
+        f.life_in(global, "gl2", "archive", Some("g1000002"), 10);
+        f.life_in(global, "gl3", "wrong", Some("g1000003"), 10);
+        ids
+    }
+
+    #[test]
+    fn global_replay_equals_global_baseline_and_leaves_project_groups_alone() {
+        let f = fixture();
+        let queries = [
+            "deploy",
+            "shelved gamma",
+            "wrongpath evidence",
+            "deploy zzzqqq",
+        ];
+        let before = f.report(&queries).unwrap();
+        assert!(before.get("global").is_none(), "{before:#}");
+        seed_globals(&f);
+        // The seeded hidden globals leave their queries partial/empty globally, exactly as
+        // hidden project entries do in the project scope.
+        assert_eq!(f.global_baseline("shelved gamma").0, Vec::<String>::new());
+        assert_eq!(
+            f.global_baseline("wrongpath evidence").0,
+            Vec::<String>::new()
+        );
+        assert!(f.global_baseline("deploy zzzqqq").1);
+        assert_eq!(f.global_baseline("deploy").0.len(), 7);
+
+        let r = f.report(&queries).unwrap();
+        // Project groups are byte-identical with globals seeded (#20 a13): the merge never
+        // reaches this scope's answer. Timings differ run to run and are stripped before
+        // comparing; every count is exact.
+        fn untimed(groups: &Value) -> Value {
+            let mut groups = groups.clone();
+            for g in groups.as_object_mut().unwrap().values_mut() {
+                let g = g.as_object_mut().unwrap();
+                g.remove("ms");
+                g.remove("baseline_ms");
+            }
+            groups
+        }
+        assert_eq!(untimed(&r["groups"]), untimed(&before["groups"]), "{r:#}");
+        assert_eq!(r["mismatches"], before["mismatches"]);
+        assert_eq!(r["equal"], before["equal"]);
+        let global = &r["global"];
+        assert_eq!(
+            global["global_project"],
+            cort::memory_store::global_project()
+        );
+        assert_eq!(global["queries"], queries.len());
+        assert_eq!(global["equal"], queries.len(), "{global:#}");
+        assert_eq!(global["mismatches"], json!([]));
+        let groups = global["groups"].as_object().unwrap();
+        let (mut total, mut hits, mut partials) = (0, 0, 0);
+        for (name, g) in groups {
+            assert_eq!(g["equal"], g["queries"], "global {name}: {g}");
+            // Trips ≤2 per scope (#20 a13): the global search spends at most two, counted
+            // apart from the project search's.
+            assert!(
+                g["trips"]["max"].as_u64().unwrap() <= 2,
+                "global {name} trips: {g}"
+            );
+            total += g["queries"].as_u64().unwrap();
+            hits += g["baseline_hits"].as_u64().unwrap();
+            partials += g["partial"].as_u64().unwrap();
+        }
+        assert_eq!(total, queries.len() as u64);
+        assert_eq!(hits, 2, "{global:#}"); // "deploy" full, "deploy zzzqqq" partial
+                                           // The other three queries match no visible global in full: the two whose only full
+                                           // matches are hidden (archived, wrong-marked) answer partial exactly as their
+                                           // project-scope counterparts do.
+        assert_eq!(partials, 3, "{global:#}");
+    }
+
+    #[test]
+    fn a_refused_global_statement_is_named_with_its_kind() {
+        let f = fixture();
+        seed_globals(&f);
+        let queries = vec!["deploy".to_string()];
+        // Requests 0-1 are the project pair, 2 the global baseline; request 3 is the global
+        // replay's trip, whose step 6 is its stage 1.
+        let ledger = f.tampered(3, Act::FailStep(6, "SQLITE_ERROR"));
+        let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
+        assert_eq!(
+            err,
+            "query 1 of 1 \"deploy\": global-replay failed after 1 equal: remote sql: \
+             {\"message\":\"SQLITE_ERROR\",\"query\":0,\"statement\":5,\
+             \"statement_kind\":\"stage1\",\"trip\":1}"
+        );
+    }
+
     #[test]
     fn a_ledger_changed_between_the_two_reads_is_one_mismatch() {
         let f = fixture();
@@ -570,15 +795,15 @@ mod tests {
             .iter()
             .map(|q| q.to_string())
             .collect();
-        // "deploy" takes two requests (baseline, one-trip replay), so the third request is
-        // "rollout"'s baseline.
-        let ledger = f.tampered(2, Act::Break);
+        // Each query takes four requests (project baseline and one-trip replay, then the same
+        // pair bound to `GLOBAL_PROJECT`: #20 t6), so the fifth request is "rollout"'s baseline.
+        let ledger = f.tampered(4, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert!(
             err.starts_with("query 2 of 3 \"rollout\": baseline failed after 1 equal: "),
             "{err}"
         );
-        let ledger = f.tampered(3, Act::Break);
+        let ledger = f.tampered(5, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert!(
             err.starts_with("query 2 of 3 \"rollout\": replay failed after 1 equal: "),

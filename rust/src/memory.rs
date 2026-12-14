@@ -41,6 +41,16 @@ pub struct MemoryEntry {
     pub recorded_machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_machine_source: Option<String>,
+    /// The project id that recorded or globalized this entry (#20). Present only on
+    /// global entries: provenance for the reader, never a join the reader must satisfy.
+    /// Absent on pre-feature rows and on every project-scope row, so their serialization
+    /// is byte-identical to before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_project: Option<String>,
+    /// The source entry's full id when this entry was lifted by `globalize` (#20 t2);
+    /// absent for a directly-recorded global.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_entry: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +122,12 @@ pub struct MemoryHit {
     /// The lifecycle state, set only on an enabled project and only when the entry is due for
     /// review or hidden; healthy hits carry none.
     pub lifecycle: Option<String>,
+    /// `"global"` on a hit merged from the global-lessons ledger (#20 §4.1); absent on every
+    /// project hit, so a project-only answer serializes byte-identically to before the merge.
+    pub scope: Option<String>,
+    /// The merged global hit's origin project (the entry's `origin_project`), repeated at hit
+    /// level per §4.1; absent on project hits and on a global entry carrying no origin.
+    pub origin_project: Option<String>,
 }
 
 impl Serialize for MemoryHit {
@@ -136,6 +152,12 @@ impl Serialize for MemoryHit {
         if let Some(state) = &self.lifecycle {
             fields.insert("lifecycle".into(), state.clone().into());
         }
+        if let Some(scope) = &self.scope {
+            fields.insert("scope".into(), scope.clone().into());
+        }
+        if let Some(origin) = &self.origin_project {
+            fields.insert("origin_project".into(), origin.clone().into());
+        }
         fields.serialize(serializer)
     }
 }
@@ -154,6 +176,14 @@ pub struct MemoryRecall {
     pub lifecycle_unreadable: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle_hint: Option<String>,
+    /// The global selection's own match kind (`all` or `partial`, #20 §4.1), computed inside
+    /// the global selection; absent when the global selection is empty. `match` above keeps
+    /// describing the project selection exactly as before the merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_match_kind: Option<String>,
+    /// Full-term global matches the 5-per-query cap left out (set only when more than zero).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_omitted: Option<usize>,
 }
 
 pub(crate) const LIFECYCLE_UNREADABLE_HINT: &str = "some lifecycle rows could not be read; cort memory review --all lists what was applied, cort memory recall --all finds anything hidden";
@@ -178,6 +208,17 @@ pub(crate) fn validate(ledger: &MemoryLedger, scope: Scope) -> Result<(), String
         }
         if entry.key.trim().is_empty() || entry.claim.trim().is_empty() {
             return Err(format!("empty key or claim in memory {}", entry.id));
+        }
+        if entry
+            .origin_project
+            .as_deref()
+            .is_some_and(|origin| origin.trim().is_empty())
+            || entry
+                .origin_entry
+                .as_deref()
+                .is_some_and(|origin| origin.trim().is_empty())
+        {
+            return Err(format!("empty origin in memory {}", entry.id));
         }
         if entry.source_line == 0 || !safe_relative(Path::new(&entry.source)) {
             return Err(format!("invalid source in memory {}", entry.id));
@@ -658,6 +699,8 @@ fn recall_ledger_inner(
             source_line_status,
             source_line_now,
             lifecycle,
+            scope: None,
+            origin_project: None,
         });
     }
     if !partial {
@@ -676,6 +719,8 @@ fn recall_ledger_inner(
             hits,
             lifecycle_unreadable: None,
             lifecycle_hint: None,
+            global_match_kind: None,
+            global_omitted: None,
         },
         omitted,
     )
@@ -726,6 +771,8 @@ pub(crate) fn new_entry(
         resolves: Vec::new(),
         recorded_machine: Some(crate::usage::machine_id().to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
+        origin_project: None,
+        origin_entry: None,
     })
 }
 
@@ -754,6 +801,8 @@ pub(crate) fn new_unsourced_entry(key: &str, claim: &str) -> Result<MemoryEntry,
         resolves: Vec::new(),
         recorded_machine: Some(crate::usage::machine_id().to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
+        origin_project: None,
+        origin_entry: None,
     })
 }
 
@@ -1101,6 +1150,77 @@ mod tests {
     }
 
     #[test]
+    fn origin_fields_are_absent_by_default_and_ignored_by_an_old_field_set() {
+        // a14: pre-feature rows serialize byte-identically (fields absent, never null),
+        // and an old build reading a global body keeps the entry.
+        let plain = new_unsourced_entry("key", "claim").unwrap();
+        let body = serde_json::to_string(&plain).unwrap();
+        assert!(!body.contains("origin_project") && !body.contains("origin_entry"));
+        let mut global = plain.clone();
+        global.origin_project = Some("a".repeat(64));
+        global.origin_entry = Some("b".repeat(64));
+        let body = serde_json::to_string(&global).unwrap();
+        #[derive(Deserialize)]
+        struct OldEntry {
+            id: String,
+            key: String,
+            claim: String,
+            recorded_at: String,
+        }
+        let old: OldEntry = serde_json::from_str(&body).unwrap();
+        assert_eq!(old.id, global.id);
+        assert_eq!(old.key, "key");
+        assert_eq!(old.claim, "claim");
+        assert_eq!(old.recorded_at, global.recorded_at);
+        // a global body round-trips through the new field set.
+        let back: MemoryEntry = serde_json::from_str(&body).unwrap();
+        assert_eq!(back.origin_project, global.origin_project);
+        assert_eq!(back.origin_entry, global.origin_entry);
+    }
+
+    #[test]
+    fn validate_refuses_a_blank_origin() {
+        let mut entry = recall_fixture("1", "k", "claim", "1");
+        for blank in ["", "   "] {
+            entry.origin_project = Some(blank.into());
+            assert!(
+                validate(
+                    &MemoryLedger {
+                        schema: SCHEMA,
+                        entries: vec![entry.clone()],
+                    },
+                    Scope::Whole,
+                )
+                .is_err(),
+                "origin_project {blank:?}"
+            );
+            entry.origin_project = None;
+            entry.origin_entry = Some(blank.into());
+            assert!(
+                validate(
+                    &MemoryLedger {
+                        schema: SCHEMA,
+                        entries: vec![entry.clone()],
+                    },
+                    Scope::Whole,
+                )
+                .is_err(),
+                "origin_entry {blank:?}"
+            );
+            entry.origin_entry = None;
+        }
+        entry.origin_project = Some("a".repeat(64));
+        validate(
+            &MemoryLedger {
+                schema: SCHEMA,
+                entries: vec![entry],
+            },
+            Scope::Whole,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn line_evidence_and_file_change_are_reported_independently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("decision.md");
@@ -1342,6 +1462,54 @@ mod tests {
         );
         assert_eq!(recall.match_kind.as_deref(), Some("partial"));
         let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["x1"]);
+    }
+
+    #[test]
+    fn wrong_full_match_falls_back_to_partial_and_labels_under_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = fresh("x1", "kx", "alpha only");
+        let y = fresh("y1", "ky", "alpha beta");
+        let both = [x, y];
+        let view = lifecycle_view(&both, vec![("wrong", "y1", "")], true);
+        assert_eq!(
+            view.state_of("y1"),
+            Some(crate::memory_lifecycle::State::Wrong)
+        );
+        // The only full-term match is wrong: the answer falls through to the visible partial.
+        let recall = recall_ledger_view(
+            dir.path(),
+            "alpha beta",
+            &ledger_of(&both),
+            true,
+            None,
+            Some(&view),
+            false,
+            None,
+        );
+        assert_eq!(recall.match_kind.as_deref(), Some("partial"));
+        let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["x1"]);
+        // --all still shows it, labelled with its state.
+        let all = json_of(recall_ledger_view(
+            dir.path(),
+            "alpha beta",
+            &ledger_of(&both),
+            true,
+            None,
+            Some(&view),
+            true,
+            None,
+        ));
+        // Under --all the full-term selection is the wrong entry alone (no partial mixing),
+        // labelled with its state.
+        let hits = all["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"], "y1");
+        assert_eq!(hits[0]["lifecycle"], "wrong");
+        // The SessionStart view (the hook's read) excludes it too.
+        let (shown, _) = recall_ledger_for_hook(dir.path(), &ledger_of(&both), Some(&view));
+        let ids: Vec<_> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
         assert_eq!(ids, ["x1"]);
     }
 

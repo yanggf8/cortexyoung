@@ -204,7 +204,7 @@ fn pipeline_reads_ledger_and_other_machine_notes_without_writes() {
     assert!(rendered.text.contains("[nohost]"));
     assert!(rendered.text.contains("[host-one]"));
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap()[0].len(), 8);
+    assert_eq!(requests.lock().unwrap()[0].len(), 10);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn missing_notes_schema_retries_ledger_and_creates_nothing() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8, 3]
+        vec![10, 4]
     );
     assert!(requests.lock().unwrap()[1][0].contains("project IN (WITH RECURSIVE"));
     read_only.store(false, Ordering::SeqCst);
@@ -287,7 +287,7 @@ fn missing_host_table_keeps_ledger_and_does_not_create_host_table() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8, 3]
+        vec![10, 4]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -327,7 +327,7 @@ fn missing_alias_table_retries_full_pipeline_and_keeps_notes() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![8, 7]
+        vec![10, 9]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -362,7 +362,7 @@ fn missing_alias_and_notes_tables_retries_unaliased_ledger_only() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![8, 7, 3]
+        vec![10, 9, 4]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -528,7 +528,7 @@ fn notes_failure_without_budget_for_retry_is_timeout() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
 }
 fn config(data: &Path, url: &str) {
@@ -1310,6 +1310,8 @@ fn render_orders_and_caps_entries() {
                 resolves: vec![],
                 recorded_machine: None,
                 recorded_machine_source: None,
+                origin_project: None,
+                origin_entry: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -1317,6 +1319,8 @@ fn render_orders_and_caps_entries() {
             source_line_status: None,
             source_line_now: None,
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1326,6 +1330,8 @@ fn render_orders_and_caps_entries() {
         hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert!(text.len() <= 6000);
@@ -1353,6 +1359,8 @@ fn render_orders_and_caps_entries() {
                 resolves: vec![],
                 recorded_machine: None,
                 recorded_machine_source: None,
+                origin_project: None,
+                origin_entry: None,
             },
             matched_terms: None,
             evidence_status: if i == 29 {
@@ -1365,6 +1373,8 @@ fn render_orders_and_caps_entries() {
             source_line_status: (i == 29).then(|| "moved".into()),
             source_line_now: (i == 29).then_some(7),
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -1374,6 +1384,8 @@ fn render_orders_and_caps_entries() {
         hits: short_hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert_eq!(count, 20);
@@ -1402,6 +1414,8 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         hits: Vec::new(),
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     };
     let session = cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
@@ -1415,6 +1429,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         questions_all: None,
         lifecycle: None,
         lifecycle_full_scope: true,
+        globals: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert_eq!(rendered.entries, 0);
@@ -1513,6 +1528,8 @@ fn empty_recall() -> cort::memory::MemoryRecall {
         hits: Vec::new(),
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     }
 }
 fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
@@ -1533,6 +1550,7 @@ fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
         questions_all: None,
         lifecycle: None,
         lifecycle_full_scope: true,
+        globals: None,
     }
 }
 fn folded_reminders(events: Vec<Value>) -> Vec<cort::remind::Reminder> {
@@ -1555,6 +1573,7 @@ fn remind_session(reminders: Vec<cort::remind::Reminder>) -> cort::memory_store:
         questions_all: None,
         lifecycle: None,
         lifecycle_full_scope: true,
+        globals: None,
     }
 }
 
@@ -1592,7 +1611,7 @@ fn questions_block_follows_ledger_and_precedes_notes() {
     ), "{text}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 8);
+    assert_eq!(requests[0].len(), 10);
     assert!(requests[0][3].contains("project_questions WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -1634,7 +1653,7 @@ fn questions_only_project_still_injects() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8, 3]
+        vec![10, 4]
     );
 }
 
@@ -1670,7 +1689,7 @@ fn missing_questions_table_keeps_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -1705,7 +1724,7 @@ fn notes_failure_keeps_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![8, 3]
+        vec![10, 4]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -1902,7 +1921,7 @@ fn notes_then_questions_failure_keeps_the_ledger() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![8, 1]
+        vec![10, 2]
     );
     assert!(requests[1][0].contains("project_memory"));
 }
@@ -2016,7 +2035,7 @@ fn reminders_read_with_pinned_now() {
     assert_eq!(reminders[2].label, "in 3d");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 8);
+    assert_eq!(requests[0].len(), 10);
     assert!(requests[0][4].contains("project_reminders WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -2051,7 +2070,7 @@ fn reminders_failing_alone_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
 }
 
@@ -2086,7 +2105,7 @@ fn questions_and_reminders_failing_together_keep_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
 }
 
@@ -2118,7 +2137,7 @@ fn notes_and_reminders_failing_together_keep_ledger_and_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![8, 3]
+        vec![10, 4]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -2154,7 +2173,7 @@ fn missing_reminders_table_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -2211,7 +2230,7 @@ fn undecodable_reminder_row_drops_block_not_ledger() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
 }
 
@@ -2455,6 +2474,8 @@ fn every_block_full_stays_within_9500_bytes() {
                 resolves: vec![],
                 recorded_machine: None,
                 recorded_machine_source: None,
+                origin_project: None,
+                origin_entry: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -2462,6 +2483,8 @@ fn every_block_full_stays_within_9500_bytes() {
             source_line_status: None,
             source_line_now: None,
             lifecycle: None,
+            scope: None,
+            origin_project: None,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -2507,6 +2530,8 @@ fn every_block_full_stays_within_9500_bytes() {
             hits,
             lifecycle_unreadable: None,
             lifecycle_hint: None,
+            global_match_kind: None,
+            global_omitted: None,
         },
         omitted: 0,
         notes,
@@ -2517,6 +2542,7 @@ fn every_block_full_stays_within_9500_bytes() {
         questions_all: None,
         lifecycle: None,
         lifecycle_full_scope: true,
+        globals: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(rendered.entries > 0 && rendered.notes > 0, "{rendered:?}");
@@ -3070,6 +3096,8 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
             resolves: vec![],
             recorded_machine: None,
             recorded_machine_source: None,
+            origin_project: None,
+            origin_entry: None,
         },
         matched_terms: None,
         evidence_status: "source_missing".into(),
@@ -3077,6 +3105,8 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         source_line_status: None,
         source_line_now: None,
         lifecycle: state.map(str::to_string),
+        scope: None,
+        origin_project: None,
     }
 }
 fn hand_session(
@@ -3106,7 +3136,7 @@ fn lifecycle_sql_error_drops_only_that_read_and_prints_nothing() {
     assert_eq!(session.notes.len(), 15);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![8]);
+    assert_eq!(request_sizes(&requests), vec![10]);
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(!rendered.text.contains("lifecycle"));
     assert!(!rendered.text.contains("await review"));
@@ -3137,7 +3167,7 @@ fn notes_and_lifecycle_fail_together() {
     assert_eq!(session.recall.hits.len(), 20);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![8, 4]);
+    assert_eq!(request_sizes(&requests), vec![10, 5]);
 }
 
 #[test]
@@ -3154,7 +3184,7 @@ fn notes_failing_alone_keeps_a_lifecycle_that_read() {
     read_only.store(true, Ordering::SeqCst);
     let session = read_session(&db, SAT_NOON);
     assert!(session.lifecycle.as_ref().unwrap().enabled);
-    assert_eq!(request_sizes(&requests), vec![8, 5]);
+    assert_eq!(request_sizes(&requests), vec![10, 7]);
 }
 
 #[test]
@@ -3332,6 +3362,8 @@ fn render_orders_by_the_hit_lifecycle_label_alone() {
         hits,
         lifecycle_unreadable: None,
         lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
     })
     .unwrap();
     assert_eq!(count, 3);
@@ -4117,7 +4149,7 @@ fn afk_presence_prints_first_in_the_recall_block_and_tags_the_row() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(
@@ -4176,7 +4208,7 @@ fn afk_presence_sql_error_drops_alone_and_keeps_the_ledger() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![8]
+        vec![10]
     );
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(rendered.text.contains("[id-24]"), "{}", rendered.text);
@@ -4532,4 +4564,621 @@ fn recall_stamps_the_snapshot_with_the_clock_before_its_read() {
         cort::afk_snapshot::Read::Known(s) => assert!(s.read_at_ns < released, "{s:?}"),
         other => panic!("expected a known snapshot, got {other:?}"),
     }
+}
+
+// ---- global lessons at session start (#20 t4, spec §4.2/§4.3) ----
+
+const GLOBAL_ORIGIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn global_body(id: &str, key: &str, claim: &str, recorded: i128) -> String {
+    json!({"id":id,"key":key,"claim":claim,"source":"missing.md","source_line":1,
+        "source_sha256":"missing","recorded_at":recorded.to_string(),"supersedes":null,
+        "origin_project":GLOBAL_ORIGIN})
+    .to_string()
+}
+fn seed_global_bodies(db: &RemoteDb, bodies: &[String]) {
+    for body in bodies {
+        let id: Value = serde_json::from_str(body).unwrap();
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(cort::memory_store::global_project().into()),
+                cort::remote::Cell::Text(id["id"].as_str().unwrap().into()),
+                cort::remote::Cell::Text(body.clone()),
+            ],
+        )
+        .unwrap();
+    }
+}
+fn insert_global_lifecycle(db: &RemoteDb, events: &[Value]) {
+    for (i, event) in events.iter().enumerate() {
+        db.execute(
+            "INSERT INTO project_memory_lifecycle VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(cort::memory_store::global_project().into()),
+                cort::remote::Cell::Text(format!("g{i}")),
+                cort::remote::Cell::Text(event.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+}
+fn global_field(
+    session: &cort::memory_store::SessionRecall,
+    rendered: Option<&cort::hook_recall::SessionRender>,
+    key: &str,
+) -> Value {
+    cort::hook_recall::session_usage_fields(session, rendered)
+        .into_iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value)
+        .unwrap_or(Value::Null)
+}
+fn hand_global_hit(
+    id: &str,
+    key: &str,
+    claim: &str,
+    recorded: &str,
+    state: Option<&str>,
+) -> cort::memory::MemoryHit {
+    let mut hit = hand_hit(id, claim, recorded, state);
+    hit.entry.key = key.into();
+    hit.entry.origin_project = Some(GLOBAL_ORIGIN.into());
+    hit.scope = Some("global".into());
+    hit.origin_project = Some(GLOBAL_ORIGIN.into());
+    hit
+}
+fn hand_globals(
+    hits: Vec<cort::memory::MemoryHit>,
+    lifecycle: Option<cort::memory_lifecycle::LifecycleView>,
+) -> cort::memory_store::SessionGlobals {
+    let entries: Vec<cort::memory::MemoryEntry> =
+        hits.iter().map(|hit| hit.entry.clone()).collect();
+    cort::memory_store::SessionGlobals {
+        recall: cort::memory::MemoryRecall {
+            ledger_status: "present".into(),
+            sync_status: None,
+            match_kind: None,
+            hits,
+            lifecycle_unreadable: None,
+            lifecycle_hint: None,
+            global_match_kind: None,
+            global_omitted: None,
+        },
+        omitted: 0,
+        ledger: cort::memory::MemoryLedger {
+            entries,
+            ..Default::default()
+        },
+        lifecycle,
+    }
+}
+
+#[test]
+fn globals_render_labelled_with_id8_and_project_share_shrinks() {
+    // 20 project hits and 6 visible globals: globals take their 1200B/4-entry sub-cap and
+    // the project block renders 20-4=16 entries. Project lines carry no id8 token in t4
+    // (that is 2c t2's boundary).
+    let project: Vec<_> = (0..20)
+        .map(|i| hand_hit(&format!("bbbbbb{i:02}"), "rule", "2026-11-01", None))
+        .collect();
+    let globals: Vec<_> = (0..6)
+        .map(|i| {
+            hand_global_hit(
+                &format!("aaaaaaa{i}"),
+                &format!("gkey{i}"),
+                "lesson",
+                "2026-11-02",
+                None,
+            )
+        })
+        .collect();
+    let mut session = hand_session(project, None);
+    session.globals = Some(hand_globals(globals, None));
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert_eq!(rendered.entries, 16, "{}", rendered.text);
+    assert_eq!(rendered.globals, 4);
+    assert_eq!(rendered.globals_omitted, 2);
+    assert!(
+        rendered
+            .text
+            .contains("global lessons (from other projects; labelled with origin):"),
+        "{}",
+        rendered.text
+    );
+    assert!(
+        rendered
+            .text
+            .contains("- [gkey2] lesson (global, from 01234567, x:1, source_missing) aaaaaaa2"),
+        "{}",
+        rendered.text
+    );
+    // The global section (separator included) spends only its 1200-byte share.
+    let at = rendered.text.find("\nglobal lessons").unwrap();
+    assert!(rendered.text.len() - at <= 1200, "{}", &rendered.text[at..]);
+    // A project line has no id8 after its evidence parenthesis.
+    let line = rendered
+        .text
+        .lines()
+        .find(|line| line.contains("[bbbbbb19]"))
+        .unwrap();
+    assert!(!line.contains(") bbbbbbb1"), "{line}");
+    assert_eq!(global_field(&session, Some(&rendered), "globals"), json!(4));
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals_omitted"),
+        json!(2)
+    );
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals_lifecycle"),
+        json!("dropped")
+    );
+}
+
+#[test]
+fn no_globals_render_is_byte_identical() {
+    // §4.3 cell one: no globals render (absent or empty read), the project block keeps the
+    // full 6000 bytes / 20 entries and the output is exactly today's.
+    let project: Vec<_> = (0..25)
+        .map(|i| hand_hit(&format!("bbbbbb{i:02}"), "rule", "2026-11-01", None))
+        .collect();
+    let absent_session = hand_session(project.clone(), None);
+    let mut empty_session = hand_session(project, None);
+    empty_session.globals = Some(hand_globals(Vec::new(), None));
+    let absent = cort::hook_recall::render_session(&absent_session, FRI_EARLY).unwrap();
+    let empty = cort::hook_recall::render_session(&empty_session, FRI_EARLY).unwrap();
+    assert_eq!(absent.text, empty.text);
+    assert_eq!(absent.entries, 20);
+    assert_eq!(empty.globals, 0);
+    // The dropped read still names itself in the usage row.
+    assert_eq!(
+        global_field(&absent_session, Some(&absent), "globals"),
+        json!("dropped")
+    );
+    assert_eq!(
+        global_field(&empty_session, Some(&empty), "globals"),
+        json!(0)
+    );
+}
+
+#[test]
+fn global_cut_line_keeps_id8_and_due_suffix() {
+    // 2c §2.2.1 placement through the byte cut: evidence parenthesis, then ` <id8>`, then
+    // the due suffix; the cut tail's reserve grows by the token, so neither is lost.
+    let hits = vec![hand_global_hit(
+        "aaaaaaa13333",
+        "longlesson",
+        &"y".repeat(3000),
+        "2026-11-02",
+        Some("short_term_expired"),
+    )];
+    let mut session = hand_session(Vec::new(), None);
+    session.globals = Some(hand_globals(hits, None));
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert_eq!(rendered.globals, 1);
+    assert!(rendered.text.len() <= 1200, "{}", rendered.text.len());
+    assert!(
+        rendered.text.contains(" ... aaaaaaa1 [short_term_expired]"),
+        "{}",
+        rendered.text
+    );
+}
+
+#[test]
+fn session_start_budget_four_cells_sum_within_6000() {
+    // §4.3's table, exercised end to end: project share + weekend reserve + global share
+    // never exceeds 6000, and the weekend reserve is charged to the project share only.
+    let long_project = || -> Vec<cort::memory::MemoryHit> {
+        (0..20)
+            .map(|i| {
+                hand_hit(
+                    &format!("bbbbbb{i:02}"),
+                    &"x".repeat(400),
+                    "2026-11-01",
+                    None,
+                )
+            })
+            .collect()
+    };
+    let one_global = || {
+        hand_globals(
+            vec![hand_global_hit(
+                "aaaaaaa9",
+                "gkey",
+                "lesson",
+                "2026-11-02",
+                None,
+            )],
+            None,
+        )
+    };
+    // Cell 1: no globals, no weekend line.
+    let plain = hand_session(long_project(), None);
+    let plain = cort::hook_recall::render_session(&plain, FRI_EARLY).unwrap();
+    assert!(plain.text.len() <= 6000, "{}", plain.text.len());
+    // Cell 2: no globals, weekend line from the caller's enabled dues.
+    let weekend_only = hand_session(long_project(), Some(due_view(2, 0)));
+    let weekend_only = cort::hook_recall::render_session(&weekend_only, SAT_NOON).unwrap();
+    assert!(
+        weekend_only.text.contains(&weekend_line(2)),
+        "{}",
+        weekend_only.text
+    );
+    assert!(
+        weekend_only.text.len() <= 6000,
+        "{}",
+        weekend_only.text.len()
+    );
+    // Cell 3: globals render, no weekend line: project share drops to 4800/19.
+    let mut global_cell = hand_session(long_project(), None);
+    global_cell.globals = Some(one_global());
+    let global_cell = cort::hook_recall::render_session(&global_cell, FRI_EARLY).unwrap();
+    assert!(global_cell.text.len() <= 6000, "{}", global_cell.text.len());
+    assert!(
+        global_cell.entries < plain.entries,
+        "{} vs {}",
+        global_cell.entries,
+        plain.entries
+    );
+    let at = global_cell.text.find("\nglobal lessons").unwrap();
+    assert!(
+        global_cell.text[..at].len() <= 4800,
+        "{}",
+        global_cell.text[..at].len()
+    );
+    assert!(global_cell.text.len() - at <= 1200);
+    // Cell 4: globals + weekend. The count is enabled caller dues (2) + enabled global
+    // dues (3); the project share including the line stays within 4800.
+    let mut both = hand_session(long_project(), Some(due_view(2, 0)));
+    let mut globals = one_global();
+    globals.lifecycle = Some(due_view(3, 0));
+    both.globals = Some(globals);
+    let both = cort::hook_recall::render_session(&both, SAT_NOON).unwrap();
+    assert!(both.text.contains(&weekend_line(5)), "{}", both.text);
+    assert!(both.text.len() <= 6000, "{}", both.text.len());
+    let at = both.text.find("\nglobal lessons").unwrap();
+    assert!(both.text[..at].len() <= 4800, "{}", both.text[..at].len());
+    assert!(both.text.len() - at <= 1200);
+    // A weekend on a weekday never prints, whatever the dues.
+    let mut weekday = hand_session(long_project(), Some(due_view(2, 0)));
+    let mut globals = one_global();
+    globals.lifecycle = Some(due_view(3, 0));
+    weekday.globals = Some(globals);
+    let weekday = cort::hook_recall::render_session(&weekday, FRI_EARLY).unwrap();
+    assert!(!weekday.text.contains("await review"), "{}", weekday.text);
+}
+
+#[test]
+fn weekend_line_counts_enabled_global_dues_only() {
+    // §6.3 step 5: an off caller with due globals still gets the line; a disabled global
+    // namespace contributes 0; no what-if dues from either side.
+    let global_globals = |enabled: bool| {
+        let mut view = due_view(3, 0);
+        view.enabled = enabled;
+        hand_globals(
+            vec![hand_global_hit(
+                "aaaaaaa9",
+                "gkey",
+                "lesson",
+                "2026-11-02",
+                None,
+            )],
+            Some(view),
+        )
+    };
+    // Off caller (no view), enabled globals: the line counts globals alone.
+    let mut session = hand_session(Vec::new(), None);
+    session.globals = Some(global_globals(true));
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert!(
+        rendered.text.contains(&weekend_line(3)),
+        "{}",
+        rendered.text
+    );
+    // Enabled caller, disabled globals: only the caller's dues count.
+    let mut session = hand_session(Vec::new(), Some(due_view(2, 0)));
+    session.globals = Some(global_globals(false));
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert!(
+        rendered.text.contains(&weekend_line(2)),
+        "{}",
+        rendered.text
+    );
+    // Both off: no line at all, even on a Saturday with dues in both views.
+    let mut caller_off = due_view(2, 0);
+    caller_off.enabled = false;
+    let mut session = hand_session(Vec::new(), Some(caller_off));
+    session.globals = Some(global_globals(false));
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON);
+    assert!(
+        rendered
+            .as_ref()
+            .is_none_or(|rendered| !rendered.text.contains("await review")),
+        "{rendered:?}"
+    );
+}
+
+#[test]
+fn seeded_globals_render_and_global_lifecycle_drop_costs_no_retry() {
+    // The global lifecycle table is absent: that statement alone SQL-fails inside the one
+    // answer, the globals still render without lifecycle labels, and no retry is consumed.
+    let (db, read_only, requests) = database();
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[
+            global_body("aaaaaaa1", "golder", "cross lesson", SAT_NOON - 2 * HOUR_NS),
+            global_body("aaaaaaa2", "gnewer", "newer lesson", SAT_NOON - HOUR_NS / 2),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let globals = session.globals.as_ref().expect("globals read");
+    assert_eq!(globals.recall.hits.len(), 2);
+    assert!(globals.lifecycle.is_none());
+    assert_eq!(request_sizes(&requests), vec![10]);
+    let sent = requests.lock().unwrap()[0].clone();
+    assert!(
+        sent[8].contains("project_memory WHERE project = ?"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[9].contains("project_memory_lifecycle WHERE project = ?"),
+        "{sent:?}"
+    );
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert_eq!(rendered.entries, 1);
+    assert_eq!(rendered.globals, 2);
+    assert!(
+        rendered
+            .text
+            .contains("[gnewer] newer lesson (global, from 01234567,"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.text.contains(" aaaaaaa2"), "{}", rendered.text);
+    assert_eq!(global_field(&session, Some(&rendered), "globals"), json!(2));
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals_lifecycle"),
+        json!("dropped")
+    );
+}
+
+#[test]
+fn wronged_global_is_absent_from_session_start() {
+    // 2c t1's Wrong state, excluded by the global fold before the cut: the wronged global
+    // never renders, the healthy one does, and the usage counts say hidden: 1 globally.
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[
+            global_body(
+                "aaaaaaa1",
+                "badlesson",
+                "false rule",
+                SAT_NOON - 2 * HOUR_NS,
+            ),
+            global_body("aaaaaaa2", "goodlesson", "true rule", SAT_NOON - HOUR_NS),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
+    );
+    insert_global_lifecycle(
+        &db,
+        &[
+            lc_event("gon", "on", None, SAT_NOON - 10 * NS_PER_DAY),
+            lc_event("gwrong", "wrong", Some("aaaaaaa1"), SAT_NOON - HOUR_NS),
+        ],
+    );
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let globals = session.globals.as_ref().expect("globals read");
+    assert_eq!(globals.recall.hits.len(), 1, "{globals:?}");
+    assert_eq!(globals.recall.hits[0].entry.id, "aaaaaaa2");
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert!(!rendered.text.contains("badlesson"), "{}", rendered.text);
+    assert!(rendered.text.contains("[goodlesson]"), "{}", rendered.text);
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals_lifecycle"),
+        json!({"due": 0, "hidden": 1, "unreadable": 0})
+    );
+}
+
+#[test]
+fn undecodable_global_body_drops_the_global_block_alone() {
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    db.execute(
+        "INSERT INTO project_memory VALUES (?, ?, ?)",
+        vec![
+            cort::remote::Cell::Text(cort::memory_store::global_project().into()),
+            cort::remote::Cell::Text("badbody".into()),
+            cort::remote::Cell::Text("not a memory entry".into()),
+        ],
+    )
+    .unwrap();
+    seed_empty_optionals(&db, true);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    assert!(session.globals.is_none());
+    assert_eq!(session.recall.hits.len(), 1);
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert!(rendered.text.contains("[e1]"), "{}", rendered.text);
+    assert!(
+        !rendered.text.contains("global lessons"),
+        "{}",
+        rendered.text
+    );
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals"),
+        json!("dropped")
+    );
+}
+
+#[test]
+fn global_statement_sql_failure_drops_alone_without_retry() {
+    // The globals statement itself fails SQL (injected): the block is dropped, every other
+    // read in the same answer stands, and the failure consumes no retry.
+    let (db, read_only, requests) =
+        database_with_step_failure("project_memory WHERE project = ?", "SQLITE_ERROR");
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[global_body(
+            "aaaaaaa1",
+            "gkey",
+            "lesson",
+            SAT_NOON - HOUR_NS,
+        )],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
+    );
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    assert!(session.globals.is_none());
+    assert_eq!(session.recall.hits.len(), 1);
+    assert_eq!(request_sizes(&requests), vec![10]);
+    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    assert!(
+        !rendered.text.contains("global lessons"),
+        "{}",
+        rendered.text
+    );
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals"),
+        json!("dropped")
+    );
+    assert_eq!(
+        global_field(&session, Some(&rendered), "globals_lifecycle"),
+        json!("dropped")
+    );
+}
+
+#[test]
+fn notes_failure_retry_disables_failed_global_lifecycle_but_resends_globals() {
+    // Notes and both lifecycle tables are missing: all fail in the first answer. The retry
+    // drops the notes and both lifecycle reads (never sent again) but resends the globals
+    // ledger statement, which succeeded the first time.
+    let (db, read_only, requests) = database();
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[global_body(
+            "aaaaaaa1",
+            "gkey",
+            "lesson",
+            SAT_NOON - HOUR_NS,
+        )],
+    );
+    seed_alias(&db);
+    seed_questions(&db, "ledger", &[]);
+    seed_reminders(&db, "ledger", &[]);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    assert_eq!(session.recall.hits.len(), 1);
+    let globals = session.globals.as_ref().expect("globals read on retry");
+    assert_eq!(globals.recall.hits.len(), 1);
+    assert!(globals.lifecycle.is_none());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let retry = &requests[1];
+    assert!(
+        retry
+            .iter()
+            .any(|sql| sql == "SELECT body FROM project_memory WHERE project = ?"),
+        "{retry:?}"
+    );
+    assert!(
+        !retry
+            .iter()
+            .any(|sql| sql.contains("project_memory_lifecycle WHERE project = ?")),
+        "{retry:?}"
+    );
+}
+
+#[test]
+fn notes_failure_retry_does_not_resend_a_failed_globals_statement() {
+    // Notes fail on their missing tables and the globals statement fails SQL in the same
+    // answer: the retry must not send it again to fail a second time.
+    let (db, read_only, requests) =
+        database_with_step_failure("project_memory WHERE project = ?", "SQLITE_ERROR");
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[global_body(
+            "aaaaaaa1",
+            "gkey",
+            "lesson",
+            SAT_NOON - HOUR_NS,
+        )],
+    );
+    seed_alias(&db);
+    seed_questions(&db, "ledger", &[]);
+    seed_reminders(&db, "ledger", &[]);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
+    );
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    assert!(session.globals.is_none());
+    assert_eq!(session.recall.hits.len(), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        !requests[1]
+            .iter()
+            .any(|sql| sql == "SELECT body FROM project_memory WHERE project = ?"),
+        "{:?}",
+        requests[1]
+    );
+}
+
+#[test]
+fn unaliased_retry_resends_globals_with_literal_binding() {
+    // No alias table: step 0 fails and the pipeline retries under `= ?`. The project
+    // lifecycle is not trusted there, but the globals statements bind `GLOBAL_PROJECT` as a
+    // literal, so the retry resends them and their failure drops only globals.
+    let (db, read_only, requests) = database();
+    seed_entries(&db, &[("e1", "project rule", SAT_NOON - HOUR_NS)]);
+    seed_global_bodies(
+        &db,
+        &[global_body(
+            "aaaaaaa1",
+            "gkey",
+            "lesson",
+            SAT_NOON - HOUR_NS,
+        )],
+    );
+    seed_empty_optionals(&db, false);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let globals = session.globals.as_ref().expect("globals read on retry");
+    assert_eq!(globals.recall.hits.len(), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let retry = &requests[1];
+    assert!(
+        retry
+            .iter()
+            .any(|sql| sql == "SELECT body FROM project_memory WHERE project = ?"),
+        "{retry:?}"
+    );
+    assert!(
+        retry
+            .iter()
+            .any(|sql| sql == "SELECT body FROM project_memory_lifecycle WHERE project = ?"),
+        "{retry:?}"
+    );
+    assert!(
+        !retry.iter().any(|sql| sql.contains("IN (WITH RECURSIVE")),
+        "{retry:?}"
+    );
 }

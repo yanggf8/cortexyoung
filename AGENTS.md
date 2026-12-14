@@ -212,13 +212,21 @@ including comments that belong to other owners; that is a test, because it was a
 **A third event, recall: `SessionStart` runs `cort hook-recall` for Claude Code and Codex, `UserPromptSubmit` for Kimi** (Claude Code since 2026-10-27; Codex and Kimi payloads intercepted 2026-10-29). Agents did
 not recall the ledger unprompted, so recall is pushed at session start, resume, clear and compaction:
 the active entries for the project go into `additionalContext`, newest first, capped at 20 entries and
-6000 bytes. It also lists other machines' harness notes for the project -- names and hosts
+6000 bytes. Global lessons (#20) join the same pipeline as two more optional reads pushed last -- the
+global ledger and its lifecycle rows, each dropped alone on its SQL error or an undecodable body,
+resent in the unaliased retry under their literal `GLOBAL_PROJECT` binding, and disabled in a notes
+retry when they failed in the same answer -- and render under their own header inside a 1200-byte /
+4-entry sub-cap carved from the same 6000/20: the project share shrinks to 4800 bytes and
+20-minus-globals-shown entries only when at least one global renders, the weekend reserve stays
+charged to the project share, and each global line is labelled `(global, from <origin-id8>, ...)`
+carrying its entry id8 token (2c §2.2.1). SessionStart writes no use rows for them (shown is not
+use). It also lists other machines' harness notes for the project -- names and hosts
 only, never bodies, capped at 15 and 1200 bytes, and labelled unreviewed. Open questions (1500
 bytes) and dated reminders (`cort remind`, 800 bytes, listed from the day before their date, or from
 their instant when filed with a time of day, until closed, placed right after the ledger entries) come from the same pipeline; each of notes,
 questions and reminders is dropped on its own SQL error without taking the others (a dropped
 reminders read still prints one line saying so); a non-SQL error in any statement fails the whole
-read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes. It reads the shared database over the network in one pipeline (plus at most two retries, each
+read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). It reads the shared database over the network in one pipeline (plus at most two retries, each
 only with at least 200 ms remaining: under the unaliased project id when the ledger read fails with
 a SQL error, and without the notes -- and without any optional read that failed in the same answer --
 when a notes statement does) and never writes to it or takes a local lock. The
@@ -383,7 +391,7 @@ configuration and `docs/2026-10-18-cross-agent-memory-baseline.md` for the corre
 The local `cort` index stays local. All measurement collection is cort's (user, 2026-10-27):
 `cort measure`, kicked in the background from cort's own hooks, uploads to cort's own database;
 ClaudeCat collects nothing, and its `claudecat telemetry sync` is retired.
-`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness.
+`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness. Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
 
 **Use the ledger in this repo; do not wait to be asked.** The product is only evidence if its own
 developers lean on it, and on 2026-10-27 an agent kept a next-day plan in its harness-private memory
@@ -399,6 +407,9 @@ alone, where no other machine or harness can read it, until the user asked why.
   4 of 4 times in the memory answer trial); when the source is missing, say the claim could
   not be re-checked rather than asserting it. The label follows the cited line only, so when
   a claim depends on its section and `source_file_changed` is true, read the section too.
+  Explicit recall also merges global lessons (#20) after the project hits, labelled
+  `scope: "global"` with `origin_project`, at most 5 per query; `match` still describes the
+  project selection, and the wake brief's related-memory stays project-only.
 - **Record** with `cort memory record --key <key> --claim <claim>` when a decision is made or
   changed, when the user corrects a working assumption, and when a deployment changes what a machine
   runs. Cite a naturally existing line with `--source <repo file> --line <n>` when it states the
@@ -407,7 +418,14 @@ alone, where no other machine or harness can read it, until the user asked why.
   `--supersedes <id>` (a unique lowercase hex prefix of at least 8 characters works); repeat
   `--supersedes` for every active id to resolve a conflict, only after the user has said which
   claim holds. If record reports `memory_key_taken`, another entry for the key landed first and
-  nothing was written: recall it and ask the user before superseding.
+  nothing was written: recall it and ask the user before superseding. Record across projects
+  with `--scope global` (default `--scope project`) when the lesson transfers — shape the claim
+  `Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred:
+  <the cause>. Rule: <the transferable imperative>.` — or lift an existing entry with
+  `cort memory globalize <id> [--claim <reshaped text>]`, origin untouched; globals surface
+  labelled in every project's recall and at session start. A claim discovered false is pruned
+  the same turn with `cort memory mark-wrong <id> --quote '<evidence>'` (`--scope global` for a
+  global), not superseded or archived; it vanishes from every recall surface at once.
 - A harness-private memory is for how one agent works, never the only copy of a project fact.
 
 - Questions for the human go to `cort question add`, never into a claim or a harness-private memory; the answer keeps the human's words (`--quote`) and the decision is then recorded with `cort memory record`. See `docs/memory.md`.

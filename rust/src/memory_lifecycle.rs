@@ -19,6 +19,7 @@ pub enum Kind {
     Archive,
     Drop,
     Restore,
+    Wrong,
     /// A kind written by a newer cort: kept in its entry's history (or the orphans), changes
     /// nothing.
     #[serde(other)]
@@ -54,11 +55,14 @@ pub fn kind_name(kind: Kind) -> &'static str {
         Kind::Archive => "archive",
         Kind::Drop => "drop",
         Kind::Restore => "restore",
+        Kind::Wrong => "wrong",
         Kind::Unknown => "unknown",
     }
 }
 
-const KNOWN_KINDS: [&str; 6] = ["on", "off", "promote", "archive", "drop", "restore"];
+const KNOWN_KINDS: [&str; 7] = [
+    "on", "off", "promote", "archive", "drop", "restore", "wrong",
+];
 
 enum Row {
     Event(Box<LifecycleEvent>),
@@ -130,9 +134,12 @@ fn time_of(event: &LifecycleEvent) -> Option<i128> {
 /// The transition table: which events a state accepts. One table, used by `apply`.
 pub fn allowed(state: State) -> &'static [Kind] {
     match state {
-        State::ShortTerm | State::ShortTermExpired => &[Kind::Promote, Kind::Drop, Kind::Archive],
-        State::LongTerm | State::ForgettingCandidate => &[Kind::Archive],
-        State::Archived | State::Dropped => &[Kind::Restore],
+        State::ShortTerm | State::ShortTermExpired => {
+            &[Kind::Promote, Kind::Drop, Kind::Archive, Kind::Wrong]
+        }
+        State::LongTerm | State::ForgettingCandidate => &[Kind::Archive, Kind::Wrong],
+        State::Archived | State::Dropped => &[Kind::Restore, Kind::Wrong],
+        State::Wrong => &[Kind::Restore],
     }
 }
 
@@ -144,6 +151,7 @@ pub enum State {
     ForgettingCandidate,
     Archived,
     Dropped,
+    Wrong,
 }
 
 impl State {
@@ -155,6 +163,7 @@ impl State {
             Self::ForgettingCandidate => "forgetting_candidate",
             Self::Archived => "archived",
             Self::Dropped => "dropped",
+            Self::Wrong => "wrong",
         }
     }
 
@@ -167,12 +176,13 @@ impl State {
             "forgetting_candidate" => Self::ForgettingCandidate,
             "archived" => Self::Archived,
             "dropped" => Self::Dropped,
+            "wrong" => Self::Wrong,
             _ => return None,
         })
     }
 
     pub fn is_hidden(self) -> bool {
-        matches!(self, Self::Archived | Self::Dropped)
+        matches!(self, Self::Archived | Self::Dropped | Self::Wrong)
     }
 
     pub fn is_due(self) -> bool {
@@ -253,6 +263,7 @@ fn apply(run: &mut Running, kind: Kind, at: i128) {
         Kind::Promote => run.base = Base::Long { last: Some(at) },
         Kind::Drop => run.hidden = Some(State::Dropped),
         Kind::Archive => run.hidden = Some(State::Archived),
+        Kind::Wrong => run.hidden = Some(State::Wrong),
         Kind::Restore => {
             run.hidden = None;
             run.base = match run.base {
@@ -406,6 +417,7 @@ mod tests {
             State::ForgettingCandidate,
             State::Archived,
             State::Dropped,
+            State::Wrong,
         ] {
             assert_eq!(State::parse(s.as_str()), Some(s));
         }
@@ -430,6 +442,8 @@ mod tests {
             resolves: Vec::new(),
             recorded_machine: None,
             recorded_machine_source: None,
+            origin_project: None,
+            origin_entry: None,
         }
     }
 
@@ -768,13 +782,65 @@ mod tests {
 
     #[test]
     fn allowed_matches_spec_table() {
-        let short = [Kind::Promote, Kind::Drop, Kind::Archive];
+        let short = [Kind::Promote, Kind::Drop, Kind::Archive, Kind::Wrong];
         assert_eq!(allowed(State::ShortTerm), short);
         assert_eq!(allowed(State::ShortTermExpired), short);
-        assert_eq!(allowed(State::LongTerm), [Kind::Archive]);
-        assert_eq!(allowed(State::ForgettingCandidate), [Kind::Archive]);
-        assert_eq!(allowed(State::Archived), [Kind::Restore]);
-        assert_eq!(allowed(State::Dropped), [Kind::Restore]);
+        assert_eq!(allowed(State::LongTerm), [Kind::Archive, Kind::Wrong]);
+        assert_eq!(
+            allowed(State::ForgettingCandidate),
+            [Kind::Archive, Kind::Wrong]
+        );
+        assert_eq!(allowed(State::Archived), [Kind::Restore, Kind::Wrong]);
+        assert_eq!(allowed(State::Dropped), [Kind::Restore, Kind::Wrong]);
+        assert_eq!(allowed(State::Wrong), [Kind::Restore]);
+    }
+
+    #[test]
+    fn wrong_hides_from_any_visible_state_and_restore_resumes_the_trail() {
+        // Short-term entry: wrong hides it, archive from wrong is inert in the fold,
+        // restore brings the short-term base back with a fresh expiry.
+        let l = ledger(vec![entry("x", &(EPOCH + DAY).to_string())]);
+        let events = vec![
+            on("o", EPOCH),
+            ev("w", Kind::Wrong, Some("x"), EPOCH + 2 * DAY),
+            ev("a", Kind::Archive, Some("x"), EPOCH + 3 * DAY),
+        ];
+        let view = fold(&l, events.clone(), 0, EPOCH + 4 * DAY, None);
+        let s = &view.entries["x"];
+        assert_eq!(s.state, State::Wrong);
+        assert!(s.state.is_hidden());
+        assert!(!s.state.is_due());
+        assert_eq!(s.due_at_ns, None);
+        // The pre-wrong trail (the wrong event itself) stays in history.
+        assert_eq!(s.history.len(), 2);
+        let mut restored = events;
+        restored.push(ev("r", Kind::Restore, Some("x"), EPOCH + 5 * DAY));
+        let view = fold(&l, restored, 0, EPOCH + 6 * DAY, None);
+        assert_eq!(state(&view, "x"), State::ShortTerm);
+        assert_eq!(view.entries["x"].due_at_ns, Some(EPOCH + 12 * DAY));
+        assert_eq!(view.entries["x"].history.len(), 3);
+
+        // Long-term and archived entries can also be reclassified wrong.
+        let l = ledger(vec![entry("y", &(EPOCH - 30 * DAY).to_string())]);
+        let events = vec![
+            on("o", EPOCH),
+            ev("a", Kind::Archive, Some("y"), EPOCH + DAY),
+            ev("w", Kind::Wrong, Some("y"), EPOCH + 2 * DAY),
+        ];
+        let view = fold(&l, events, 0, EPOCH + 3 * DAY, None);
+        assert_eq!(state(&view, "y"), State::Wrong);
+    }
+
+    #[test]
+    fn wrong_kind_decodes_and_names_itself() {
+        let bodies = vec![
+            r#"{"id":"w1","kind":"wrong","entry":"x","recorded_at":"100","quote":"no"}"#
+                .to_string(),
+        ];
+        let (events, unreadable) = decode_rows(&bodies);
+        assert_eq!(unreadable, 0);
+        assert_eq!(events[0].kind, Kind::Wrong);
+        assert_eq!(kind_name(Kind::Wrong), "wrong");
     }
 
     #[test]

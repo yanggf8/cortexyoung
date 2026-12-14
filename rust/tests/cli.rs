@@ -471,9 +471,11 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "check",
                 "configure",
                 "drop",
+                "globalize",
                 "import-config",
                 "lifecycle",
                 "list",
+                "mark-wrong",
                 "notes",
                 "notes list",
                 "notes opt-in",
@@ -518,6 +520,7 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
             );
         }
         assert!(commands["recall"].as_str().unwrap().contains("--harness"));
+        assert!(commands["globalize"].as_str().unwrap().contains("--claim"));
         assert!(commands["resolve"]
             .as_str()
             .unwrap()

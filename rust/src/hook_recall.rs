@@ -2,7 +2,7 @@
 
 use crate::memory::{MemoryHit, MemoryRecall};
 use crate::memory_lifecycle::State as LifecycleState;
-use crate::memory_store::SessionRecall;
+use crate::memory_store::{SessionGlobals, SessionRecall};
 use crate::notes_upload::NoteBrief;
 use crate::question::{Question, State};
 use crate::remind::{Reminder, State as ReminderState};
@@ -31,6 +31,12 @@ pub fn add_network_timings(row: &mut Value, outcome: &str, snapshot: Option<Valu
 
 const MAX_ENTRIES: usize = 20;
 const MAX_BYTES: usize = 6000;
+/// Global lessons at session start (#20 §4.2/§4.3): a sub-cap carved *inside* the ledger's
+/// 6000 bytes / 20 entries, never on top of them. The project share shrinks to the remainder
+/// only on sessions where at least one global actually renders (see `render_session`).
+const MAX_GLOBAL_ENTRIES: usize = 4;
+const MAX_GLOBAL_BYTES: usize = 1200;
+const GLOBALS_HEADER: &str = "global lessons (from other projects; labelled with origin):";
 /// Other machines' notes listed at session start, on a budget separate from the ledger's.
 pub const MAX_NOTES: usize = 15;
 const MAX_NOTE_BYTES: usize = 1200;
@@ -62,7 +68,34 @@ pub fn render(recall: MemoryRecall) -> Option<(String, usize)> {
 }
 
 pub fn render_with_omitted(recall: MemoryRecall, pre_omitted: usize) -> Option<(String, usize)> {
-    render_with_budget(recall, pre_omitted, MAX_BYTES)
+    render_with_budget(recall, pre_omitted, MAX_BYTES, MAX_ENTRIES)
+}
+
+/// One hit's evidence parenthesis, shared by the project ledger lines and the global-lessons
+/// lines so the two never drift apart.
+fn evidence_text(hit: &MemoryHit) -> String {
+    if hit.entry.unsourced {
+        if hit.evidence_status == "conflict" {
+            "unsourced, conflict".to_string()
+        } else {
+            "unsourced".to_string()
+        }
+    } else {
+        format!(
+            "{}:{}, {}",
+            clean_text(&hit.entry.source),
+            hit.source_line_now
+                .filter(|_| hit.evidence_status == "source_moved")
+                .unwrap_or(hit.entry.source_line),
+            hit.evidence_status
+        )
+    }
+}
+
+fn clean_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Whether a hit is due for review, from the label `recall_ledger_inner` set on it.
@@ -79,6 +112,7 @@ fn render_with_budget(
     recall: MemoryRecall,
     pre_omitted: usize,
     max_bytes: usize,
+    max_entries: usize,
 ) -> Option<(String, usize)> {
     if recall.hits.is_empty() {
         return None;
@@ -97,39 +131,18 @@ fn render_with_budget(
     // Reserve enough space for the omitted-count suffix, even for a large ledger.
     let body_limit = max_bytes - 80;
     for hit in &hits {
-        if shown == MAX_ENTRIES {
+        if shown == max_entries {
             break;
         }
-        let clean = |s: &str| {
-            s.chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>()
-        };
-        let evidence = if hit.entry.unsourced {
-            if hit.evidence_status == "conflict" {
-                "unsourced, conflict".to_string()
-            } else {
-                "unsourced".to_string()
-            }
-        } else {
-            format!(
-                "{}:{}, {}",
-                clean(&hit.entry.source),
-                hit.source_line_now
-                    .filter(|_| hit.evidence_status == "source_moved")
-                    .unwrap_or(hit.entry.source_line),
-                hit.evidence_status
-            )
-        };
         let due_suffix = match hit.lifecycle.as_deref() {
             Some(state) if hit_is_due(hit) => format!(" [{state}]"),
             _ => String::new(),
         };
         let head = format!(
             "\n- [{}] {} ({})",
-            clean(&hit.entry.key),
-            clean(&hit.entry.claim),
-            evidence
+            clean_text(&hit.entry.key),
+            clean_text(&hit.entry.claim),
+            evidence_text(hit)
         );
         if out.len() + head.len() + due_suffix.len() > body_limit {
             // A cut line keeps its due suffix: due entries sort last, so they are the ones the
@@ -159,6 +172,96 @@ fn render_with_budget(
     Some((out, shown))
 }
 
+/// The globals section (#20 §4.2): newest visible globals under their own header, due ones
+/// last with their ` [<state>]` suffix, each line labelled `global, from <origin-id8>` inside
+/// its evidence parenthesis and carrying the entry's `<id8>` after it (2c §2.2.1, owner ruling
+/// A2 — the token spends inside the sub-cap and rides the byte cut, so a cut line keeps its
+/// id). The separator newline counts in the 1200 when another block precedes it, so the
+/// section never spends past its share. Returns the section, the lines shown and the visible
+/// globals the caps left out; `None` when no global will render.
+fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, usize, usize)> {
+    if globals.recall.hits.is_empty() {
+        return None;
+    }
+    let mut hits = globals.recall.hits.clone();
+    hits.sort_by(|a, b| {
+        hit_is_due(a)
+            .cmp(&hit_is_due(b))
+            .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
+            .then(b.entry.id.cmp(&a.entry.id))
+    });
+    let mut out = String::new();
+    if preceded {
+        out.push('\n');
+    }
+    out.push_str(GLOBALS_HEADER);
+    // Reserve enough space for the omitted-count suffix, as the project cut does.
+    let body_limit = MAX_GLOBAL_BYTES.saturating_sub(80);
+    let mut shown = 0;
+    for hit in &hits {
+        if shown == MAX_GLOBAL_ENTRIES {
+            break;
+        }
+        let origin = hit
+            .entry
+            .origin_project
+            .as_deref()
+            .filter(|origin| !origin.is_empty())
+            .map(|origin| {
+                format!(
+                    ", from {}",
+                    clean_text(&origin.chars().take(8).collect::<String>())
+                )
+            })
+            .unwrap_or_default();
+        let due_suffix = match hit.lifecycle.as_deref() {
+            Some(state) if hit_is_due(hit) => format!(" [{state}]"),
+            _ => String::new(),
+        };
+        let id8 = clean_text(&crate::lifecycle_store::id_ref(
+            &globals.ledger,
+            &hit.entry.id,
+        ));
+        // Evidence parenthesis, then the id8 token, then any due suffix -- the 2c §2.2.1
+        // placement. The token and suffix ride through the byte cut together.
+        let suffix = format!(" {id8}{due_suffix}");
+        let head = format!(
+            "\n- [{}] {} (global{}, {})",
+            clean_text(&hit.entry.key),
+            clean_text(&hit.entry.claim),
+            origin,
+            evidence_text(hit)
+        );
+        if out.len() + head.len() + suffix.len() > body_limit {
+            let room = body_limit.saturating_sub(out.len());
+            let tail = 4 + suffix.len();
+            if room > tail {
+                let mut end = room - tail;
+                while !head.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&head[..end]);
+                out.push_str(" ...");
+                out.push_str(&suffix);
+                shown += 1;
+            }
+            break;
+        }
+        out.push_str(&head);
+        out.push_str(&suffix);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    let omitted = hits.len() - shown + globals.omitted;
+    if omitted > 0 {
+        out.push_str(&format!("\n... {omitted} global lessons left out"));
+    }
+    debug_assert!(out.len() <= MAX_GLOBAL_BYTES);
+    Some((out, shown, omitted))
+}
+
 /// The rendered session-start context: the injected text plus what each block listed.
 #[derive(Debug)]
 pub struct SessionRender {
@@ -167,6 +270,10 @@ pub struct SessionRender {
     pub notes: usize,
     pub questions: usize,
     pub reminders: usize,
+    /// Global lessons shown under the globals header (#20 §4.2), and visible ones the
+    /// 1200-byte / 4-entry sub-cap left out.
+    pub globals: usize,
+    pub globals_omitted: usize,
     /// Keys of the reminder lines printed, for the session's shown set.
     pub reminder_keys: Vec<ShownKey>,
 }
@@ -245,7 +352,6 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     // every other session cuts exactly as it always did.
     let weekend = weekend_review_line(s, now_ns);
     let reserve = weekend.as_ref().map_or(0, |line| line.len() + 1);
-    let ledger = render_with_budget(s.recall.clone(), s.omitted, MAX_BYTES - reserve);
     let reminders = s.reminders.as_deref().and_then(render_reminders);
     let questions = s
         .questions
@@ -254,7 +360,27 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     let notes = render_notes(&s.notes, s.notes_total);
     let reminders_dropped = s.reminders.is_none();
     let others = reminders.is_some() || questions.is_some() || notes.is_some() || reminders_dropped;
-    if ledger.is_none() && !others && weekend.is_none() && afk_line.is_none() {
+    // Globals render first, inside their own 1200-byte share (#20 §4.3): the project share
+    // shrinks to 4800 bytes and 20-minus-shown entries only when at least one global will
+    // actually render, and the weekend reserve is charged to the project share only. The
+    // four render cases thus sum to at most 6000, and a session with no globals is
+    // byte-identical to before. The separator newline is inside the globals share whenever
+    // text precedes the section (a project block, the weekend line, or the bare header the
+    // other blocks sit under).
+    let preceded = !s.recall.hits.is_empty() || weekend.is_some() || others;
+    let globals = s
+        .globals
+        .as_ref()
+        .and_then(|globals| render_globals(globals, preceded));
+    let (project_bytes, project_entries) = match &globals {
+        Some((_, shown, _)) => (
+            (MAX_BYTES - MAX_GLOBAL_BYTES).saturating_sub(reserve),
+            MAX_ENTRIES.saturating_sub(*shown),
+        ),
+        None => (MAX_BYTES.saturating_sub(reserve), MAX_ENTRIES),
+    };
+    let ledger = render_with_budget(s.recall.clone(), s.omitted, project_bytes, project_entries);
+    if ledger.is_none() && !others && weekend.is_none() && globals.is_none() && afk_line.is_none() {
         return None;
     }
     let (mut text, entries) = match ledger {
@@ -275,8 +401,15 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
         notes: 0,
         questions: 0,
         reminders: 0,
+        globals: 0,
+        globals_omitted: 0,
         reminder_keys: Vec::new(),
     };
+    if let Some((section, shown, omitted)) = globals {
+        out.text.push_str(&section);
+        out.globals = shown;
+        out.globals_omitted = omitted;
+    }
     if let Some((section, keys)) = reminders {
         out.text.push_str(&section);
         out.reminders = keys.len();
@@ -302,12 +435,28 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     Some(out)
 }
 
-/// `N memory entries await review: cort memory review`, only on a local Saturday or Sunday, on
-/// an enabled project with at least one entry due for review. `None` when the local clock
-/// cannot name the date.
+/// `N memory entries await review: cort memory review`, only on a local Saturday or Sunday
+/// with at least one entry due. The count is enabled caller dues plus enabled global dues
+/// (#20 §6.3 step 5): a disabled namespace on either side contributes nothing -- no what-if
+/// dues -- and an off caller with due globals still gets the line. `None` when the local
+/// clock cannot name the date.
 fn weekend_review_line(s: &SessionRecall, now_ns: i128) -> Option<String> {
-    let view = s.lifecycle.as_ref().filter(|view| view.enabled)?;
-    let due = view.entries.values().filter(|e| e.state.is_due()).count();
+    let caller_due = s
+        .lifecycle
+        .as_ref()
+        .filter(|view| view.enabled)
+        .map_or(0, |view| {
+            view.entries.values().filter(|e| e.state.is_due()).count()
+        });
+    let global_due = s
+        .globals
+        .as_ref()
+        .and_then(|globals| globals.lifecycle.as_ref())
+        .filter(|view| view.enabled)
+        .map_or(0, |view| {
+            view.entries.values().filter(|e| e.state.is_due()).count()
+        });
+    let due = caller_due + global_due;
     if due == 0 {
         return None;
     }
@@ -365,11 +514,32 @@ pub fn reminders_usage(s: &SessionRecall) -> (&'static str, Value) {
     }
 }
 
+/// The usage-row field for the global lifecycle read, mirroring `lifecycle_usage`:
+/// `"off"` when the global namespace is not enabled, `"dropped"` when the globals read or
+/// its lifecycle statement was dropped, else the counts the session saw. Global hits are
+/// never folded into the project `lifecycle` counts or the `entries` count (#20 §11).
+fn globals_lifecycle_usage(s: &SessionRecall) -> Value {
+    match &s.globals {
+        None => Value::from("dropped"),
+        Some(globals) => match &globals.lifecycle {
+            None => Value::from("dropped"),
+            Some(view) if !view.enabled => Value::from("off"),
+            Some(view) => serde_json::json!({
+                "due": view.entries.values().filter(|e| e.state.is_due()).count(),
+                "hidden": view.entries.values().filter(|e| e.state.is_hidden()).count(),
+                "unreadable": view.unreadable,
+            }),
+        },
+    }
+}
+
 /// Every optional-block field the hook's usage row carries for a session that was read:
 /// `questions_open` or `questions: "dropped"`, `reminders_due` or `reminders: "dropped"`,
 /// `lifecycle` (`"off"`, `"dropped"` or due/hidden/unreadable counts), `lifecycle_unreadable`
-/// when the read skipped rows it could not decode (enabled or not), and,
-/// when context was injected, `questions_shown` and `reminders_shown`. The hook writes exactly
+/// when the read skipped rows it could not decode (enabled or not), `globals` (the shown
+/// count, or `"dropped"`) and `globals_lifecycle` mirroring `lifecycle`, and,
+/// when context was injected, `questions_shown`, `reminders_shown` and `globals_omitted`
+/// when the sub-cap left globals out. The hook writes exactly
 /// this list, so a test of it is a test of the row.
 pub fn session_usage_fields(
     s: &SessionRecall,
@@ -390,9 +560,29 @@ pub fn session_usage_fields(
     {
         fields.push(("lifecycle_unreadable", Value::from(n)));
     }
+    match &s.globals {
+        None => fields.push(("globals", Value::from("dropped"))),
+        Some(_) => fields.push((
+            "globals",
+            Value::from(rendered.map_or(0, |rendered| rendered.globals)),
+        )),
+    }
+    fields.push(("globals_lifecycle", globals_lifecycle_usage(s)));
+    if let Some(n) = s
+        .globals
+        .as_ref()
+        .and_then(|globals| globals.lifecycle.as_ref())
+        .map(|v| v.unreadable)
+        .filter(|n| *n > 0)
+    {
+        fields.push(("globals_lifecycle_unreadable", Value::from(n)));
+    }
     if let Some(rendered) = rendered {
         fields.push(("questions_shown", Value::from(rendered.questions)));
         fields.push(("reminders_shown", Value::from(rendered.reminders)));
+        if rendered.globals_omitted > 0 {
+            fields.push(("globals_omitted", Value::from(rendered.globals_omitted)));
+        }
     }
     fields
 }

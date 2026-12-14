@@ -121,7 +121,7 @@ const ACTIVE_WHERE: &str =
 
 /// The lifecycle rows the SQL is willing to read, as columns `(kind, entry, rec, lid)`. A row is
 /// kept only in the form `memory_lifecycle::classify` also accepts as an event: valid JSON, a
-/// string `$.id`, a `$.recorded_at` that is a non-empty string of digits only, one of the six
+/// string `$.id`, a `$.recorded_at` that is a non-empty string of digits only, one of the seven
 /// known kinds, and for the per-entry kinds a non-empty string `$.entry`. Anything else is left
 /// to the client's fold (`archived_excluded` checks the two agree).
 fn canonical_lifecycle_sql() -> String {
@@ -132,7 +132,7 @@ fn canonical_lifecycle_sql() -> String {
          FROM project_memory_lifecycle l WHERE l.project IN ({c}) \
          AND json_valid(l.body) AND {id_t} = 'text' \
          AND {rec_t} = 'text' AND {rec} <> '' AND {rec} NOT GLOB '*[^0-9]*' \
-         AND {kind} IN ('on','off','promote','archive','drop','restore') \
+         AND {kind} IN ('on','off','promote','archive','drop','restore','wrong') \
          AND ({kind} IN ('on','off') OR ({ent_t} = 'text' AND {ent} <> ''))",
         c = COMPONENT,
         id = jx("l.body", "$.id"),
@@ -144,9 +144,11 @@ fn canonical_lifecycle_sql() -> String {
 }
 
 /// True for the rows the archived condition excludes: the project is enabled (latest `on`/`off`
-/// is `on`) and the latest `archive`/`drop`/`restore` of the entry is `archive`. Order is the
-/// fold's: numeric `recorded_at`, then lifecycle id. Both parts are uncorrelated (a scalar and an
-/// `IN` set over a window), so SQLite evaluates each once rather than once per outer row.
+/// is `on`) and the latest `archive`/`drop`/`restore`/`wrong` of the entry is `archive` or
+/// `wrong` (2c t1 widens the 1a condition so a wrong-marked entry is screened out in SQL as well
+/// as by the client fold, which stays the authority). Order is the fold's: numeric
+/// `recorded_at`, then lifecycle id. Both parts are uncorrelated (a scalar and an `IN` set over a
+/// window), so SQLite evaluates each once rather than once per outer row.
 fn archived_sql() -> String {
     let canon = canonical_lifecycle_sql();
     format!(
@@ -154,7 +156,7 @@ fn archived_sql() -> String {
          ORDER BY rec DESC, lid DESC LIMIT 1) = 'on' \
          AND {id} IN (SELECT entry FROM (SELECT entry, kind, \
          row_number() OVER (PARTITION BY entry ORDER BY rec DESC, lid DESC) AS rn \
-         FROM ({canon}) WHERE kind IN ('archive','drop','restore')) WHERE rn = 1 AND kind = 'archive'), 0)",
+         FROM ({canon}) WHERE kind IN ('archive','drop','restore','wrong')) WHERE rn = 1 AND kind IN ('archive','wrong')), 0)",
         id = jx("m.body", "$.id"),
     )
 }

@@ -15,8 +15,11 @@ use crate::transcript::{compactions, parse_transcript_bytes, Compaction, Step, W
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Per-file `(size, mtime_ms)` seen at the last successful scan, keyed by file path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1458,4 +1461,295 @@ pub fn render_report(v: &Value, color: bool) -> String {
         out.push('\n');
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// ilogpipe advisory grading (#22): the lean report text gains one grading line when an external
+// `ilogpipe` on `PATH` judges the report's aggregate summary. Advisory only — every failure
+// (absent, spawn error, timeout, exit != 0, unreadable JSON, unknown verdict) degrades to
+// `None`, and the caller prints today's text unchanged. The input is built only from fields the
+// report already prints (warning lines, counts, tallies, latencies, host/harness names), capped
+// at [`ILOGPIPE_INPUT_CAP`] bytes; no claim body, note, prompt, transcript or raw row is read.
+// `report()` and `--json` never call it. Hook classification and hook-gate logic are untouched.
+// ---------------------------------------------------------------------------------------------
+
+/// How much of the aggregate summary is sent to `ilogpipe`, at most.
+pub const ILOGPIPE_INPUT_CAP: usize = 8192;
+/// How much of `ilogpipe`'s stdout is kept; past it the answer counts as unreadable.
+const ILOGPIPE_OUTPUT_CAP: usize = 64 * 1024;
+/// A manual foreground command: 10 s by default and as the ceiling for the env override —
+/// the same shape as the zonein board call's manual cap (`zonein::BOARD_MANUAL_CAP`).
+pub const ILOGPIPE_DEFAULT_BOUND: Duration = Duration::from_secs(10);
+pub const ILOGPIPE_MANUAL_CAP: Duration = Duration::from_secs(10);
+const ILOGPIPE_POLL: Duration = Duration::from_millis(5);
+const ILOGPIPE_END_GRACE: Duration = Duration::from_millis(500);
+const ILOGPIPE_VERDICTS: [&str; 4] = ["OK", "RETRYABLE", "ATTENTION", "BLOCK"];
+
+/// Resolve the configured `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS` text; unset, invalid or zero keeps
+/// the default, and no value exceeds the manual cap.
+pub fn ilogpipe_timeout(configured: Option<&str>) -> Duration {
+    configured
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(ILOGPIPE_DEFAULT_BOUND)
+        .min(ILOGPIPE_MANUAL_CAP)
+}
+
+fn truncate_bytes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// The aggregate summary sent to `ilogpipe`: the report's warning lines plus the counts,
+/// tallies and latencies the report already prints, one line per host/harness. Nothing else
+/// in the report value is read, so nothing else can reach the endpoint.
+pub fn ilogpipe_input(v: &Value) -> String {
+    let counts = |map: &Value| {
+        map.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, n)| format!("{k} {}", n.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let num = |value: &Value| value.as_i64().map_or("-".to_string(), |n| n.to_string());
+    let mut out = String::from("cort measure report summary\n");
+    let warnings = v["warnings"].as_array().cloned().unwrap_or_default();
+    if warnings.is_empty() {
+        out.push_str("warnings: none\n");
+    }
+    for w in &warnings {
+        out.push_str(&format!("警告：{}\n", w.as_str().unwrap_or("")));
+    }
+    let gate = &v["gate"];
+    out.push_str(&format!(
+        "gate days={} total={}\n",
+        gate["days"].as_i64().unwrap_or(0),
+        gate["total"].as_u64().unwrap_or(0)
+    ));
+    for host in gate["hosts"].as_array().cloned().unwrap_or_default() {
+        for h in host["harnesses"].as_array().cloned().unwrap_or_default() {
+            out.push_str(&format!(
+                "  {} {} fires={} handed_off={} gate_ms p50={} p95={} max={} tags {}\n",
+                host["host"].as_str().unwrap_or("?"),
+                h["harness"].as_str().unwrap_or("unknown"),
+                h["fires"].as_u64().unwrap_or(0),
+                h["handed_off"].as_u64().unwrap_or(0),
+                num(&h["gate_ms"]["p50"]),
+                num(&h["gate_ms"]["p95"]),
+                num(&h["gate_ms"]["max"]),
+                counts(&h["tags"]),
+            ));
+        }
+    }
+    let recall = &v["recall"];
+    out.push_str(&format!(
+        "recall days={} total={}\n",
+        recall["days"].as_i64().unwrap_or(0),
+        recall["total"].as_u64().unwrap_or(0)
+    ));
+    for host in recall["hosts"].as_array().cloned().unwrap_or_default() {
+        for h in host["harnesses"].as_array().cloned().unwrap_or_default() {
+            out.push_str(&format!(
+                "  {} {} runs={} outcomes {} stall {}\n",
+                host["host"].as_str().unwrap_or("?"),
+                h["harness"].as_str().unwrap_or("unknown"),
+                h["runs"].as_u64().unwrap_or(0),
+                counts(&h["outcomes"]),
+                counts(&h["stall_phase"]),
+            ));
+            for phase in RECALL_PHASES {
+                let t = &h["net"][format!("{phase}_ms")];
+                if !t.is_null() {
+                    out.push_str(&format!(
+                        "    net {phase} n={} p50={} p95={} max={}\n",
+                        t["n"].as_u64().unwrap_or(0),
+                        num(&t["p50"]),
+                        num(&t["p95"]),
+                        num(&t["max"]),
+                    ));
+                }
+            }
+        }
+    }
+    let questions = &v["questions"];
+    out.push_str(&format!(
+        "questions days={} total={}\n",
+        questions["days"].as_i64().unwrap_or(0),
+        questions["total"].as_u64().unwrap_or(0)
+    ));
+    for host in questions["hosts"].as_array().cloned().unwrap_or_default() {
+        for h in host["harnesses"].as_array().cloned().unwrap_or_default() {
+            out.push_str(&format!(
+                "  {} {} commands {} add_outcomes {} sessions={} sessions_with_open={} shown={} dropped={}\n",
+                host["host"].as_str().unwrap_or("?"),
+                h["harness"].as_str().unwrap_or("unknown"),
+                counts(&h["commands"]),
+                counts(&h["add_outcomes"]),
+                h["sessions"].as_u64().unwrap_or(0),
+                h["sessions_with_open"].as_u64().unwrap_or(0),
+                h["questions_shown"].as_u64().unwrap_or(0),
+                h["questions_dropped"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    let compactions = &v["compactions"];
+    out.push_str(&format!(
+        "compactions days={} total={}\n",
+        compactions["days"].as_i64().unwrap_or(0),
+        compactions["total"].as_u64().unwrap_or(0)
+    ));
+    for host in compactions["hosts"].as_array().cloned().unwrap_or_default() {
+        let metrics: Vec<String> = METRICS
+            .iter()
+            .map(|name| {
+                format!(
+                    "{name} sum={}",
+                    host["metrics"][name]["sum"].as_i64().unwrap_or(0)
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "  {} compactions={} compared={} no_baseline={} {}\n",
+            host["host"].as_str().unwrap_or("?"),
+            host["compactions"].as_i64().unwrap_or(0),
+            host["compared"].as_i64().unwrap_or(0),
+            host["no_baseline"].as_i64().unwrap_or(0),
+            metrics.join(" "),
+        ));
+    }
+    truncate_bytes(&out, ILOGPIPE_INPUT_CAP)
+}
+
+/// One `ilogpipe: <VERDICT> ...` line from its one JSON object, or `None` when the answer is
+/// not a verdict this report can quote. Free text is flattened to one line and capped.
+fn ilogpipe_grading_line(stdout: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    let verdict = value["verdict"].as_str()?;
+    if !ILOGPIPE_VERDICTS.contains(&verdict) {
+        return None;
+    }
+    let flat = |text: &str, cap: usize| {
+        let one_line: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let collapsed = one_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(cap).collect::<String>()
+    };
+    let mut line = format!("ilogpipe: {verdict}");
+    if let Some(confidence) = value["confidence"].as_f64() {
+        line.push_str(&format!(" confidence={confidence:.2}"));
+    }
+    if value["truncated"].as_bool() == Some(true) {
+        line.push_str(" truncated");
+    }
+    if let Some(model) = value["model"].as_str().filter(|m| !m.is_empty()) {
+        line.push_str(&format!(" model={}", flat(model, 80)));
+    }
+    if let Some(reason) = value["reason"].as_str().filter(|r| !r.is_empty()) {
+        line.push_str(&format!(" reason: {}", flat(reason, 200)));
+    }
+    Some(line)
+}
+
+/// Run one `ilogpipe` command built by the caller (the real `ilogpipe --json` from
+/// [`grade_report_warnings`], a fake in tests) with `input` on stdin, under `bound`. The
+/// whole process group is killed on the bound, and swept again when the leader exits:
+/// `ilogpipe` may be a wrapper, and nothing it started may outlive the call. Every failure
+/// is `None`.
+pub fn run_ilogpipe_grade(mut command: Command, input: &str, bound: Duration) -> Option<String> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + bound;
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let pipe = child.stdout.take();
+    let (tx, rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut kept: Vec<u8> = Vec::new();
+        let mut overflowed = false;
+        if let Some(mut pipe) = pipe {
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = ILOGPIPE_OUTPUT_CAP - kept.len();
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                        overflowed |= n > room;
+                    }
+                }
+            }
+        }
+        let _ = tx.send((kept, overflowed));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                crate::probe::kill_group(child.id());
+                break Some(status);
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(ILOGPIPE_POLL),
+            _ => {
+                #[cfg(unix)]
+                crate::probe::kill_group(child.id());
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                let reap_by = Instant::now() + ILOGPIPE_END_GRACE;
+                while Instant::now() < reap_by && !matches!(child.try_wait(), Ok(Some(_))) {
+                    std::thread::sleep(ILOGPIPE_POLL);
+                }
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    let (stdout, overflowed) = rx.recv_timeout(ILOGPIPE_END_GRACE).ok()?;
+    if overflowed {
+        return None;
+    }
+    ilogpipe_grading_line(&stdout)
+}
+
+/// The advisory grading line for one report value, or `None` — the caller then prints the
+/// report exactly as it would without this. Resolves `ilogpipe` on `PATH` like every other
+/// external tool here; absent from `PATH`, the feature simply never appears.
+pub fn grade_report_warnings(v: &Value) -> Option<String> {
+    let input = ilogpipe_input(v);
+    if input.trim().is_empty() {
+        return None;
+    }
+    let bound = ilogpipe_timeout(
+        std::env::var("CORT_MEASURE_ILOGPIPE_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    );
+    let mut command = Command::new("ilogpipe");
+    command.arg("--json");
+    run_ilogpipe_grade(command, &input, bound)
 }

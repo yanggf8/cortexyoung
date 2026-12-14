@@ -76,7 +76,7 @@ fn usage_value() -> Value {
             "delete": "cort delete [root]",
             "impact": "cort impact --symbol <name> [--depth <n>] [--coverage] [-f json|lean]",
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|resolve|recall|status|list|check|promote|archive|drop|restore|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
             "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
@@ -117,7 +117,7 @@ fn memory_usage_value() -> Value {
     verbs_usage_value(
         MemoryArgs::command(),
         "cort memory",
-        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes.",
+        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>.",
     )
 }
 
@@ -1124,6 +1124,30 @@ enum MemoryAction {
         supersedes: Vec<String>,
         #[arg(long)]
         replace: bool,
+        /// `project` (default: this project's ledger) or `global` (the global-lessons
+        /// namespace every project reads); an unknown value is refused before any read.
+        /// A global claim should carry the lesson shape: `Lesson: <what happened>.
+        /// Evidence: <concrete number, file or observation>. Why it recurred: <the cause
+        /// that let it happen twice>. Rule: <the transferable imperative>.`
+        #[arg(long, default_value = "project", value_parser = ["project", "global"])]
+        scope: String,
+    },
+    /// Lift an active project entry to a global lesson: a copy under the global namespace
+    /// with its origin stamped, the origin entry untouched.
+    Globalize {
+        /// Full id or unique lowercase-hex prefix (at least 8 characters).
+        id: String,
+        /// Reshaped claim for the global copy; without it the origin claim is copied
+        /// verbatim, and the origin entry keeps its own claim either way.
+        #[arg(long, value_name = "TEXT")]
+        claim: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// `lean` prints `globalized <new-id8> from <origin-id8>`; `json` (default) the outcome.
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"], conflicts_with = "lean")]
+        format: Option<String>,
+        #[arg(long, conflicts_with = "format")]
+        lean: bool,
     },
     /// Alias for record with repeated --supersedes.
     ///
@@ -1143,6 +1167,10 @@ enum MemoryAction {
         line: Option<usize>,
         #[arg(long, required = true)]
         supersedes: Vec<String>,
+        /// `project` (default: this project's ledger) or `global` (the global-lessons
+        /// namespace); resolution adjudicates inside the named scope only.
+        #[arg(long, default_value = "project", value_parser = ["project", "global"])]
+        scope: String,
     },
     Recall {
         query: String,
@@ -1152,7 +1180,7 @@ enum MemoryAction {
         harness: String,
         #[arg(long)]
         json: bool,
-        /// Also show entries the lifecycle hides (archived or dropped), each labelled.
+        /// Also show entries the lifecycle hides (archived, dropped or wrong), each labelled.
         #[arg(long)]
         all: bool,
         /// One more query in the same read (repeatable), e.g. the same words in the other
@@ -1194,6 +1222,12 @@ enum MemoryAction {
         note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long)]
@@ -1210,6 +1244,12 @@ enum MemoryAction {
         note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long)]
@@ -1226,24 +1266,59 @@ enum MemoryAction {
         note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long)]
         lean: bool,
     },
-    /// Bring an archived or dropped entry back.
+    /// Bring an archived, dropped or wrong entry back.
     Restore {
         id: String,
         #[arg(long)]
         note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long)]
         lean: bool,
     },
-    /// Switch the lifecycle (tiers, hiding) on or off for this project.
+    /// Prune an entry that was never true from every recall surface at once; evidence is
+    /// mandatory: --quote (at most 600 bytes) or --superseded-by, not both, not neither.
+    MarkWrong {
+        id: String,
+        #[arg(long = "superseded-by", value_name = "ID")]
+        superseded_by: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        quote: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long)]
+        lean: bool,
+    },
+    /// Switch the lifecycle (tiers, hiding) on or off for this project (or the bound namespace).
     Lifecycle {
         #[arg(value_parser = ["on", "off"])]
         state: String,
@@ -1251,18 +1326,29 @@ enum MemoryAction {
         note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Bind the stored project id verbatim (never re-digested); default: this project.
+        #[arg(long, value_name = "STORED-ID")]
+        project: Option<String>,
+        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long)]
         lean: bool,
     },
     /// Entries due for review, oldest first, each with the commands that settle it; --all adds
-    /// hidden entries, superseded entries' events and orphan events. Read-only.
+    /// hidden entries, superseded entries' events and orphan events. Read-only. By default the
+    /// caller's dues merge with the global namespace's enabled dues; --scope global lists the
+    /// global namespace alone.
     Review {
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(long)]
         all: bool,
+        /// List only the global namespace's dues (#20 §6.3's symmetric filter).
+        #[arg(long, value_name = "global", value_parser = ["global"])]
+        scope: Option<String>,
         #[arg(long)]
         lean: bool,
     },
@@ -4480,17 +4566,27 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             line,
             supersedes,
             replace,
-        } => cort::memory::entry_view(
-            &cort::memory_store::record_optional(
-                &root,
-                &key,
-                &claim,
-                source.as_deref().zip(line),
-                &supersedes,
-                replace,
+            scope,
+        } => {
+            let scope = record_scope(&scope);
+            if scope == cort::memory_store::RecordScope::Global {
+                // §11: the existing record row gains `scope: "global"`; absent for project.
+                usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
+                usage.project_id = Some(cort::memory_store::global_project().to_string());
+            }
+            cort::memory::entry_view(
+                &cort::memory_store::record_optional_scoped(
+                    &root,
+                    &key,
+                    &claim,
+                    source.as_deref().zip(line),
+                    &supersedes,
+                    replace,
+                    scope,
+                )
+                .map_err(memory_ledger_error)?,
             )
-            .map_err(memory_ledger_error)?,
-        ),
+        }
         MemoryAction::Resolve {
             root,
             key,
@@ -4498,16 +4594,55 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             source,
             line,
             supersedes,
-        } => cort::memory::entry_view(
-            &cort::memory_store::resolve_optional(
-                &root,
-                &key,
-                &claim,
-                source.as_deref().zip(line),
-                &supersedes,
+            scope,
+        } => {
+            let scope = record_scope(&scope);
+            if scope == cort::memory_store::RecordScope::Global {
+                usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
+                usage.project_id = Some(cort::memory_store::global_project().to_string());
+            }
+            cort::memory::entry_view(
+                &cort::memory_store::resolve_optional_scoped(
+                    &root,
+                    &key,
+                    &claim,
+                    source.as_deref().zip(line),
+                    &supersedes,
+                    scope,
+                )
+                .map_err(memory_ledger_error)?,
             )
-            .map_err(memory_ledger_error)?,
-        ),
+        }
+        MemoryAction::Globalize {
+            id,
+            claim,
+            root,
+            format,
+            lean,
+        } => {
+            // §11: the globalize row names the global namespace this write lands in and the
+            // outcome; no claim text, no ids beyond that.
+            usage.args_summary =
+                json!({"v": 1, "verb": "globalize", "outcome": "globalized", "scope": "global"})
+                    .to_string();
+            usage.project_id = Some(cort::memory_store::global_project().to_string());
+            let format = if lean {
+                Format::Lean
+            } else {
+                resolve_fmt(format.as_deref())?
+            };
+            let payload = cort::memory_store::globalize(&root, &id, claim.as_deref())
+                .map_err(memory_ledger_error)?
+                .to_json();
+            if format == Format::Lean {
+                return Ok(Emit {
+                    render_command: Some("memory-list-lean"),
+                    format: Format::Lean,
+                    payload: json!({"lean": cort::memory_store::render_globalize_lean(&payload)}),
+                });
+            }
+            payload
+        }
         MemoryAction::Recall {
             query,
             root,
@@ -4532,7 +4667,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             }
             usage.args_summary = row.to_string();
             let ledger = cort::memory_store::Ledger::open().map_err(memory_read_error)?;
-            let mut report = cort::memory_store::recall_report_with(
+            let counted = cort::memory_store::recall_report_counted_with(
                 &root,
                 &cort::memory_store::RecallRequest {
                     query: &query,
@@ -4543,6 +4678,21 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 &ledger,
             )
             .map_err(memory_read_error)?;
+            let mut report = counted.value;
+            // §11: the writer's counts and the merge counts reach the usage row only —
+            // counts, never ids or text, and only when nonzero so a no-global, no-write
+            // recall's row is byte-identical to before. No emission code lives here.
+            if counted.hits_written.written > 0 || counted.hits_written.failed > 0 {
+                row["use_hits_written"] = json!(counted.hits_written.written);
+                row["use_hits_failed"] = json!(counted.hits_written.failed);
+            }
+            if counted.global_hits > 0 {
+                row["global_hits"] = json!(counted.global_hits);
+            }
+            if counted.global_omitted > 0 {
+                row["global_omitted"] = json!(counted.global_omitted);
+            }
+            usage.args_summary = row.to_string();
             if lean {
                 // Stdout stays hit lines, status lines and `next`; the disclosure goes to stderr.
                 if let Some(line) = cort::memory_store::lifecycle_unreadable_line(&report) {
@@ -4601,47 +4751,61 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             id,
             note,
             root,
+            project,
+            scope,
             harness,
             lean,
         } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
             return lifecycle_emit(
                 usage,
                 "promote",
                 &root,
                 &harness,
                 lean,
-                cort::lifecycle_store::act(
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Promote,
                     &id,
                     cort::lifecycle_store::Release::default(),
                     note,
                     harness.clone(),
+                    binding,
                 ),
-            )
+            );
         }
         MemoryAction::Restore {
             id,
             note,
             root,
+            project,
+            scope,
             harness,
             lean,
         } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
             return lifecycle_emit(
                 usage,
                 "restore",
                 &root,
                 &harness,
                 lean,
-                cort::lifecycle_store::act(
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Restore,
                     &id,
                     cort::lifecycle_store::Release::default(),
                     note,
                     harness.clone(),
+                    binding,
                 ),
-            )
+            );
         }
         MemoryAction::Archive {
             id,
@@ -4649,16 +4813,22 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             quote,
             note,
             root,
+            project,
+            scope,
             harness,
             lean,
         } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
             return lifecycle_emit(
                 usage,
                 "archive",
                 &root,
                 &harness,
                 lean,
-                cort::lifecycle_store::act(
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Archive,
                     &id,
@@ -4668,8 +4838,9 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     },
                     note,
                     harness.clone(),
+                    binding,
                 ),
-            )
+            );
         }
         MemoryAction::Drop {
             id,
@@ -4677,16 +4848,22 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             quote,
             note,
             root,
+            project,
+            scope,
             harness,
             lean,
         } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
             return lifecycle_emit(
                 usage,
                 "drop",
                 &root,
                 &harness,
                 lean,
-                cort::lifecycle_store::act(
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Drop,
                     &id,
@@ -4696,30 +4873,101 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     },
                     note,
                     harness.clone(),
+                    binding,
                 ),
-            )
+            );
+        }
+        MemoryAction::MarkWrong {
+            id,
+            superseded_by,
+            quote,
+            note,
+            root,
+            project,
+            scope,
+            harness,
+            lean,
+        } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
+            return lifecycle_emit(
+                usage,
+                "mark-wrong",
+                &root,
+                &harness,
+                lean,
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::act_scoped(
+                    &root,
+                    cort::lifecycle_store::Verb::Wrong,
+                    &id,
+                    cort::lifecycle_store::Release {
+                        superseded_by,
+                        quote,
+                    },
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
+            );
         }
         MemoryAction::Lifecycle {
             state,
             note,
             root,
+            project,
+            scope,
             harness,
             lean,
         } => {
+            let binding = lifecycle_scope(&project, &scope);
+            let bound = binding.project_id();
             return lifecycle_emit(
                 usage,
                 "lifecycle",
                 &root,
                 &harness,
                 lean,
-                cort::lifecycle_store::switch(&root, state == "on", note, harness.clone()),
-            )
+                bound,
+                scope.is_some(),
+                cort::lifecycle_store::switch_scoped(
+                    &root,
+                    state == "on",
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
+            );
         }
-        MemoryAction::Review { root, all, lean } => {
+        MemoryAction::Review {
+            root,
+            all,
+            scope,
+            lean,
+        } => {
+            let review_scope = if scope.is_some() {
+                cort::lifecycle_store::ReviewScope::Global
+            } else {
+                cort::lifecycle_store::ReviewScope::Caller
+            };
             usage.args_summary = json!({"v":1,"verb":"review"}).to_string();
             usage.project_id = cort::memory_store::project(&root).ok();
-            let report = cort::lifecycle_store::review(&root, all)
+            let report = cort::lifecycle_store::review_scoped(&root, all, review_scope)
                 .map_err(|e| lifecycle_error("review", e))?;
+            // #20 §11: the review usage row gains the global due count when the global
+            // namespace contributed (and the filter, when it was named). Whole-system
+            // `components` is 2c t4's enumeration field, not this ticket's.
+            {
+                let mut row = json!({"v":1,"verb":"review"});
+                if let Some(n) = report["globals_due"].as_u64() {
+                    row["globals_due"] = json!(n);
+                }
+                if scope.is_some() {
+                    row["scope"] = json!("global");
+                }
+                usage.args_summary = row.to_string();
+            }
             if lean {
                 return Ok(Emit {
                     render_command: Some("memory-list-lean"),
@@ -4737,22 +4985,52 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
     })
 }
 
+/// The `--scope` of `record`/`resolve` (#20 §2): clap's `value_parser` admits only these two
+/// spellings, so anything else is refused before this point.
+fn record_scope(scope: &str) -> cort::memory_store::RecordScope {
+    if scope == "global" {
+        cort::memory_store::RecordScope::Global
+    } else {
+        cort::memory_store::RecordScope::Project
+    }
+}
+
+/// The `--project <stored-id>` / `--scope global` binding of a lifecycle verb (2c §6.5).
+fn lifecycle_scope(
+    project: &Option<String>,
+    scope: &Option<String>,
+) -> cort::lifecycle_store::Scope {
+    cort::lifecycle_store::Scope {
+        project: project.clone(),
+        global: scope.is_some(),
+    }
+}
+
 /// The answer of a lifecycle verb. The usage row names the verb and the declared harness only:
-/// ids, notes and quotes are the user's words and never enter usage.db.
+/// ids, notes and quotes are the user's words and never enter usage.db. `bound_project` is the
+/// namespace the verb bound explicitly (`--project`/`--scope global`), when it named one
+/// validly; otherwise the row keeps naming the caller's project.
+#[allow(clippy::too_many_arguments)]
 fn lifecycle_emit(
     usage: &mut UsageEvent,
     verb: &'static str,
     root: &Path,
     harness: &Option<String>,
     lean: bool,
+    bound_project: Option<String>,
+    scope_global: bool,
     result: Result<Value, cort::memory_store::LedgerError>,
 ) -> Result<Emit, CortError> {
     let mut row = json!({"v": 1, "verb": verb});
     if let Some(h) = harness {
         row["harness_declared"] = json!(h);
     }
+    // #20 §11: a `--scope global` lifecycle/mark-wrong row names its scope; absent otherwise.
+    if scope_global {
+        row["scope"] = json!("global");
+    }
     usage.args_summary = row.to_string();
-    usage.project_id = cort::memory_store::project(root).ok();
+    usage.project_id = bound_project.or_else(|| cort::memory_store::project(root).ok());
     let payload = result.map_err(|e| lifecycle_error(verb, e))?;
     if lean {
         return Ok(Emit {
@@ -6829,10 +7107,17 @@ fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortErr
                 use std::io::IsTerminal;
                 let color =
                     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                // Advisory ilogpipe grading of the aggregate summary (#22), lean text only:
+                // any failure leaves the rendered report byte-identical.
+                let mut lean = cort::measure::render_report(&value, color);
+                if let Some(grading) = cort::measure::grade_report_warnings(&value) {
+                    lean.push_str(&grading);
+                    lean.push('\n');
+                }
                 return Ok(Emit {
                     render_command: Some("internal-shim-lean"),
                     format: Format::Json,
-                    payload: json!({"lean": cort::measure::render_report(&value, color)}),
+                    payload: json!({"lean": lean}),
                 });
             }
             value
@@ -7216,6 +7501,114 @@ mod tests {
     use cort::memory_store::LedgerError;
     use cort::remote::ErrorKind;
     use serde_json::json;
+
+    #[test]
+    fn record_and_resolve_scope_defaults_to_project_and_refuses_unknown_values() {
+        use clap::Parser as _;
+        let parse = |scope: Option<&str>| {
+            let mut args = vec!["record", "--key", "k", "--claim", "c"];
+            if let Some(scope) = scope {
+                args.push("--scope");
+                args.push(scope);
+            }
+            super::MemoryArgs::try_parse_from(args)
+        };
+        let scope_of = |parsed: super::MemoryArgs| match parsed.action {
+            super::MemoryAction::Record { scope, .. } => scope,
+            _ => panic!("expected a record action"),
+        };
+        assert_eq!(scope_of(parse(None).unwrap()), "project");
+        assert_eq!(scope_of(parse(Some("global")).unwrap()), "global");
+        assert_eq!(scope_of(parse(Some("project")).unwrap()), "project");
+        // An unknown --scope is a usage error before any read (§2).
+        assert!(parse(Some("everywhere")).is_err());
+        let resolve = super::MemoryArgs::try_parse_from([
+            "resolve",
+            "--key",
+            "k",
+            "--claim",
+            "c",
+            "--supersedes",
+            "aaaaaaaa",
+            "--supersedes",
+            "bbbbbbbb",
+            "--scope",
+            "global",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve.action,
+            super::MemoryAction::Resolve {
+                scope,
+                ..
+            } if scope == "global"
+        ));
+    }
+
+    #[test]
+    fn review_scope_global_is_the_only_scope_spelling() {
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from(["review", "--scope", "global"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Review {
+                scope: Some(ref s),
+                ..
+            } if s == "global"
+        ));
+        let parsed = super::MemoryArgs::try_parse_from(["review"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Review { scope: None, .. }
+        ));
+        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "project"]).is_err());
+        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "everywhere"]).is_err());
+    }
+
+    #[test]
+    fn globalize_parses_id_claim_and_one_format_only() {
+        use clap::Parser as _;
+        let parsed = super::MemoryArgs::try_parse_from([
+            "globalize",
+            "abcdef01",
+            "--claim",
+            "reshaped",
+            "-f",
+            "lean",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Globalize {
+                id,
+                claim,
+                format,
+                lean,
+                ..
+            } if id == "abcdef01"
+                && claim.as_deref() == Some("reshaped")
+                && format.as_deref() == Some("lean")
+                && !lean
+        ));
+        let parsed =
+            super::MemoryArgs::try_parse_from(["globalize", "abcdef01", "--lean"]).unwrap();
+        assert!(matches!(
+            parsed.action,
+            super::MemoryAction::Globalize { lean: true, .. }
+        ));
+        // `-f` and `--lean` are two spellings of one answer; both at once is a usage error.
+        assert!(super::MemoryArgs::try_parse_from([
+            "globalize",
+            "abcdef01",
+            "--lean",
+            "-f",
+            "json",
+        ])
+        .is_err());
+        assert!(
+            super::MemoryArgs::try_parse_from(["globalize", "abcdef01", "-f", "wide"]).is_err()
+        );
+    }
 
     #[test]
     fn sleep_status_binds_to_each_item_by_index() {

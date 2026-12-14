@@ -3230,6 +3230,7 @@ fn wake(
         board: &board,
         item_states: item_states.as_deref(),
         zonein_cmd: zonein_only,
+        seed_base: seed_base.as_deref(),
         afk_line: afk.line(),
         // Peeked last, after the probes, and spent only by the caller once stdout took the
         // brief: nothing here writes the marker.
@@ -3664,6 +3665,10 @@ struct View<'a> {
     item_states: Option<&'a [crate::zonein::ItemState]>,
     /// A `cort zonein` run: only the note and seeded sections print, uncapped (§6).
     zonein_cmd: bool,
+    /// The base the local seed file was looked under, when this run had one: the manual
+    /// zonein verb's no-seed line names its `seeds/` directory. `None` on seams that
+    /// never looked. Never printed by a hook brief (`zonein_cmd` gates that line).
+    seed_base: Option<&'a Path>,
     /// The supervisor-presence line (§3), first in the brief when it prints.
     afk_line: Option<String>,
     /// The coordinator's "are you back?" line (afk §4), right under it.
@@ -4206,9 +4211,11 @@ fn seeded_section(view: &View) -> Section {
     let gate = zonein_gate(view.source, view.harness);
     let note_shown =
         gate && crate::zonein::has_note(view.own_seed.and_then(|seed| seed.note.as_ref()));
-    // `cort zonein` with no seed anywhere (§6): the board part still prints.
+    // `cort zonein` with no seed anywhere (§6): the board part still prints, under a
+    // no-seed line that says why a missing seed is not lost data. Manual verb only
+    // (`zonein_cmd`); the hook brief's no-seed forms above are unchanged.
     if view.zonein_cmd && view.own_seed.is_none() {
-        let mut full = vec!["zonein: no seed for this session".to_string()];
+        let mut full = vec![crate::zonein::no_seed_line(view.seed_base)];
         full.extend(crate::zonein::board_lines(view.board, false));
         return Section::fixed(full);
     }
@@ -5030,6 +5037,7 @@ mod tests {
             board: &board,
             item_states: None,
             zonein_cmd: false,
+            seed_base: None,
             afk_line: None,
             ask_line: None,
         };

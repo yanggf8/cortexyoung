@@ -209,7 +209,7 @@ fn placement_of(state: State, due_at_ns: Option<i128>) -> Option<Placement> {
         State::ShortTerm => Some(short(false)),
         State::ShortTermExpired => Some(short(true)),
         State::LongTerm | State::ForgettingCandidate => Some(long),
-        State::Archived | State::Dropped => None,
+        State::Archived | State::Dropped | State::Wrong => None,
     }
 }
 

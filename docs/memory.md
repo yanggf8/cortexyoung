@@ -47,7 +47,8 @@ cort memory configure --url <Turso URL> --token-stdin
 ```
 
 `cort memory status` reports the project id, database URL, `remote: ok`, total and active entry
-counts, and conflicts. A failed read returns an error with `remote: <kind>` instead.
+counts, and conflicts; `global_entries` counts the active entries in the global-lessons namespace
+(below), never folded into this project's counts. A failed read returns an error with `remote: <kind>` instead.
 Run it on each machine before switching agent instructions. A successful read confirms access to
 the shared database; it does not establish agent answer quality.
 
@@ -96,14 +97,17 @@ found it) and no `matched_terms`.
 `cort memory recall --keys "<q>"` (with `--also` and `--all` allowed) is layer 1: it matches the
 keys alone and returns one compact row per hit, `{key, id, recorded_at_utc, state?, conflict?,
 matched_queries?}` (`state` only on a project with lifecycle on, `conflict: true` when the key
-holds two or more active entries, `matched_queries` only with two or more queries), with no claim
+holds two or more active entries, `matched_queries` only with two or more queries; a global row
+also carries `scope: "global"` and `origin`, the origin project id's short form, and its `state`
+is its global-fold state), with no claim
 and no source status (the check still runs, but its result is not reported), plus `queries` as
 above and `next`: the content search of the same queries as a shell command, each query in double
 quotes with `\`, `"`, `$` and backtick escaped -- one query asks for
 `--also "<the same words in the other language>"`, several repeat `--also`, and `--all` is kept.
 `--lean`, accepted only with `--keys`, prints one line per hit with exactly five TAB-separated
 fields, `key`, `id` (the full id, unlike `list --lean`'s 8-character one), `recorded_at_utc`,
-`state` and `conflict`, `-` for no state or no conflict. After the hit lines come status lines --
+`state` and `conflict`, `-` for no state or no conflict; a global row's key field is prefixed
+`global:` so the scope survives the five fields. After the hit lines come status lines --
 `ledger absent`; or `no hits`; and `partial "<q>": no key held every term; these rows are
 candidates` for each partial query that has rows -- and the `next` line is last. Status lines and
 `next` hold no TAB, so a reader tells them from hit lines by field count. When lifecycle rows could
@@ -162,8 +166,8 @@ Since phase 2a of issue #11, the read `recall` makes returns only the rows its q
 plus a few whole-ledger facts (whether the ledger has any entry, which keys hold two or more active
 entries, the lifecycle rows, and an integrity screen), all inside one read transaction; the server
 still scans the project's alias component in each statement (`cort-evals recall-sql` records the
-server's rows-read counter). It makes at most two search trips (a Busy answer is retried inside a
-trip and is not a second trip), plus the whole-ledger read when the screen finds a suspect row, and its answer is the one a whole-ledger read gives. A term with a
+server's rows-read counter). The project selection makes at most two search trips (a Busy answer is retried inside a
+trip and is not a second trip), plus the whole-ledger read when the screen finds a suspect row, and its answer is the one a whole-ledger read gives; the global selection below makes its own at most two trips, bound to the global namespace. A term with a
 cased non-ASCII letter or a combining accent cannot be case-folded in SQL, so it filters nothing
 there and a query made only of such terms returns every active row. A query of more than 100 terms
 (words after splitting on whitespace, repeats counted) would nest past SQLite's expression depth,
@@ -212,9 +216,95 @@ The earlier `.claudecat/memory.json` ledger and its `import-legacy` importer wer
 2026-10-30. (The unrelated `cort read` / `cort recall` file-reading verbs were removed on
 2026-10-23; they never read this decision ledger.)
 
+### Global lessons (#20)
+
+A lesson that applies across projects lives in one global namespace beside every project
+ledger — a reserved pseudo-project id in the same tables, never an alias component member
+(alias verbs refuse any alias touching it, `memory_alias_global`), so a reader that does not
+ask for globals sees exactly today's ledger and old builds ignore the rows. Design and
+rationale: `docs/superpowers/specs/2026-12-13-memory-global-lessons-design.md`.
+
+```sh
+cort memory record --key <k> --claim <c> --scope global   # fresh; default --scope project
+cort memory globalize <id> [--claim '<reshaped claim>']   # lift an active project entry
+cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
+```
+
+- **Scope** is per record: `--scope project` (default) restates today's behaviour exactly;
+  `--scope global` writes under the global namespace through the same `--replace` /
+  `--supersedes` / resolve rules, adjudicated inside that namespace alone, and stamps
+  `origin_project` with the caller's project id. The same key active in both scopes is **not**
+  a conflict — both entries show, each labelled — and cross-scope supersession refuses by
+  construction (an id named in the wrong scope does not resolve there). Correcting a global
+  means recording in global scope superseding the global entry; a project correction never
+  rewrites the fleet-wide lesson.
+- **Lesson shape.** A global claim carries four labelled parts, in order — convention, not
+  validation (nothing refuses an unshaped claim, and CJK lessons are not forced into English
+  labels): `Lesson: <what happened>. Evidence: <the concrete number, file or observation>.
+  Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>.`
+  A one-line rule with no evidence is visibly thin next to a shaped one; that visibility is
+  the bar.
+- **`globalize <id>`** lifts an active project entry to a new global entry (fresh id) carrying
+  the same key and verbatim source fields, `origin_project` = the origin row's own project and
+  `origin_entry` = the origin id; source fields are never revalidated against the caller's
+  checkout. The origin entry is untouched — the lesson now lives twice, correctable in either
+  scope alone. `--claim <text>` reshapes the global copy only (the origin keeps its claim).
+  Refusals before any write: a superseded id (`memory_entry_superseded`, naming the successor),
+  a hidden entry (`memory_entry_hidden`; restore it first, or record fresh at global scope),
+  a key already active globally (`memory_key_taken`, naming the global id), or an entry that
+  already is the global copy (`memory_already_global`). Lean prints
+  `globalized <new-id8> from <origin-id8>`. Nothing auto-globalizes: the only ways in are
+  `--scope global` at record time and this deliberate verb.
+- **Explicit recall merges globals, labelled, capped separately.** The project selection runs
+  exactly as above and stays first; a second selection bound to the global namespace appends
+  at most 5 hits per query, each carrying `scope: "global"` and `origin_project` in JSON
+  (`global_match_kind` per query when non-empty; `global_omitted` only when > 0). `match`
+  still describes the project selection — a query matching only globals appends them labelled
+  and does not turn the project answer partial. Conflicts are computed per scope. With no
+  global match the answer is byte-identical to a pre-global one, and a failed global selection
+  degrades to the project-only answer. The wake brief's related-memory section stays
+  project-only by design (a brief is about this project's work; cross-project lessons come
+  from explicit recall or SessionStart below). Full-term hits at most 5 per scope per query
+  emit `hit` use rows keyed by each entry's own project — globals under the global namespace,
+  never the surfacing project — best-effort, counted in the usage row only; `--keys`,
+  SessionStart and the wake brief emit nothing, and no score is displayed anywhere yet.
+- **SessionStart** renders globals under `global lessons (from other projects; labelled with
+  origin):`, one line each `- [<key>] <claim> (global, from <origin-id8>, <evidence>)
+  <entry-id8> [<state>]`, from two optional pipeline reads pushed last (the global ledger and
+  its lifecycle rows), each dropped alone on a SQL error or an undecodable body — the project
+  block is then byte-identical, the usage row records `globals: "dropped"`, and a failed
+  global read never consumes a retry on its own (it is resent in the unaliased retry under its
+  literal binding, and dropped from a notes retry it already failed in). The sub-cap is 4
+  entries / 1200 bytes **inside** the ledger's 6000 bytes / 20 entries (the header spends
+  inside the 1200); the project share shrinks to 4800 bytes and 20-minus-globals-shown entries
+  only when at least one global renders, and the weekend reserve stays charged to the project
+  share, so the four cases all sum to at most 6000. Hidden globals are left out before the
+  cut; due globals sort last with the ` [<state>]` suffix, under the global namespace's own
+  lifecycle switch (until `cort memory lifecycle on --scope global`, globals render with no
+  lifecycle labels and the tier verbs refuse naming that switch) — a caller project with its
+  switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
+  4-entry ceiling (roughly 2–3 whole lessons fit). Global lines carry their entry id8 token;
+  project lines carry no id8 yet. SessionStart writes no use rows for globals: shown is not use.
+- **Source checking degrades, never fails.** In the origin checkout a global hit's cited line
+  is checked exactly like a project hit's (edit it there and the label moves). In any other
+  checkout the cited file is usually absent, so the hit still shows, labelled
+  `global (from <origin-id8>)` with evidence `source_missing` — "missing here" told apart from
+  "missing, period" by the label, never by dropping the hit. `<origin-id8>` is the first 8 hex
+  chars of the opaque origin project digest; there is no repo-name mapping to render, and the
+  name is had by running `cort memory status` in that repo. Known false alarm: the same
+  relative path with different bytes in the caller's repo reports `source_changed` for a file
+  that is not the cited one.
+- **Not shipped: a hook suggestion on a repeated correction** (issue item 4, deferred). Hook
+  delivery has been silent by design since 2026-10-25 after measured non-uptake, and the
+  passive catch already exists — SessionStart pushes merged globals and topic recall finds
+  them. Revisit only with measure data showing repeat corrections of global-shaped lessons
+  with no globalize/record following, and a stated kill criterion (spec §8).
+- The first candidate to lift by hand once this ships is the BSR key
+  `prod-slow-baseline-then-scale-1203` (spec §12 rollout); shipping executes no globalize.
+
 ## Lifecycle (issue #11 phase 1a)
 
-A per-project switch that lets old entries age out of recall without deleting anything. Events
+A per-project switch — and an identical one for the global namespace, under its own id — that lets old entries age out of recall without deleting anything. Events
 live in the shared table `project_memory_lifecycle` (insert-only); the state of an entry is folded
 from the events, the ledger and the clock on every read.
 
@@ -223,25 +313,52 @@ from the events, the ledger and the clock on every read.
   before it are long-term, newer ones are short-term for 7 days. Events recorded earlier still
   apply after an `off` and a later `on`.
 - **States:** `short_term`, `short_term_expired` (due), `long_term`, `forgetting_candidate` (due, 60
-  days after the last activity), `archived`, `dropped` (both hidden from recall).
+  days after the last activity), `archived`, `dropped`, `wrong` (the last three hidden from recall).
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
   `promote` (short-term to long-term), `archive` (hide a short- or long-term entry), `drop` (hide a
   short-term entry only), `restore` (bring a hidden entry back and restart its clock). A verb the state does not allow is refused with the
   allowed list and writes nothing.
+- **`mark-wrong <id> --quote '<evidence>' | --superseded-by <id>`** retracts an entry that was
+  never true — distinct from `archive` (was true, no longer current): evidence is mandatory for
+  every entry (`--quote` at most 600 bytes, or the successor's id; both or neither refuse
+  `memory_wrong_needs_evidence` before any round trip, nothing written). Allowed from every
+  visible state and from archived/dropped; already wrong answers `unchanged`; `restore` is the
+  only way back, with the `wrong` event kept in history. The event lands under the entry's own
+  namespace, so a wrong-marked global (`--scope global`, from any project) vanishes from
+  SessionStart, explicit recall, `--keys` and merged surfaces in every project from the next
+  read — there is no per-project wrongness. A later true claim links back with
+  `record --supersedes <wrong-id>` in the entry's own scope. Like every verb here it refuses
+  `memory_lifecycle_off` on a namespace never switched on (for globals, switch the global
+  namespace on first; until then the correction path is a superseding record). Text already
+  injected into a running session cannot be un-injected: act on the quote, not the context.
+- **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (never
+  re-digested; malformed values refuse `memory_project_invalid` before any round trip) on
+  `promote|archive|drop|restore|mark-wrong` and `lifecycle on|off`; `--scope global` is sugar
+  for the global namespace. Resolution order is `--project` > `--scope global` > this project,
+  and naming both refuses `memory_scope_conflict` before any round trip. Any write-capable
+  session may govern a global by id — `origin_project` is provenance, never an ownership check.
+  The global namespace has its own switch (`cort memory lifecycle on --scope global`); until
+  on, its entries render unlabelled and the tier verbs refuse naming that switch.
 - **Guard:** an entry whose key or claim mentions the user (`user`, `用戶`, `用户`, `使用者`) is
   released only with `--superseded-by <id>` (another active, visible entry that covers it, never the entry itself) or `--quote
   '<the user's words>'` (1-600 bytes, with a word in it). Ask the user and pass their words.
 - **Review:** `cort memory review [--all] [--lean]` lists the due entries, oldest first, each with
   complete commands (the id is the 8-character prefix when that is unique, a longer unique prefix
   otherwise, or the whole id when it is not hex; the placeholders `<id>` and `<the user's words>`
-  are yours to fill). `--all` adds `hidden` (with the last event's quote, `superseded_by` and note),
-  `superseded` (events naming an entry that has since been superseded) and `orphans` (events whose
+  are yours to fill). By default the caller's dues merge with the global namespace's enabled
+  dues in the one due order, each entry once (counts summed; `globals_due` appears only when the
+  global namespace holds entries, and the merged answer with no globals is byte-identical to
+  the caller-only one); `--scope global` lists the global namespace alone, its items labelled
+  `scope: "global"` with `origin_project`, and keeps the named-namespace what-if when that
+  switch is off. Only these two namespaces merge — dues in other projects are not enumerated; a
+  due global's settling command names `--scope global`. `--all` adds `hidden` (with the last event's quote, `superseded_by` and note;
+  a `wrong` entry shows here with its quote), `superseded` (events naming an entry that has since been superseded) and `orphans` (events whose
   entry the ledger does not have). On a project with the switch off it answers `lifecycle: "off"`
   plus a what-if: the epoch set to now, existing events applied; its items carry no commands,
   because the verbs refuse until `lifecycle on`. `--lean --all` adds one `hidden`, `superseded` or
   `orphan` line per entry.
 - **Recall:** `cort memory recall` leaves hidden entries out and labels due ones with `lifecycle`;
-  `cort memory recall --all` includes the hidden ones, each labelled `archived` or `dropped`.
+  `cort memory recall --all` includes the hidden ones, each labelled `archived`, `dropped` or `wrong`.
   `cort memory list` shows the state as its `tier` column once the switch is on; with the switch
   off it is unchanged, and `--epoch` on an enabled project replaces only the epoch.
 - **Session start:** `hook-recall` reads the lifecycle table as one more optional statement, like
@@ -249,7 +366,10 @@ from the events, the ledger and the clock on every read.
   unaliased retry never reads it). On an enabled project it leaves hidden entries out of the
   20-entry cut, puts entries due for review after the rest with a ` [<state>]` suffix, and on a
   local Saturday or Sunday with at least one due entry adds `N memory entries await review: cort
-  memory review`, its bytes taken from the ledger's 6000 only when it prints. The usage row
+  memory review`, its bytes taken from the ledger's 6000 only when it prints; its count is the
+  enabled caller's dues plus the enabled global namespace's dues, each entry once, with no
+  what-if dues from either side (and no line at all when the caller is off and the global
+  namespace is off or due-free). The usage row
   records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}`, plus
   `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
   due entry cut short by the byte budget keeps its suffix after the ` ...`.
@@ -802,7 +922,10 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   item. The full note form is `note (written <HH:MM>):` plus one line per prefixed text; the
   degraded form is `note: <first text> (+N more; cort zonein --session <id>)`. With no note,
   compact says `note: none written before this compact` and resume prints nothing; `cort zonein`
-  with no seed at all prints `note: none` and `zonein: no seed for this session`. With a stamp the
+  with no seed at all prints `note: none` and a `zonein: no local seed for this session under
+  <seeds dir> — ...` line naming the other-root and already-settled possibilities (and the compact
+  summary in the session transcript as the surviving copy of a pre-compact note), so a missing seed
+  does not read as lost data. With a stamp the
   seeded section becomes the zonein view -- header `zonein (since <HH:MM>):` (`continuing (no
   role)` stays first above it when no role is held), each item once in its state below, then the
   board part; with no items, `zonein (since <HH:MM>): no open background work at zoneout`. Without
