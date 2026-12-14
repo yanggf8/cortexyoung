@@ -526,6 +526,22 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
             .as_str()
             .unwrap()
             .contains("--supersedes"));
+        // 2c t8: the shipped note must not still describe review as caller+global or present
+        // scores as readings; `use` binds its namespace like the other lifecycle verbs.
+        let note = p["note"].as_str().unwrap();
+        assert!(
+            note.contains("whole system")
+                && note.contains("score_basis=unmeasured")
+                && note.contains("cort memory use <id8>"),
+            "{note}"
+        );
+        for needle in ["--project", "--scope"] {
+            assert!(
+                commands["use"].as_str().unwrap().contains(needle),
+                "use: {needle} missing: {}",
+                commands["use"]
+            );
+        }
         assert_eq!(
             fs::read_dir(&cache).unwrap().count(),
             0,

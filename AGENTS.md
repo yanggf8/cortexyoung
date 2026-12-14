@@ -219,14 +219,23 @@ retry when they failed in the same answer -- and render under their own header i
 4-entry sub-cap carved from the same 6000/20: the project share shrinks to 4800 bytes and
 20-minus-globals-shown entries only when at least one global renders, the weekend reserve stays
 charged to the project share, and each global line is labelled `(global, from <origin-id8>, ...)`
-carrying its entry id8 token (2c §2.2.1). SessionStart writes no use rows for them (shown is not
-use). It also lists other machines' harness notes for the project -- names and hosts
+carrying its entry id8 token; project ledger lines carry the same token (2c §2.2.1), as do the
+wake brief's related-memory lines, so a shown entry can be cited with `cort memory use <id8>`
+where it stands. SessionStart writes no use rows for either (shown is not use). It also lists other machines' harness notes for the project -- names and hosts
 only, never bodies, capped at 15 and 1200 bytes, and labelled unreviewed. Open questions (1500
 bytes) and dated reminders (`cort remind`, 800 bytes, listed from the day before their date, or from
 their instant when filed with a time of day, until closed, placed right after the ledger entries) come from the same pipeline; each of notes,
 questions and reminders is dropped on its own SQL error without taking the others (a dropped
 reminders read still prints one line saying so); a non-SQL error in any statement fails the whole
-read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). It reads the shared database over the network in one pipeline (plus at most two retries, each
+read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). That count stays caller + global even though `cort memory
+review` is whole-system since 2c t4 — every enabled component folded once, a foreign
+component that fails to decode isolated in `unreadable_components` instead of aborting the
+queue, settling commands carrying `--project <stored-id>` or `--scope global` — and review's
+scores there and in `list` are display-only `score_basis=unmeasured` placeholders that rank,
+filter and order nothing, with candidacy time-due + activity-veto only and θ inert until the
+freeze gate (≥500 real `use` rows and ≥4 weeks since t2 landed 2026-12-14, not met before
+2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
+surface that reads the fold at once and returns only via `restore`. It reads the shared database over the network in one pipeline (plus at most two retries, each
 only with at least 200 ms remaining: under the unaliased project id when the ledger read fails with
 a SQL error, and without the notes -- and without any optional read that failed in the same answer --
 when a notes statement does) and never writes to it or takes a local lock. The
@@ -391,7 +400,7 @@ configuration and `docs/2026-10-18-cross-agent-memory-baseline.md` for the corre
 The local `cort` index stays local. All measurement collection is cort's (user, 2026-10-27):
 `cort measure`, kicked in the background from cort's own hooks, uploads to cort's own database;
 ClaudeCat collects nothing, and its `claudecat telemetry sync` is retired.
-`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness. Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
+`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness, and a forgetting section with per-host hit/use/mark-wrong/review/candidate counts from usage rows only (nonzero counters only in lean; an empty host or period still prints its one line). Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
 
 **Use the ledger in this repo; do not wait to be asked.** The product is only evidence if its own
 developers lean on it, and on 2026-10-27 an agent kept a next-day plan in its harness-private memory
@@ -425,7 +434,11 @@ alone, where no other machine or harness can read it, until the user asked why.
   `cort memory globalize <id> [--claim <reshaped text>]`, origin untouched; globals surface
   labelled in every project's recall and at session start. A claim discovered false is pruned
   the same turn with `cort memory mark-wrong <id> --quote '<evidence>'` (`--scope global` for a
-  global), not superseded or archived; it vanishes from every recall surface at once.
+  global), not superseded or archived; it vanishes from every recall surface at once, and
+  returns only via `restore`. When you actually relied on an entry, say so with
+  `cort memory use <id8>` (the token on SessionStart and wake lines is the handle; a same-day
+  repeat records nothing new); an explicit recall's full-term hits record themselves, and
+  being shown at SessionStart records nothing.
 - A harness-private memory is for how one agent works, never the only copy of a project fact.
 
 - Questions for the human go to `cort question add`, never into a claim or a harness-private memory; the answer keeps the human's words (`--quote`) and the decision is then recorded with `cort memory record`. See `docs/memory.md`.

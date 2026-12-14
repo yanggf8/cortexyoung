@@ -117,7 +117,7 @@ fn memory_usage_value() -> Value {
     verbs_usage_value(
         MemoryArgs::command(),
         "cort memory",
-        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>.",
+        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>. review enumerates the whole system (every enabled component, each entry once); the scores it and list show are display-only (score_basis=unmeasured) and enforce no threshold. Cite an entry you relied on with cort memory use <id8>.",
     )
 }
 
@@ -1201,7 +1201,8 @@ enum MemoryAction {
         json: bool,
     },
     /// Read-only listing of the active entries with the tier each would get (issue #11 phase 0);
-    /// writes nothing.
+    /// on a lifecycle-enabled project each non-hidden entry also carries a display-only score
+    /// (`score_basis=unmeasured`); writes nothing.
     List {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -1355,10 +1356,11 @@ enum MemoryAction {
         #[arg(long)]
         lean: bool,
     },
-    /// Entries due for review, oldest first, each with the commands that settle it; --all adds
-    /// hidden entries, superseded entries' events and orphan events. Read-only. By default the
-    /// caller's dues merge with the global namespace's enabled dues; --scope global lists the
-    /// global namespace alone.
+    /// Entries due for review across the whole system (every enabled component plus the global
+    /// namespace, each entry once), oldest due first, each with the commands that settle it;
+    /// --all adds hidden entries, superseded entries' events and orphan events. Read-only.
+    /// --scope global lists the global namespace alone. Scores shown are display-only
+    /// (`score_basis=unmeasured`); no threshold is enforced.
     Review {
         #[arg(long, default_value = ".")]
         root: PathBuf,

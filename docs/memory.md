@@ -122,7 +122,15 @@ counts, forgetting-due entries per UTC week, evidence statuses); `--lean` prints
 one TSV row per entry. Both outputs name the epoch instant (`epoch_utc`). An entry whose
 `recorded_at` cannot be read gets tier `unknown`, is counted in neither tier, and is reported as
 `unparsed_recorded_at`. `--epoch` must name a day whose local midnight exists (a zone that enters
-DST at midnight has days that do not). It writes no rows; like every read, it creates the tables
+DST at midnight has days that do not). On a lifecycle-enabled list (the real epoch, or
+`--epoch`'s what-if fold with events still applied) each non-hidden entry also carries
+`score`, `last_activity_utc`, and `last_used_utc` / `last_hit_utc` when that channel fired —
+per-entry and report-level JSON `score_basis: "unmeasured"`, and the lean header token
+`score_basis=unmeasured` (lean rows carry no score); hidden entries (archived, dropped,
+wrong) carry no scores. The score is display-only: it ranks, filters and orders nothing,
+and the listing keeps its recorded order. If the use read fails, the score fields are absent
+and `use_unreadable=<listed entries>` names how many were left scoreless; the listing itself
+never fails for use rows. It writes no rows; like every read, it creates the tables
 (idempotent `CREATE TABLE IF NOT EXISTS`) only when the server reports one missing. It exists to
 size the proposal against the real ledger.
 
@@ -267,7 +275,9 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   from explicit recall or SessionStart below). Full-term hits at most 5 per scope per query
   emit `hit` use rows keyed by each entry's own project — globals under the global namespace,
   never the surfacing project — best-effort, counted in the usage row only; `--keys`,
-  SessionStart and the wake brief emit nothing, and no score is displayed anywhere yet.
+  SessionStart and the wake brief emit nothing. Scores are displayed only in `review` and
+  `list`, always as `score_basis=unmeasured` placeholders (Lifecycle below); no recall surface
+  carries one.
 - **SessionStart** renders globals under `global lessons (from other projects; labelled with
   origin):`, one line each `- [<key>] <claim> (global, from <origin-id8>, <evidence>)
   <entry-id8> [<state>]`, from two optional pipeline reads pushed last (the global ledger and
@@ -283,8 +293,9 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   lifecycle switch (until `cort memory lifecycle on --scope global`, globals render with no
   lifecycle labels and the tier verbs refuse naming that switch) — a caller project with its
   switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
-  4-entry ceiling (roughly 2–3 whole lessons fit). Global lines carry their entry id8 token;
-  project lines carry no id8 yet. SessionStart writes no use rows for globals: shown is not use.
+  4-entry ceiling (roughly 2–3 whole lessons fit). Global and project lines alike carry their
+  entry id8 token after the evidence parenthesis (2c §2.2.1), riding through the byte cut.
+  SessionStart writes no use rows for either: shown is not use.
 - **Source checking degrades, never fails.** In the origin checkout a global hit's cited line
   is checked exactly like a project hit's (edit it there and the label moves). In any other
   checkout the cited file is usually absent, so the hit still shows, labelled
@@ -331,9 +342,45 @@ from the events, the ledger and the clock on every read.
   `memory_lifecycle_off` on a namespace never switched on (for globals, switch the global
   namespace on first; until then the correction path is a superseding record). Text already
   injected into a running session cannot be un-injected: act on the quote, not the context.
+  Archive, drop and promote from `wrong` are refused with the allowed list `[restore]`.
+- **Use rows (shown ≠ hit ≠ cited):** observations live in `project_memory_use`, keyed
+  `(entry's own project, entry, UTC day, kind)` with one row per entry per day per kind
+  (`INSERT OR IGNORE` dedups fleet-wide, under the entry's namespace, never the surfacing
+  project's). Two kinds: `hit`, written best-effort by explicit `cort memory recall` when a
+  query's full-term selection returns 1–5 entries in that scope (per scope, hidden hits
+  excluded; partial-only, >5, `--keys` and `--all`-only hits write nothing, and a failed
+  write still returns the full report, counted in the usage row); and `use`, written by
+  `cort memory use <id>` when an agent actually relied on the entry — the id8 token on
+  SessionStart project/global lines and wake related-memory lines is the handle — refusing a
+  superseded id (naming its successor) and a hidden entry, answering `already: true` on a
+  same-day repeat, and unaffected by the lifecycle switch. SessionStart surfacing and the
+  wake brief write **nothing**: being shown is not use, so a shown-but-never-hit entry decays
+  on schedule.
+- **Strength (display-only, unmeasured):** `review` and `list` show a decayed score summed
+  over an entry's own use rows (placeholder half-life and weights; no propagation along any
+  link, and the score never ranks or filters recall or SessionStart, whose order is
+  unchanged). Every pre-freeze score carries `score_basis=unmeasured` (JSON field, and the
+  `score_basis=unmeasured` token on the `review`/`list` lean headers) — read it as "computed
+  from invented constants", never as a measurement. Hidden entries keep their trail but it is
+  inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
+  resumes, aged normally. The fold's `forgetting_candidate` is *time-due* only (SessionStart
+  labels from it alone and never reads use rows); review's `forgetting_candidate` flag is the
+  stricter *candidate* — time-due plus no activity (record, promote, restore or any use row)
+  within the same 60 days — so a yesterday-used entry still reads due at SessionStart yet is
+  not a review candidate. No score threshold (θ) is enforced anywhere: candidacy is
+  time-due + activity-veto only until the freeze below.
+- **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
+  real post-t2 data passes the gate — ≥500 real `use`-kind rows and ≥4 weeks since t2 landed
+  (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
+  <snapshot> [--source real|simulated]` over a throwaway snapshot copy (read-only; simulated
+  rows, the default, never count toward the gate, and the tool never freezes a constant).
+  As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
+  the row count. If real data never separates the constants, the markers stay permanently
+  and display-only scoring is the recorded endpoint, not a failure. Design:
+  `docs/superpowers/specs/2026-12-13-memory-tiers-phase2c-strength-forgetting-design.md`.
 - **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (never
   re-digested; malformed values refuse `memory_project_invalid` before any round trip) on
-  `promote|archive|drop|restore|mark-wrong` and `lifecycle on|off`; `--scope global` is sugar
+  `promote|archive|drop|restore|mark-wrong|use` and `lifecycle on|off`; `--scope global` is sugar
   for the global namespace. Resolution order is `--project` > `--scope global` > this project,
   and naming both refuses `memory_scope_conflict` before any round trip. Any write-capable
   session may govern a global by id — `origin_project` is provenance, never an ownership check.
@@ -342,21 +389,34 @@ from the events, the ledger and the clock on every read.
 - **Guard:** an entry whose key or claim mentions the user (`user`, `用戶`, `用户`, `使用者`) is
   released only with `--superseded-by <id>` (another active, visible entry that covers it, never the entry itself) or `--quote
   '<the user's words>'` (1-600 bytes, with a word in it). Ask the user and pass their words.
-- **Review:** `cort memory review [--all] [--lean]` lists the due entries, oldest first, each with
-  complete commands (the id is the 8-character prefix when that is unique, a longer unique prefix
-  otherwise, or the whole id when it is not hex; the placeholders `<id>` and `<the user's words>`
-  are yours to fill). By default the caller's dues merge with the global namespace's enabled
-  dues in the one due order, each entry once (counts summed; `globals_due` appears only when the
-  global namespace holds entries, and the merged answer with no globals is byte-identical to
-  the caller-only one); `--scope global` lists the global namespace alone, its items labelled
-  `scope: "global"` with `origin_project`, and keeps the named-namespace what-if when that
-  switch is off. Only these two namespaces merge — dues in other projects are not enumerated; a
-  due global's settling command names `--scope global`. `--all` adds `hidden` (with the last event's quote, `superseded_by` and note;
-  a `wrong` entry shows here with its quote), `superseded` (events naming an entry that has since been superseded) and `orphans` (events whose
-  entry the ledger does not have). On a project with the switch off it answers `lifecycle: "off"`
-  plus a what-if: the epoch set to now, existing events applied; its items carry no commands,
-  because the verbs refuse until `lifecycle on`. `--lean --all` adds one `hidden`, `superseded` or
-  `orphan` line per entry.
+- **Review:** `cort memory review [--all] [--lean]` is whole-system: it enumerates every
+  namespace in the ledger and lifecycle tables plus the caller's, groups aliased ids into
+  components, folds each once, and merges every enabled component's dues (the global namespace
+  included as its own component) into the one `(due_at, id)` order, each entry exactly once.
+  A disabled non-caller component contributes no queue items — only its what-if tally in
+  `counts_by_project` — while the caller's own off component keeps today's what-if (items
+  carry no commands, because the verbs refuse until `lifecycle on`, and the answer is
+  `lifecycle: "off"` for the anchor); `--scope global` instead lists the global namespace
+  alone, labelled `scope: "global"` with `origin_project`, keeping its what-if when its switch
+  is off. A foreign component whose ledger fails to decode does not abort the review: it is
+  isolated in `unreadable_components` (project id(s) + the error's first line) and counted
+  `unreadable` in `counts_by_project`; the caller's own component failing still fails the
+  review. Each item carries complete, runnable commands (the id is the 8-character prefix when
+  unique, a longer unique prefix otherwise, or the whole id when not hex; `<id>` and
+  `<the user's words>` placeholders are yours to fill): bare inside the caller's component,
+  `--scope global` for globals, `--project <stored-id>` for every other component, and its
+  stored `project` in JSON so the command is checkable before it runs. Due items also carry
+  the display-only `score` and `score_basis: "unmeasured"`, `last_activity_utc`,
+  `last_used_utc`/`last_hit_utc` when fired, and the `forgetting_candidate` flag (time-due +
+  activity veto, θ inert — Strength above); the lean header carries `score_basis=unmeasured`
+  and lean item lines carry no score. The report counts `candidates`, `components` and
+  `use_rows_read` (use rows are read only for due entries; a failed use read fails the review
+  rather than presenting a partial queue as whole), and `globals_due` appears when the global
+  namespace holds entries. `--all` adds `hidden` (with the last event's quote, `superseded_by`
+  and note; a `wrong` entry shows here with its quote), `superseded` (events naming an entry
+  that has since been superseded) and `orphans` (events whose entry the ledger does not have),
+  over the same whole-system read. `--lean --all` adds one `hidden`, `superseded` or `orphan`
+  line per entry.
 - **Recall:** `cort memory recall` leaves hidden entries out and labels due ones with `lifecycle`;
   `cort memory recall --all` includes the hidden ones, each labelled `archived`, `dropped` or `wrong`.
   `cort memory list` shows the state as its `tier` column once the switch is on; with the switch
@@ -369,14 +429,25 @@ from the events, the ledger and the clock on every read.
   memory review`, its bytes taken from the ledger's 6000 only when it prints; its count is the
   enabled caller's dues plus the enabled global namespace's dues, each entry once, with no
   what-if dues from either side (and no line at all when the caller is off and the global
-  namespace is off or due-free). The usage row
+  namespace is off or due-free). The line deliberately stays caller + global even though
+  `cort memory review` enumerates the whole system, so its count can be smaller than the
+  review queue on a fleet with dues elsewhere; SessionStart never reads use rows, so its
+  due labels are the fold's time-due ones (Strength above). The usage row
   records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}`, plus
   `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
   due entry cut short by the byte budget keeps its suffix after the ` ...`.
 - **Unreadable rows:** a lifecycle row this build cannot decode is skipped and counted; reads then
   carry `lifecycle_unreadable` and a hint. A row of a kind this build does not know is applied as
   a no-op when it has an `id` and a `recorded_at`; without them it is skipped and not counted.
-- **Older builds** never read the table: they keep showing archived and dropped entries as active.
+- **Older builds** never read the lifecycle table: they keep showing archived, dropped and
+  wrong entries as active (a `wrong` row decodes as inert history to them; the evidence stays
+  readable in `review --all` on a current build), and an older build's review never queries
+  use rows at all.
+- **Measure:** `cort measure report` carries a forgetting section built from usage rows only
+  (never a ledger read): per host, hit writes attempted and failed, `use` writes (same-day
+  `already` repeats counted apart), mark-wrong landings (unchanged apart), and review runs
+  with their summed `candidates`, `components` and `use_rows_read`. Lean prints each counter
+  only when nonzero; a host or period with none prints one `沒有 forgetting 列` line instead.
 
 ## After a repository rename
 
