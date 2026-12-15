@@ -2640,6 +2640,18 @@ impl LeaseStep {
             | LeaseStep::Idle { .. } => "none",
         }
     }
+
+    /// Whether this session holds the resolved role's lease after the step. The `step`
+    /// tag alone cannot say this: `ReadOnlyHeld` tags `none`, like `Idle`/`Nothing`.
+    fn held_by_this_session(&self) -> bool {
+        matches!(
+            self,
+            LeaseStep::Claimed
+                | LeaseStep::Renewed
+                | LeaseStep::Takeover { .. }
+                | LeaseStep::ReadOnlyHeld(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -3914,6 +3926,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "role": role_json,
         "lease": {
             "step": view.step.tag(),
+            "held_by_this_session": view.step.held_by_this_session(),
             "lines": lease_sec.full,
             "drift": drift,
             "coordinator": coordinator,
@@ -4206,7 +4219,7 @@ fn handoff_section(view: &View) -> Section {
             if let Some(info) = in_flight {
                 let takeover = if view.offer_takeover {
                     format!(
-                        "; take over with {} to adopt them",
+                        "; take over with {} to adopt them (only on explicit human authorization)",
                         takeover_command(role, view.session)
                     )
                 } else {
@@ -4627,15 +4640,15 @@ fn role_section(view: &View, definition: Option<&Definition>) -> Section {
 fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
     let mut always: Vec<String> = Vec::new();
     match view.step {
-        LeaseStep::Claimed => always.push("lease: claimed".to_string()),
-        LeaseStep::Renewed => always.push("lease: renewed".to_string()),
+        LeaseStep::Claimed => always.push("lease: claimed (held by this session)".to_string()),
+        LeaseStep::Renewed => always.push("lease: renewed (held by this session)".to_string()),
         LeaseStep::Takeover {
             from,
             host,
             last_seen,
             slept,
         } => always.push(format!(
-            "lease: takeover from {} on {}, last seen {}, {}",
+            "lease: takeover from {} on {}, last seen {}, {}; now held by this session",
             session8(from),
             clean(host.as_deref().unwrap_or("-")),
             local_time(last_seen),
@@ -4651,7 +4664,7 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             host,
             last_seen,
         } => always.push(format!(
-            "lease: {}{} held by {} on {}, last seen {}",
+            "lease: {}{} held by {} on {}, last seen {}; not held by this session",
             if view.read_only {
                 "not claimed (read-only): "
             } else {
@@ -4673,13 +4686,16 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             host,
             last_seen,
         } => always.push(format!(
-            "lease: {} holder {} on {} idle since {}{}",
+            "lease: {} holder {} on {} idle since {}; not held by this session{}",
             clean(role),
             session8(holder),
             clean(host.as_deref().unwrap_or("-")),
             local_time(last_seen),
             if view.offer_takeover {
-                format!("; take over with {}", takeover_command(role, view.session))
+                format!(
+                    "; take over with {} only on explicit human authorization",
+                    takeover_command(role, view.session)
+                )
             } else {
                 String::new()
             }

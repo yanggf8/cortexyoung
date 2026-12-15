@@ -312,7 +312,11 @@ fn startup_claims_the_assigned_role_and_prints_the_card() {
     assert!(t.contains("\nkeeps: the test suite green\n"), "{t}");
     assert!(t.contains("\nmust not: push to master\n"), "{t}");
     assert!(!t.contains("\nmay:"), "an unset field is not printed: {t}");
-    assert!(t.contains("\nlease: claimed\n"), "{t}");
+    assert!(
+        t.contains("\nlease: claimed (held by this session)\n"),
+        "{t}"
+    );
+    assert!(!t.contains("not held by this session"), "{t}");
     assert!(t.contains("\ncoordinator: none\n"), "{t}");
     assert_eq!(
         lines.last().copied(),
@@ -351,7 +355,11 @@ fn resume_and_compact_renew_instead_of_claiming_again() {
         assert_eq!(result.lease, Some("renewed"));
         let t = text(&result);
         assert!(t.contains("\nrole: dev (held)\n"), "{t}");
-        assert!(t.contains("\nlease: renewed\n"), "{t}");
+        assert!(
+            t.contains("\nlease: renewed (held by this session)\n"),
+            "{t}"
+        );
+        assert!(!t.contains("not held by this session"), "{t}");
     }
     assert_eq!((f.count("claim"), f.count("renew")), (1, 2));
 }
@@ -385,7 +393,8 @@ fn a_stale_holder_is_reported_and_never_taken_automatically() {
         .expect(t);
     assert!(
         line.starts_with("lease: dev holder idle-ses on old-host idle since 20")
-            && line.ends_with("; take over with cort wake --role dev --claim --session session-6"),
+            && line.contains("; not held by this session; take over with cort wake --role dev --claim --session session-6")
+            && line.ends_with("only on explicit human authorization"),
         "{line}"
     );
     assert!(
@@ -507,10 +516,14 @@ fn a_role_held_by_another_live_session_is_a_refused_line_and_writes_nothing() {
     assert_eq!(result.lease, Some("refused"));
     let t = text(&result);
     assert!(
-        t.contains("\nlease: refused: dev held by holder-s on holder-host, last seen 7 min ago\n"),
+        t.contains("\nlease: refused: dev held by holder-s on holder-host, last seen 7 min ago; not held by this session\n"),
         "{t}"
     );
     assert!(t.contains("\nrole: dev (explicit)\n"), "{t}");
+    assert!(
+        !t.contains("take over with"),
+        "a live holder gets no takeover offer: {t}"
+    );
     assert_eq!(f.events().len(), before, "a refused claim writes nothing");
 }
 
@@ -614,7 +627,7 @@ fn takeover_names_the_previous_holder_and_whether_it_slept() {
         "{line}"
     );
     assert!(
-        line.ends_with(", ended without sleep — run every probe"),
+        line.ends_with(", ended without sleep — run every probe; now held by this session"),
         "{line}"
     );
 
@@ -642,7 +655,10 @@ fn takeover_names_the_previous_holder_and_whether_it_slept() {
         line.starts_with("lease: takeover from slept-se on old-host"),
         "{line}"
     );
-    assert!(line.ends_with(", ended with sleep"), "{line}");
+    assert!(
+        line.ends_with(", ended with sleep; now held by this session"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -2464,7 +2480,7 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     assert!(
         t.contains("2 in-flight items stay with holder stale-h1 (idle since ")
             && t.contains(
-                "); take over with cort wake --role dev --claim --session observer-1 to adopt them"
+                "); take over with cort wake --role dev --claim --session observer-1 to adopt them (only on explicit human authorization)"
             ),
         "{t}"
     );
@@ -2780,6 +2796,10 @@ fn docs_and_skill_reflect_wake_and_handoff_rules() {
 
     let skill_doc = include_str!("../../skills/cort/SKILL.md");
     assert!(skill_doc.contains("cort wake [--session <id>]"));
+    assert!(skill_doc.contains("already-loaded background data"));
+    assert!(skill_doc.contains("loading could not be confirmed"));
+    assert!(skill_doc.contains("Assigned is not held"));
+    assert!(skill_doc.contains("only on explicit human authorization"));
     assert!(skill_doc.contains("--session <id>"));
     assert!(skill_doc.contains("--role <role>"));
     assert!(skill_doc.contains("--claim"));
@@ -2803,7 +2823,7 @@ fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
     assert!(
         t.contains("1 in-flight item stays with holder stale-on")
             && t.contains(
-                "; take over with cort wake --role dev --claim --session observer-1 to adopt them"
+                "; take over with cort wake --role dev --claim --session observer-1 to adopt them (only on explicit human authorization)"
             ),
         "{t}"
     );
@@ -2837,7 +2857,7 @@ fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
     let t = text(&cli.result);
     assert!(
         t.contains("lease: dev holder stale-on on watch-host idle since ")
-            && t.contains("; take over with cort wake --role dev --claim --session cli-s1"),
+            && t.contains("; not held by this session; take over with cort wake --role dev --claim --session cli-s1 only on explicit human authorization"),
         "{t}"
     );
     // A live holder in a read-only brief: nothing was tried, so it is not a refusal.
@@ -2859,13 +2879,107 @@ fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
     .unwrap();
     let t = text(&cli.result);
     assert!(
-        t.contains("\nlease: not claimed (read-only): dev held by holder-s on holder-host, last seen 7 min ago\n"),
+        t.contains("\nlease: not claimed (read-only): dev held by holder-s on holder-host, last seen 7 min ago; not held by this session\n"),
         "{t}"
     );
     assert!(!t.contains("refused"), "{t}");
     // The hook path (a real claim attempt) still says refused.
     let t = text(&g.wake("hook-s", Source::Startup, Some("dev"))).to_string();
     assert!(t.contains("\nlease: refused: dev held by holder-s"), "{t}");
+    assert!(t.contains("; not held by this session\n"), "{t}");
+    assert!(!t.contains("take over with"), "{t}");
+}
+
+/// The lease line states plainly whether this session holds the role (#26): held here, held by
+/// another live session (no takeover offered), or held by another stale session (takeover
+/// offered only on explicit human authorization). Assigned is never worded as held.
+#[test]
+fn lease_line_states_whether_this_session_holds_it() {
+    // 1. This session holds it: claimed, then renewed -- holding wording, no "not held".
+    let f = Fixture::new();
+    f.assign_here("dev");
+    let claimed = f.wake("session-1", Source::Startup, None);
+    let t = text(&claimed);
+    assert!(
+        t.contains("\nlease: claimed (held by this session)\n"),
+        "{t}"
+    );
+    assert!(!t.contains("not held by this session"), "{t}");
+    let renewed = f.wake("session-1", Source::Resume, None);
+    let t = text(&renewed);
+    assert!(
+        t.contains("\nlease: renewed (held by this session)\n"),
+        "{t}"
+    );
+    assert!(!t.contains("not held by this session"), "{t}");
+    // JSON: the additive field says held even where `step` tags `none` (read-only held).
+    let trust = cort::probe::Trust::empty();
+    let cli = wake::run_cli_with(
+        &f.ledger,
+        f.root(),
+        "session-1",
+        None,
+        false,
+        Source::Resume,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        cli.json["lease"]["held_by_this_session"],
+        json!(true),
+        "{}",
+        cli.json
+    );
+    assert!(text(&cli.result).contains("lease: held by this session (live)"));
+
+    // 2. Another live holder: named, "not held by this session", and no takeover command.
+    let g = Fixture::new();
+    g.foreign_claim("dev", "holder-session-xyz", "holder-host", 7);
+    let refused = g.wake("session-2", Source::Startup, Some("dev"));
+    let t = text(&refused);
+    assert!(
+        t.contains("lease: refused: dev held by holder-s on holder-host, last seen 7 min ago; not held by this session"),
+        "{t}"
+    );
+    assert!(!t.contains("take over with"), "{t}");
+
+    // 3. Another stale holder: "not held by this session", takeover command intact, and the
+    //    authorization caveat after it.
+    let h = Fixture::new();
+    h.assign_here("dev");
+    h.foreign_claim("dev", "idle-session-1", "old-host", 45);
+    let idle = h.wake("session-6", Source::Startup, None);
+    let t = text(&idle);
+    let line = t
+        .lines()
+        .find(|l| l.starts_with("lease: dev holder"))
+        .expect(t);
+    assert!(
+        line.contains("; not held by this session; take over with cort wake --role dev --claim --session session-6 only on explicit human authorization"),
+        "{line}"
+    );
+    let cli = wake::run_cli_with(
+        &h.ledger,
+        h.root(),
+        "session-6",
+        None,
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        cli.json["lease"]["held_by_this_session"],
+        json!(false),
+        "{}",
+        cli.json
+    );
 }
 
 /// S1 goes idle (stale lease) with two snap items, S2 takes the lease over explicitly and adopts

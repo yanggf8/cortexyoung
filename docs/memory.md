@@ -1318,7 +1318,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
   longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
   or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
-  holder <session8> on <host> idle since <local time>; take over with cort wake --role <role> --claim --session <id>` and writes
+  holder <session8> on <host> idle since <local time>; not held by this session; take over with cort wake --role <role> --claim --session <id> only on explicit human authorization` and writes
   nothing (a headless or `CORT_WAKE_CLAIM=0` brief omits the takeover clause), because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
   --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A **headless**
   session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
@@ -1332,7 +1332,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   resolved role: open items from other sessions **whose lease on the role is not held** (when
   another session holds an unreleased live or stale lease and this session did not take it over,
   that holder's in-flight snap items are not adoptable; for a stale holder the brief prints
-  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with cort wake --role <role> --claim --session <id> to adopt them` (`item` when there is one; no takeover clause for a headless or `CORT_WAKE_CLAIM=0` session),
+  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with cort wake --role <role> --claim --session <id> to adopt them (only on explicit human authorization)` (`item` when there is one; no takeover clause for a headless or `CORT_WAKE_CLAIM=0` session),
   while sleep/handed-over items stay adoptable and an explicit takeover makes the previous holder's
   snap items adoptable). Each adoptable item shows its id, text, `from <session8>/<host>`, `until`,
   and probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
