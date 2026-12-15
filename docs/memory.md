@@ -80,7 +80,17 @@ Its usage row carries `stall` on `remote_timeout`/`remote_unreachable`/`watchdog
 ```sh
 cort memory record --key 'deployment option' --claim 'Option B is current' \
   --source docs/decision.md --line 12
+cort memory record --key 'ap101-index' --claim 'wait DBA formal index' --waiting-until 2026-12-11
 cort memory recall 'deployment option' --harness claude-code
+```
+
+`record --waiting-until <YYYY-MM-DD>` (#29) marks a claim that waits on an external result with
+the date that result is expected by. While the entry stays active past that date (UTC), explicit
+recall hits and layer-1 `--keys` rows (JSON only; `--keys --lean` stays five fields) carry
+`waiting_until`, and SessionStart ledger lines and wake related-memory lines append
+`[waiting since <date>]` inside their existing byte caps. The marking is display-only: it changes
+no score, ordering or hit emission (Strength, below). A superseded waiting entry is excluded
+from every read surface as before, so the marker disappears once a result supersedes it.
 ```
 
 `cort memory --help` lists every memory verb with all of its options, rendered from the parser;
@@ -507,7 +517,12 @@ from the events, the ledger and the clock on every read.
   unchanged, and a failed score read degrading to the pre-amendment order — on these
   unmeasured constants by owner decision. SessionStart, wake and `--keys` order are
   unchanged and read no scores; the loop is bounded by shown≠hit (SessionStart writes no
-  rows, a hit requires an explicit full-term match). Every pre-freeze score carries
+  rows, a hit requires an explicit full-term match). The #29 waiting-expired marking
+  (`waiting_until` on a hit, `[waiting since <date>]` on SessionStart/wake lines) is
+  display-only pre-freeze: it changes no score, ordering or hit/use emission, and whether an
+  expired waiting entry stops accumulating strength is a #25 freeze decision, not taken here.
+  (Once the result memory supersedes it, the old entry stops appearing and accumulating on
+  its own.) Every pre-freeze score carries
   `score_basis=unmeasured` (JSON field, and the
   `score_basis=unmeasured` token on the `review`/`list` lean headers) — read it as "computed
   from invented constants", never as a measurement. Hidden entries keep their trail but it is
@@ -730,7 +745,7 @@ cort remind list --closed | --all | --match nuc
 cort remind defer <id> --on 2026-11-28 [--note "..."]
 cort remind edit <id> --text "corrected wording" [--note "why"]
 cort remind note rm <id> <n>            # retract note n (1-based, as list <id> numbers it)
-cort remind close <id> --reason done|moot|duplicate|superseded [--of <id>] [--by <newer id>] [--note "..."]
+cort remind close <id> --reason done|moot|duplicate|superseded [--of <id>] [--by <newer id>] [--note "..."] [--memory <key>]
 cort remind <verb> ... --dry-run        # add, defer, close, edit and note rm: every check, nothing written
 ```
 
@@ -777,7 +792,21 @@ written through the same checked-write path as questions (`outcome_unknown` on a
   never block an add. **defer** writes a new date (the newest wins) and is refused once closed;
   **close** is refused on a closed reminder; `duplicate` needs `--of`, and `superseded` (a newer
   reminder replaces this one) needs `--by <newer id>`; a closed reminder's label names the other
-  one (`duplicate of <id8>`, `superseded by <id8>`).
+  one (`duplicate of <id8>`, `superseded by <id8>`). Since #29 a `done` close must carry its
+  result as `--note "<result>"` (refused `remind_note_required` before any read; the other
+  reasons' notes stay optional). With `--memory <key>` (done only) the close lands first, then
+  the note is recorded as a new memory under the same key superseding that key's sole active
+  entry -- the waiting memory this reminder was chasing; the reply's `memory.supersedes` names
+  the old id, and recall of the topic then ranks the result (the superseded entry never
+  surfaces). Zero or several active entries for the key, or any other memory-write failure,
+  leaves the close standing and answers `memory_record_failed: true` with `memory_error` and a
+  ready-to-run `memory_command` (a `cort memory record ... --supersedes <id>`, or a
+  `cort memory resolve ...` naming every candidate id); an unsettled memory write
+  (`OutcomeUnknown`) is never swallowed and propagates instead. Without `--memory` a done
+  close reads the project's active entries and returns up to five keyword-overlap
+  `memory_candidates` for the reminder text plus a `next` hint (`--memory <key>` on a future
+  close, or the manual record/supersede); a failed candidate read never fails the close
+  (`memory_candidates_unchecked: true`). `--dry-run` writes neither and describes both paths.
 - **add --supersedes `<id>`** files the new reminder and closes `<id>` as `superseded --by` the
   new one, both inserts in one pipeline request. Both sides are validated before anything is
   written (an unknown or already closed target is refused); if the close does not land, the

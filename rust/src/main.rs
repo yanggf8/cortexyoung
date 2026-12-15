@@ -138,7 +138,7 @@ fn remind_usage_value() -> Value {
         RemindArgs::command(),
         "cort remind",
         &format!(
-            "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>; add --supersedes <id> files the new reminder and closes <id> as superseded by it. Length limits are counted in characters: --text {} characters, --blocks {} characters, --note {} characters. --dry-run on add, defer, close, edit and note rm runs every check and writes nothing.",
+            "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>; done needs --note \"<result>\" and may add --memory <key> to record that note as the result memory superseding <key>'s sole active entry (without --memory the close lists keyword-overlap memory candidates); add --supersedes <id> files the new reminder and closes <id> as superseded by it. Length limits are counted in characters: --text {} characters, --blocks {} characters, --note {} characters. --dry-run on add, defer, close, edit and note rm runs every check and writes nothing.",
             cort::remind::TEXT_LIMIT_CHARS,
             cort::remind::BLOCKS_LIMIT_CHARS,
             cort::remind::NOTE_LIMIT_CHARS,
@@ -1129,6 +1129,10 @@ enum MemoryAction {
         key: String,
         #[arg(long)]
         claim: String,
+        /// Expected-result date `YYYY-MM-DD` (#29): while this entry stays active past
+        /// that date, recall and the wake brief mark it `[waiting since <date>]`.
+        #[arg(long = "waiting-until", value_name = "YYYY-MM-DD")]
+        waiting_until: Option<String>,
         #[arg(long, requires = "line")]
         source: Option<PathBuf>,
         #[arg(long, requires = "source")]
@@ -1716,7 +1720,7 @@ enum RemindAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
-    /// Close as done, moot, a duplicate of another reminder, or superseded by a newer one.
+    /// Close as done (needs --note \"<result>\"; --memory <key> also records it as that key's result memory), moot, a duplicate of another reminder, or superseded by a newer one.
     Close {
         id: String,
         #[arg(long, value_parser = ["done", "moot", "duplicate", "superseded"])]
@@ -1727,8 +1731,15 @@ enum RemindAction {
         /// The newer reminder's id.
         #[arg(long, value_name = "ID", required_if_eq("reason", "superseded"))]
         by: Option<String>,
+        /// The result, in one sentence. Required for `--reason done` (#29); optional
+        /// for moot, duplicate and superseded.
         #[arg(long)]
         note: Option<String>,
+        /// Resolve the memory under this key with the note as its result (#29, done
+        /// only): the note is recorded as a new entry superseding that key's sole
+        /// active entry.
+        #[arg(long = "memory", value_name = "KEY")]
+        memory: Option<String>,
         /// Run every check and write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -4695,6 +4706,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             root,
             key,
             claim,
+            waiting_until,
             source,
             line,
             supersedes,
@@ -4702,6 +4714,9 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             scope,
             tag,
         } => {
+            // The waiting date's shape is answerable from the arguments alone (#29).
+            cort::memory_store::check_waiting_until(waiting_until.as_deref())
+                .map_err(memory_ledger_error)?;
             let scope = record_scope(&scope);
             let global = scope == cort::memory_store::RecordScope::Global;
             if global {
@@ -4720,6 +4735,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                         &supersedes,
                         replace,
                         scope,
+                        waiting_until,
                     )
                     .map_err(memory_ledger_error)?,
                 )
@@ -4736,6 +4752,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     replace,
                     scope,
                     &tag,
+                    waiting_until,
                 );
                 let recorded = match result {
                     Ok(recorded) => recorded,
@@ -5628,6 +5645,7 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             of,
             by,
             note,
+            memory,
             dry_run,
             harness,
             root,
@@ -5643,6 +5661,17 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             if reason != "superseded" && by.is_some() {
                 return Err(pairing_fail(args, "--by", "superseded"));
             }
+            if reason != "done" && memory.is_some() {
+                return Err(pairing_fail(args, "--memory", "done"));
+            }
+            // #29: a done close without its result is refused before the ledger opens,
+            // exactly as the pairing rules above; the store re-checks for library callers.
+            if reason == "done" && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+                return Err(CortError::new(
+                    "remind_note_required",
+                    json!({"message": "remind_note_required: --reason done needs --note \"<result>\""}),
+                ));
+            }
             if let Some(note) = note.as_deref() {
                 cort::remind::validate_note(note).map_err(remind_validation_error)?;
             }
@@ -5654,7 +5683,7 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             };
             (
                 "remind-close",
-                remind_store::close(&root, &id, reason, of, by, note, harness, dry_run)
+                remind_store::close(&root, &id, reason, of, by, note, harness, dry_run, memory)
                     .map_err(remind_error)?,
             )
         }

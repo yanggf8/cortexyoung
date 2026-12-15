@@ -51,6 +51,11 @@ pub struct MemoryEntry {
     /// absent for a directly-recorded global.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_entry: Option<String>,
+    /// `YYYY-MM-DD` by which a result is expected (#29): a still-active entry past this
+    /// date is a waiting memory whose result has not landed, marked display-only in
+    /// recall. Absent on every pre-feature row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_until: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +151,10 @@ pub struct MemoryHit {
     /// ending in this hit's own key. Not serialized by `MemoryHit` (layer 2 has no `path`);
     /// the `--keys` row builder emits it, JSON-only — `--keys --lean` stays five fields.
     pub path: Option<String>,
+    /// The entry's `waiting_until` date (#29), set only when that date is before today:
+    /// the hit is a waiting memory past its expected-result date. Serialized as
+    /// `waiting_until` only in that case.
+    pub waiting_until: Option<String>,
 }
 
 impl Serialize for MemoryHit {
@@ -194,6 +203,12 @@ impl Serialize for MemoryHit {
         if let Some(children) = self.children.filter(|n| *n > 0) {
             fields.insert("children".into(), children.into());
         }
+        // #29: `waiting_until` rides a hit only when the wait expired; the entry's own
+        // field (which storage/entry_view carry) is stripped here otherwise.
+        fields.remove("waiting_until");
+        if let Some(waiting) = &self.waiting_until {
+            fields.insert("waiting_until".into(), waiting.clone().into());
+        }
         fields.serialize(serializer)
     }
 }
@@ -232,6 +247,50 @@ pub enum Scope {
     Subset,
 }
 
+/// The `YYYY-MM-DD` shape `waiting_until` accepts (#29): ten characters, digits and
+/// dashes at 4/7, a plausible month (01-12) and day (01-31).
+pub(crate) fn valid_waiting_until(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 10 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return false;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let month: u32 = raw[5..7].parse().unwrap_or(0);
+    let day: u32 = raw[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// UTC `YYYY-MM-DD` of a nanosecond epoch reading, for the waiting-expiry comparison
+/// (`waiting_until` compares lexicographically against it).
+pub(crate) fn utc_date(now_ns: i128) -> String {
+    let days = now_ns.div_euclid(86_400_000_000_000);
+    let (year, month, day) = crate::measure::civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Current epoch nanoseconds; 0 only if the clock precedes the epoch (never in practice).
+pub(crate) fn now_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// The expired `waiting_until` of an entry at `now_ns` (#29): set and before today (UTC).
+pub(crate) fn expired_waiting_until(entry: &MemoryEntry, now_ns: i128) -> Option<String> {
+    entry
+        .waiting_until
+        .as_ref()
+        .filter(|until| until.as_str() < utc_date(now_ns).as_str())
+        .cloned()
+}
+
 pub(crate) fn validate(ledger: &MemoryLedger, scope: Scope) -> Result<(), String> {
     if ledger.schema != SCHEMA {
         return Err(format!("unsupported memory schema {}", ledger.schema));
@@ -255,6 +314,13 @@ pub(crate) fn validate(ledger: &MemoryLedger, scope: Scope) -> Result<(), String
                 .is_some_and(|origin| origin.trim().is_empty())
         {
             return Err(format!("empty origin in memory {}", entry.id));
+        }
+        if entry
+            .waiting_until
+            .as_deref()
+            .is_some_and(|until| !valid_waiting_until(until))
+        {
+            return Err(format!("invalid waiting_until in memory {}", entry.id));
         }
         if entry.source_line == 0 || !safe_relative(Path::new(&entry.source)) {
             return Err(format!("invalid source in memory {}", entry.id));
@@ -526,6 +592,7 @@ pub(crate) fn recall_ledger_view_in_tags(
         haystack,
         tag_filters,
         None,
+        now_ns(),
     )
 }
 
@@ -545,6 +612,7 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
+    now_ns: i128,
 ) -> MemoryRecall {
     recall_ledger_inner(
         &source_root(root),
@@ -559,6 +627,7 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
         haystack,
         tag_filters,
         scores,
+        now_ns,
     )
     .0
 }
@@ -585,6 +654,7 @@ pub(crate) fn recall_ledger_for_hook(
         Haystack::KeyClaim,
         &[],
         None,
+        now_ns(),
     )
 }
 
@@ -773,6 +843,7 @@ fn recall_ledger_inner(
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
+    now_ns: i128,
 ) -> (MemoryRecall, usize) {
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
     let mut active = active_entries(ledger);
@@ -876,6 +947,9 @@ fn recall_ledger_inner(
             parent: None,
             children: None,
             path: None,
+            // #29: display-only waiting expiry — the hit carries the date only when it
+            // is already past; scoring and ordering are untouched (see docs/memory.md).
+            waiting_until: expired_waiting_until(entry, now_ns),
         });
     }
     if !partial {
@@ -950,6 +1024,7 @@ pub(crate) fn new_entry(
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
         origin_project: None,
         origin_entry: None,
+        waiting_until: None,
     })
 }
 
@@ -980,6 +1055,7 @@ pub(crate) fn new_unsourced_entry(key: &str, claim: &str) -> Result<MemoryEntry,
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
         origin_project: None,
         origin_entry: None,
+        waiting_until: None,
     })
 }
 
@@ -993,6 +1069,35 @@ mod tests {
             "source": "unused", "source_line": 1, "source_sha256": "", "unsourced": true
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn waiting_until_marks_only_expired_hits() {
+        // #29: a past waiting date rides the hit; a future one and none ride nothing.
+        let mut past = recall_fixture("1", "ap101-index", "wait DBA index", "1");
+        past.waiting_until = Some("2000-01-01".into());
+        let mut future = recall_fixture("2", "other-key", "wait DBA index", "2");
+        future.waiting_until = Some("2999-01-01".into());
+        let plain = recall_fixture("3", "third-key", "wait DBA index", "3");
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries: vec![past, future, plain],
+        };
+        let recall = recall_ledger(Path::new("."), "wait DBA index", &ledger, true, None);
+        let by_id: std::collections::HashMap<&str, serde_json::Value> = recall
+            .hits
+            .iter()
+            .map(|h| (h.entry.id.as_str(), serde_json::to_value(h).unwrap()))
+            .collect();
+        assert_eq!(by_id["1"]["waiting_until"], serde_json::json!("2000-01-01"));
+        assert!(by_id["2"].get("waiting_until").is_none(), "{}", by_id["2"]);
+        assert!(by_id["3"].get("waiting_until").is_none(), "{}", by_id["3"]);
+        // The shape rule: plausible month/day only.
+        assert!(valid_waiting_until("2026-12-11"));
+        assert!(!valid_waiting_until("2026-13-01"));
+        assert!(!valid_waiting_until("2026-12-32"));
+        assert!(!valid_waiting_until("2026/12/11"));
+        assert!(!valid_waiting_until("2026-12-1"));
     }
 
     #[test]

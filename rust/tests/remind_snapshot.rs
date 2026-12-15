@@ -363,7 +363,9 @@ fn recall_block_drops_notes_before_cutting_text() {
     for n in 1..=4 {
         // ~100 characters of text and a long note each: with notes the lines bust
         // their shares; without them each line still fits its share whole.
-        let text = format!("task {n} {}", "x".repeat(95));
+        // 85, not 95: the header grew by the #29 `--note "<result>"` teaching, and
+        // this fixture's point is the notes-first degradation, not the exact share.
+        let text = format!("task {n} {}", "x".repeat(85));
         events.push(add(&id(n), DUE, &text, 1));
         events.push(edit(
             &id(10 + n),

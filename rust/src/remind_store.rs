@@ -792,6 +792,87 @@ pub fn defer_with(
     }))
 }
 
+/// One shell word for a completion command: single-quoted, embedded quotes escaped.
+fn shell_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn ledger_error_text(error: &LedgerError) -> String {
+    match error {
+        LedgerError::Message(m) => m.clone(),
+        LedgerError::Remote(kind) => format!("remote: {}", kind.as_str()),
+        LedgerError::NotRecorded { kind } => format!("not recorded: {}", kind.as_str()),
+        LedgerError::OutcomeUnknown { id, kind, .. } => {
+            format!("outcome unknown: {id} ({})", kind.as_str())
+        }
+        LedgerError::Refused { code, message, .. } => format!("{code}: {message}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Active memory entries for `key` in the project's ledger, oldest id first for a
+/// stable listing (#29).
+fn active_memory_ids(
+    ledger: &Ledger,
+    project: &str,
+    key: &str,
+) -> Result<Vec<String>, LedgerError> {
+    let entries = ledger.read(project)?;
+    let mut ids: Vec<String> = crate::memory::active_entries(&entries)
+        .into_iter()
+        .filter(|e| e.key == key)
+        .map(|e| e.id.clone())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// Up to five keyword-overlap candidates for a reminder text over the project's
+/// active memory entries (#29): entries sharing terms with the text, most shared
+/// first (then newest, then id). Read-only.
+fn memory_candidates(
+    ledger: &Ledger,
+    project: &str,
+    text: &str,
+) -> Result<Vec<Value>, LedgerError> {
+    let entries = ledger.read(project)?;
+    let wanted = crate::question::terms(text);
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scored: Vec<(usize, String, Value)> = Vec::new();
+    for entry in crate::memory::active_entries(&entries) {
+        let hay = format!("{} {}", entry.key, entry.claim).to_lowercase();
+        let matched: Vec<String> = wanted
+            .iter()
+            .filter(|t| crate::question::occurs(&hay, t))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        scored.push((
+            matched.len(),
+            entry.recorded_at.clone(),
+            json!({
+                "id": entry.id,
+                "key": entry.key,
+                "claim": entry.claim,
+                "matched_terms": matched,
+            }),
+        ));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2["id"].as_str().cmp(&b.2["id"].as_str()))
+    });
+    scored.truncate(5);
+    Ok(scored.into_iter().map(|(_, _, v)| v).collect())
+}
+
+const CANDIDATES_NEXT: &str = "no memory was written; to resolve a candidate now run `cort memory record --key <key> --claim '<result>' --supersedes <id>`, or on a future close pass --memory <key>";
+
 #[allow(clippy::too_many_arguments)]
 pub fn close(
     root: &Path,
@@ -802,6 +883,7 @@ pub fn close(
     note: Option<String>,
     harness: Option<String>,
     dry_run: bool,
+    memory_key: Option<String>,
 ) -> Result<Value, LedgerError> {
     close_with(
         root,
@@ -813,6 +895,7 @@ pub fn close(
         harness,
         dry_run,
         &Ledger::open()?,
+        memory_key,
     )
 }
 
@@ -827,6 +910,7 @@ pub fn close_with(
     harness: Option<String>,
     dry_run: bool,
     ledger: &Ledger,
+    memory_key: Option<String>,
 ) -> Result<Value, LedgerError> {
     if let Some(note) = note.as_deref() {
         validate_note(note)?;
@@ -854,6 +938,18 @@ pub fn close_with(
         }
         (_, None, None) => (None, None),
     };
+    // #29: a `done` close must carry its result, and `--memory` belongs to `done`
+    // alone. Both are answerable from the arguments, refused before any read/write.
+    if reason == CloseReason::Done && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        return Err(LedgerError::Message(
+            "remind_note_required: --reason done needs --note \"<result>\"".into(),
+        ));
+    }
+    if memory_key.is_some() && reason != CloseReason::Done {
+        return Err(LedgerError::Message(
+            "remind_memory_unexpected: --memory is only for --reason done".into(),
+        ));
+    }
     let project = project(root)?;
     let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
     let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
@@ -893,20 +989,164 @@ pub fn close_with(
         }
         None => None,
     };
+    let note_text = note.clone();
     let mut event = new_event(EventKind::Close, &rid, harness)?;
-    event.reminder = Some(rid);
+    event.reminder = Some(rid.clone());
     event.reason = Some(reason.as_str().to_string());
     event.of = of;
     event.by = by;
     event.note = note;
     if dry_run {
-        return Ok(dry_payload(&[event]));
+        let mut out = dry_payload(&[event]);
+        if reason == CloseReason::Done {
+            match &memory_key {
+                Some(key) => {
+                    out["memory_key"] = json!(key);
+                    out["would_record_memory"] = json!(true);
+                    match active_memory_ids(ledger, &project, key) {
+                        Ok(ids) => {
+                            out["memory_active_ids"] = json!(ids);
+                        }
+                        Err(_) => {
+                            out["memory_unchecked"] = json!(true);
+                        }
+                    }
+                }
+                None => match memory_candidates(ledger, &project, &r.text) {
+                    Ok(candidates) => {
+                        out["memory_candidates"] = Value::Array(candidates);
+                        out["next"] = json!(CANDIDATES_NEXT);
+                    }
+                    Err(_) => {
+                        out["memory_candidates_unchecked"] = json!(true);
+                        out["next"] = json!(CANDIDATES_NEXT);
+                    }
+                },
+            }
+        }
+        return Ok(out);
     }
     snap.write(ledger, &event)?;
-    Ok(json!({
+    let mut out = json!({
         "outcome": "closed",
         "reminder": after_write(r, &event, now),
-    }))
+    });
+    if reason == CloseReason::Done {
+        let note = note_text.unwrap_or_default();
+        match &memory_key {
+            Some(key) => {
+                out = close_memory_after(root, ledger, &project, key, &note, out)?;
+            }
+            None => match memory_candidates(ledger, &project, &r.text) {
+                Ok(candidates) => {
+                    out["memory_candidates"] = Value::Array(candidates);
+                    out["next"] = json!(CANDIDATES_NEXT);
+                }
+                Err(_) => {
+                    // A failed candidate read never fails the close (#29).
+                    out["memory_candidates_unchecked"] = json!(true);
+                    out["next"] = json!(CANDIDATES_NEXT);
+                }
+            },
+        }
+    }
+    Ok(out)
+}
+
+/// After a `done` close has landed, write the result memory (#29): the close stands
+/// whatever happens here; a failure is the named partial commit
+/// `memory_record_failed` beside a ready-to-run completion command, exactly as
+/// `record --tag`'s `memory_tag_not_recorded`. `OutcomeUnknown` is never swallowed:
+/// it propagates, so the caller learns the memory write itself is unsettled.
+fn close_memory_after(
+    root: &Path,
+    ledger: &Ledger,
+    project_id: &str,
+    key: &str,
+    note: &str,
+    mut out: Value,
+) -> Result<Value, LedgerError> {
+    let record_cmd = |supersedes: Option<&str>| -> String {
+        match supersedes {
+            Some(id) => format!(
+                "cort memory record --key {} --claim {} --supersedes {}",
+                shell_word(key),
+                shell_word(note),
+                id
+            ),
+            None => format!(
+                "cort memory record --key {} --claim {}",
+                shell_word(key),
+                shell_word(note)
+            ),
+        }
+    };
+    let fail = |out: &mut Value, reason: String, command: String| {
+        out["memory_record_failed"] = json!(true);
+        out["memory_error"] = json!(reason);
+        out["memory_command"] = json!(command.clone());
+        out["message"] = json!(format!(
+            "the reminder is closed, but the result memory was not recorded; finish it with: {command}"
+        ));
+    };
+    match active_memory_ids(ledger, project_id, key) {
+        Err(error) => {
+            fail(&mut out, ledger_error_text(&error), record_cmd(None));
+            Ok(out)
+        }
+        Ok(ids) => match ids.as_slice() {
+            [] => {
+                fail(
+                    &mut out,
+                    format!("no active memory entry has key {key}"),
+                    record_cmd(None),
+                );
+                Ok(out)
+            }
+            [only] => {
+                match crate::memory_store::record_result_with(root, key, note, only, ledger) {
+                    Ok(entry) => {
+                        out["memory_recorded"] = json!(true);
+                        out["memory"] = crate::memory::entry_view(&entry);
+                        out["superseded_memory"] = json!(only);
+                        Ok(out)
+                    }
+                    Err(
+                        error @ (LedgerError::OutcomeUnknown { .. }
+                        | LedgerError::CommittedUnverified { .. }),
+                    ) => {
+                        // Never swallowed (#29): the caller must settle the memory
+                        // outcome before re-running anything.
+                        Err(error)
+                    }
+                    Err(error) => {
+                        fail(&mut out, ledger_error_text(&error), record_cmd(Some(only)));
+                        Ok(out)
+                    }
+                }
+            }
+            many => {
+                let resolve_cmd = format!(
+                    "cort memory resolve --key {} --claim {}{}",
+                    shell_word(key),
+                    shell_word(note),
+                    many.iter()
+                        .map(|id| format!(" --supersedes {id}"))
+                        .collect::<String>()
+                );
+                out["memory_active_ids"] = json!(many);
+                fail(
+                    &mut out,
+                    format!(
+                        "conflicting active entries for key {key}: {}; repeat --supersedes for every active id via resolve",
+                        many.join(", ")
+                    ),
+                    resolve_cmd,
+                );
+                Ok(out)
+            }
+        },
+    }
 }
 
 pub fn edit(

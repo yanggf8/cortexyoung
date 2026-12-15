@@ -279,6 +279,10 @@ impl Fixture {
         note: Option<String>,
         harness: Option<String>,
     ) -> Result<Value, LedgerError> {
+        // #29 ripple: a done close carries its result, so the fixture's plain close
+        // supplies one unless the caller gave a note (refusal tests call `close_with`
+        // directly to exercise the missing-note shape).
+        let note = note.or_else(|| (reason == CloseReason::Done).then(|| "done".into()));
         remind_store::close_with(
             self.root(),
             id,
@@ -289,6 +293,28 @@ impl Fixture {
             harness,
             false,
             &self.ledger,
+            None,
+        )
+    }
+    fn close_memory(
+        &self,
+        id: &str,
+        reason: CloseReason,
+        note: Option<String>,
+        memory_key: Option<String>,
+        dry_run: bool,
+    ) -> Result<Value, LedgerError> {
+        remind_store::close_with(
+            self.root(),
+            id,
+            reason,
+            None,
+            None,
+            note,
+            None,
+            dry_run,
+            &self.ledger,
+            memory_key,
         )
     }
     fn close_dry(
@@ -299,6 +325,7 @@ impl Fixture {
         by: Option<String>,
         note: Option<String>,
     ) -> Result<Value, LedgerError> {
+        let note = note.or_else(|| (reason == CloseReason::Done).then(|| "done".into()));
         remind_store::close_with(
             self.root(),
             id,
@@ -309,6 +336,7 @@ impl Fixture {
             None,
             true,
             &self.ledger,
+            None,
         )
     }
     fn edit(
@@ -2054,4 +2082,291 @@ fn add_supersedes_second_statement_collision_says_the_add_was_written() {
     assert!(text.contains("was written"), "{text}");
     // Old add, the colliding close's pre-landed row, and the add that landed.
     assert_eq!(f.rows(), 3, "{text}");
+}
+
+/// #29 helpers: seed a memory entry straight through the fixture transport, as
+/// `insert_event` seeds reminders.
+impl Fixture {
+    fn memory_entry(
+        &self,
+        id: &str,
+        key: &str,
+        claim: &str,
+        waiting_until: Option<&str>,
+    ) -> cort::memory::MemoryEntry {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        cort::memory::MemoryEntry {
+            id: id.into(),
+            key: key.into(),
+            claim: claim.into(),
+            source: format!(".cort-unsourced/{id}"),
+            source_line: 1,
+            source_sha256: String::new(),
+            unsourced: true,
+            source_line_sha256: None,
+            recorded_at: now.to_string(),
+            supersedes: None,
+            resolves: Vec::new(),
+            recorded_machine: None,
+            recorded_machine_source: None,
+            origin_project: None,
+            origin_entry: None,
+            waiting_until: waiting_until.map(str::to_string),
+        }
+    }
+    fn insert_memory(&self, entry: &cort::memory::MemoryEntry) {
+        let project = memory_store::project(self.root()).unwrap();
+        // Ensure the memory table exists before the raw insert.
+        let _ = self.ledger.read(&project).unwrap();
+        let body = serde_json::to_value(entry)
+            .unwrap()
+            .to_string()
+            .replace('\'', "''");
+        self.query(&format!(
+            "INSERT INTO project_memory VALUES ('{project}', '{}', '{body}')",
+            entry.id
+        ))
+        .unwrap();
+    }
+    fn memory_rows(&self) -> usize {
+        self.query("SELECT id FROM project_memory")
+            .map(|r| r.len())
+            .unwrap_or(0)
+    }
+    fn active_memory(&self, key: &str) -> Vec<cort::memory::MemoryEntry> {
+        let project = memory_store::project(self.root()).unwrap();
+        let ledger = self.ledger.read(&project).unwrap();
+        let replaced: std::collections::HashSet<&str> = ledger
+            .entries
+            .iter()
+            .flat_map(|e| {
+                e.supersedes
+                    .iter()
+                    .chain(e.resolves.iter())
+                    .map(String::as_str)
+            })
+            .collect();
+        let mut active: Vec<_> = ledger
+            .entries
+            .iter()
+            .filter(|e| e.key == key && !replaced.contains(e.id.as_str()))
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| a.id.cmp(&b.id));
+        active
+    }
+}
+
+#[test]
+fn done_without_note_is_refused_and_other_reasons_need_none() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Ask the DBA about the AP101 index", &on_in_days(3)));
+    let before = f.rows();
+    let posts = f.posts();
+    let err = message(
+        f.close_memory(&id, CloseReason::Done, None, None, false)
+            .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_note_required"), "{err}");
+    assert_eq!(f.rows(), before);
+    assert_eq!(f.posts(), posts, "refused before any read");
+    // moot and duplicate/superseded shapes stay note-free (moot shown here).
+    let out = f
+        .close_memory(&id, CloseReason::Moot, None, None, false)
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+}
+
+#[test]
+fn memory_key_with_a_non_done_reason_is_refused_before_any_write() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Ask the DBA about the AP101 index", &on_in_days(3)));
+    let before = f.rows();
+    let err = message(
+        f.close_memory(
+            &id,
+            CloseReason::Moot,
+            Some("never mind".into()),
+            Some("ap101-index".into()),
+            false,
+        )
+        .unwrap_err(),
+    );
+    assert!(err.starts_with("remind_memory_unexpected"), "{err}");
+    assert_eq!(f.rows(), before);
+    assert_eq!(f.memory_rows(), 0);
+}
+
+#[test]
+fn done_with_memory_replay_supersedes_the_waiting_entry() {
+    // The 2026-12-15 replay (#29): a waiting memory, then the done close carrying
+    // its result supersedes it, so recall of the topic ranks the result first and
+    // the old waiting entry is gone.
+    let f = Fixture::new();
+    f.insert_memory(&f.memory_entry(
+        "1111111111111111",
+        "ap101-index",
+        "wait DBA build formal index AP101",
+        Some("2000-01-01"),
+    ));
+    let id = added_id(&f.add_on("Ask DBA about AP101 index", &on_in_days(3)));
+    let out = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            Some("ap101-index".into()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+    assert_eq!(out["memory_recorded"], json!(true), "{out}");
+    assert_eq!(out["superseded_memory"], "1111111111111111", "{out}");
+    assert_eq!(out["memory"]["supersedes"], "1111111111111111", "{out}");
+    assert_eq!(
+        out["memory"]["claim"], "DBA built the formal AP101 index",
+        "{out}"
+    );
+    assert!(out["memory"].get("waiting_until").is_none(), "{out}");
+    let active = f.active_memory("ap101-index");
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_ne!(active[0].id, "1111111111111111");
+    // Recall-equivalent selection over the active set: the result is the hit, the
+    // waiting entry absent (superseded entries never surface).
+    let (ids, _) = cort::memory::recall_selection("AP101 index", &active);
+    assert_eq!(ids, vec![active[0].id.clone()]);
+}
+
+#[test]
+fn done_with_memory_and_conflicting_keys_lands_close_but_not_memory() {
+    let f = Fixture::new();
+    f.insert_memory(&f.memory_entry("1111111111111111", "ap101-index", "wait DBA index A", None));
+    f.insert_memory(&f.memory_entry("2222222222222222", "ap101-index", "wait DBA index B", None));
+    let id = added_id(&f.add_on("Ask DBA about AP101 index", &on_in_days(3)));
+    let out = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            Some("ap101-index".into()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+    assert_eq!(out["memory_record_failed"], json!(true), "{out}");
+    let ids = out["memory_active_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2, "{out}");
+    let cmd = out["memory_command"].as_str().unwrap();
+    assert!(cmd.contains("cort memory resolve"), "{cmd}");
+    assert!(
+        cmd.contains("1111111111111111") && cmd.contains("2222222222222222"),
+        "{cmd}"
+    );
+    // Nothing half-written to memory: both originals still active, no result entry.
+    assert_eq!(f.active_memory("ap101-index").len(), 2);
+    assert_eq!(f.memory_rows(), 2);
+}
+
+#[test]
+fn done_with_memory_and_no_active_entry_is_a_named_partial_commit() {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("Ask DBA about AP101 index", &on_in_days(3)));
+    let out = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            Some("no-such-key".into()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+    assert_eq!(out["memory_record_failed"], json!(true), "{out}");
+    let cmd = out["memory_command"].as_str().unwrap();
+    assert!(
+        cmd.starts_with("cort memory record --key 'no-such-key'"),
+        "{cmd}"
+    );
+    assert!(!cmd.contains("--supersedes"), "{cmd}");
+    assert_eq!(f.memory_rows(), 0);
+}
+
+#[test]
+fn done_without_memory_returns_candidates_and_writes_no_memory() {
+    let f = Fixture::new();
+    f.insert_memory(&f.memory_entry(
+        "1111111111111111",
+        "ap101-index",
+        "wait DBA build formal index AP101",
+        Some("2000-01-01"),
+    ));
+    let id = added_id(&f.add_on("Ask DBA about AP101 index", &on_in_days(3)));
+    let out = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(out["outcome"], "closed", "{out}");
+    let candidates = out["memory_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{out}");
+    assert_eq!(candidates[0]["id"], "1111111111111111", "{out}");
+    assert_eq!(candidates[0]["key"], "ap101-index", "{out}");
+    assert!(out["next"].as_str().unwrap().contains("--memory"), "{out}");
+    // Memory untouched: the waiting entry is still the sole active one.
+    let active = f.active_memory("ap101-index");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, "1111111111111111");
+}
+
+#[test]
+fn dry_run_done_close_writes_no_reminder_and_no_memory() {
+    let f = Fixture::new();
+    f.insert_memory(&f.memory_entry(
+        "1111111111111111",
+        "ap101-index",
+        "wait DBA build formal index AP101",
+        Some("2000-01-01"),
+    ));
+    let id = added_id(&f.add_on("Ask DBA about AP101 index", &on_in_days(3)));
+    let reminder_rows = f.rows();
+    let memory_rows = f.memory_rows();
+    let out = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            Some("ap101-index".into()),
+            true,
+        )
+        .unwrap();
+    assert_eq!(out["dry_run"], json!(true), "{out}");
+    assert_eq!(out["would_record_memory"], json!(true), "{out}");
+    assert_eq!(
+        out["memory_active_ids"],
+        json!(["1111111111111111"]),
+        "{out}"
+    );
+    let out2 = f
+        .close_memory(
+            &id,
+            CloseReason::Done,
+            Some("DBA built the formal AP101 index".into()),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        out2["memory_candidates"].as_array().unwrap().len(),
+        1,
+        "{out2}"
+    );
+    assert_eq!(f.rows(), reminder_rows);
+    assert_eq!(f.memory_rows(), memory_rows);
 }

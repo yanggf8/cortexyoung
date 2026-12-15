@@ -266,7 +266,26 @@ fn unconfigured_add_reports_memory_config_error() {
         "--note",
         "next one",
     ]);
-    f.assert_unconfigured(&["remind", "close", "0011223344556677", "--reason", "done"]);
+    // #29 flipped: a done close without --note is refused from the arguments alone,
+    // before the config is even consulted.
+    let (_, value) = f.run(&["remind", "close", "0011223344556677", "--reason", "done"]);
+    assert_eq!(value["error"], "remind_note_required", "{value}");
+    assert!(
+        value["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("remind_note_required"),
+        "{value}"
+    );
+    f.assert_unconfigured(&[
+        "remind",
+        "close",
+        "0011223344556677",
+        "--reason",
+        "done",
+        "--note",
+        "result",
+    ]);
     f.assert_unconfigured(&[
         "remind",
         "close",
@@ -874,6 +893,8 @@ fn lean_errors_cover_every_remind_subcommand() {
             "0011223344556677",
             "--reason",
             "done",
+            "--note",
+            "result",
             "-f",
             "lean",
         ],
@@ -883,6 +904,8 @@ fn lean_errors_cover_every_remind_subcommand() {
             "0011223344556677",
             "--reason",
             "done",
+            "--note",
+            "result",
             "--dry-run",
             "-f",
             "lean",
@@ -963,6 +986,8 @@ fn usage_row_names_show_edit_note_rm_and_dry_run() {
             "0011223344556677",
             "--reason",
             "done",
+            "--note",
+            "result",
             "--dry-run",
         ],
     ] {

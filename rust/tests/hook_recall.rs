@@ -1312,6 +1312,7 @@ fn render_orders_and_caps_entries() {
                 recorded_machine_source: None,
                 origin_project: None,
                 origin_entry: None,
+                waiting_until: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -1325,6 +1326,7 @@ fn render_orders_and_caps_entries() {
             parent: None,
             children: None,
             path: None,
+            waiting_until: None,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1365,6 +1367,7 @@ fn render_orders_and_caps_entries() {
                 recorded_machine_source: None,
                 origin_project: None,
                 origin_entry: None,
+                waiting_until: None,
             },
             matched_terms: None,
             evidence_status: if i == 29 {
@@ -1383,6 +1386,7 @@ fn render_orders_and_caps_entries() {
             parent: None,
             children: None,
             path: None,
+            waiting_until: None,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -2487,6 +2491,7 @@ fn every_block_full_stays_within_9500_bytes() {
                 recorded_machine_source: None,
                 origin_project: None,
                 origin_entry: None,
+                waiting_until: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -2500,6 +2505,7 @@ fn every_block_full_stays_within_9500_bytes() {
             parent: None,
             children: None,
             path: None,
+            waiting_until: None,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -3118,6 +3124,7 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
             recorded_machine_source: None,
             origin_project: None,
             origin_entry: None,
+            waiting_until: None,
         },
         matched_terms: None,
         evidence_status: "source_missing".into(),
@@ -3131,8 +3138,30 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         parent: None,
         children: None,
         path: None,
+        waiting_until: None,
     }
 }
+
+#[test]
+fn render_marks_an_expired_waiting_entry() {
+    // #29: the SessionStart ledger line carries `[waiting since <date>]` in its suffix.
+    let mut hit = hand_hit("wait1", "waiting for the DBA index", "100", None);
+    hit.waiting_until = Some("2000-01-01".into());
+    let (text, count) = cort::hook_recall::render(cort::memory::MemoryRecall {
+        ledger_status: "present".into(),
+        sync_status: None,
+        match_kind: None,
+        hits: vec![hit],
+        lifecycle_unreadable: None,
+        lifecycle_hint: None,
+        global_match_kind: None,
+        global_omitted: None,
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert!(text.contains("[waiting since 2000-01-01]"), "{text}");
+}
+
 fn hand_session(
     hits: Vec<cort::memory::MemoryHit>,
     lifecycle: Option<cort::memory_lifecycle::LifecycleView>,

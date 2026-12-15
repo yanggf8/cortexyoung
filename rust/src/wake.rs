@@ -3553,7 +3553,12 @@ fn run_related(
                     clean(first_bytes(&hit.entry.claim, RELATED_CLAIM_BYTES)),
                     clean(&hit.evidence_status)
                 );
-                let line = format!("{head} {id8}");
+                // #29: an expired waiting memory is marked in the same suffix.
+                let waiting_suffix = match &hit.waiting_until {
+                    Some(until) => format!(" [waiting since {}]", clean(until)),
+                    None => String::new(),
+                };
+                let line = format!("{head} {id8}{waiting_suffix}");
                 if bytes + line.len() + 1 > MAX_RELATED_BYTES {
                     if shown_hits > 0 {
                         break;
@@ -3566,13 +3571,13 @@ fn run_related(
                     // empty.
                     let avail = MAX_RELATED_BYTES
                         .saturating_sub(bytes + 1)
-                        .saturating_sub(id8.len() + 1);
+                        .saturating_sub(id8.len() + 1 + waiting_suffix.len());
                     let cut = first_bytes(&head, avail);
                     if cut.is_empty() {
                         break;
                     }
                     shown_hits += 1;
-                    lines.push(format!("{cut} {id8}"));
+                    lines.push(format!("{cut} {id8}{waiting_suffix}"));
                     break;
                 }
                 bytes += line.len() + 1;

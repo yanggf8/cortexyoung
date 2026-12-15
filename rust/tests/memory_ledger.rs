@@ -3555,3 +3555,65 @@ fn record_tag_with_supersedes_gates_identically() {
     assert_eq!(f.folded_tags(&project, &recorded.entry.id), want);
     assert!(f.folded_tags(&project, &first.id).is_empty());
 }
+
+#[test]
+fn record_waiting_until_stores_the_date_and_expired_recall_marks_it() {
+    // #29: `--waiting-until` lands on the entry; an expired date is marked on the
+    // explicit-recall hit, a future one is not, and a malformed date is refused.
+    let f = Fixture::new();
+    let past = memory_store::record_optional_with_scope_waiting(
+        f.root(),
+        "ap101-index",
+        "wait DBA build formal index",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Project,
+        Some("2000-01-01".into()),
+    )
+    .unwrap();
+    assert_eq!(past.waiting_until.as_deref(), Some("2000-01-01"));
+    let future = memory_store::record_optional_with_scope_waiting(
+        f.root(),
+        "ap101-other",
+        "wait DBA build formal index",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Project,
+        Some("2999-01-01".into()),
+    )
+    .unwrap();
+    let recall = memory_store::recall_all_with(f.root(), "DBA index", &f.ledger, false).unwrap();
+    let hit = |id: &str| {
+        recall
+            .hits
+            .iter()
+            .find(|h| h.entry.id == id)
+            .map(|h| serde_json::to_value(h).unwrap())
+            .expect("hit")
+    };
+    assert_eq!(hit(&past.id)["waiting_until"], json!("2000-01-01"));
+    assert!(hit(&future.id).get("waiting_until").is_none());
+    let err = memory_store::record_optional_with_scope_waiting(
+        f.root(),
+        "ap101-bad",
+        "wait DBA build formal index",
+        None,
+        &[],
+        false,
+        &f.ledger,
+        memory_store::RecordScope::Project,
+        Some("2026-13-40".into()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, LedgerError::Message(m) if m.starts_with("memory_waiting_until_invalid")),
+        "{err:?}"
+    );
+    // The refused record wrote nothing under its key.
+    let rows = f.ledger.read(&f.project()).unwrap();
+    assert!(rows.entries.iter().all(|e| e.key != "ap101-bad"));
+}

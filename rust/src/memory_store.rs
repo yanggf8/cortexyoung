@@ -2686,6 +2686,7 @@ fn recall_whole_counted(
         memory::Haystack::KeyClaim,
         tag_filters,
         Some(&scores),
+        now_ns,
     );
     decorate_hits(&mut recall, &entries, &view);
     if unreadable > 0 {
@@ -2798,6 +2799,7 @@ fn recall_project_single(
         Haystack::KeyClaim,
         tag_filters,
         Some(&scores),
+        now_ns,
     );
     let display = display_union(&searched);
     decorate_hits(&mut recall, &display, &searched.display_view);
@@ -2881,6 +2883,7 @@ fn global_many(
                     haystack,
                     tag_filters,
                     scores.as_ref(),
+                    now_ns,
                 )
             })
             .collect::<Vec<_>>();
@@ -2936,6 +2939,7 @@ fn global_many(
                     haystack,
                     tag_filters,
                     scores.as_ref(),
+                    now_ns,
                 )
             })
             .collect::<Vec<_>>();
@@ -3558,6 +3562,7 @@ fn recalled_with_tags(
                 haystack,
                 tag_filters,
                 scores.as_ref(),
+                now_ns,
             )
         })
         .collect();
@@ -3846,6 +3851,11 @@ fn recall_keys_internal(
             }
             if hit.evidence_status == "conflict" {
                 row.insert("conflict".into(), json!(true));
+            }
+            // #29: layer-1 JSON carries the expired waiting date too; --keys --lean
+            // stays five fields (the row builder above never reaches lean's fields).
+            if let Some(waiting) = &hit.waiting_until {
+                row.insert("waiting_until".into(), json!(waiting));
             }
             // 2b §5.2: the ancestor path is layer-1 JSON only (never lean), present only when
             // the hit has an effective parent; a root hit carries none.
@@ -4527,6 +4537,7 @@ fn selection_display(
                 parent: None,
                 children: None,
                 path: None,
+                waiting_until: None,
             })
         })
         .collect();
@@ -5857,9 +5868,21 @@ pub fn record_optional(
         supersedes,
         replace,
         RecordScope::Project,
+        None,
     )
 }
 
+/// The `--waiting-until` shape check (#29), refused from the arguments alone.
+pub fn check_waiting_until(waiting_until: Option<&str>) -> Result<(), LedgerError> {
+    match waiting_until {
+        Some(raw) if !crate::memory::valid_waiting_until(raw) => Err(LedgerError::Message(
+            format!("memory_waiting_until_invalid: {raw} (accepted: YYYY-MM-DD)"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn record_optional_scoped(
     root: &Path,
     key: &str,
@@ -5868,8 +5891,9 @@ pub fn record_optional_scoped(
     supersedes: &[String],
     replace: bool,
     scope: RecordScope,
+    waiting_until: Option<String>,
 ) -> Result<MemoryEntry, LedgerError> {
-    record_optional_with_scope(
+    record_optional_with_scope_waiting(
         root,
         key,
         claim,
@@ -5878,6 +5902,7 @@ pub fn record_optional_scoped(
         replace,
         &Ledger::open()?,
         scope,
+        waiting_until,
     )
 }
 
@@ -5913,10 +5938,29 @@ pub fn record_optional_with_scope(
     ledger: &Ledger,
     scope: RecordScope,
 ) -> Result<MemoryEntry, LedgerError> {
+    record_optional_with_scope_waiting(
+        root, key, claim, source, supersedes, replace, ledger, scope, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_optional_with_scope_waiting(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    ledger: &Ledger,
+    scope: RecordScope,
+    waiting_until: Option<String>,
+) -> Result<MemoryEntry, LedgerError> {
     if replace && !supersedes.is_empty() {
         return Err("--replace conflicts with --supersedes".into());
     }
+    check_waiting_until(waiting_until.as_deref())?;
     let mut entry = make_entry(root, key, claim, source)?;
+    entry.waiting_until = waiting_until;
     let (target, caller) = scope.target(root)?;
     if scope == RecordScope::Global {
         entry.origin_project = Some(caller.clone());
@@ -5952,8 +5996,9 @@ pub fn record_tagged_optional_scoped(
     replace: bool,
     scope: RecordScope,
     tags: &[String],
+    waiting_until: Option<String>,
 ) -> Result<RecordedWithTags, LedgerError> {
-    record_tagged_optional_with_scope(
+    record_tagged_optional_with_scope_waiting(
         root,
         key,
         claim,
@@ -5963,6 +6008,7 @@ pub fn record_tagged_optional_scoped(
         &Ledger::open()?,
         scope,
         tags,
+        waiting_until,
     )
 }
 
@@ -5989,6 +6035,25 @@ pub fn record_tagged_optional_with_scope(
     scope: RecordScope,
     tags: &[String],
 ) -> Result<RecordedWithTags, LedgerError> {
+    record_tagged_optional_with_scope_waiting(
+        root, key, claim, source, supersedes, replace, ledger, scope, tags, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_tagged_optional_with_scope_waiting(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    ledger: &Ledger,
+    scope: RecordScope,
+    tags: &[String],
+    waiting_until: Option<String>,
+) -> Result<RecordedWithTags, LedgerError> {
+    check_waiting_until(waiting_until.as_deref())?;
     if replace && !supersedes.is_empty() {
         return Err("--replace conflicts with --supersedes".into());
     }
@@ -6003,6 +6068,7 @@ pub fn record_tagged_optional_with_scope(
     let (target, caller) = scope.target(root)?;
     crate::lifecycle_store::ensure_enabled(ledger, &target, scope == RecordScope::Global)?;
     let mut entry = make_entry(root, key, claim, source)?;
+    entry.waiting_until = waiting_until;
     if scope == RecordScope::Global {
         entry.origin_project = Some(caller.clone());
     }
@@ -6035,6 +6101,23 @@ pub fn record_tagged_optional_with_scope(
         tags_set: ops.iter().map(|op| op.name.clone()).collect(),
         entry,
     })
+}
+
+/// The result memory `remind close --reason done --memory <key>` writes (#29): an
+/// unsourced entry under the same key (supersession requires the same key) whose
+/// claim is the close note verbatim, superseding `supersedes` — the sole active
+/// entry for that key, checked by the caller. `record_entry`'s own refusals and
+/// `OutcomeUnknown` propagate unchanged.
+pub fn record_result_with(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    supersedes: &str,
+    ledger: &Ledger,
+) -> Result<MemoryEntry, LedgerError> {
+    let entry = make_entry(root, key, claim, None)?;
+    let (target, _) = RecordScope::Project.target(root)?;
+    record_entry(entry, Some(supersedes), false, ledger, &target)
 }
 
 fn record_entry(
@@ -6673,6 +6756,7 @@ mod tests {
             recorded_machine_source: None,
             origin_project: None,
             origin_entry: None,
+            waiting_until: None,
         };
         let mut second = first.clone();
         second.id = "second".into();
