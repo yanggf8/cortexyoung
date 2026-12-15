@@ -1132,12 +1132,25 @@ pub fn run(
         Err(_) => return unreadable("failed", None),
     };
     match crate::memory_store::session_project_ids(root) {
-        Ok(_) => {}
+        Ok((project_id, _)) => {
+            // #28: remember this session's project locally, so a later session in a
+            // bare directory can be pointed back at it. Silent on any failure.
+            crate::project_candidates::record_session_project(
+                &crate::data_dir::data_dir(),
+                session,
+                &project_id,
+                root,
+            );
+        }
         // A directory with no project has no roles; a line on every such session would be noise.
+        // #28: the one exception — exactly one trusted local candidate earns one line.
         Err(SessionProjectError::NoProject) => {
+            let inputs = crate::project_candidates::production_inputs(false);
+            let line =
+                crate::project_candidates::resolve_local_hook(session, &inputs).hook_line(root);
             return WakeResult {
                 outcome: "no_project",
-                text: None,
+                text: line,
                 resolution: None,
                 lease: None,
                 probes: None,
@@ -1150,7 +1163,7 @@ pub fn run(
                 zonein: None,
                 afk_line: Some("unknown"),
                 ask: None,
-            }
+            };
         }
         Err(SessionProjectError::Failed(_)) => return unreadable("failed", None),
     }
@@ -1514,9 +1527,27 @@ pub fn run_cli(
         role::check_role_name(role)?;
     }
     let identity = Identity::new(session, None, None)?;
-    let ledger = Ledger::open()?;
     let (trust, trust_invalid) = load_trust();
-    run_cli_inner(
+    let ledger = match Ledger::open() {
+        Ok(ledger) => Some(ledger),
+        Err(error) => {
+            // #28: a bare directory still gets its candidates when the database is
+            // unconfigured or unreachable; every other failure keeps its own error.
+            if crate::memory_store::session_project_ids(root)
+                == Err(crate::memory_store::SessionProjectError::NoProject)
+            {
+                return Err(crate::project_candidates::unresolved_error(
+                    &identity.session,
+                    root,
+                    &crate::project_candidates::production_inputs(true),
+                    None,
+                ));
+            }
+            return Err(error);
+        }
+    };
+    let ledger = ledger.expect("the error arm returned");
+    match run_cli_inner(
         &ledger,
         root,
         &identity.session,
@@ -1537,7 +1568,60 @@ pub fn run_cli(
             std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
             std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
         ),
-    )
+    ) {
+        Err(error) if is_no_project(root, &error) => {
+            Err(crate::project_candidates::unresolved_error(
+                &identity.session,
+                root,
+                &crate::project_candidates::production_inputs(true),
+                Some(&ledger),
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Whether `error` is the bare-directory refusal, verified against the resolver so
+/// a same-worded failure from another cause keeps its own answer.
+fn is_no_project(root: &Path, error: &LedgerError) -> bool {
+    matches!(error, LedgerError::Message(m) if m == "project needs an origin remote or CORT_MEMORY_PROJECT")
+        && crate::memory_store::session_project_ids(root)
+            == Err(crate::memory_store::SessionProjectError::NoProject)
+}
+
+/// `cort wake` in a bare directory against a given ledger and candidate inputs
+/// (test seam, #28): the `project_unresolved` refusal, or the brief when the
+/// project does resolve.
+#[doc(hidden)]
+pub fn run_cli_with_candidates(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    inputs: &crate::project_candidates::Inputs,
+) -> Result<CliWake, LedgerError> {
+    let trust = Trust::empty();
+    match run_cli_inner(
+        ledger,
+        root,
+        session,
+        None,
+        false,
+        Source::Startup,
+        &trust,
+        None,
+        probe::PER_PROBE,
+        probe::TOTAL,
+        None,
+        skipped_sides(),
+        None,
+        false,
+        false,
+    ) {
+        Err(error) if is_no_project(root, &error) => Err(
+            crate::project_candidates::unresolved_error(session, root, inputs, Some(ledger)),
+        ),
+        other => other,
+    }
 }
 
 /// [`run_cli`] against a given ledger and trust list (test seam).

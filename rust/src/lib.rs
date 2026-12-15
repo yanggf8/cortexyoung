@@ -38,6 +38,7 @@ pub mod notes_kick;
 pub mod notes_upload;
 pub mod pack;
 pub mod probe;
+pub mod project_candidates;
 pub mod question;
 pub mod question_store;
 pub mod remind;

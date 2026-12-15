@@ -3488,6 +3488,16 @@ fn cmd_hook_recall(
                     cort::memory_store::SessionProjectError::NoProject => "no_project",
                     cort::memory_store::SessionProjectError::Failed(_) => "failed",
                 })?;
+            // #28: remember this session's project locally for a later bare-directory
+            // start. Silent on any failure; only a payload session is recorded.
+            if let Some(id) = session_id.as_deref() {
+                cort::project_candidates::record_session_project(
+                    &cort::data_dir::data_dir(),
+                    id,
+                    &projects.0,
+                    &root,
+                );
+            }
             let remaining = cort::remote::RECALL_DEADLINE.saturating_sub(started.elapsed());
             if remaining < Duration::from_millis(200) {
                 cort::remote::network_budget_exhausted();

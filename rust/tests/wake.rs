@@ -1080,6 +1080,9 @@ fn an_unreachable_database_is_one_line_and_exit_zero() {
 
 #[test]
 fn a_directory_with_no_project_prints_nothing() {
+    // No candidate source names this session: a fresh data dir (no registry record,
+    // no afk-coordinator file), no claudecat cache under the temp HOME, and no tmux
+    // pane in the cleared environment. With a source, #28 prints one candidate line.
     let bin = Bin::new();
     bin.configure("https://127.0.0.1:1");
     let bare = bin.root.parent().unwrap().join("bare");
@@ -1091,6 +1094,132 @@ fn a_directory_with_no_project_prints_nothing() {
         out.stdout.is_empty(),
         "{}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(bin.rows("hook-wake")[0]["hook"], "no_project");
+}
+
+/// #28: a hook run that resolves a project records the session→project locally, and a later
+/// run for the same session in a bare directory prints one candidate line — nothing else.
+#[test]
+fn a_bare_directory_session_with_a_validated_registry_record_prints_one_candidate_line() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    // A successful resolution at the repo root (the network then fails, but the
+    // registry record is written on resolution, before any network read).
+    let (out, _) = bin.run("hook-wake", &bin.payload("sess-reg"), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let dir = bin.data.join("session-projects");
+    let file = fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .expect("the registry record was written")
+        .unwrap()
+        .path();
+    let record: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        record["project_id"],
+        memory_store::project_from_git_origin(&bin.root).unwrap()
+    );
+    assert_eq!(record["root"], bin.root.display().to_string());
+
+    let bare = bin.root.parent().unwrap().join("bare");
+    fs::create_dir(&bare).unwrap();
+    let payload = json!({"session_id": "sess-reg", "source": "startup", "cwd": bare}).to_string();
+    let (out, _) = bin.run("hook-wake", &payload, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "wake: no project at {}; candidate {} (session registry (validated)",
+            bare.display(),
+            bin.root.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("cort wake --root {}", bin.root.display())),
+        "{stdout}"
+    );
+    assert_eq!(bin.rows("hook-wake").last().unwrap()["hook"], "no_project");
+}
+
+/// #28: claudecat's session cache, matched through this pane's tmux session:window,
+/// is a trusted candidate at a bare directory. The tmux binary is a stub on PATH.
+#[test]
+fn a_bare_directory_session_matched_by_tmux_in_the_claudecat_cache_prints_one_candidate_line() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap()
+        .trim()
+        .to_string();
+    let claudecat_dir = bin.root.parent().unwrap().join("claudecat-data");
+    fs::create_dir_all(&claudecat_dir).unwrap();
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let row = json!([
+        "unused",
+        "bsrthink",
+        "codex",
+        bin.root.to_string_lossy(),
+        "n",
+        "",
+        "",
+        "",
+        true,
+        0,
+        "",
+        "",
+        "",
+        "",
+        null,
+        "",
+        "",
+        ""
+    ]);
+    let mut row = row.as_array().unwrap().clone();
+    row[0] = json!(host);
+    fs::write(
+        claudecat_dir.join("fleet-sessions.json"),
+        json!({"fetched_at": now_s, "rows": [row]}).to_string(),
+    )
+    .unwrap();
+    let stub_dir = bin.root.parent().unwrap().join("tmux-bin");
+    fs::create_dir_all(&stub_dir).unwrap();
+    let stub = stub_dir.join("tmux");
+    fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' 'bsrthink:codex'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let bare = bin.root.parent().unwrap().join("bare");
+    fs::create_dir(&bare).unwrap();
+    let payload = json!({"session_id": "sess-tmux", "source": "startup", "cwd": bare}).to_string();
+    let (out, _) = bin.run(
+        "hook-wake",
+        &payload,
+        &[
+            ("PATH", &path),
+            ("TMUX_PANE", "%1"),
+            ("CLAUDECAT_DATA_DIR", claudecat_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "wake: no project at {}; candidate {} (claudecat session registration matched by tmux pane) — run: cort wake --root {}",
+            bare.display(),
+            bin.root.display(),
+            bin.root.display()
+        )),
+        "{stdout}"
     );
     assert_eq!(bin.rows("hook-wake")[0]["hook"], "no_project");
 }

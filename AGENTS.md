@@ -346,6 +346,16 @@ child does the one write.
 shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
 and `Wake` proposes a default role with one `accept:` line instead of asking the human — an
 agent-proposal accept never takes over a lease (details in `docs/memory.md` "Session wake").
+A session started in a bare directory (no origin, no `CORT_MEMORY_PROJECT`) resolves no project
+(#28): `hook-wake`/`hook-recall` record each payload session's resolved project in a local
+`session-projects/` registry, and at a bare directory `cort wake` lists candidate projects from
+that registry (validated against the root's current origin, ≤30d), the shared database's role
+leases naming the session, fresh `afk-coordinator/` records, claudecat's `fleet-sessions.json`
+cache read-if-present (tmux-pane match or sole project for the host), and the local index
+registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis and the
+coordinator snapshot, exiting `project_unresolved` with read-only `cort wake --root <root>`
+suggestions and never switching projects or claiming a role; `hook-wake` prints one candidate
+line only for a single locally-trusted candidate and otherwise stays silent as before.
 Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
 wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
 `SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a

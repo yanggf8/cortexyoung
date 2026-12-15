@@ -94,6 +94,95 @@ pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>
     parse_rows(rows)
 }
 
+/// One project whose roles name a session, with its coordinator lease snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionMatch {
+    pub project: String,
+    pub coordinator: Option<CoordinatorSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoordinatorSnap {
+    pub host: Option<String>,
+    pub state: String,
+    pub last_seen: String,
+    pub held_by_this_session: bool,
+}
+
+/// Every project whose role events or folded leases name `session` (#28): one
+/// full-table read of `project_roles`, grouped client-side by project, each
+/// component folded on its own. A component that does not decode is isolated and
+/// counted, never aborting the read. Read-only.
+pub fn session_matches(
+    ledger: &Ledger,
+    session: &str,
+) -> Result<(Vec<SessionMatch>, usize), LedgerError> {
+    let results = pipeline_provisioned(
+        ledger.db(),
+        &[Stmt::new("SELECT project, body FROM project_roles", vec![])],
+    )
+    .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
+        .rows;
+    let mut by_project: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (Some(Cell::Text(project)), Some(Cell::Text(body))) = (row.first(), row.get(1)) else {
+            continue;
+        };
+        by_project
+            .entry(project.clone())
+            .or_default()
+            .push(body.clone());
+    }
+    let now = crate::remind_store::now_ns()?;
+    let mut matches = Vec::new();
+    let mut unreadable = 0usize;
+    for (project, bodies) in by_project {
+        let mut events = Vec::with_capacity(bodies.len());
+        let mut decodes = true;
+        for body in &bodies {
+            match role::parse_event(body) {
+                Ok(event) => events.push(event),
+                Err(_) => {
+                    decodes = false;
+                    break;
+                }
+            }
+        }
+        if !decodes {
+            unreadable += 1;
+            continue;
+        }
+        let named = events.iter().any(|e| e.session.as_deref() == Some(session));
+        let cast = role::fold(events, now);
+        let lease_named = cast
+            .leases
+            .values()
+            .any(|l| l.state != LeaseState::Released && l.session == session);
+        if !named && !lease_named {
+            continue;
+        }
+        let coordinator = cast
+            .leases
+            .get(COORDINATOR)
+            .filter(|l| l.state != LeaseState::Released)
+            .map(|l| CoordinatorSnap {
+                host: l.host.clone(),
+                state: l.state.as_str().to_string(),
+                last_seen: l.last_seen.clone(),
+                held_by_this_session: l.session == session,
+            });
+        matches.push(SessionMatch {
+            project,
+            coordinator,
+        });
+    }
+    Ok((matches, unreadable))
+}
+
 /// The folded component and the fold's `now`.
 fn load(ledger: &Ledger, project: &str) -> Result<(Cast, i128), LedgerError> {
     let events = read_events_with(ledger, project)?;

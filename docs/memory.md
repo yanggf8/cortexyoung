@@ -969,6 +969,34 @@ startup-checks section; a related-memory section last; and
 `more: cort role who · cort memory recall "<topic>"`. A section that does not fit degrades to a
 count line plus a `run cort ...` pointer; no line is ever cut.
 
+**No project at the cwd (#28).** A session started in a directory with no git origin and no
+`CORT_MEMORY_PROJECT` has no project to read. When `hook-wake` or `hook-recall` does resolve one
+for a payload session it records `session-projects/<sha256(session)>.json` (project id, root,
+resolved time) in the memory data dir, so a later bare-directory start can be pointed back.
+At a bare directory, `cort wake` gathers candidate projects — never choosing one, never writing
+across projects, never claiming a role — from, strongest first: that registry record (≤30 days,
+root exists, and the root's current origin still digests to the recorded id; otherwise stale or
+conflict and untrusted); the shared database, where this session appears in a project's role
+leases or events (one full-table read grouped by project, undecodable components isolated; an
+unreachable or unconfigured database is reported as `database: "unchecked"` and the local
+sources still speak); fresh `afk-coordinator/` records naming this session, matched through the
+next source's resolved projects (≤7 days by mtime); claudecat's `fleet-sessions.json` cache,
+read-if-present only (fresh ≤7 days, this host's rows, dir exists and resolves; matched by this
+pane's tmux `session:window` when `TMUX_PANE` is set, else trusted only when every fresh row for
+the host resolves to one project — cort never reads claudecat's database, and a machine without
+claudecat simply has no such basis); and this machine's index registry, untrusted. Candidates are
+merged by project with each basis and age, plus the coordinator snapshot (host, state, last seen,
+whether this session holds it) when the database read provided one. One trusted project is
+`unique`; several from one source are `ambiguous`; sources pointing at different projects are a
+`conflict`; none trusted is `untrusted`. `cort wake` then exits non-zero as `project_unresolved`
+with `{cwd, status, database, candidates, suggested_commands}` — the suggestions are read-only
+`cort wake --root <root>`, never a claim — or, with no candidates at all, keeps the old
+`project needs an origin remote or CORT_MEMORY_PROJECT` message with the indexed roots that do
+not resolve appended. `hook-wake` stays silent except for one line when exactly one candidate is
+trusted by a local source (validated registry, fresh afk record, or claudecat):
+`wake: no project at <cwd>; candidate <root> (<basis>) — run: cort wake --root <root>`; its usage
+row keeps outcome `no_project` unchanged. `cort memory recall` keeps its error.
+
 | case | before compact / at the end | the next brief shows | the command for the gap |
 |---|---|---|---|
 | UC1: back to in-flight background work after compact or resume | `hook-snap` records the open background items and, locally only, each task's output path; no output content is read | the seeded item and `output: <path> (<N> bytes, modified <HH:MM>)` (or `(unavailable)`), then related memory for the newest usable item | `cort memory recall "<query>"`; `cort handoff list` |
