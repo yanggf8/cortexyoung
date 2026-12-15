@@ -1,8 +1,10 @@
 //! This machine's side of coming back (§4): what the prompt hook knows without a network read.
 //! The open-question counts a session-start recall saw, the one `maybe-back` spawn per AFK
-//! period, which session holds each project's `coordinator` lease, and the one ask per period
-//! and session. All of it is a trigger or a hint; the shared database stays the truth. Every
-//! failure is silent and leaves the hook quiet.
+//! period (and the one `back-dot` spawn for an explicit `.` return, §4/#27), which session
+//! holds each project's `coordinator` lease, and the one ask per period and session. All of
+//! it is a trigger or a hint; the shared database stays the truth. Every failure is silent
+//! and leaves the hook quiet. The hook writes nothing itself: a detached child does the one
+//! write — a `maybe_back` for ordinary text, a guarded `back` only for the explicit `.`.
 
 use crate::afk::{PromptKind, Status};
 use crate::afk_snapshot::{self, Snapshot};
@@ -11,6 +13,10 @@ use std::path::{Path, PathBuf};
 
 /// The line the coordinator gets while AFK with a `maybe_back` (§4).
 pub const ASK_LINE: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
+
+/// The line an explicit `.` return gets (#27). It claims no success: the detached `back-dot`
+/// child is asynchronous, so the line sends the reader to `cort afk status`.
+pub const EXPLICIT_RETURN_LINE: &str = "supervisor explicit return (.): guarded afk-off requested for this period; verify with cort afk status";
 
 fn key(parts: &str) -> String {
     crate::memory::hash(parts.as_bytes())[..16].to_string()
@@ -203,8 +209,8 @@ pub fn peek_ask_local(
 
 // ---- the prompt ----
 
-/// How the `maybe-back` child is started. A trait so the once-per-period rule is proved without
-/// spawning a process.
+/// How the `maybe-back` (and `back-dot`) child is started. A trait so the once-per-period
+/// rules are proved without spawning a process.
 pub trait MaybeBackSpawner {
     fn spawn(
         &mut self,
@@ -213,12 +219,46 @@ pub trait MaybeBackSpawner {
         away_id: &str,
         harness: &str,
     ) -> std::io::Result<()>;
+
+    /// Start the `back-dot` child for an explicit `.` return (#27). The default refuses:
+    /// a spawner that only knows `maybe-back` never silently downgrades the explicit
+    /// signal to a `maybe_back`.
+    fn spawn_back_dot(
+        &mut self,
+        _session: &str,
+        _sha: &str,
+        _away_id: &str,
+        _harness: &str,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "back-dot spawning is not supported by this spawner",
+        ))
+    }
 }
 
-/// The real child: `cort afk maybe-back`, detached with null stdio and never waited on. It
-/// carries the away id that triggered it, so a child delayed past `off` and a new `on` records
-/// nothing in the new period (the store checks the id against its newest state event).
+/// The real children: `cort afk maybe-back` and `cort afk back-dot`, detached with null
+/// stdio and never waited on. They carry the away id that triggered them, so a child
+/// delayed past `off` and a new `on` records nothing in the new period (the store checks
+/// the id against its newest state event).
 pub struct DetachedMaybeBack;
+
+fn detached_afk_child(
+    verb: &str,
+    session: &str,
+    sha: &str,
+    away_id: &str,
+    harness: &str,
+) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    // `=` forms: a session id that starts with `-` stays a value.
+    command.args(["afk", verb]).args([
+        format!("--session={session}"),
+        format!("--prompt-sha256={sha}"),
+        format!("--away-id={away_id}"),
+        format!("--harness={harness}"),
+    ]);
+    crate::heal::spawn_detached(command)
+}
 
 impl MaybeBackSpawner for DetachedMaybeBack {
     fn spawn(
@@ -228,15 +268,17 @@ impl MaybeBackSpawner for DetachedMaybeBack {
         away_id: &str,
         harness: &str,
     ) -> std::io::Result<()> {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
-        // `=` forms: a session id that starts with `-` stays a value.
-        command.args(["afk", "maybe-back"]).args([
-            format!("--session={session}"),
-            format!("--prompt-sha256={sha}"),
-            format!("--away-id={away_id}"),
-            format!("--harness={harness}"),
-        ]);
-        crate::heal::spawn_detached(command)
+        detached_afk_child("maybe-back", session, sha, away_id, harness)
+    }
+
+    fn spawn_back_dot(
+        &mut self,
+        session: &str,
+        sha: &str,
+        away_id: &str,
+        harness: &str,
+    ) -> std::io::Result<()> {
+        detached_afk_child("back-dot", session, sha, away_id, harness)
     }
 }
 
@@ -248,6 +290,13 @@ pub fn is_headless(entrypoint: Option<&str>, wake_claim: Option<&str>) -> bool {
     entrypoint.is_some_and(|e| e.starts_with("sdk-")) || wake_claim.map(str::trim) == Some("0")
 }
 
+/// Whether the explicit `.` return is recognised (#27): `CORT_AFK_DOT_RETURN=0` (trimmed)
+/// opts out, and a `.` then falls back to an ordinary return (`maybe_back`); anything else
+/// — unset included — keeps the convention.
+pub fn dot_return_enabled(dot_return: Option<&str>) -> bool {
+    dot_return.map(str::trim) != Some("0")
+}
+
 pub struct PromptInput<'a> {
     pub session: Option<&'a str>,
     /// The payload's prompt text; empty when it carries none.
@@ -257,6 +306,9 @@ pub struct PromptInput<'a> {
     pub entrypoint: Option<&'a str>,
     /// `CORT_WAKE_CLAIM` as the hook environment carries it.
     pub wake_claim: Option<&'a str>,
+    /// `CORT_AFK_DOT_RETURN` as the hook environment carries it (`0` opts out of the
+    /// explicit `.` return, #27; see [`dot_return_enabled`]).
+    pub dot_return: Option<&'a str>,
 }
 
 pub struct PromptAfk {
@@ -269,6 +321,9 @@ pub struct PromptAfk {
     pub headless: bool,
     /// This prompt started the period's `maybe-back`.
     pub spawned: bool,
+    /// This prompt started the period's `back-dot` child (an explicit `.` return, #27);
+    /// `false` when the spawn was not attempted or failed, mirroring `spawned`.
+    pub explicit_return: bool,
     /// Context lines to add, possibly none.
     pub lines: Vec<String>,
     /// The coordinator ask this prompt shows, unspent: the caller commits it only after its
@@ -278,7 +333,9 @@ pub struct PromptAfk {
 
 /// One `UserPromptSubmit`, from local files only. `project` is resolved only for a prompt that
 /// spawned (once per AFK period and machine), because resolving it costs a git subprocess: the
-/// coordinator ask is decided from local files alone ([`peek_ask_local`]). Never writes a `back`.
+/// coordinator ask is decided from local files alone ([`peek_ask_local`]). The hook writes
+/// nothing itself; the detached child does the one write — a guarded `back` only on the
+/// explicit `.` (#27), never for ordinary text.
 pub fn on_prompt(
     dir: &Path,
     input: &PromptInput,
@@ -286,7 +343,12 @@ pub fn on_prompt(
     now_ns: i128,
     spawner: &mut dyn MaybeBackSpawner,
 ) -> PromptAfk {
-    let kind = crate::afk::return_kind(input.prompt);
+    // The opt-out downgrades an explicit `.` to an ordinary return here, at the edge that
+    // holds the environment, so `return_kind` stays a pure function of the text.
+    let kind = match crate::afk::return_kind(input.prompt) {
+        PromptKind::ExplicitReturn if !dot_return_enabled(input.dot_return) => PromptKind::Return,
+        kind => kind,
+    };
     let (state, snapshot): (_, Option<Snapshot>) = match afk_snapshot::read(dir, now_ns) {
         afk_snapshot::Read::Known(s) if s.afk => ("afk", Some(s)),
         afk_snapshot::Read::Known(_) => ("present", None),
@@ -298,6 +360,7 @@ pub fn on_prompt(
         prefixed: kind == PromptKind::NotAReturn,
         headless: is_headless(input.entrypoint, input.wake_claim),
         spawned: false,
+        explicit_return: false,
         lines: Vec::new(),
         ask: None,
     };
@@ -310,7 +373,24 @@ pub fn on_prompt(
     let Some(away_id) = snapshot.away_id.as_deref() else {
         return out;
     };
-    if kind == PromptKind::Return {
+    if kind == PromptKind::ExplicitReturn {
+        // Its own marker namespace, apart from `maybe-back`'s: a weak signal already
+        // recorded this period never latches the explicit one out (#27). Marked before
+        // spawning, so two quick `.`s spawn once.
+        if let Some(marker) = claim_marker(dir, "afk-back-dot", away_id) {
+            let sha = crate::memory::hash(input.prompt.as_bytes());
+            if spawner
+                .spawn_back_dot(session, &sha, away_id, input.harness)
+                .is_ok()
+            {
+                out.explicit_return = true;
+                out.lines.push(EXPLICIT_RETURN_LINE.to_string());
+            } else {
+                // Nothing was spawned: the next `.` retries.
+                let _ = std::fs::remove_file(marker);
+            }
+        }
+    } else if kind == PromptKind::Return {
         // Marked before spawning, so two quick prompts spawn once.
         if let Some(marker) = claim_marker(dir, "afk-maybe-back", away_id) {
             let sha = crate::memory::hash(input.prompt.as_bytes());
@@ -331,10 +411,14 @@ pub fn on_prompt(
         out.lines.push(may_be_back_line(here, all));
     }
     // The ask needs no project: the asked marker, then any coordinator record naming this
-    // session. Peeking spends nothing; the caller commits after its output is written.
-    if let Some(ask) = peek_ask_local(dir, session, snapshot.maybe_back_at, Some(away_id)) {
-        out.lines.push(ASK_LINE.to_string());
-        out.ask = Some(ask);
+    // session. Peeking spends nothing; the caller commits after its output is written. An
+    // explicit `.` replaces the question — the guarded `back-dot` child already carries the
+    // answer, and a failed child leaves the status AFK for the coordinator to act on.
+    if kind != PromptKind::ExplicitReturn {
+        if let Some(ask) = peek_ask_local(dir, session, snapshot.maybe_back_at, Some(away_id)) {
+            out.lines.push(ASK_LINE.to_string());
+            out.ask = Some(ask);
+        }
     }
     out
 }

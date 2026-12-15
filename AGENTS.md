@@ -337,11 +337,19 @@ prints the state reads the database.
 While that snapshot says AFK, `hook-remind` (Claude Code and Codex) treats a prompt that is not on the
 machine-sent list (`afk::WAKE_PREFIXES`, `afk::MACHINE_PREFIXES`) as a possible return: once per AFK
 period and machine it spawns a detached `cort afk maybe-back` and prints one line with the open-question
-counts. It never writes a `back`; that is always `cort afk off --quote`. The session holding the
-project's `coordinator` lease is told once per period, by recall, `hook-wake` or `hook-remind`, to ask "are you
-back?", and that line counts as spent only after it was written out. A dispatched run (entrypoint `sdk-*`
-or `CORT_WAKE_CLAIM=0`) is never a return and never gets the line. The hook stays network-free: the
-child does the one write.
+counts. A prompt that is exactly one halfwidth `.` after trimming both ends is the stronger, explicit
+signal (`PromptKind::ExplicitReturn`, #27): in its own once-per-period marker namespace — a `maybe_back`
+already recorded never latches it out — the hook spawns a detached `cort afk back-dot`, which writes a
+guarded `back` (quote `.`, the prompt's sha, session and harness) under a deterministic per-period id
+(`back_dot_id`), only while its away is still the newest state event, deduped across machines by that id,
+and reads back `afk=false` before reporting success (still AFK for the same period is an explicit
+`OutcomeUnknown`, never a success). The coordinator's "are you back?" ask is suppressed for an explicit
+prompt. `CORT_AFK_DOT_RETURN=0` opts out: `.` then falls back to the ordinary `maybe_back`. Ordinary
+text still only ever earns a `maybe_back`, and `cort afk off --quote` still ends a period by hand. The
+session holding the project's `coordinator` lease is told once per period, by recall, `hook-wake` or
+`hook-remind`, to ask "are you back?", and that line counts as spent only after it was written out. A
+dispatched run (entrypoint `sdk-*` or `CORT_WAKE_CLAIM=0`) is never a return — explicit included — and
+never gets the line. The hook stays network-free and writes nothing itself: the child does the one write.
 `Snap` also captures a local-first seed of the session's open background work (a `seed` event in the
 shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
 and `Wake` proposes a default role with one `accept:` line instead of asking the human — an

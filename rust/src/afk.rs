@@ -37,6 +37,12 @@ pub const MACHINE_PREFIXES: [&str; 4] = [
 pub enum PromptKind {
     /// Text that may be the supervisor.
     Return,
+    /// The supervisor's explicit return signal (#27): the whole prompt, trimmed
+    /// at both ends, is exactly one halfwidth `.`. Stronger than [`Self::Return`]:
+    /// an ordinary message only earns a `maybe_back`, this one earns a guarded
+    /// `back` for its AFK period. `..`, `.?`, a fullwidth `。` and any wrapped
+    /// or prefixed `.` stay ordinary returns or not-returns.
+    ExplicitReturn,
     /// Matched the not-a-return list.
     NotAReturn,
     /// Empty or missing text: never a return, and no list entry matched.
@@ -49,6 +55,8 @@ pub fn return_kind(prompt: &str) -> PromptKind {
         PromptKind::NoText
     } else if is_prefixed(trimmed) || MACHINE_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
         PromptKind::NotAReturn
+    } else if prompt.trim() == "." {
+        PromptKind::ExplicitReturn
     } else {
         PromptKind::Return
     }
@@ -223,6 +231,16 @@ fn order(e: &PresenceEvent) -> (i128, &str) {
 pub fn maybe_back_id(away_id: &str) -> String {
     let digest =
         crate::memory::hash(format!("{}\0{away_id}", kind_name(EventKind::MaybeBack)).as_bytes());
+    digest[..16].to_string()
+}
+
+/// The `back` event id for one AFK period's explicit `.` return (#27), derived
+/// from the newest `away`'s id alone like [`maybe_back_id`] but namespaced
+/// distinctly, so the two writers' rows never collide with each other: two
+/// machines acting on the same `.` after the same `away` derive the same id
+/// and only one `back` row lands.
+pub fn back_dot_id(away_id: &str) -> String {
+    let digest = crate::memory::hash(format!("back_dot\0{away_id}").as_bytes());
     digest[..16].to_string()
 }
 

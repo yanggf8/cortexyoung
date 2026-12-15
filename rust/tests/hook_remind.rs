@@ -707,7 +707,10 @@ fn afk_snapshot_at(data: &Path, away: &str, maybe_back: bool, age_ns: i128) {
 }
 
 #[derive(Default)]
-struct Spawns(Vec<(String, String, String, String)>);
+struct Spawns(
+    Vec<(String, String, String, String)>,
+    Vec<(String, String, String, String)>,
+);
 
 impl MaybeBackSpawner for Spawns {
     fn spawn(
@@ -718,6 +721,18 @@ impl MaybeBackSpawner for Spawns {
         harness: &str,
     ) -> std::io::Result<()> {
         self.0
+            .push((session.into(), sha.into(), away_id.into(), harness.into()));
+        Ok(())
+    }
+
+    fn spawn_back_dot(
+        &mut self,
+        session: &str,
+        sha: &str,
+        away_id: &str,
+        harness: &str,
+    ) -> std::io::Result<()> {
+        self.1
             .push((session.into(), sha.into(), away_id.into(), harness.into()));
         Ok(())
     }
@@ -740,6 +755,18 @@ fn on_prompt_env(
     wake_claim: Option<&str>,
     spawner: &mut dyn MaybeBackSpawner,
 ) -> afk_local::PromptAfk {
+    on_prompt_env_dot(data, session, prompt, entrypoint, wake_claim, None, spawner)
+}
+
+fn on_prompt_env_dot(
+    data: &Path,
+    session: &str,
+    prompt: &str,
+    entrypoint: Option<&str>,
+    wake_claim: Option<&str>,
+    dot_return: Option<&str>,
+    spawner: &mut dyn MaybeBackSpawner,
+) -> afk_local::PromptAfk {
     afk_local::on_prompt(
         data,
         &PromptInput {
@@ -748,6 +775,7 @@ fn on_prompt_env(
             harness: "claude-code",
             entrypoint,
             wake_claim,
+            dot_return,
         },
         || Some("proj".to_string()),
         now_ns(),
@@ -930,6 +958,108 @@ fn a_failed_spawn_leaves_the_period_open() {
 }
 
 #[test]
+fn a_lone_dot_spawns_back_dot_once_even_after_maybe_back_and_suppresses_the_ask() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_local::record_coordinator(&data, "proj", "coord", true);
+    let mut spawns = Spawns::default();
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    // The weak signal first: an ordinary prompt claims this period's maybe-back.
+    let first = on_prompt(&data, "s1", "abc", &mut spawns);
+    assert!(first.spawned && !first.explicit_return);
+    // The snapshot now carries the landed maybe_back; the coordinator would be asked next.
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    // sha256(" . ") — the hash of the prompt as typed, whitespace included.
+    let dot_sha = "94efe43a3fe0308079c2ca927b902ed22c28f70c9249e1ff814ab36f2fed8a4f";
+    let seen = on_prompt(&data, "coord", " . ", &mut spawns);
+    assert!(
+        seen.explicit_return && !seen.spawned && seen.ask.is_none(),
+        "{:?}",
+        seen.lines
+    );
+    assert_eq!(
+        seen.lines,
+        [afk_local::EXPLICIT_RETURN_LINE.to_string()],
+        "the explicit signal replaces the coordinator question"
+    );
+    assert_eq!(
+        spawns.1,
+        vec![(
+            "coord".into(),
+            dot_sha.to_string(),
+            "away000000000001".into(),
+            "claude-code".into()
+        )]
+    );
+    assert_eq!(spawns.0.len(), 1, "no second maybe-back for the dot");
+    // A second `.` in the same period spawns nothing and still takes no ask.
+    let second = on_prompt(&data, "coord", ".", &mut spawns);
+    assert!(!second.explicit_return && second.lines.is_empty() && second.ask.is_none());
+    assert_eq!(spawns.1.len(), 1);
+}
+
+#[test]
+fn a_lone_dot_from_a_headless_run_spawns_nothing_and_shows_no_ask() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_local::record_coordinator(&data, "proj", "coord", true);
+    afk_snapshot_at(&data, "away000000000001", true, 0);
+    let mut spawns = Spawns::default();
+    for (entrypoint, wake_claim) in [(Some("sdk-cli"), None), (Some("cli"), Some("0"))] {
+        let seen = on_prompt_env(&data, "coord", ".", entrypoint, wake_claim, &mut spawns);
+        assert!(
+            seen.headless && !seen.explicit_return && seen.lines.is_empty() && seen.ask.is_none(),
+            "{entrypoint:?} {wake_claim:?}"
+        );
+    }
+    assert!(spawns.0.is_empty() && spawns.1.is_empty());
+}
+
+#[test]
+fn dot_return_opt_out_makes_a_lone_dot_an_ordinary_return() {
+    let root = temp();
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    let mut spawns = Spawns::default();
+    let seen = on_prompt_env_dot(
+        &data,
+        "s1",
+        ".",
+        Some("cli"),
+        None,
+        Some(" 0 "),
+        &mut spawns,
+    );
+    assert!(
+        !seen.explicit_return && seen.spawned,
+        "opted out: the dot is a may-be-back"
+    );
+    assert_eq!(spawns.0.len(), 1);
+    assert!(spawns.1.is_empty());
+    // Unset keeps the convention, in a fresh period.
+    afk_snapshot_at(&data, "away000000000002", false, 0);
+    let seen = on_prompt(&data, "s1", ".", &mut spawns);
+    assert!(seen.explicit_return && spawns.1.len() == 1);
+}
+
+#[test]
+fn a_failed_back_dot_spawn_leaves_the_period_open_for_the_next_dot() {
+    struct Failing;
+    impl MaybeBackSpawner for Failing {
+        fn spawn(&mut self, _: &str, _: &str, _: &str, _: &str) -> std::io::Result<()> {
+            Err(std::io::Error::other("no"))
+        }
+        // `spawn_back_dot` keeps the trait default: a refusal.
+    }
+    let root = temp();
+    let data = root.path().join("data");
+    afk_snapshot_at(&data, "away000000000001", false, 0);
+    let seen = on_prompt(&data, "s1", ".", &mut Failing);
+    assert!(!seen.explicit_return && seen.lines.is_empty());
+    assert!(on_prompt(&data, "s1", ".", &mut Spawns::default()).explicit_return);
+}
+
+#[test]
 fn the_may_be_back_line_is_exact_with_known_and_unknown_counts() {
     let root = temp();
     let data = root.path().join("data");
@@ -1004,6 +1134,7 @@ fn the_project_is_never_resolved_on_a_non_spawning_prompt() {
                 harness: "claude-code",
                 entrypoint: Some("cli"),
                 wake_claim: None,
+                dot_return: None,
             },
             || {
                 calls.set(calls.get() + 1);
@@ -1152,15 +1283,15 @@ fn run_seam_env(
     out
 }
 
-/// The detached child's own `afk` usage rows for `maybe-back`, waiting until `want` finished.
-fn maybe_back_children(root: &Path, want: usize) -> usize {
+/// The detached child's own `afk` usage rows for one verb, waiting until `want` finished.
+fn afk_children(root: &Path, verb: &str, want: usize) -> usize {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let db = rusqlite::Connection::open(root.join("cache/usage.db")).unwrap();
         let n: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM command_log WHERE command = 'afk' AND args_summary LIKE '%maybe-back%'",
-                [],
+                "SELECT COUNT(*) FROM command_log WHERE command = 'afk' AND args_summary LIKE ?",
+                [format!("%{verb}%")],
                 |r| r.get(0),
             )
             .unwrap();
@@ -1169,6 +1300,14 @@ fn maybe_back_children(root: &Path, want: usize) -> usize {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn maybe_back_children(root: &Path, want: usize) -> usize {
+    afk_children(root, "maybe-back", want)
+}
+
+fn back_dot_children(root: &Path, want: usize) -> usize {
+    afk_children(root, "back-dot", want)
 }
 
 fn presence_kinds(root: &Path) -> Vec<(String, Option<String>)> {
@@ -1241,6 +1380,74 @@ fn hook_remind_spawns_the_real_maybe_back_child_and_records_counts_only() {
         fields(&rows[2]),
         (json!("afk"), json!(1), json!(0), json!(0))
     );
+}
+
+#[test]
+fn hook_remind_a_lone_dot_spawns_the_real_back_dot_child_and_records_counts_only() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    fs::create_dir_all(root.path().join("data")).unwrap();
+    fs::write(
+        root.path().join("data/turso-memory.json"),
+        json!({"url":"https://example.test","token":"test"}).to_string(),
+    )
+    .unwrap();
+    run_seam(root.path(), &["afk", "on", "--quote", "gone"], "");
+    let stdin =
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"s1","cwd":repo,"prompt":"."})
+            .to_string();
+    let hook = ["hook-remind", "--harness", "claude-code"];
+    let first = run_seam(root.path(), &hook, &stdin);
+    let text = context(&first).expect("the explicit-return line");
+    assert!(
+        text.contains("supervisor explicit return (.): guarded afk-off requested"),
+        "{text}"
+    );
+    assert_eq!(back_dot_children(root.path(), 1), 1);
+    assert_eq!(
+        maybe_back_children(root.path(), 0),
+        0,
+        "no maybe-back for a dot"
+    );
+    // sha256(".").
+    let dot_sha = "cdb4ee2aea69cc6a83331bbe96dc2caa9a299d21329efb0336fc02a82e1839a8";
+    assert_eq!(
+        presence_kinds(root.path()),
+        vec![
+            ("away".to_string(), None),
+            ("back".to_string(), Some(dot_sha.to_string())),
+        ]
+    );
+    let db = rusqlite::Connection::open(root.path().join("presence.db")).unwrap();
+    let quote: String = db
+        .query_row(
+            "SELECT quote FROM supervisor_presence WHERE kind = 'back'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(quote, ".");
+    let rows = outcomes(root.path());
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (
+            last["afk_state"].clone(),
+            last["afk_prefixed"].clone(),
+            last["afk_headless"].clone(),
+            last["afk_maybe_back_spawned"].clone(),
+            last["afk_explicit_return"].clone(),
+        ),
+        (json!("afk"), json!(0), json!(0), json!(0), json!(1))
+    );
+    assert!(
+        !last.to_string().contains(dot_sha),
+        "row leaks the sha: {last}"
+    );
+    // The verb refreshed the snapshot to present: a second `.` spawns nothing.
+    let second = run_seam(root.path(), &hook, &stdin);
+    assert!(second.stdout.is_empty(), "{second:?}");
+    assert_eq!(back_dot_children(root.path(), 1), 1);
+    assert_eq!(presence_kinds(root.path()).len(), 2);
 }
 
 #[test]

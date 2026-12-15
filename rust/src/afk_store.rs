@@ -446,6 +446,90 @@ pub fn maybe_back(
     maybe_back_with(&open_ledger()?, session, harness, prompt_sha256, away_id)
 }
 
+/// What a `back-dot` call did. `period_over`: the newest state event is no longer the away
+/// the caller carried (already back, or a newer period began), so this call wrote no
+/// `back` of its own — or, on the read-back, a new period began after this call's `back`
+/// landed. `wrote`: this period's deterministic `back` row was not already in the read
+/// the call started from.
+#[derive(Clone, Debug)]
+pub struct BackDotResult {
+    pub status: Status,
+    pub period_over: bool,
+    pub wrote: bool,
+}
+
+/// Record the guarded `back` for a lone `.` prompt (#27, written by the hook's detached
+/// child): the prompt's sha256 and the quote `.`, never any other text. Mirrors
+/// [`maybe_back_with`]'s period guard: the record lands only when the newest state event
+/// in this same read is still the carried `away` — a delayed child of a finished period
+/// writes nothing and clears no new period. Once per AFK period across every machine:
+/// the id comes from the `away` alone ([`afk::back_dot_id`]), so a concurrent writer's
+/// row collides on `INSERT OR IGNORE` and affected 0 is success — one row. The write
+/// is read back before success is reported: while the same period still reads AFK the
+/// outcome is `OutcomeUnknown` for the deterministic id (retryable by id), never a
+/// reported success.
+pub fn back_for_period_with(
+    ledger: &Ledger,
+    session: Option<&str>,
+    harness: Option<&str>,
+    prompt_sha256: &str,
+    away_id: &str,
+) -> Result<BackDotResult, LedgerError> {
+    let (current, prior) = load(ledger).map_err(not_recorded)?;
+    if current.away_id.as_deref() != Some(away_id) {
+        return Ok(BackDotResult {
+            status: current,
+            period_over: true,
+            wrote: false,
+        });
+    }
+    let at_ns = stamp(&prior)?;
+    let mut event = new_event(
+        EventKind::Back,
+        ".",
+        at_ns,
+        clean_session(session),
+        harness.map(str::to_string),
+    );
+    event.id = afk::back_dot_id(away_id);
+    event.quote = Some(".".to_string());
+    event.prompt_sha256 = Some(prompt_sha256.to_string());
+    let already = prior.iter().any(|e| e.id == event.id);
+    write_event(ledger, &event, true)?;
+    // Read back before reporting success: a stamp that did not become the newest state
+    // (a clock too far ahead to floor, say) must not read as a return. A newer `away`
+    // in the read-back is a new period that began after this `back` landed, not a failure.
+    let (after, _) = load(ledger).map_err(|error| match error {
+        LedgerError::Remote(kind) => LedgerError::OutcomeUnknown {
+            id: event.id.clone(),
+            key: None,
+            kind,
+        },
+        other => other,
+    })?;
+    if after.afk && after.away_id.as_deref() == Some(away_id) {
+        return Err(LedgerError::OutcomeUnknown {
+            id: event.id.clone(),
+            key: None,
+            kind: crate::remote::ErrorKind::Sql,
+        });
+    }
+    Ok(BackDotResult {
+        period_over: after.afk,
+        status: after,
+        wrote: !already,
+    })
+}
+
+pub fn back_for_period(
+    session: Option<&str>,
+    harness: Option<&str>,
+    prompt_sha256: &str,
+    away_id: &str,
+) -> Result<BackDotResult, LedgerError> {
+    back_for_period_with(&open_ledger()?, session, harness, prompt_sha256, away_id)
+}
+
 #[cfg(test)]
 mod stamp_tests {
     use super::*;

@@ -104,6 +104,7 @@ fn usage_value() -> Value {
         "env": {
             "CORT_CACHE_DIR": "where indexes live (default ~/.cache/cortex-ng)",
             "CORT_ZONEIN_BOARD_TIMEOUT_MS": "board call timeout in milliseconds (default 4000; unset, invalid or 0 uses default; capped by wake's remaining deadline, manual calls at 10000)",
+            "CORT_AFK_DOT_RETURN": "set to 0 to opt out of the explicit `.` AFK return (a lone `.` then counts only as may-be-back)",
         },
         "note": "Commands read the project at the cwd unless they take a root argument.",
     })
@@ -150,7 +151,7 @@ fn afk_usage_value() -> Value {
     verbs_usage_value(
         AfkArgs::command(),
         "cort afk",
-        "`present` only means nobody recorded AFK: the supervisor may have forgotten `cort afk on`, and no agent infers it. AFK is one fleet-wide record in the shared memory database, not per project. `on` and `off` need --quote with the supervisor's own words (at most 280 bytes, never blank, no control characters, refused when it looks like a secret); --note on `on` takes the same text rules; --until takes the cort remind time grammar (YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM). status -f json answers {\"afk\":bool,\"since\":RFC3339|null,\"until\":RFC3339|null,\"note\":string|null,\"maybe_back_at\":RFC3339|null,\"overdue\":bool}.",
+        "`present` only means nobody recorded AFK: the supervisor may have forgotten `cort afk on`, and no agent infers it. AFK is one fleet-wide record in the shared memory database, not per project. `on` and `off` need --quote with the supervisor's own words (at most 280 bytes, never blank, no control characters, refused when it looks like a secret); --note on `on` takes the same text rules; --until takes the cort remind time grammar (YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM). status -f json answers {\"afk\":bool,\"since\":RFC3339|null,\"until\":RFC3339|null,\"note\":string|null,\"maybe_back_at\":RFC3339|null,\"overdue\":bool}. While AFK, an ordinary prompt only earns a `maybe_back`, but a prompt that is exactly `.` after trimming whitespace is the supervisor's explicit return: hook-remind spawns a detached `cort afk back-dot`, which records a guarded `back` (quote `.`, once per AFK period across machines, nothing when its period is over) and reads back afk=false before reporting success. Set CORT_AFK_DOT_RETURN=0 to opt out; a `.` then counts as an ordinary may-be-back prompt.",
     )
 }
 
@@ -594,7 +595,10 @@ fn render_emit(emit: &Emit) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
-    } else if emit.render_command == Some("afk-lean") {
+    } else if (emit.render_command == Some("afk-lean")
+        || emit.render_command == Some("afk-back-dot"))
+        && emit.format == Format::Lean
+    {
         emit.payload
             .get("lean")
             .and_then(Value::as_str)
@@ -1588,6 +1592,25 @@ enum AfkAction {
     /// Written by the prompt hook, not a verb to type: record that the supervisor may be back
     /// (the prompt's hash, never its text), once per AFK period. Never records `back`.
     MaybeBack {
+        #[arg(long)]
+        session: String,
+        /// The prompt's sha256, 64 hex characters.
+        #[arg(long = "prompt-sha256")]
+        prompt_sha256: String,
+        /// The away id the hook's snapshot saw: the record lands only while that away is
+        /// still the newest state event, else nothing is written (`period_over`).
+        #[arg(long = "away-id")]
+        away_id: String,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long, short = 'f')]
+        format: Option<String>,
+    },
+    /// Written by the prompt hook, not a verb to type: record the guarded `back` for the
+    /// supervisor's explicit `.` return (quote `.`, the prompt's hash never its text), once
+    /// per AFK period. Lands only while its away is still the newest state event, else
+    /// nothing is written (`period_over`).
+    BackDot {
         #[arg(long)]
         session: String,
         /// The prompt's sha256, 64 hex characters.
@@ -3326,6 +3349,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
         .unwrap_or("");
     let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
     let wake_claim = std::env::var("CORT_WAKE_CLAIM").ok();
+    let dot_return = std::env::var("CORT_AFK_DOT_RETURN").ok();
     let back = cort::afk_local::on_prompt(
         &cort::data_dir::data_dir(),
         &cort::afk_local::PromptInput {
@@ -3334,6 +3358,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
             harness: &harness,
             entrypoint: entrypoint.as_deref(),
             wake_claim: wake_claim.as_deref(),
+            dot_return: dot_return.as_deref(),
         },
         || {
             cort::memory_store::session_project_ids(&root)
@@ -3349,6 +3374,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
     row["afk_prefixed"] = json!(u8::from(back.prefixed));
     row["afk_headless"] = json!(u8::from(back.headless));
     row["afk_maybe_back_spawned"] = json!(u8::from(back.spawned));
+    row["afk_explicit_return"] = json!(u8::from(back.explicit_return));
     row["zoneout_nudged"] = json!(u8::from(nudge.is_some()));
     usage.args_summary = row.to_string();
     if let (Some(id), false) = (session_id, pick.keys.is_empty()) {
@@ -6526,6 +6552,37 @@ fn afk_refusal(error: cort::afk::Refusal) -> CortError {
     )
 }
 
+/// The shared `--session`/`--prompt-sha256`/`--away-id` validation of the two hook-written
+/// children (`maybe-back`, `back-dot`), in their own error codes. Returns the normalised
+/// session and the trimmed away id.
+fn afk_child_args(
+    session: &str,
+    prompt_sha256: &str,
+    away_id: &str,
+) -> Result<(String, String), CortError> {
+    let session = cort::handoff::normalize_identity("session", session)
+        .map_err(|message| CortError::new("afk_session", json!({ "message": message })))?;
+    if prompt_sha256.len() != 64 || !prompt_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CortError::new(
+            "afk_prompt_sha256",
+            json!({"message": "--prompt-sha256 is the prompt's sha256: 64 hex characters"}),
+        ));
+    }
+    let away_id = away_id.trim();
+    if away_id.is_empty()
+        || away_id.len() > 64
+        || !away_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CortError::new(
+            "afk_away_id",
+            json!({"message": "--away-id is the id of the away event the hook saw: non-empty, at most 64 letters, digits, '-' or '_'"}),
+        ));
+    }
+    Ok((session, away_id.to_string()))
+}
+
 fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     let a = AfkArgs::try_parse_from(args.iter())
         .map_err(|e| clap_fail("afk", args, &AfkArgs::command(), e))?;
@@ -6543,6 +6600,7 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
         AfkAction::Off { quote, format, .. } => ("off", quote.is_some(), false, format.as_deref()),
         AfkAction::Status { format } => ("status", false, false, format.as_deref()),
         AfkAction::MaybeBack { format, .. } => ("maybe-back", false, false, format.as_deref()),
+        AfkAction::BackDot { format, .. } => ("back-dot", false, false, format.as_deref()),
     };
     usage.args_summary = cort::afk::row_fields(verb, quoted, until_set, "error").to_string();
     let format = resolve_fmt(format_raw)?;
@@ -6550,6 +6608,7 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
     // store opens the ledger: an unconfigured machine answers them as itself.
     let session_default;
     let mut period_over = false;
+    let mut back_dot_wrote = false;
     let before_ns = cort::afk_snapshot::now_ns();
     let status = match a.action {
         AfkAction::On {
@@ -6611,36 +6670,36 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
             harness,
             format: _,
         } => {
-            let session = cort::handoff::normalize_identity("session", &session)
-                .map_err(|message| CortError::new("afk_session", json!({ "message": message })))?;
-            if prompt_sha256.len() != 64 || !prompt_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(CortError::new(
-                    "afk_prompt_sha256",
-                    json!({"message": "--prompt-sha256 is the prompt's sha256: 64 hex characters"}),
-                ));
-            }
-            let away_id = away_id.trim();
-            if away_id.is_empty()
-                || away_id.len() > 64
-                || !away_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return Err(CortError::new(
-                    "afk_away_id",
-                    json!({"message": "--away-id is the id of the away event the hook saw: non-empty, at most 64 letters, digits, '-' or '_'"}),
-                ));
-            }
+            let (session, away_id) = afk_child_args(&session, &prompt_sha256, &away_id)?;
             let written = cort::afk_store::maybe_back(
                 Some(&session),
                 harness.as_deref(),
                 &prompt_sha256,
-                away_id,
+                &away_id,
             )
             .map_err(afk_error)?;
             if written.period_over {
                 period_over = true;
             }
+            written.status
+        }
+        AfkAction::BackDot {
+            session,
+            prompt_sha256,
+            away_id,
+            harness,
+            format: _,
+        } => {
+            let (session, away_id) = afk_child_args(&session, &prompt_sha256, &away_id)?;
+            let written = cort::afk_store::back_for_period(
+                Some(&session),
+                harness.as_deref(),
+                &prompt_sha256,
+                &away_id,
+            )
+            .map_err(afk_error)?;
+            period_over = written.period_over;
+            back_dot_wrote = written.wrote;
             written.status
         }
     };
@@ -6674,8 +6733,15 @@ fn cmd_afk(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
         if period_over {
             payload["outcome"] = json!("period_over");
         }
+        if verb == "back-dot" {
+            payload["wrote"] = json!(back_dot_wrote);
+        }
         Ok(Emit {
-            render_command: Some("afk-status"),
+            render_command: Some(if verb == "back-dot" {
+                "afk-back-dot"
+            } else {
+                "afk-status"
+            }),
             format,
             payload,
         })

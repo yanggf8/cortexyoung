@@ -1288,6 +1288,22 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   (`open questions unknown` when no session-start recall has left the counts here). The child writes
   one `maybe_back` row per period, and nothing (`period_over`) when its away is no longer the newest
   state. A `maybe_back` changes no state: only `cort afk off --quote` ends the period.
+  - **Explicit return (`.`, #27):** a prompt that is exactly one halfwidth `.` after trimming
+    whitespace at both ends is the supervisor's agreed explicit return, stronger than any ordinary
+    text. It spawns a detached `cort afk back-dot --session <id> --prompt-sha256 <hash> --away-id <id>`
+    under its own once-per-period marker (`afk-back-dot/`), so a `maybe_back` already recorded this
+    period never latches it out, and prints `supervisor explicit return (.): guarded afk-off requested
+    for this period; verify with cort afk status` (no success claimed; the child is asynchronous). The
+    child writes a `back` row with quote `.` and the prompt's sha, session and harness under the
+    deterministic per-period id `back_dot_id(away_id)` — deduped across machines, so concurrent `.`s
+    land one row — only while its away is still the newest state event (a delayed child of a finished
+    period writes nothing and clears no new period), and reads back before reporting success: a
+    read-back that still shows the same period AFK is an explicit outcome-unknown for that id
+    (`memory_outcome_unknown`; check `cort afk status`), never a reported success. The coordinator's
+    "are you back?" ask is suppressed for an explicit prompt. Machine-prefixed, quoted and ordinary
+    text containing a dot never trigger it. `CORT_AFK_DOT_RETURN=0` opts out (a `.` then counts as an
+    ordinary may-be-back prompt). The hook still writes nothing itself; the detached child does the
+    one write, and dispatched runs never spawn it.
   - **Who asks:** session-start recall, `hook-wake` and `hook-remind` (not a read-only `cort wake`) add `supervisor may be back: ask once "are you
     back?"; ...` for the session that holds the project's `coordinator` lease (remembered in local
     `afk-coordinator/` files), at most once per period and session, marked as used only after the

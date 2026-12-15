@@ -169,3 +169,19 @@ the same eight keys (`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `
    `UserPromptSubmit` in the hook lines of this machine's dispatch logs, so nothing is claimed about it; the
    question counts come from the last session-start recall and have no age limit; `maybe-back` is not retried in
    the same period if its child cannot reach the database.
+
+## 12. Amendment (2026-12-15, issue #27): a lone `.` is an explicit return
+
+Owner-agreed signal-strength convention, amending §4/§10.1's "the hook only ever writes `maybe_back`":
+ordinary unprefixed text stays the weak signal (§4 unchanged), but a prompt that is exactly one halfwidth
+`.` after trimming both ends (`PromptKind::ExplicitReturn`) is the supervisor's explicit return. The hook
+still writes nothing itself and stays network-free; it spawns a detached `cort afk back-dot` under its own
+once-per-period marker, so an already-recorded `maybe_back` cannot latch it out, and suppresses the
+coordinator ask for that prompt. The child records a guarded `back` (quote `.`, prompt sha, session,
+harness) under the deterministic per-period id `back_dot_id(away_id)`: deduped across machines, landed
+only while its away is still the newest state event (`period_over` otherwise, clearing no new period),
+and read back before success is reported — still AFK for the same period after the write is an explicit
+`OutcomeUnknown` for that id, never a success. Machine-prefixed, quoted and ordinary text containing a
+dot never trigger it; a dispatched/headless run never spawns it. `CORT_AFK_DOT_RETURN=0` opts out (`.`
+falls back to the weak signal). Usage: the `back-dot` verb row mirrors `maybe-back`'s, and `hook-remind`
+adds `afk_explicit_return` (0/1) beside `afk_maybe_back_spawned`.

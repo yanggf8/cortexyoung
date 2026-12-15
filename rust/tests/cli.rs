@@ -352,7 +352,7 @@ fn help_for_one_command_answers_with_that_command_alone() {
     assert_eq!(keys(&["afk", "on", "--help"]), ["on"]);
     assert_eq!(
         keys(&["afk", "--help"]),
-        ["maybe-back", "off", "on", "status"]
+        ["back-dot", "maybe-back", "off", "on", "status"]
     );
     assert!(keys(&["memory", "nonsense", "--help"]).len() > 5);
     assert!(keys(&["--help"]).len() > 5);
@@ -406,6 +406,21 @@ fn afk_help_says_present_only_means_nobody_recorded_afk() {
         assert!(
             maybe_back.contains(needle),
             "{needle} missing from {maybe_back}"
+        );
+    }
+    // The back-dot child (#27) carries the same period id, and the long help documents
+    // the `.` convention and its opt-out.
+    let back_dot = help["commands"]["back-dot"].as_str().unwrap();
+    for needle in ["cort afk back-dot", "--away-id", "--prompt-sha256"] {
+        assert!(
+            back_dot.contains(needle),
+            "{needle} missing from {back_dot}"
+        );
+    }
+    for needle in ["exactly `.`", "CORT_AFK_DOT_RETURN=0", "back-dot"] {
+        assert!(
+            help["note"].as_str().unwrap().contains(needle),
+            "{needle} missing from afk help note: {help}"
         );
     }
     let all = payload(&run_cort(&["--help"], &cwd, &cache));

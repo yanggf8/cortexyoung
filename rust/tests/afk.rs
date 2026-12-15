@@ -664,6 +664,170 @@ fn store_maybe_back_dedupes_in_the_database_by_the_away_id() {
     assert!(status.maybe_back_at.is_some(), "{status:?}");
 }
 
+/// Count rows by a literal id, the way `Fixture::count` counts by kind.
+fn count_id(fx: &Fixture, id: &str) -> i64 {
+    let rows = fx.query(&format!(
+        "SELECT COUNT(*) FROM supervisor_presence WHERE id = '{id}'"
+    ));
+    rows.first()
+        .and_then(|row| row.as_array())
+        .and_then(|cells| cells.first())
+        .and_then(|cell| cell["value"].as_str())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1)
+}
+
+#[test]
+fn store_back_dot_after_maybe_back_clears_the_period_and_reads_back_present() {
+    // #27: the weak signal recorded first never latches the explicit one out.
+    let fx = Fixture::new();
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    afk_store::maybe_back_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id).unwrap();
+    assert_eq!(fx.count("maybe_back"), 1);
+
+    let written =
+        afk_store::back_for_period_with(&fx.ledger, Some("s1"), Some("codex"), "def456", &away_id)
+            .unwrap();
+    assert!(!written.period_over && written.wrote);
+    assert!(!written.status.afk, "{:?}", written.status);
+    // The success read back agrees: the fleet reads present, not just this call.
+    assert!(!afk_store::status_with(&fx.ledger).unwrap().afk);
+    assert_eq!(fx.count("back"), 1);
+    // Quote, session, harness and prompt sha are preserved on the one row.
+    let rows = fx.query(
+        "SELECT id, quote, session, harness, prompt_sha256 \
+         FROM supervisor_presence WHERE kind = 'back'",
+    );
+    let cells: Vec<String> = rows[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cell| cell["value"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        cells,
+        vec![
+            afk::back_dot_id(&away_id),
+            ".".to_string(),
+            "s1".to_string(),
+            "codex".to_string(),
+            "def456".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn store_back_dot_duplicate_is_one_row_across_machines() {
+    // Another machine's `.` landed the deterministic row first (stamped after
+    // the away, as a real writer's is): this call writes nothing more, and the
+    // period reads present with exactly one `back` row.
+    let fx = Fixture::new();
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    let first =
+        afk_store::back_for_period_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id)
+            .unwrap();
+    assert!(first.wrote && !first.status.afk);
+    let again = afk_store::back_for_period_with(
+        &fx.ledger,
+        Some("s2"),
+        Some("claude-code"),
+        "def456",
+        &away_id,
+    )
+    .unwrap();
+    assert!(again.period_over && !again.wrote && !again.status.afk);
+    assert_eq!(fx.count("back"), 1);
+    assert_eq!(count_id(&fx, &afk::back_dot_id(&away_id)), 1);
+}
+
+#[test]
+fn store_back_dot_read_back_still_afk_is_outcome_unknown_for_the_period_id() {
+    // Acceptance: success is never reported while the read-back still reads AFK for the
+    // same period. A newest away stamped past the 10-minute skew cap cannot be floored,
+    // so the `back` lands stamped now — older than that away — and the read-back still
+    // folds AFK: an explicit OutcomeUnknown naming the deterministic id (retryable by id;
+    // the retry dedupes on the same id).
+    let fx = Fixture::new();
+    afk_store::status_with(&fx.ledger).unwrap(); // creates the table
+    fx.insert_row("a-future", "away", FUTURE_NS);
+    let error = afk_store::back_for_period_with(
+        &fx.ledger,
+        Some("s1"),
+        Some("codex"),
+        "abc123",
+        "a-future",
+    )
+    .unwrap_err();
+    match &error {
+        LedgerError::OutcomeUnknown { id, .. } => {
+            assert_eq!(id, &afk::back_dot_id("a-future"), "{error:?}");
+        }
+        other => panic!("expected OutcomeUnknown, got {other:?}"),
+    }
+    assert_eq!(
+        fx.count("back"),
+        1,
+        "the write landed; only its effect is unread"
+    );
+}
+
+#[test]
+fn store_back_dot_while_present_and_after_back_writes_nothing() {
+    let fx = Fixture::new();
+    let written = afk_store::back_for_period_with(
+        &fx.ledger,
+        Some("s1"),
+        Some("codex"),
+        "abc123",
+        "away000000000001",
+    )
+    .unwrap();
+    assert!(written.period_over && !written.wrote && !written.status.afk);
+    assert_eq!(fx.count("back"), 0);
+
+    // Already back by `off`: a late `.` for that period writes nothing either.
+    let on = afk_store::on_with(&fx.ledger, "out", None, None, None, None).unwrap();
+    let away_id = on.away_id.clone().unwrap();
+    afk_store::off_with(&fx.ledger, "back", None, None).unwrap();
+    let written =
+        afk_store::back_for_period_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_id)
+            .unwrap();
+    assert!(written.period_over && !written.status.afk);
+    assert_eq!(count_id(&fx, &afk::back_dot_id(&away_id)), 0);
+}
+
+#[test]
+fn store_a_delayed_back_dot_of_period_a_does_not_clear_period_b() {
+    let fx = Fixture::new();
+    let a = afk_store::on_with(&fx.ledger, "out a", None, None, None, None).unwrap();
+    let away_a = a.away_id.clone().unwrap();
+    afk_store::off_with(&fx.ledger, "back", None, None).unwrap();
+    let b = afk_store::on_with(&fx.ledger, "out b", None, None, None, None).unwrap();
+    let away_b = b.away_id.clone().unwrap();
+    assert_ne!(away_a, away_b);
+
+    let stale =
+        afk_store::back_for_period_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_a)
+            .unwrap();
+    assert!(stale.period_over && !stale.wrote);
+    assert!(
+        stale.status.afk,
+        "period B is untouched: {:?}",
+        stale.status
+    );
+    assert_eq!(stale.status.away_id.as_deref(), Some(away_b.as_str()));
+    assert_eq!(count_id(&fx, &afk::back_dot_id(&away_a)), 0);
+
+    // B's own `.` still clears B.
+    let fresh =
+        afk_store::back_for_period_with(&fx.ledger, Some("s1"), Some("codex"), "abc123", &away_b)
+            .unwrap();
+    assert!(!fresh.period_over && fresh.wrote && !fresh.status.afk);
+    assert_eq!(count_id(&fx, &afk::back_dot_id(&away_b)), 1);
+}
+
 #[test]
 fn store_corrupt_until_ns_is_an_error_not_no_time_given() {
     let fx = Fixture::new();
@@ -1495,6 +1659,45 @@ fn typed_text_is_a_return_and_empty_text_never_is() {
     assert_eq!(afk::return_kind(" \n\t "), PromptKind::NoText);
 }
 
+#[test]
+fn a_lone_halfwidth_dot_is_an_explicit_return_and_nothing_like_it_is() {
+    use afk::PromptKind;
+    // #27: trimmed at both ends, exactly one halfwidth full stop.
+    for text in [".", " . ", "\t.\n", "  .  "] {
+        assert_eq!(
+            afk::return_kind(text),
+            PromptKind::ExplicitReturn,
+            "{text:?}"
+        );
+    }
+    // Near misses stay ordinary returns: doubled, punctuated, fullwidth,
+    // trailing text, and a quoted dot.
+    for text in ["..", ".?", "。.", "x.", ". x", "> .", "I am back."] {
+        assert_eq!(afk::return_kind(text), PromptKind::Return, "{text:?}");
+    }
+    // A wrapped or machine-prefixed dot is never explicit.
+    for text in [
+        "[NUC wake] .",
+        "[claudecat wake] .",
+        "<task-notification>\n.",
+        "/loop .",
+    ] {
+        assert_eq!(afk::return_kind(text), PromptKind::NotAReturn, "{text:?}");
+    }
+    assert_eq!(afk::return_kind(""), PromptKind::NoText);
+    assert_eq!(afk::return_kind("  \n "), PromptKind::NoText);
+    // The period ids are namespaced apart from each other.
+    assert_ne!(
+        afk::back_dot_id("away000000000001"),
+        afk::maybe_back_id("away000000000001")
+    );
+    assert_eq!(
+        afk::back_dot_id("away000000000001"),
+        afk::back_dot_id("away000000000001"),
+        "derived from the away alone: every machine derives the same id"
+    );
+}
+
 // ---- a3: the snapshot is ordered by the newest state event first ----
 
 fn away_then_back(away_at: i128, back_at: Option<i128>, maybe_at: Option<i128>) -> Status {
@@ -1838,4 +2041,185 @@ fn cli_maybe_back_from_a_previous_period_is_period_over_and_writes_nothing() {
         bin.db_rows("SELECT kind FROM supervisor_presence WHERE kind = 'maybe_back'"),
         vec![vec!["maybe_back".to_string()]]
     );
+}
+
+// ---- a3/#27: `cort afk back-dot` ----
+
+#[test]
+fn cli_back_dot_records_guarded_back_once_even_after_maybe_back() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    let away_id = away_id_of(&bin);
+    // The weak signal landed first, as in the issue's reproduction.
+    bin.ok_json(&[
+        "afk",
+        "maybe-back",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_id,
+    ]);
+    let args = [
+        "afk",
+        "back-dot",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_id,
+    ];
+    let first = bin.ok_json(&args);
+    assert_eq!(first["afk"], json!(false), "{first}");
+    assert_eq!(first["wrote"], json!(true), "{first}");
+    assert!(first.get("outcome").is_none(), "{first}");
+    assert!(
+        !known(&bin.data).afk,
+        "the snapshot the verb refreshed reads present"
+    );
+    assert_eq!(
+        bin.db_rows(
+            "SELECT quote, session, prompt_sha256 FROM supervisor_presence WHERE kind = 'back'"
+        ),
+        vec![vec![".".to_string(), "s1".to_string(), SHA.to_string()]]
+    );
+    assert_eq!(
+        bin.rows().last().unwrap(),
+        &json!({"v":1,"verb":"back-dot","quoted":false,"until_set":false,"outcome":"ok"})
+    );
+    // A second machine's duplicate `.` for the same period writes nothing more.
+    let again = bin.ok_json(&args);
+    assert_eq!(again["outcome"], json!("period_over"), "{again}");
+    assert_eq!(again["wrote"], json!(false), "{again}");
+    assert_eq!(again["afk"], json!(false), "{again}");
+    assert_eq!(
+        bin.db_rows("SELECT id FROM supervisor_presence WHERE kind = 'back'"),
+        vec![vec![afk::back_dot_id(&away_id)]]
+    );
+
+    // Lean agrees: present, and a period_over prefix for the already-back period.
+    bin.ok_json(&["afk", "on", "--quote", "away again"]);
+    let away2 = away_id_of(&bin);
+    let out = bin.run(
+        &[
+            "afk",
+            "back-dot",
+            "--session",
+            "s1",
+            "--prompt-sha256",
+            SHA,
+            "--away-id",
+            &away2,
+            "-f",
+            "lean",
+        ],
+        true,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "supervisor: present (nobody recorded AFK)\n"
+    );
+}
+
+#[test]
+fn cli_back_dot_from_a_previous_period_is_period_over_and_writes_nothing() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away a"]);
+    let away_a = away_id_of(&bin);
+    bin.ok_json(&["afk", "off", "--quote", "back"]);
+    bin.ok_json(&["afk", "on", "--quote", "away b"]);
+    let away_b = away_id_of(&bin);
+    assert_ne!(away_a, away_b);
+
+    let stale = bin.ok_json(&[
+        "afk",
+        "back-dot",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_a,
+    ]);
+    assert_eq!(stale["outcome"], json!("period_over"), "{stale}");
+    assert_eq!(stale["wrote"], json!(false), "{stale}");
+    assert_eq!(stale["afk"], json!(true), "{stale}");
+    assert_eq!(
+        bin.db_rows(&format!(
+            "SELECT id FROM supervisor_presence WHERE id = '{}'",
+            afk::back_dot_id(&away_a)
+        )),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        bin.rows().last().unwrap(),
+        &json!({"v":1,"verb":"back-dot","quoted":false,"until_set":false,"outcome":"period_over"})
+    );
+
+    let fresh = bin.ok_json(&[
+        "afk",
+        "back-dot",
+        "--session",
+        "s1",
+        "--prompt-sha256",
+        SHA,
+        "--away-id",
+        &away_b,
+    ]);
+    assert_eq!(fresh["afk"], json!(false), "{fresh}");
+    assert_eq!(fresh["wrote"], json!(true), "{fresh}");
+}
+
+#[test]
+fn cli_back_dot_refuses_a_bad_hash_session_or_away_id_and_writes_nothing() {
+    let bin = Bin::new(true);
+    bin.ok_json(&["afk", "on", "--quote", "away"]);
+    let error = bin.err_json(
+        &[
+            "afk",
+            "back-dot",
+            "--session",
+            "s1",
+            "--prompt-sha256",
+            "not-hex",
+            "--away-id",
+            "away000000000001",
+        ],
+        true,
+    );
+    assert_eq!(error["error"], json!("afk_prompt_sha256"), "{error}");
+    let error = bin.err_json(
+        &[
+            "afk",
+            "back-dot",
+            "--session",
+            "  ",
+            "--prompt-sha256",
+            SHA,
+            "--away-id",
+            "away000000000001",
+        ],
+        true,
+    );
+    assert_eq!(error["error"], json!("afk_session"), "{error}");
+    let error = bin.err_json(
+        &[
+            "afk",
+            "back-dot",
+            "--session",
+            "s1",
+            "--prompt-sha256",
+            SHA,
+            "--away-id",
+            "with space",
+        ],
+        true,
+    );
+    assert_eq!(error["error"], json!("afk_away_id"), "{error}");
+    assert!(bin
+        .db_rows("SELECT id FROM supervisor_presence WHERE kind = 'back'")
+        .is_empty());
 }
