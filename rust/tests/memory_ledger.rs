@@ -3254,8 +3254,9 @@ fn a_failing_use_write_still_returns_the_full_recall_and_counts_the_failure() {
     let f = Fixture::new();
     record_project(&f, "pk", "alpha projhit");
     record_global(&f, "gk", "alpha globhit").unwrap();
-    // Post 1 is the project search, post 2 the global search, post 3 the writer's pipeline.
-    f.arm(3, Action::Fail(503));
+    // Post 1 is the project search, post 2 its score read, post 3 the global search, post 4
+    // its score read, post 5 the writer's pipeline (2c §4.2 as amended 2026-12-15).
+    f.arm(5, Action::Fail(503));
     let report = counted(&f, "alpha", &[], false, false);
     assert_eq!(report.value["hits"].as_array().unwrap().len(), 2);
     assert_eq!(report.global_hits, 1);

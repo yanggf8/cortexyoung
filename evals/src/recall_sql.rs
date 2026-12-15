@@ -10,7 +10,10 @@
 //! It compares the selection (ids in order and the partial flag), not the rendered recall output.
 //! Hidden entries are left out on both sides, as a plain `recall` leaves them out. Both reads
 //! create any of the five memory tables that are missing (`CREATE TABLE IF NOT EXISTS`) and write
-//! nothing else.
+//! nothing else. Since 2c A4 (2026-12-15) both selectors are the scored variants when the report
+//! threads one `project_strength_scores` map per scope into both sides alike, so the replay
+//! grades the strength ordering shipped recall applies (§4.2); the map's own read is the
+//! harness's, outside the selectors' trips/rows accounting.
 //!
 //! The same replay runs a second time bound to `GLOBAL_PROJECT` (#20 t6): explicit recall merges
 //! global lessons through a second search trip over that pseudo-project, so the report carries
@@ -37,7 +40,9 @@
 //! §4.4) — and no statement-kind field joins the report on the success path.
 
 use crate::recall_hits::{queries, Found};
-use cort::memory_store::{select_search_with, select_whole_with, Ledger};
+use cort::memory_store::{
+    project_strength_scores, select_search_scored_with, select_whole_scored_with, Ledger,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -133,6 +138,12 @@ pub fn report(
     }
     let n = queries.len();
     let global = cort::memory_store::global_project();
+    // Explicit-recall strength ordering (2c §4.2 as amended 2026-12-15): one score map per
+    // scope, read once through the shipped bounded read, threaded identically into both
+    // selectors — the replay grades the ordering shipped recall applies, with no eval-side
+    // copy of the sort. A failed read degrades to all-zero scores on both sides alike.
+    let project_scores = project_strength_scores(ledger, project, now_ns);
+    let global_scores = project_strength_scores(ledger, global, now_ns);
     let mut groups: BTreeMap<&'static str, Group> = BTreeMap::new();
     let mut mismatches = Vec::new();
     let mut equal = 0u64;
@@ -157,12 +168,14 @@ pub fn report(
         };
         let group = group_of(query);
         let started = Instant::now();
-        let base = select_whole_with(ledger, project, query, false, &[], now_ns)
-            .map_err(|e| failed("baseline", e, equal))?;
+        let base =
+            select_whole_scored_with(ledger, project, query, false, &[], now_ns, &project_scores)
+                .map_err(|e| failed("baseline", e, equal))?;
         let baseline_ms = elapsed_ms(started);
         let started = Instant::now();
-        let got = select_search_with(ledger, project, query, false, &[], now_ns)
-            .map_err(|e| failed("replay", e, equal))?;
+        let got =
+            select_search_scored_with(ledger, project, query, false, &[], now_ns, &project_scores)
+                .map_err(|e| failed("replay", e, equal))?;
         let ms = elapsed_ms(started);
         let g = groups.entry(group).or_default();
         g.queries += 1;
@@ -187,13 +200,15 @@ pub fn report(
         // whose component is itself alone. Trips are counted per scope, so ≤2 holds for the
         // global search exactly as for the project search.
         let started = Instant::now();
-        let gbase = select_whole_with(ledger, global, query, false, &[], now_ns)
-            .map_err(|e| failed("global-baseline", e, equal))?;
+        let gbase =
+            select_whole_scored_with(ledger, global, query, false, &[], now_ns, &global_scores)
+                .map_err(|e| failed("global-baseline", e, equal))?;
         let gbaseline_ms = elapsed_ms(started);
         global_present |= gbase.rows > 0;
         let started = Instant::now();
-        let ggot = select_search_with(ledger, global, query, false, &[], now_ns)
-            .map_err(|e| failed("global-replay", e, equal))?;
+        let ggot =
+            select_search_scored_with(ledger, global, query, false, &[], now_ns, &global_scores)
+                .map_err(|e| failed("global-replay", e, equal))?;
         let gms = elapsed_ms(started);
         let g = global_groups.entry(group).or_default();
         g.queries += 1;
@@ -271,6 +286,7 @@ pub fn transcript_queries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cort::memory_store::{select_search_with, select_whole_with};
     use cort::remote::{Cell, RemoteDb, RemoteError, SqliteTransport, Transport};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -487,6 +503,51 @@ mod tests {
         ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
             self.tagged_pair(PROJECT, query, include_hidden, tags)
         }
+        /// Both scored selectors over `project` for one query (2c §4.2 as amended 2026-12-15):
+        /// one score map from the shipped bounded read, threaded into both sides alike.
+        fn scored_pair(
+            &self,
+            project: &str,
+            query: &str,
+        ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
+            let scores = project_strength_scores(&self.ledger, project, self.now);
+            let whole = select_whole_scored_with(
+                &self.ledger,
+                project,
+                query,
+                false,
+                &[],
+                self.now,
+                &scores,
+            )
+            .unwrap();
+            let search = select_search_scored_with(
+                &self.ledger,
+                project,
+                query,
+                false,
+                &[],
+                self.now,
+                &scores,
+            )
+            .unwrap();
+            (whole, search)
+        }
+        fn seed_use(&self, project: &str, entry: &str, days_ago: i128, kind: &str) {
+            self.db
+                .execute(
+                    "CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))",
+                    vec![],
+                )
+                .unwrap();
+            let day = cort::memory_tiers::utc_iso(self.now - days_ago * DAY)[..10].to_string();
+            self.db
+                .execute(
+                    &format!("INSERT OR IGNORE INTO project_memory_use VALUES ('{project}', '{entry}', '{day}', '{kind}')"),
+                    vec![],
+                )
+                .unwrap();
+        }
         fn report(&self, queries: &[&str]) -> Result<Value, String> {
             let queries: Vec<String> = queries.iter().map(|q| q.to_string()).collect();
             report(&self.ledger, PROJECT, &queries, 0, self.now)
@@ -576,6 +637,41 @@ mod tests {
         "split",
         "",
     ];
+
+    /// 2c §4.2 as amended 2026-12-15 (owner reversal of D4): both scored selectors rank the
+    /// seeded same-tier pair by strength and still agree with each other; the unscored pair
+    /// keeps the pre-amendment key order, so the flip is the score's doing, not a fixture quirk.
+    #[test]
+    fn scored_replay_ranks_by_strength_on_both_selectors() {
+        let f = fixture();
+        f.entry("aaa00001", "aaa-scored-key", "scoreneedle claim");
+        f.entry("zzz00001", "zzz-scored-key", "scoreneedle claim");
+        let (whole, _) = f.scored_pair(PROJECT, "scoreneedle");
+        assert_eq!(
+            whole.ids,
+            ["aaa00001", "zzz00001"],
+            "no use rows: today's order"
+        );
+        for days_ago in [1, 2, 3] {
+            f.seed_use(PROJECT, "zzz00001", days_ago, "use");
+        }
+        let (whole, search) = f.scored_pair(PROJECT, "scoreneedle");
+        assert_eq!(whole.ids, ["zzz00001", "aaa00001"], "{whole:?}");
+        assert_eq!(
+            (search.ids, search.partial),
+            (whole.ids, whole.partial),
+            "replay grades the shipped ordering"
+        );
+        assert!((1..=2).contains(&search.trips), "trips {}", search.trips);
+        // The transcript replay itself (scores threaded through `report`) still grades equal
+        // on this ledger, now under the scored ordering.
+        let report = f.report(&["scoreneedle"]).unwrap();
+        assert_eq!(report["equal"], 1, "{report}");
+        assert!(
+            report["mismatches"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+    }
 
     #[test]
     fn replay_equals_baseline_on_fixture() {
@@ -1314,7 +1410,9 @@ mod tests {
     fn a_refused_tree_statement_is_named_in_the_error() {
         let f = fixture();
         let queries = vec!["deploy".to_string()];
-        let ledger = f.tampered(1, Act::FailStep(7, "SQLITE_ERROR"));
+        // Requests 0-4 are the two scopes' score reads (2c §4.2 as amended; the project use
+        // read pays first-touch provisioning), 5 the baseline; request 6 is the replay's trip.
+        let ledger = f.tampered(6, Act::FailStep(7, "SQLITE_ERROR"));
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert_eq!(
             err,
@@ -1329,9 +1427,10 @@ mod tests {
         let f = fixture();
         seed_globals(&f);
         let queries = vec!["deploy".to_string()];
-        // Requests 0-1 are the project pair, 2 the global baseline; request 3 is the global
-        // replay's trip, whose step 6 is its stage 1.
-        let ledger = f.tampered(3, Act::FailStep(6, "SQLITE_ERROR"));
+        // Requests 0-5 are the two scopes' score reads (2c §4.2 as amended; seeded globals
+        // pay a global use read too), 6-7 the project pair, 8 the global baseline; request 9
+        // is the global replay's trip, whose step 6 is its stage 1.
+        let ledger = f.tampered(9, Act::FailStep(6, "SQLITE_ERROR"));
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert_eq!(
             err,
@@ -1344,14 +1443,15 @@ mod tests {
     #[test]
     fn a_ledger_changed_between_the_two_reads_is_one_mismatch() {
         let f = fixture();
-        // Request 1 is "zebra"'s baseline (one pipeline); the row lands before its replay, so
-        // only "zebra" sees the two sides disagree. Every later query reads it on both sides.
+        // Request 5 is "zebra"'s baseline (one pipeline; 0-4 are the scopes' score reads,
+        // 2c §4.2 as amended); the row lands before its replay, so only "zebra" sees the two
+        // sides disagree. Every later query reads it on both sides.
         let row = f.body("z1000001", "zebra", "zebra crossing", json!({}));
         let sql = format!(
             "INSERT INTO project_memory VALUES ('{PROJECT}', 'z1000001', '{}')",
             row.to_string().replace('\'', "''")
         );
-        let ledger = f.tampered(1, Act::Insert(sql));
+        let ledger = f.tampered(6, Act::Insert(sql));
         let queries: Vec<String> = ["zebra", "deploy", "rollout", "alpha beta"]
             .iter()
             .map(|q| q.to_string())
@@ -1378,14 +1478,17 @@ mod tests {
             .map(|q| q.to_string())
             .collect();
         // Each query takes four requests (project baseline and one-trip replay, then the same
-        // pair bound to `GLOBAL_PROJECT`: #20 t6), so the fifth request is "rollout"'s baseline.
-        let ledger = f.tampered(4, Act::Break);
+        // pair bound to `GLOBAL_PROJECT`: #20 t6), and requests 0-4 are the scopes' score
+        // reads (2c §4.2 as amended), so request 9 is "rollout"'s baseline.
+        let ledger = f.tampered(9, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert!(
             err.starts_with("query 2 of 3 \"rollout\": baseline failed after 1 equal: "),
             "{err}"
         );
-        let ledger = f.tampered(5, Act::Break);
+        // The first report provisioned the use table, so this one's score reads are 3 posts
+        // (0-2) and "rollout"'s replay is request 8.
+        let ledger = f.tampered(8, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert!(
             err.starts_with("query 2 of 3 \"rollout\": replay failed after 1 equal: "),
@@ -1397,9 +1500,10 @@ mod tests {
     fn a_refused_search_statement_is_named_in_the_error() {
         let f = fixture();
         let queries = vec!["deploy".to_string()];
-        // Request 0 is the baseline; request 1 the replay's trip, whose step 6 is the first
-        // query's stage 1 (BEGIN is step 0, then count, conflicts, screen, lifecycle, excluded).
-        let ledger = f.tampered(1, Act::FailStep(6, "SQLITE_ERROR"));
+        // Requests 0-4 are the scopes' score reads (2c §4.2 as amended), 5 the baseline;
+        // request 6 the replay's trip, whose step 6 is the first query's stage 1 (BEGIN is
+        // step 0, then count, conflicts, screen, lifecycle, excluded).
+        let ledger = f.tampered(6, Act::FailStep(6, "SQLITE_ERROR"));
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert_eq!(
             err,

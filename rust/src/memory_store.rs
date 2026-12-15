@@ -2611,6 +2611,45 @@ pub fn recall_with(root: &Path, query: &str, ledger: &Ledger) -> Result<MemoryRe
     recall_all_with(root, query, ledger, false)
 }
 
+/// Strength scores for explicit-recall ordering (2c §4.2 as amended 2026-12-15, owner
+/// reversal of D4): scores over `ids`' use rows, read bounded exactly as `list` reads them
+/// (`Ledger::read_use_rows`, entry-IN chunks over the candidate ids only — never a use-table
+/// scan) and computed by the one pure owner, `memory_strength`. A failed read degrades to an
+/// empty map — every candidate scores 0 and the ordering is today's, byte for byte — because
+/// recall must never fail on its score read (the §3 posture in its ordering form). An entry
+/// with no use rows is simply absent and reads as 0 at the sort site.
+fn strength_scores(ledger: &Ledger, ids: &[String], now_ns: i128) -> HashMap<String, f64> {
+    let Ok(raw) = ledger.read_use_rows(ids) else {
+        return HashMap::new();
+    };
+    let refs: Vec<crate::memory_strength::UseRow<'_>> = raw
+        .iter()
+        .map(|(entry, day, kind)| crate::memory_strength::UseRow { entry, day, kind })
+        .collect();
+    crate::memory_strength::score_entries(&refs, now_ns)
+        .by_entry
+        .into_iter()
+        .map(|(entry, scored)| (entry, scored.score))
+        .collect()
+}
+
+/// `strength_scores` over a whole project component's entries: the map the evals replay
+/// threads into both selectors (`select_whole_scored_with` / `select_search_scored_with`) so a
+/// replay grades the shipped ordering — the selector does no reading of its own, so its
+/// trips/rows account stays the search's. A failed component read degrades to an empty map,
+/// exactly as a failed score read does in shipped recall.
+pub fn project_strength_scores(
+    ledger: &Ledger,
+    project: &str,
+    now_ns: i128,
+) -> HashMap<String, f64> {
+    let Ok((data, _)) = ledger.read_with_lifecycle(project) else {
+        return HashMap::new();
+    };
+    let ids: Vec<String> = data.entries.iter().map(|entry| entry.id.clone()).collect();
+    strength_scores(ledger, &ids, now_ns)
+}
+
 /// The whole-ledger recall over the caller's project, with each hit's stored project beside
 /// it (for the hit writer's keying). `recall_whole_with`'s body, factored for `recall_all_with`.
 fn recall_whole_counted(
@@ -2627,7 +2666,15 @@ fn recall_whole_counted(
     let unreadable = read.rows.unreadable;
     let now_ns = crate::remind_store::now_ns()?;
     let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
-    let mut recall = memory::recall_ledger_view_in_tags(
+    // §4.2 as amended 2026-12-15: explicit recall ranks by strength below the term-match keys;
+    // candidates are this pool's entries (the whole read already holds them all).
+    let ids: Vec<String> = entries
+        .entries
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect();
+    let scores = strength_scores(ledger, &ids, now_ns);
+    let mut recall = memory::recall_ledger_view_in_tags_scored(
         root,
         query,
         &entries,
@@ -2638,6 +2685,7 @@ fn recall_whole_counted(
         None,
         memory::Haystack::KeyClaim,
         tag_filters,
+        Some(&scores),
     );
     decorate_hits(&mut recall, &entries, &view);
     if unreadable > 0 {
@@ -2686,6 +2734,7 @@ fn recall_all_internal(
         include_hidden,
         Haystack::KeyClaim,
         tag_filters,
+        true,
     ) {
         let omitted = global.omitted.first().copied().unwrap_or(0);
         if let Some(grec) = global.recalls.into_iter().next() {
@@ -2727,7 +2776,17 @@ fn recall_project_single(
             return recall_whole_counted(root, query, ledger, include_hidden, tag_filters)
         }
     };
-    let mut recall = memory::recall_ledger_view_in_tags(
+    // §4.2 as amended 2026-12-15: candidates are the searched pool's entries — only rows the
+    // search already returned are read for, and scores are taken before selection so the
+    // partial 5-cap is score-aware too.
+    let ids: Vec<String> = searched
+        .ledger
+        .entries
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect();
+    let scores = strength_scores(ledger, &ids, now_ns);
+    let mut recall = memory::recall_ledger_view_in_tags_scored(
         root,
         query,
         &searched.ledger,
@@ -2738,6 +2797,7 @@ fn recall_project_single(
         Some(&searched.conflicts),
         Haystack::KeyClaim,
         tag_filters,
+        Some(&scores),
     );
     let display = display_union(&searched);
     decorate_hits(&mut recall, &display, &searched.display_view);
@@ -2773,6 +2833,8 @@ struct GlobalMany {
 /// second `search_with` trip bound to `GLOBAL_PROJECT` (its component is itself alone), the
 /// whole-ledger read past the term cap or after a suspect screen. Any failure — SQL error,
 /// undecodable global row — is `None`, never an error: globals are an optional read here.
+/// `score_ordering` is the layer-2 content recall's (§4.2 as amended 2026-12-15): layer 1
+/// (`--keys`) passes false and its global group keeps today's order and cap.
 fn global_many(
     root: &Path,
     queries: &[String],
@@ -2780,12 +2842,13 @@ fn global_many(
     include_hidden: bool,
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
+    score_ordering: bool,
 ) -> Option<GlobalMany> {
     let global = global_project();
     let over_cap = queries
         .iter()
         .any(|q| q.split_whitespace().count() > memory_search::MAX_QUERY_TERMS);
-    let (raw, view) = if over_cap {
+    let (raw, view, scores) = if over_cap {
         let read = ledger.read_with_lifecycle_counted(global).ok()?;
         let entries = read.ledger;
         let present = !entries.entries.is_empty();
@@ -2793,10 +2856,20 @@ fn global_many(
         let now_ns = crate::remind_store::now_ns().ok()?;
         let view =
             crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
+        let scores = if score_ordering {
+            let ids: Vec<String> = entries
+                .entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect();
+            Some(strength_scores(ledger, &ids, now_ns))
+        } else {
+            None
+        };
         let recalls = queries
             .iter()
             .map(|q| {
-                memory::recall_ledger_view_in_tags(
+                memory::recall_ledger_view_in_tags_scored(
                     root,
                     q,
                     &entries,
@@ -2807,6 +2880,7 @@ fn global_many(
                     None,
                     haystack,
                     tag_filters,
+                    scores.as_ref(),
                 )
             })
             .collect::<Vec<_>>();
@@ -2814,7 +2888,7 @@ fn global_many(
         for recall in &mut recalls {
             decorate_hits(recall, &entries, &view);
         }
-        (recalls, view)
+        (recalls, view, scores)
     } else {
         let now_ns = crate::remind_store::now_ns().ok()?;
         let searched = match search_with(
@@ -2836,10 +2910,21 @@ fn global_many(
                 server_rows_read,
             } => whole_searched(ledger, global, now_ns, trips, server_rows_read).ok()?,
         };
+        let scores = if score_ordering {
+            let ids: Vec<String> = searched
+                .ledger
+                .entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect();
+            Some(strength_scores(ledger, &ids, now_ns))
+        } else {
+            None
+        };
         let recalls = queries
             .iter()
             .map(|q| {
-                memory::recall_ledger_view_in_tags(
+                memory::recall_ledger_view_in_tags_scored(
                     root,
                     q,
                     &searched.ledger,
@@ -2850,6 +2935,7 @@ fn global_many(
                     Some(&searched.conflicts),
                     haystack,
                     tag_filters,
+                    scores.as_ref(),
                 )
             })
             .collect::<Vec<_>>();
@@ -2859,12 +2945,12 @@ fn global_many(
             decorate_hits(recall, &display, &searched.display_view);
         }
         let view = searched.view.clone();
-        (recalls, view)
+        (recalls, view, scores)
     };
     let mut omitted = Vec::with_capacity(raw.len());
     let mut recalls = Vec::with_capacity(raw.len());
     for mut recall in raw {
-        omitted.push(cap_global_hits(&mut recall));
+        omitted.push(cap_global_hits(&mut recall, scores.as_ref()));
         recalls.push(recall);
     }
     Some(GlobalMany {
@@ -2878,7 +2964,25 @@ fn global_many(
 /// desc then id desc (SessionStart's order) and then displayed in key/id order; a partial
 /// selection keeps the partial ranking `select_terms` already capped it in. Every kept hit is
 /// labelled `scope: "global"` with its `origin_project`. Returns the omitted count.
-fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
+///
+/// Under explicit-recall score ordering (2c §4.2 as amended 2026-12-15) score desc sits above
+/// both tiebreak chains — the cap picks the top 5 by (score, recorded_at, id) and displays them
+/// by (score, key, id) — and with `scores` None or all-zero both chains are today's, so the
+/// kept set and their order are byte-identical to the pre-amendment cap.
+fn cap_global_hits(recall: &mut MemoryRecall, scores: Option<&HashMap<String, f64>>) -> usize {
+    let by_score = |a: &memory::MemoryHit, b: &memory::MemoryHit| {
+        scores
+            .and_then(|scores| scores.get(b.entry.id.as_str()))
+            .copied()
+            .unwrap_or(0.0)
+            .partial_cmp(
+                &scores
+                    .and_then(|scores| scores.get(a.entry.id.as_str()))
+                    .copied()
+                    .unwrap_or(0.0),
+            )
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
     for hit in &mut recall.hits {
         hit.scope = Some("global".into());
         hit.origin_project = hit.entry.origin_project.clone();
@@ -2899,16 +3003,14 @@ fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
     }
     let mut hits = std::mem::take(&mut recall.hits);
     hits.sort_by(|a, b| {
-        b.entry
-            .recorded_at
-            .cmp(&a.entry.recorded_at)
+        by_score(a, b)
+            .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
             .then(b.entry.id.cmp(&a.entry.id))
     });
     hits.truncate(CAP);
     hits.sort_by(|a, b| {
-        a.entry
-            .key
-            .cmp(&b.entry.key)
+        by_score(a, b)
+            .then(a.entry.key.cmp(&b.entry.key))
             .then(a.entry.id.cmp(&b.entry.id))
     });
     recall.hits = hits;
@@ -3378,12 +3480,15 @@ pub fn recalled_with(
         haystack,
         escalate_suspect,
         &[],
+        false,
     )
 }
 
 /// `recalled_with` under `--tag` filters (2b §4.2): the same search-and-view path, the
 /// filters threaded into its `SearchRequest` (so the trip's resend decision is tag-aware,
-/// §4.1.3) and into each query's pool cut.
+/// §4.1.3) and into each query's pool cut. `score_ordering` (2c §4.2 as amended 2026-12-15)
+/// is explicit layer-2 recall only — `recalled_with`'s wake callers pass false through the
+/// wrapper above and keep their order.
 #[allow(clippy::too_many_arguments)]
 fn recalled_with_tags(
     root: &Path,
@@ -3393,6 +3498,7 @@ fn recalled_with_tags(
     haystack: Haystack,
     escalate_suspect: bool,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
+    score_ordering: bool,
 ) -> Result<(Recalled, Option<Searched>), LedgerError> {
     let project = project(root)?;
     let now_ns = crate::remind_store::now_ns()?;
@@ -3424,10 +3530,23 @@ fn recalled_with_tags(
             whole_searched(ledger, &project, now_ns, trips, server_rows_read)?
         }
     };
+    // §4.2 as amended 2026-12-15: one bounded score read over the searched pool serves every
+    // query in the batch; a failed read degrades to all-zero scores inside `strength_scores`.
+    let scores = if score_ordering {
+        let ids: Vec<String> = searched
+            .ledger
+            .entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        Some(strength_scores(ledger, &ids, now_ns))
+    } else {
+        None
+    };
     let recalls = queries
         .iter()
         .map(|query| {
-            memory::recall_ledger_view_in_tags(
+            memory::recall_ledger_view_in_tags_scored(
                 root,
                 query,
                 &searched.ledger,
@@ -3438,6 +3557,7 @@ fn recalled_with_tags(
                 Some(&searched.conflicts),
                 haystack,
                 tag_filters,
+                scores.as_ref(),
             )
         })
         .collect();
@@ -3474,6 +3594,8 @@ fn recall_each(
         }
     }
     // Escalating, as recall always has: a suspect screen answers through the whole read.
+    // Score ordering rides the content haystack only (2c §4.2 as amended 2026-12-15): layer 1
+    // (`--keys`, `Haystack::Key`) keeps today's order.
     let (recalled, searched) = recalled_with_tags(
         root,
         queries,
@@ -3482,6 +3604,7 @@ fn recall_each(
         haystack,
         true,
         tag_filters,
+        matches!(haystack, Haystack::KeyClaim),
     )?;
     match recalled {
         Recalled::Hits(recalls) => Ok((
@@ -3615,6 +3738,7 @@ fn recall_many_internal(
         include_hidden,
         Haystack::KeyClaim,
         tag_filters,
+        true,
     ) {
         for (recall, (grec, omitted)) in recalls.iter_mut().zip(
             global
@@ -3688,6 +3812,7 @@ fn recall_keys_internal(
         include_hidden,
         Haystack::Key,
         tag_filters,
+        false,
     ) {
         global_view = Some(global.view.clone());
         for (recall, (grec, omitted)) in recalls.iter_mut().zip(
@@ -4338,13 +4463,15 @@ fn stage_projected(rows: &[Vec<Cell>]) -> Result<Vec<(String, String)>, LedgerEr
 }
 
 /// The ids and partial flag recall would print over `ledger`'s active entries, hidden ones left
-/// out unless `include_hidden`.
+/// out unless `include_hidden`. `scores` is explicit-recall strength ordering (2c §4.2 as
+/// amended 2026-12-15); `None` is the pre-amendment order.
 fn select_visible(
     query: &str,
     ledger: &MemoryLedger,
     view: &crate::memory_lifecycle::LifecycleView,
     include_hidden: bool,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
+    scores: Option<&HashMap<String, f64>>,
 ) -> (Vec<String>, bool) {
     let visible: Vec<MemoryEntry> = memory::active_entries(ledger)
         .into_iter()
@@ -4354,7 +4481,7 @@ fn select_visible(
         })
         .cloned()
         .collect();
-    memory::recall_selection_in(query, &visible, Haystack::KeyClaim)
+    memory::recall_selection_in_scored(query, &visible, Haystack::KeyClaim, scores)
 }
 
 /// One hit's 2b display decoration (2b t6, §4.4): what `decorate_hits` filled for the hit —
@@ -4456,6 +4583,42 @@ pub fn select_whole_with(
     tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
+    select_whole_impl(ledger, project, query, include_hidden, tags, now_ns, None)
+}
+
+/// `select_whole_with` under explicit-recall strength ordering (2c §4.2 as amended
+/// 2026-12-15): `scores` (from `project_strength_scores`) orders the selection exactly as
+/// shipped recall orders it. The selector reads nothing extra — the caller's score read is
+/// outside its trips/rows accounting, in the replay and in shipped recall alike.
+pub fn select_whole_scored_with(
+    ledger: &Ledger,
+    project: &str,
+    query: &str,
+    include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
+    now_ns: i128,
+    scores: &HashMap<String, f64>,
+) -> Result<Selection, LedgerError> {
+    select_whole_impl(
+        ledger,
+        project,
+        query,
+        include_hidden,
+        tags,
+        now_ns,
+        Some(scores),
+    )
+}
+
+fn select_whole_impl(
+    ledger: &Ledger,
+    project: &str,
+    query: &str,
+    include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
+    now_ns: i128,
+    scores: Option<&HashMap<String, f64>>,
+) -> Result<Selection, LedgerError> {
     let WholeRead {
         ledger: entries,
         rows,
@@ -4464,7 +4627,7 @@ pub fn select_whole_with(
         projects: _,
     } = ledger.read_with_lifecycle_counted(project)?;
     let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
-    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, tags);
+    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, tags, scores);
     let display = selection_display(&ids, &entries, &entries, &view);
     Ok(Selection {
         ids,
@@ -4487,8 +4650,43 @@ pub fn select_search_with(
     tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
+    select_search_impl(ledger, project, query, include_hidden, tags, now_ns, None)
+}
+
+/// `select_search_with` under explicit-recall strength ordering (2c §4.2 as amended
+/// 2026-12-15): the twin of `select_whole_scored_with` on the search path, suspect-screen
+/// fallback included (the whole read it falls back to is scored by the same map).
+pub fn select_search_scored_with(
+    ledger: &Ledger,
+    project: &str,
+    query: &str,
+    include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
+    now_ns: i128,
+    scores: &HashMap<String, f64>,
+) -> Result<Selection, LedgerError> {
+    select_search_impl(
+        ledger,
+        project,
+        query,
+        include_hidden,
+        tags,
+        now_ns,
+        Some(scores),
+    )
+}
+
+fn select_search_impl(
+    ledger: &Ledger,
+    project: &str,
+    query: &str,
+    include_hidden: bool,
+    tags: &[crate::memory_lifecycle::TagFilter],
+    now_ns: i128,
+    scores: Option<&HashMap<String, f64>>,
+) -> Result<Selection, LedgerError> {
     if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
-        return select_whole_with(ledger, project, query, include_hidden, tags, now_ns);
+        return select_whole_impl(ledger, project, query, include_hidden, tags, now_ns, scores);
     }
     let queries = [query.to_string()];
     let req = SearchRequest {
@@ -4504,7 +4702,8 @@ pub fn select_search_with(
             trips,
             server_rows_read,
         } => {
-            let whole = select_whole_with(ledger, project, query, include_hidden, tags, now_ns)?;
+            let whole =
+                select_whole_impl(ledger, project, query, include_hidden, tags, now_ns, scores)?;
             return Ok(Selection {
                 rows: rows + whole.rows,
                 trips: trips + whole.trips,
@@ -4519,6 +4718,7 @@ pub fn select_search_with(
         &searched.view,
         include_hidden,
         tags,
+        scores,
     );
     // 2b t6 (§4.4): the hits' decoration over the display fold (answer ∪ tree), through the
     // same `decorate_hits` recall ships — the replay grades what ships, tree rows included.

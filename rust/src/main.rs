@@ -117,7 +117,7 @@ fn memory_usage_value() -> Value {
     verbs_usage_value(
         MemoryArgs::command(),
         "cort memory",
-        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>. review enumerates the whole system (every enabled component, each entry once); the scores it and list show are display-only (score_basis=unmeasured) and enforce no threshold. Cite an entry you relied on with cort memory use <id8>.",
+        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>. review enumerates the whole system (every enabled component, each entry once); the scores it and list show are display-only (score_basis=unmeasured) and enforce no threshold; explicit recall ranks by the same scores below its term-match keys, but they filter nothing. Cite an entry you relied on with cort memory use <id8>.",
     )
 }
 

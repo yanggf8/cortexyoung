@@ -231,8 +231,14 @@ read. The memory lifecycle table (#11) is one more such optional read, dropped s
 review` is whole-system since 2c t4 — every enabled component folded once, a foreign
 component that fails to decode isolated in `unreadable_components` instead of aborting the
 queue, settling commands carrying `--project <stored-id>` or `--scope global` — and review's
-scores there and in `list` are display-only `score_basis=unmeasured` placeholders that rank,
-filter and order nothing, with candidacy time-due + activity-veto only and θ inert until the
+scores there and in `list` are display-only `score_basis=unmeasured` placeholders that filter
+nothing; since 2026-12-15 (2c A4, reversing D4) the same scores also order explicit layer-2
+recall below the term-match keys — tier, then matched terms, then score, then the old
+recorded_at/key/id tiebreaks, with the global ≤5 cap taken after ordering and a failed score
+read degrading to the old order — on these unmeasured constants by owner decision, while
+SessionStart, wake and layer-1 (`--keys`) ordering stay score-free. `score_basis=unmeasured`
+stays on displayed scores and the freeze gate governs constant values only, never ranking's
+existence. Candidacy remains time-due + activity-veto only and θ inert until the
 freeze gate (≥500 real `use` rows and ≥4 weeks since t2 landed 2026-12-14, not met before
 2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
 surface that reads the fold at once and returns only via `restore`. Since 2b the same fold carries

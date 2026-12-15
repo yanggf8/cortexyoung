@@ -9,8 +9,11 @@
 //! `time-due` vs `candidate` (a10).
 //!
 //! Every constant below is an UNMEASURED placeholder (spec §4.2/A3): until the §10 freeze on
-//! real post-t2 hit+use data, a score is display-only, carries `score_basis=unmeasured`, and
-//! candidacy is time-due + activity-veto only — no `THETA` is enforced anywhere.
+//! real post-t2 hit+use data, a score carries `score_basis=unmeasured` wherever it is shown,
+//! candidacy is time-due + activity-veto only — no `THETA` is enforced anywhere — and since
+//! the owner reversal of D4 (2026-12-15, spec §4.2) a score also orders explicit layer-2
+//! recall below the term-match keys. The freeze gate (#25) governs the constant values only;
+//! the recall ordering ships on these placeholders by owner decision.
 
 use crate::memory::MemoryEntry;
 use crate::memory_lifecycle::{EntryState, Kind, State};

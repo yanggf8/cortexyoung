@@ -1,7 +1,9 @@
 # Memory tiers phase 2c: use, strength and forgetting (issue #11)
 
 Status: draft, 2026-12-13; revised the same day after external review (5 BLOCK, 3 SHOULD on
-revision 1) and owner rulings A1–A3 recorded below and in §0. Implements phase 2c of
+revision 1) and owner rulings A1–A3 recorded below and in §0. **Amended 2026-12-15: owner
+ruling A4 reverses D4 — strength now ranks explicit recall (§4.2, §4.3, §14 D4); the freeze
+gate (#25) still governs constant values only.** Implements phase 2c of
 `2026-11-15-memory-tiers-phase2-design.md` (its §"2c: use and strength (sketch)", which this spec
 supersedes by reference) under the owner directive of 2026-12-13 below, on top of phase 1a
 (`2026-11-14-memory-tiers-phase1a-design.md`, shipped), phase 2a cloud search (shipped),
@@ -38,8 +40,18 @@ rule that a time budget (here: a decay constant) is measured before it is writte
   Byte cost is counted against the existing caps there.
 - **A3 — no threshold before data.** Candidacy stays **time-due-only** (plus the constant-free
   last-activity veto, §5.1) until post-t2 *real* hit+use data feeds t6; until the freeze,
-  strength is display-only with `score_basis=unmeasured`, JSON and `--lean` headers alike
-  (§4.2, §10). No ticket enforces θ=0.25 — or any θ — before t6's data exists.
+  strength is display-only in `review`/`list` with `score_basis=unmeasured`, JSON and
+  `--lean` headers alike (§4.2, §10; explicit-recall ranking joined it under A4 below, without
+  touching candidacy). No ticket enforces θ=0.25 — or any θ — before t6's data exists.
+- **A4 — D4 reversed: strength ranks explicit recall (2026-12-15).** Owner directive:
+  「make strength scores affect recall ranking」. Explicit layer-2 `cort memory recall`
+  (project group and global group separately, `--also` queries included) now orders by
+  strength **below** the term-match keys, exactly as pinned in §4.2 — on the current
+  unmeasured placeholder constants, by owner decision. SessionStart, wake related-memory,
+  layer-1 `--keys` and `list` ordering are unchanged and read no scores for ordering. The
+  freeze gate (#25) still governs the constant **values** (and θ in candidacy); it does not
+  re-litigate ranking's existence, and `score_basis=unmeasured` stays on every displayed
+  score until the freeze.
 
 ## 0. Scope
 
@@ -51,9 +63,10 @@ In scope:
 - **`--project <id>` on the lifecycle verbs** (§6.5): an explicit namespace binding so review's
   whole-system settling commands are runnable on third projects — the load path #20 §5.3's
   `--scope global` later adopts as sugar;
-- a **decayed strength score** (§4) computed client-side from use rows — display-only until the
-  §10 freeze (A3), thereafter review ordering and forgetting candidacy; deliberately **not**,
-  in any version of this phase, recall ranking;
+- a **decayed strength score** (§4) computed client-side from use rows — display-only in
+  `review`/`list` until the §10 freeze (A3), thereafter review ordering and forgetting
+  candidacy; and since A4 (2026-12-15) it also orders **explicit** recall below the
+  term-match keys (§4.2) — never SessionStart, wake or layer-1 ordering;
 - **decay and forgetting candidates** (§5): time-due entries (vetoed by fresh activity) appear
   once in a whole-system `cort memory review` queue, labelled with score and last use; the
   score<θ condition joins candidacy only at the freeze; never auto-deleted;
@@ -65,8 +78,11 @@ In scope:
 
 Not in scope:
 
-- **No recall-ranking change** (D4). SessionStart keeps 1a's order (due last, then newest) and
-  explicit recall keeps term-scored selection and caps. §4.3 argues why.
+- **No SessionStart / wake / layer-1 ranking change.** SessionStart keeps 1a's order (due
+  last, then newest), wake related-memory and `--keys` keep theirs, and no score is read in
+  the hook pipeline. Explicit layer-2 recall ordering **did** change under A4 (2026-12-15,
+  reversing D4) — §4.2 pins it and §4.3 records why the reversal is accepted with the loop
+  bounded.
 - **No strength propagation along 2b links** (D3). The tree carries parent/child only (the user's
   2026-11-14 decision, restated in 2b §0); a child's use does not credit its parent, and tag-mates
   share nothing. 2c does not pre-empt 2b either: 2b has not shipped, and nothing here needs it
@@ -354,9 +370,10 @@ per reader, stated once here:
 |---|---|---|
 | `cort memory review` (whole-system, §7) | required for the queue's candidacy and ordering | the whole-system read fails as a read failure (review is an explicit foreground command; §7.2's pipeline provisions then reads, so this is a genuine outage, not a fresh database) |
 | `cort memory list` (§12/t5) | the score columns | score fields absent, listed as `use_unreadable=<n>`; the list itself never fails for use rows |
-| SessionStart / explicit recall | **never sent** | — (the sketch's rule: "SessionStart never reads the use table"; recall writes `hit` rows but never reads them back) |
+| SessionStart | **never sent** | — (the sketch's rule: "SessionStart never reads the use table") |
+| explicit recall (since A4, 2026-12-15) | the score-ordering read (§4.2): candidate entries' rows only, entry-IN chunks over the searched/whole pool | score 0 for every candidate — recall degrades to the pre-A4 order and never fails on the score read |
 
-The SessionStart/recall row is the one to defend, because it creates the §5.1 divergence: the
+The SessionStart row is the one to defend, because it creates the §5.1 divergence: the
 fold labels `forgetting_candidate` on time alone everywhere it runs, while review's candidacy
 adds the score and last-use conditions. An entry used yesterday but recorded 70 days ago reads
 `forgetting_candidate` at SessionStart (sorts last, carries the `[forgetting_candidate]` suffix,
@@ -368,6 +385,9 @@ was the sketch's to make and it made the other choice for a reason that still ho
 runs inside a measured 12 s network deadline with a watchdog, and every statement in its pipeline
 is an optional read somebody must argue for; "the label is slightly early" is not that argument.
 §5.2 makes the divergence a documented term (`time-due` vs `candidate`) rather than a silent one.
+Explicit recall is the other row now (A4): a foreground command with no deadline pays one
+bounded candidate read per scope, and its failure posture above keeps recall itself
+independent of the score read — the sketch's SessionStart rule stands untouched there.
 
 ## 4. Strength score
 
@@ -404,7 +424,9 @@ constants §10 freezes:
 The placeholders are the sketch's numbers restated so the formula is concrete and testable; they
 are **not** findings. Owner ruling **A3** splits their career in two:
 
-- **Pre-freeze (t2–t6): score is display-only.** Every score the product prints carries
+- **Pre-freeze (t2–t6): score is display-only in `review`/`list` — and, since A4
+  (2026-12-15), an ordering key in explicit recall (§4.2 below); candidacy still never
+  consults it.** Every score the product prints carries
   `"score_basis": "unmeasured"` in JSON, and the `--lean` headers of `review` and `list`
   carry the token `score_basis=unmeasured` (appended exactly as `lifecycle_unreadable=<n>`
   is appended today, `lifecycle_store.rs:669-671` — the precedent for header tokens that ride
@@ -419,9 +441,11 @@ are **not** findings. Owner ruling **A3** splits their career in two:
   same change, and cites its measurement by date, machine, ledger and counts, the way the
   recall deadline's 12 s was derived and recorded (AGENTS.md, time-budget paragraph). If the
   real data cannot separate the constants — too few `use` rows, labels too thin — the honest
-  outcome is to **keep the markers permanently** and say so in docs and to the owner: score
-  stays display-only, candidacy stays time-due-only, forever, by recorded decision rather
-  than by drift. That fallback is a successful outcome of t6, not a failed ticket.
+  outcome is to **keep the markers permanently** and say so in docs and to the owner: candidacy
+  stays time-due-only forever, by recorded decision rather than by drift. (Explicit-recall
+  ranking is not part of that fallback: A4 shipped it on the placeholders, and the freeze
+  retunes its values without re-litigating its existence — §4.2.) That fallback is a
+  successful outcome of t6, not a failed ticket.
 
 One interplay the placeholders hide, stated here so §10 measures it rather than discovers it:
 once θ is live (§5.2), candidacy requires *both* last activity ≥ `W` days ago *and* score < θ.
@@ -432,33 +456,75 @@ complexity over time-due alone is a §10 question, answered with candidacy count
 on real rows, not assumed — and if it does not earn it, the freeze keeps candidacy time-due-only
 with score as an ordering/display signal, recorded as such.
 
-### 4.3 What the score is for in v1 — and the one thing it must not do
+**Explicit-recall ordering (A4, 2026-12-15 — the D4 reversal, pinned so spec and code cannot
+drift).** Owner directive: 「make strength scores affect recall ranking」. Scope: explicit
+layer-2 `cort memory recall` only — the project group, each `--also` query's own selection,
+and the global group (merged after the project hits as today) — never SessionStart, wake
+related-memory, layer-1 `--keys`, or `list`. The sort keys, in order:
 
-**Position: score feeds review ordering and forgetting candidacy only (both post-freeze, A3;
-pre-freeze it is display-only), and in no era does it rank recall. It does not rank recall,
-does not order SessionStart, and does not filter any read.** The sketch already said "SessionStart
-keeps 1a's order"; 2c extends the same restraint to explicit recall. Three reasons, in the order
-the repo weighs them:
+- **Tier dominates.** A selection is single-tier: the partial fallback runs only when no
+  entry matched every term, so no partial hit ever appears above a full-term hit in one
+  selection — score cannot promote a partial above a full, by construction.
+- **Full-term:** score desc, then the pre-A4 display tiebreaks key asc, id asc.
+- **Partial:** matched-terms count desc, then score desc, then the pre-A4 tiebreaks
+  recorded_at desc, id asc; the 5-cap truncates **after** this ordering (inside
+  `select_terms`), so cap membership is score-aware within the same matched count.
+- **Globals:** the same keys inside the global group, and the ≤5 cap picks after ordering —
+  cap selection by score desc, recorded_at desc, id desc; kept globals display by score desc,
+  key asc, id asc. (The cap's recorded_at/id chain is the pre-A4 cap chain with score inserted
+  above it; the display chain is likewise the pre-A4 key/id chain with score above it.)
+- **Score source and degradation.** Scores are `memory_strength::strength` over decoded use
+  rows for candidate entries only — entry-IN chunks over the searched/whole pool ids, one
+  bounded read per scope, computed at the recall's own `now` — never a whole-table scan. An
+  entry with no use rows scores 0; a failed score read scores every candidate 0. Either way
+  the resulting order is **byte-identical to the pre-A4 order** (existing suites pin this):
+  score sits immediately below every term-match quality key and immediately above every
+  recency/id tiebreak, and nowhere else.
+- **Emission unchanged.** Hit rows are written for exactly the surfaced entries, under
+  §2.3's rules, after this ordering — ranking changes prominence, not the write set's rules.
+- **Constants.** Ranking ships on the placeholder constants above by owner decision (A4);
+  `score_basis=unmeasured` stays on scores displayed in `review`/`list`, and the freeze
+  gate (#25) governs the constant values (H, weights, θ) only — a retune at the freeze
+  changes magnitudes, never re-opens whether score may rank explicit recall.
 
-1. **The self-reinforcement loop (§2.1).** The moment score ranks surfacing, surfaced entries get
-   hit and used more, score higher, and surface more — the rich-get-richer loop the shown/cited
-   split exists to break. With ranking untouched, surfacing frequency is independent of score
-   in v1, and strength remains a pure record of agent-asserted relevance. (If a future phase
-   wants score-aware SessionStart ordering, it must first show with measure data that the loop
-   is controlled — e.g. `use`-channel dominance over `hit` — not assert it.)
-2. **Score is an unmeasured placeholder until §10.** Letting it reorder the cold-start list —
-   the highest-stakes surface in the product — on invented constants would be exactly the
-   tuning-against-intuition the time-budget rule forbids. Review is the safe proving ground:
-   a human-or-agent queue where ordering is advice, candidacy is inspectable, and §10's
-   backtest can grade the score before it touches a ranking.
+### 4.3 What the score is for — and the two things it still must not do
+
+**Current position (A4, 2026-12-15): score feeds review ordering and forgetting candidacy
+post-freeze (A3), is display in `review`/`list`, and ranks explicit recall below the
+term-match keys (§4.2). It still does not order SessionStart or wake, does not rank layer 1,
+and does not filter any read.** The sketch's "SessionStart keeps 1a's order" stands; what fell
+was only the extension of that restraint to explicit recall.
+
+**Superseded (2026-12-13, D4 as adopted): "in no era does it rank recall."** The three reasons
+then, kept as the record of what was deferred against:
+
+1. **The self-reinforcement loop (§2.1).** Score-ranked surfacing feeds itself: surfaced
+   entries get hit and used more, score higher, surface more. Deferred then because the loop
+   was unbounded on paper.
+2. **Score is an unmeasured placeholder until §10.** Reordering any surface on invented
+   constants is tuning against intuition; review was the safe proving ground.
 3. **Recall's contract is term truth.** 2a shipped "the search answers what the whole-ledger
-   read answers" (ids in term order); `cort-evals recall-sql` grades exactly that. A score
-   tiebreak would change selections on every replay and spend the 2a guarantee for a benefit
-   nobody has measured a query needing.
+   read answers" (ids in term order); a score tiebreak spends that guarantee on every replay.
 
-Score **does** appear, read-only, in `review` items and `list` rows (§5.3, §7.2) — display is
-not ranking, and a reviewer deciding an entry's fate is precisely the reader the score was
-computed for.
+**Why the reversal is accepted now (A4).** Strengthening that cannot affect prominence is not
+an ecology: an entry worn deeper by real use must be able to surface ahead of a same-tier,
+never-used sibling, or the trail has no reader-facing consequence and agents learn the `use`
+verb is decorative. The loop that deferred D4 is bounded by the shown≠hit split (§2.1/§2.2),
+which is structural, not tuned: SessionStart surfacing writes **no** rows, so being shown
+cannot raise a score; a `hit` row requires an explicit full-term recall match (≤5 per query,
+per-day dedup), so score can only be earned by being asked-and-answering, never by mere
+exposure; and term-match quality always outranks score (§4.2), so a strong entry still cannot
+outrank a better-matching one. The unmeasured-constants objection is answered by A4's scope:
+ranking ships on placeholders because the owner so ruled, `score_basis=unmeasured` stays on
+displayed scores, and #25's freeze may retune values without re-litigating ranking. Reason 3
+is met structurally: the ordering lives in the one selector both shipped recall and
+`cort-evals recall-sql` replay (`select_whole_scored_with` / `select_search_scored_with`
+thread the same scores `memory_store` reads), so the replay grades the new order instead of a
+copy of it — parity is preserved, the baseline simply includes strength.
+
+Score **also still** appears, read-only, in `review` items and `list` rows (§5.3, §7.2) — there
+display is not ranking, and a reviewer deciding an entry's fate is precisely the reader the
+score was computed for.
 
 ## 5. Decay, last activity, and forgetting candidates
 
@@ -503,7 +569,9 @@ state) when all of the following hold at the review instant:
   leaves the predicate shaped for it.
 
 **Ordering, by era (A3):** pre-freeze, candidates sort with the whole queue by 1a's
-**(due_at ascending, id)** and strength is display-only. Post-freeze, candidates sort by
+**(due_at ascending, id)** and strength is display-only *in review* (explicit recall already
+ranks by it since A4, §4.2 — a separate surface from this queue, not gated on the freeze).
+Post-freeze, candidates sort by
 **(strength ascending, due_at ascending, id)** — weakest first, the sketch's order — below the
 `short_term_expired` section, which keeps due_at order in both eras (expiry is a calendar fact,
 not an ecology fact; a short-term entry with a huge score still expired on day 7 and still
@@ -838,8 +906,9 @@ For the owner's model, the mechanics in one place:
   simplification is one weight, recorded as a finding.
 - **Exposure is not reinforcement.** SessionStart showing (§2.2) writes nothing, so the
   most-shown entries in the ledger get no advantage — the loop the directive's ecology must not
-  have. In v1 nothing ranks by score (§4.3), so there is not even an indirect path: displayed
-  order is independent of strength everywhere.
+  have. Since A4 (§4.3) explicit recall does rank by score, but only below the term-match
+  keys and only on trails laid by asking/citing: SessionStart, wake and layer-1 order remain
+  strength-independent, so mere exposure still buys nothing anywhere.
 - **No propagation (D3).** Use of a child does not credit its parent; use of an entry does not
   credit its tag-mates; co-use in one session creates no link. The user's tree decision
   ("樹只帶 parent/child、不帶權重", phase-2 spec call 7) already ruled strength off the edges,
@@ -850,8 +919,9 @@ For the owner's model, the mechanics in one place:
   parent re-parents children for reading) — they do not channel score.
 - **Anti-gaming, summarily:** per-day-per-kind dedup caps farming to `w_hit + w_use` per day per
   entry; the ≤5 full-term cap stops broad-query manufacturing; partial hits earn nothing;
-  hidden/wrong entries earn nothing and accept no new rows (§2.3); rankings ignore score (§4.3),
-  so there is nothing to game *for* except staying out of a review queue an agent itself runs.
+  hidden/wrong entries earn nothing and accept no new rows (§2.3); rankings use score only
+  below the term-match keys (§4.2), so gaming buys prominence inside one tier at most — and
+  only on trails agents must actually ask/cite to lay.
   The residual gaming surface is the `use` verb's honesty itself — an agent asserting reliance
   it didn't have — which is mitigated the way every agent assertion here is: the assertion is
   attributable (usage row, machine stamp) and the trail it builds is reviewable in `review
@@ -923,11 +993,14 @@ arrives:
 
 **Outcomes, both honest endpoints:** (a) a cell separates → t6's freeze commit changes the
 constants, drops `score_basis` (JSON field and both lean tokens), enables θ in candidacy and
-score ordering (§5.2), and records the reading (machine, date, row counts, grid table, chosen
-cell) in the commit body and a `docs/memory.md` footnote — the recall-deadline evidentiary
-shape. (b) **No cell separates, or the gate's data never accumulates** → t6 records that, the
-markers stay permanently, candidacy remains time-due-only with score display-only (§4.2),
-and the result is reported to the owner as a finding. (b) is a successful t6, not a failed
+review score ordering (§5.2), and records the reading (machine, date, row counts, grid table,
+chosen cell) in the commit body and a `docs/memory.md` footnote — the recall-deadline evidentiary
+shape. (Explicit-recall ranking already runs on the placeholders since A4; the freeze retunes
+its constants in the same commit.) (b) **No cell separates, or the gate's data never
+accumulates** → t6 records that, the markers stay permanently, candidacy remains
+time-due-only (§4.2) — and explicit-recall ranking stays live on the unmeasured constants per
+A4, whose existence the freeze does not re-litigate — and the result is reported to the owner
+as a finding. (b) is a successful t6, not a failed
 one; the failure mode A3 exists to prevent is freezing θ=0.25 on a simulation that never
 contained a single cited use.
 
@@ -980,6 +1053,7 @@ Each case names its ticket. "Byte-identical" means against the pre-2c answer on 
 | a11 | Whole-system review: aliased component's due entry appears **once** though readable from two projects; a global candidate appears once with `--scope global` commands and `origin_project`; a disabled non-caller component contributes no queue items but appears in what-if counts; caller component disabled keeps today's what-if items | t4 |
 | a12 | Queue order **by era (A3):** pre-freeze `short_term_expired` then candidates, all by (due_at, id), score display-only with `score_basis=unmeasured` (JSON field + `review`/`list` lean header tokens); post-freeze candidates by (score, due_at, id) and markers gone — both eras pinned, the freeze commit flips exactly this case. Items carry `score`, `last_used_utc`/`last_hit_utc` (absent channels omitted); lean fields never empty | t4, t6 |
 | a13 | No-2c-surfaces regression: with no use rows and no wrong events, SessionStart output, recall selections and `list` are byte-identical to pre-2c; `recall-sql` replay equal on the pre-2c baseline groups | t4, t7 |
+| a22 | **A4 recall ordering (2026-12-15):** same-tier entries reorder by strength below the term keys (a scored older entry outranks an unused newer key-first one); a partial hit never outranks a full-term hit however scored, and within partials matched-count beats score beats recency (cap membership included); the global ≤5 cap keeps the top-5 by score; a failed score read degrades to the pre-A4 order without failing recall; with no use rows the order is byte-identical to pre-A4; `recall-sql` scored replay grades whole-vs-search parity on seeded scored fixtures | A4 |
 | a14 | Measure: forgetting section counts use-writes by kind, mark-wrongs, review queue sizes from usage rows only; no ledger read in the section (test asserts the tables it touches) | t7 |
 | a15 | Old-build shapes: `wrong` row decodes `Unknown` in a build without the kind (test via field-set fixture, the 1a/2b precedent); use rows in a database an older build's review reads are simply never queried | t1, t3 |
 | a16 | Wrong entry vs partial fallback + gated stage-2 resend: a query whose only full-term match is a wrong entry falls through to partial candidates with the wrong entry still absent; the resend (ungated stage 2, no archived condition) also excludes it via the client fold; trips ≤ 2 | t1, t7 |
@@ -1066,7 +1140,8 @@ Five calls need the owner's ruling before implementation. Each carries a recomme
 alternative's cost is stated so the ruling is informed, not just recorded. **Owner verdict
 (2026-12-13): D1–D5's recommendations adopted en bloc** (incl. D1's `mark-wrong` spelling);
 they are kept below as the recorded reasoning, with the verdicts noted, so a future reader can
-see what was decided against what.
+see what was decided against what. **D4 alone was superseded 2026-12-15 (A4, §0/§4.2)**; the
+other four verdicts stand.
 
 1. **D1 — Wrong-marking shape: dedicated `mark-wrong` verb + `Wrong` state (recommended) vs
    `archive --wrong`.** Recommended: dedicated (§6.1). Archive has a shipped meaning
@@ -1103,6 +1178,16 @@ see what was decided against what.
    and does so on unmeasured placeholder constants. The display-without-ranking middle ground
    (score on recall hits) was also rejected: a number shown beside every hit will be read as a
    ranking no matter what the docs say, and it is not yet a number anyone measured.
+   **SUPERSEDED 2026-12-15 by owner ruling A4 (owner directive: 「make strength scores affect
+   recall ranking」).** The alternative is now the design, in the bounded form §4.2 pins:
+   score ranks explicit layer-2 recall below the term-match keys only, on the unmeasured
+   placeholders, with `score_basis=unmeasured` retained on displayed scores and #25's freeze
+   governing values, not ranking's existence. Why deferred in 2026-12-13: unmeasured constants
+   and the self-reinforcement loop through the hit channel. Why accepted now: strengthening
+   must affect prominence to be an ecology (§4.3), and the loop is bounded by shown≠hit —
+   SessionStart surfacing writes no rows, and hit rows require explicit full-term recall
+   matches (≤5/query, per-day dedup), so exposure alone can never buy the prominence score
+   grants. Score still never orders SessionStart/wake/layer-1 and never filters any read.
 5. **D5 — Use-row project key: entry's own project (recommended) vs surfacing project.** The
    PK's `project` column (§1). Recommended: the entry's stored project, so `INSERT OR IGNORE`
    dedups fleet-wide per day and a global's trail aggregates from every surfacer (#20 §6.4's

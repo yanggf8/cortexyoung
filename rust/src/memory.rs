@@ -514,6 +514,38 @@ pub(crate) fn recall_ledger_view_in_tags(
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> MemoryRecall {
+    recall_ledger_view_in_tags_scored(
+        root,
+        query,
+        ledger,
+        present,
+        sync_status,
+        view,
+        include_hidden,
+        conflicts,
+        haystack,
+        tag_filters,
+        None,
+    )
+}
+
+/// `recall_ledger_view_in_tags` under explicit-recall strength ordering (2c §4.2 as amended
+/// 2026-12-15, owner reversal of D4): only `memory_store`'s explicit layer-2 paths pass
+/// `Some(scores)`; SessionStart, wake and layer 1 pass `None` and keep their order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_ledger_view_in_tags_scored(
+    root: &Path,
+    query: &str,
+    ledger: &MemoryLedger,
+    present: bool,
+    sync_status: Option<String>,
+    view: Option<&crate::memory_lifecycle::LifecycleView>,
+    include_hidden: bool,
+    conflicts: Option<&BTreeSet<String>>,
+    haystack: Haystack,
+    tag_filters: &[crate::memory_lifecycle::TagFilter],
+    scores: Option<&HashMap<String, f64>>,
+) -> MemoryRecall {
     recall_ledger_inner(
         &source_root(root),
         query,
@@ -526,6 +558,7 @@ pub(crate) fn recall_ledger_view_in_tags(
         conflicts,
         haystack,
         tag_filters,
+        scores,
     )
     .0
 }
@@ -551,6 +584,7 @@ pub(crate) fn recall_ledger_for_hook(
         None,
         Haystack::KeyClaim,
         &[],
+        None,
     )
 }
 
@@ -587,14 +621,47 @@ pub(crate) fn partial_terms(terms: &[String]) -> Vec<String> {
 
 type Selected<'a> = Vec<(&'a MemoryEntry, Option<Vec<String>>)>;
 
+/// One entry's strength score for recall ordering (2c §4.2 as amended 2026-12-15, reversing
+/// D4): `scores` maps entry id → decayed strength over its use rows. `None` (SessionStart,
+/// wake, layer 1) and a missing id both read as 0, which reproduces the pre-amendment order
+/// byte for byte.
+fn score_of(scores: Option<&HashMap<String, f64>>, id: &str) -> f64 {
+    scores
+        .and_then(|scores| scores.get(id))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Strength descending (2c §4.2 as amended 2026-12-15): `b` before `a` when `b` scores more.
+/// `partial_cmp` keeps two zeroes (and any non-finite pair `memory_strength` never produces)
+/// equal, so the tiebreaks below a score comparison still decide — the zero-score order is
+/// today's, unchanged.
+fn score_desc(
+    scores: Option<&HashMap<String, f64>>,
+    a: &MemoryEntry,
+    b: &MemoryEntry,
+) -> std::cmp::Ordering {
+    score_of(scores, b.id.as_str())
+        .partial_cmp(&score_of(scores, a.id.as_str()))
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// The term-matching decision of a recall: every entry holding all terms, else (when
 /// `allow_partial`, at least two terms) the partial fallback. Returns the selection and whether
 /// the partial rule applied. Shared by `recall_ledger_inner` and `recall_selection`.
+///
+/// Ordering (2c §4.2 as amended 2026-12-15, owner reversal of D4): a selection is single-tier
+/// — partial runs only when no entry matched every term — so score can never promote a partial
+/// hit above a full one. Within partials the key is matched-terms count desc, then score desc,
+/// then the pre-amendment tiebreaks (recorded_at desc, id asc); the 5-cap truncates after this
+/// ordering. Full-term ordering lives in the callers (score desc, then key/id) because
+/// `recall_selection_in` and the rendered recall sort full hits for display.
 fn select_terms<'a>(
     terms: &[String],
     active: &[&'a MemoryEntry],
     allow_partial: bool,
     hay: Haystack,
+    scores: Option<&HashMap<String, f64>>,
 ) -> (Selected<'a>, bool) {
     let mut selected: Selected<'a> = active
         .iter()
@@ -632,8 +699,10 @@ fn select_terms<'a>(
             .collect();
         selected.sort_by(|(a, a_terms), (b, b_terms)| {
             let count = |t: &Option<Vec<String>>| t.as_ref().map_or(0, Vec::len);
+            // §4.2 as amended 2026-12-15: matched count, then score, then the old tiebreaks.
             count(b_terms)
                 .cmp(&count(a_terms))
+                .then_with(|| score_desc(scores, a, b))
                 .then(b.recorded_at.cmp(&a.recorded_at))
                 .then(a.id.cmp(&b.id))
         });
@@ -658,11 +727,31 @@ pub fn recall_selection_in(
     active: &[MemoryEntry],
     haystack: Haystack,
 ) -> (Vec<String>, bool) {
+    recall_selection_in_scored(query, active, haystack, None)
+}
+
+/// `recall_selection_in` under explicit-recall strength ordering (2c §4.2 as amended
+/// 2026-12-15): full-term hits sort by score desc, then the pre-amendment key/id tiebreaks;
+/// partial hits are ordered inside `select_terms` (matched desc, score desc, recorded_at desc,
+/// id asc, capped at 5). `None` — and an all-zero map — reproduce `recall_selection_in`
+/// exactly. This is the one ordering the evals replay grades (`select_whole_scored_with` /
+/// `select_search_scored_with` in `memory_store`), so shipped and replayed recall cannot drift.
+pub fn recall_selection_in_scored(
+    query: &str,
+    active: &[MemoryEntry],
+    haystack: Haystack,
+    scores: Option<&HashMap<String, f64>>,
+) -> (Vec<String>, bool) {
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
     let refs: Vec<&MemoryEntry> = active.iter().collect();
-    let (mut selected, partial) = select_terms(&terms, &refs, true, haystack);
+    let (mut selected, partial) = select_terms(&terms, &refs, true, haystack, scores);
     if !partial {
-        selected.sort_by(|(a, _), (b, _)| a.key.cmp(&b.key).then(a.id.cmp(&b.id)));
+        selected.sort_by(|(a, _), (b, _)| {
+            // §4.2 as amended 2026-12-15: score desc, then key/id as before.
+            score_desc(scores, a, b)
+                .then(a.key.cmp(&b.key))
+                .then(a.id.cmp(&b.id))
+        });
     }
     (
         selected.into_iter().map(|(e, _)| e.id.clone()).collect(),
@@ -683,6 +772,7 @@ fn recall_ledger_inner(
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
+    scores: Option<&HashMap<String, f64>>,
 ) -> (MemoryRecall, usize) {
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
     let mut active = active_entries(ledger);
@@ -722,7 +812,7 @@ fn recall_ledger_inner(
     if let Some(n) = limit {
         active.truncate(n);
     }
-    let (selected, partial) = select_terms(&terms, &active, limit.is_none(), haystack);
+    let (selected, partial) = select_terms(&terms, &active, limit.is_none(), haystack, scores);
     let mut hits = Vec::new();
     for (entry, matched_terms) in selected {
         let source = if entry.unsourced {
@@ -790,9 +880,11 @@ fn recall_ledger_inner(
     }
     if !partial {
         hits.sort_by(|a, b| {
-            a.entry
-                .key
-                .cmp(&b.entry.key)
+            // §4.2 as amended 2026-12-15 (owner reversal of D4): score desc first, then the
+            // pre-amendment key/id order — with `scores` None or all-zero this is byte-identical
+            // to the old sort. Partials keep `select_terms`' order (matched, score, recency).
+            score_desc(scores, &a.entry, &b.entry)
+                .then(a.entry.key.cmp(&b.entry.key))
                 .then(a.entry.id.cmp(&b.entry.id))
         });
     }
@@ -1052,6 +1144,64 @@ mod tests {
             json["hits"][0]["matched_terms"],
             serde_json::json!(["alpha", "beta"])
         );
+    }
+
+    #[test]
+    fn scored_full_selection_orders_by_score_then_key_and_zero_map_is_todays_order() {
+        // 2c §4.2 as amended 2026-12-15: score desc below the tier, key/id below score.
+        let entries = vec![
+            recall_fixture("new", "aaa", "alpha beta", "9"),
+            recall_fixture("old", "zzz", "alpha beta", "1"),
+        ];
+        let (ids, partial) = recall_selection_in("alpha beta", &entries, Haystack::KeyClaim);
+        assert!(!partial);
+        assert_eq!(ids, vec!["new".to_string(), "old".to_string()]);
+        let zero: HashMap<String, f64> = HashMap::new();
+        let (ids_zero, _) =
+            recall_selection_in_scored("alpha beta", &entries, Haystack::KeyClaim, Some(&zero));
+        assert_eq!(ids_zero, ids, "all-zero scores reproduce today's order");
+        let scores: HashMap<String, f64> = [("old".to_string(), 2.0)].into_iter().collect();
+        let (ids_scored, _) =
+            recall_selection_in_scored("alpha beta", &entries, Haystack::KeyClaim, Some(&scores));
+        assert_eq!(ids_scored, vec!["old".to_string(), "new".to_string()]);
+    }
+
+    #[test]
+    fn scored_partial_matched_terms_beat_score_and_score_beats_recency() {
+        // Partial tier (§4.2 as amended 2026-12-15): matched count dominates score, score
+        // dominates recency; the cap truncates after this ordering.
+        let entries = vec![
+            recall_fixture("m3", "m3", "alpha beta gamma", "01"),
+            recall_fixture("hi", "hi", "alpha beta", "02"),
+            recall_fixture("lo", "lo", "alpha beta", "99"),
+        ];
+        let scores: HashMap<String, f64> = [("hi".to_string(), 9.0)].into_iter().collect();
+        let (ids, partial) = recall_selection_in_scored(
+            "alpha beta gamma delta",
+            &entries,
+            Haystack::KeyClaim,
+            Some(&scores),
+        );
+        assert!(partial);
+        assert_eq!(
+            ids,
+            vec!["m3".to_string(), "hi".to_string(), "lo".to_string()]
+        );
+        // Unscored, the same pool is recency order within matched count (today's ranking).
+        let (plain, _) =
+            recall_selection_in("alpha beta gamma delta", &entries, Haystack::KeyClaim);
+        assert_eq!(
+            plain,
+            vec!["m3".to_string(), "lo".to_string(), "hi".to_string()]
+        );
+        let zero: HashMap<String, f64> = HashMap::new();
+        let (ids_zero, _) = recall_selection_in_scored(
+            "alpha beta gamma delta",
+            &entries,
+            Haystack::KeyClaim,
+            Some(&zero),
+        );
+        assert_eq!(ids_zero, plain, "all-zero scores reproduce today's order");
     }
 
     #[test]

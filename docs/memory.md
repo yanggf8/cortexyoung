@@ -130,8 +130,9 @@ DST at midnight has days that do not). On a lifecycle-enabled list (the real epo
 `score`, `last_activity_utc`, and `last_used_utc` / `last_hit_utc` when that channel fired —
 per-entry and report-level JSON `score_basis: "unmeasured"`, and the lean header token
 `score_basis=unmeasured` (lean rows carry no score); hidden entries (archived, dropped,
-wrong) carry no scores. The score is display-only: it ranks, filters and orders nothing,
-and the listing keeps its recorded order. If the use read fails, the score fields are absent
+wrong) carry no scores. In the listing the score is display-only — it filters and orders
+nothing there, and the listing keeps its recorded order (explicit recall is the one surface
+it orders; see Strength below). If the use read fails, the score fields are absent
 and `use_unreadable=<listed entries>` names how many were left scoreless; the listing itself
 never fails for use rows. It writes no rows; like every read, it creates the tables
 (idempotent `CREATE TABLE IF NOT EXISTS`) only when the server reports one missing. It exists to
@@ -401,7 +402,8 @@ from the events, the ledger and the clock on every read.
 - **Recall `--tag` (2b):** `cort memory recall "<q>" --tag <name>[=<value>]...` (repeatable,
   bare name = carries the name at any value, `name=value` = exact value) is AND-ed over the
   positional query and every `--also`, in layer 1 (`--keys`) and layer 2 alike — D2: a filter
-  narrows, it never ranks; full-term and partial ordering are unchanged, and a partial candidate
+  narrows, it never ranks; full-term and partial ordering keep their keys (score sits below
+  the term-match keys in layer 2 since 2026-12-15 — Strength below), and a partial candidate
   must carry the tags too. The filter cuts the pool after the fold and before selection (the
   same place hidden entries are cut, so `--all` keeps hidden entries filterable by their frozen
   tags), on the client in the one fold owner `tag_matches` — never in cloud SQL, so `--tag`
@@ -495,10 +497,18 @@ from the events, the ledger and the clock on every read.
   same-day repeat, and unaffected by the lifecycle switch. SessionStart surfacing and the
   wake brief write **nothing**: being shown is not use, so a shown-but-never-hit entry decays
   on schedule.
-- **Strength (display-only, unmeasured):** `review` and `list` show a decayed score summed
-  over an entry's own use rows (placeholder half-life and weights; no propagation along any
-  link, and the score never ranks or filters recall or SessionStart, whose order is
-  unchanged). Every pre-freeze score carries `score_basis=unmeasured` (JSON field, and the
+- **Strength (unmeasured; display in `review`/`list`, ordering in explicit recall):**
+  `review` and `list` show a decayed score summed over an entry's own use rows (placeholder
+  half-life and weights; no propagation along any link, and the score filters nothing).
+  Since 2026-12-15 (owner reversal of 2c D4 — spec §4.2/§4.3) the same score also ranks
+  explicit layer-2 recall below the term-match keys: tier (a selection is single-tier, so
+  partial never outranks full), then matched terms, then score, then the old
+  recorded_at/key/id tiebreaks, the global ≤5 cap taken after ordering, hit emission
+  unchanged, and a failed score read degrading to the pre-amendment order — on these
+  unmeasured constants by owner decision. SessionStart, wake and `--keys` order are
+  unchanged and read no scores; the loop is bounded by shown≠hit (SessionStart writes no
+  rows, a hit requires an explicit full-term match). Every pre-freeze score carries
+  `score_basis=unmeasured` (JSON field, and the
   `score_basis=unmeasured` token on the `review`/`list` lean headers) — read it as "computed
   from invented constants", never as a measurement. Hidden entries keep their trail but it is
   inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
@@ -515,7 +525,9 @@ from the events, the ledger and the clock on every read.
   rows, the default, never count toward the gate, and the tool never freezes a constant).
   As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
   the row count. If real data never separates the constants, the markers stay permanently
-  and display-only scoring is the recorded endpoint, not a failure. Design:
+  and candidacy stays time-due-only — the recorded endpoint, not a failure; explicit-recall
+  ranking stays live on the unmeasured constants per the 2026-12-15 reversal (the freeze
+  governs constant values, not ranking's existence). Design:
   `docs/superpowers/specs/2026-12-13-memory-tiers-phase2c-strength-forgetting-design.md`.
 - **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (never
   re-digested; malformed values refuse `memory_project_invalid` before any round trip) on
