@@ -293,7 +293,12 @@ or renews this session's role lease and prints a brief of at most 60 lines and 6
 own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
 probe group before exit). It claims only a post nobody holds: a stale holder is reported, never taken
 (and its in-flight snap items stay with it until an explicit takeover), and headless sessions or
-`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. `Snap` (`PreCompact`, `hook-snap`, 5 s)
+`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. First-prompt rule (#26):
+on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the
+brief's actual facts — what loaded and what is not yet done (lease held by this session or
+not, handoffs awaiting check) — never claiming a load the hook did not deliver or that
+reported unreadable/no project; a concrete task instead recalls its topic first. The cort
+skill carries the full protocol. `Snap` (`PreCompact`, `hook-snap`, 5 s)
 carries forward active snap items for each held role (writing nothing to the database when no role is
 held; with a held role it may still write a `seed` event even when there are no snap items to carry
 forward, and does when the resolved note differs from the database seed's), and `Sleep` (`SessionEnd`,
