@@ -529,10 +529,13 @@ from the events, the ledger and the clock on every read.
   inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
   resumes, aged normally. The fold's `forgetting_candidate` is *time-due* only (SessionStart
   labels from it alone and never reads use rows); review's `forgetting_candidate` flag is the
-  stricter *candidate* — time-due plus no activity (record, promote, restore or any use row)
+  stricter *candidate* — (long-term time-due, or a `short_term_expired` entry whose last
+  activity — record, promote, restore or any use row — is ≥60 days ago, #31) plus no activity
   within the same 60 days — so a yesterday-used entry still reads due at SessionStart yet is
-  not a review candidate. No score threshold (θ) is enforced anywhere: candidacy is
-  time-due + activity-veto only until the freeze below.
+  not a review candidate, and a short-term entry quiet ≥60 days after expiring is a candidate
+  while still displaying `short_term_expired` (no fold state changes, nothing is archived or
+  deleted automatically). No score threshold (θ) is enforced anywhere: candidacy is
+  (long time-due or short-term-expired long-quiet) + activity-veto only until the freeze below.
 - **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
   real post-t2 data passes the gate — ≥500 real `use`-kind rows and ≥4 weeks since t2 landed
   (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
@@ -540,7 +543,8 @@ from the events, the ledger and the clock on every read.
   rows, the default, never count toward the gate, and the tool never freezes a constant).
   As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
   the row count. If real data never separates the constants, the markers stay permanently
-  and candidacy stays time-due-only — the recorded endpoint, not a failure; explicit-recall
+  and candidacy stays (long time-due or short-term-expired long-quiet) + activity-veto only —
+  the recorded endpoint, not a failure; explicit-recall
   ranking stays live on the unmeasured constants per the 2026-12-15 reversal (the freeze
   governs constant values, not ranking's existence). Design:
   `docs/superpowers/specs/2026-12-13-memory-tiers-phase2c-strength-forgetting-design.md`.
@@ -573,8 +577,9 @@ from the events, the ledger and the clock on every read.
   `--scope global` for globals, `--project <stored-id>` for every other component, and its
   stored `project` in JSON so the command is checkable before it runs. Due items also carry
   the display-only `score` and `score_basis: "unmeasured"`, `last_activity_utc`,
-  `last_used_utc`/`last_hit_utc` when fired, and the `forgetting_candidate` flag (time-due +
-  activity veto, θ inert — Strength above); the lean header carries `score_basis=unmeasured`
+  `last_used_utc`/`last_hit_utc` when fired, and the `forgetting_candidate` flag (long time-due
+  or short-term-expired long-quiet, plus the activity veto, θ inert — Strength above); the
+  lean header carries `score_basis=unmeasured`
   and lean item lines carry no score. The report counts `candidates`, `components` and
   `use_rows_read` (use rows are read only for due entries; a failed use read fails the review
   rather than presenting a partial queue as whole), and `globals_due` appears when the global

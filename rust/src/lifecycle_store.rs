@@ -1672,7 +1672,8 @@ struct ComponentReview {
 /// Pre-freeze (A3, spec §4.2/§5.2): the queue merges in the one 1a `(due_at, id)` order and the
 /// score never orders it; each due item carries its unmeasured `score`, `last_activity_utc`,
 /// the told-apart `last_used_utc`/`last_hit_utc` channels when they fired, and the
-/// `forgetting_candidate` flag — time-due plus the activity veto, computed by
+/// `forgetting_candidate` flag — long time-due or short-term-expired long-quiet (#31),
+/// plus the activity veto, computed by
 /// `memory_strength` with `theta: None`, so a recently hit/used entry is present but flagged
 /// not-a-candidate. Use rows are read only for due entries (§7.2's bound) and counted in
 /// `use_rows_read`; nothing is written. The SessionStart weekend line is unchanged (§7.3):
@@ -2050,7 +2051,8 @@ pub fn review_with_scope(
             if let Some(last_hit) = scored.last_hit_ns {
                 due_item.item["last_hit_utc"] = json!(crate::memory_tiers::utc_iso(last_hit));
             }
-            // A3: theta stays inert pre-freeze — time-due plus the activity veto only.
+            // A3: theta stays inert pre-freeze — long time-due or short-term-expired
+            // long-quiet (#31), plus the activity veto only.
             let candidate = is_forgetting_candidate(
                 &due_item.entry,
                 &due_item.state_entry,

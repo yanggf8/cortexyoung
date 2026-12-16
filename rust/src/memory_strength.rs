@@ -4,13 +4,16 @@
 //! Nothing here touches storage, reads a clock, or writes a usage row: decoded use rows and
 //! `now_ns` go in, per-entry scores and the candidacy predicate come out. This is the one owner
 //! of the score arithmetic — SQL never computes a score (spec §3/§7.1). The fold in
-//! `memory_lifecycle` is untouched: its `forgetting_candidate` state is the *time-due* term,
-//! and review candidacy here adds the activity veto on top of it (§5.2) — the split §3 pins as
-//! `time-due` vs `candidate` (a10).
+//! `memory_lifecycle` is untouched: its `forgetting_candidate` state is the *time-due* term
+//! for long-term entries, and review candidacy here adds the activity veto on top of it
+//! (§5.2) — the split §3 pins as `time-due` vs `candidate` (a10). Since #31 a
+//! `short_term_expired` entry quiet for the same ≥60d window is a candidate on the same
+//! veto terms, without becoming a `forgetting_candidate` fold state.
 //!
 //! Every constant below is an UNMEASURED placeholder (spec §4.2/A3): until the §10 freeze on
 //! real post-t2 hit+use data, a score carries `score_basis=unmeasured` wherever it is shown,
-//! candidacy is time-due + activity-veto only — no `THETA` is enforced anywhere — and since
+//! candidacy is (long time-due or short-term-expired long-quiet) + activity-veto only — no
+//! `THETA` is enforced anywhere — and since
 //! the owner reversal of D4 (2026-12-15, spec §4.2) a score also orders explicit layer-2
 //! recall below the term-match keys. The freeze gate (#25) governs the constant values only;
 //! the recall ordering ships on these placeholders by owner decision.
@@ -300,13 +303,17 @@ pub fn activity_vetoed(last_activity_ns: Option<i128>, now_ns: i128) -> bool {
     }
 }
 
-/// The §5.2 candidacy predicate, pure form. All of: the fold calls the entry
-/// `forgetting_candidate` (time-due — long-term base, ≥ `W` since fold activity; this also
-/// excludes every hidden state, Wrong included, and short-term entries whatever their
-/// score); `last_activity` is also ≥ `W` ago (a fresh hit/use vetoes); and — only when a
+/// The §5.2 candidacy predicate, pure form. All of: the fold state is either
+/// `forgetting_candidate` (time-due — long-term base, ≥ `W` since fold activity) or
+/// `short_term_expired` (#31 — post-epoch shorts never reach the long base, so their only
+/// route to candidacy is this arm; the activity veto below is what requires them to have
+/// been quiet ≥ `W`); this state gate also excludes every hidden state, Wrong included,
+/// and live short/long entries whatever their score. `last_activity` is also ≥ `W` ago
+/// (a fresh hit/use vetoes; a missing `last_activity` vetoes too); and — only when a
 /// `theta` is passed, which pre-freeze callers must not do (A3) — `score < theta`. The 1b
 /// anchor exemption joins here as `and not anchor-confirmed` when 1b ships (§5.2): no anchor
-/// state exists today, so there is deliberately no such parameter yet.
+/// state exists today, so there is deliberately no such parameter yet. Fold states do not
+/// change: a `short_term_expired` candidate still displays as `short_term_expired`.
 pub fn is_candidate(
     state: State,
     last_activity_ns: Option<i128>,
@@ -314,7 +321,7 @@ pub fn is_candidate(
     theta: Option<f64>,
     now_ns: i128,
 ) -> bool {
-    if state != State::ForgettingCandidate {
+    if !matches!(state, State::ForgettingCandidate | State::ShortTermExpired) {
         return false;
     }
     if activity_vetoed(last_activity_ns, now_ns) {
@@ -644,10 +651,10 @@ mod tests {
             None,
             t0()
         ));
-        // Not time-due: never a candidate, however quiet or scoreless.
+        // Not time-due (and not a long-quiet expired short, #31 below): never a candidate,
+        // however quiet or scoreless.
         for state in [
             State::ShortTerm,
-            State::ShortTermExpired,
             State::LongTerm,
             State::Archived,
             State::Dropped,
@@ -674,6 +681,76 @@ mod tests {
             Some(THETA),
             t0()
         ));
+    }
+
+    #[test]
+    fn short_term_expired_quiet_at_least_w_is_candidate_recent_activity_vetoes() {
+        // #31: post-epoch shorts expire into ShortTermExpired and never reach the long
+        // base, so a ≥W-quiet expired short is a candidate on the same veto terms.
+        let mut expired = state_with(vec![]);
+        expired.state = State::ShortTermExpired;
+        // Quiet ≥60d with no trail: last_activity is recorded_at, 70d ago.
+        let e = entry(t0() - 70 * DAY);
+        assert!(is_forgetting_candidate(&e, &expired, &[], t0(), None));
+        // Exactly at the window boundary the veto lifts, as for the long path.
+        let e = entry(t0() - FORGETTING_NS);
+        assert!(is_forgetting_candidate(&e, &expired, &[], t0(), None));
+        // A recent hit (trail day <60d ago) vetoes, even though recorded_at is old.
+        let e = entry(t0() - 70 * DAY);
+        let trail = vec![decoded("x", t0() - DAY, UseKind::Hit)];
+        assert!(!is_forgetting_candidate(&e, &expired, &trail, t0(), None));
+        // Expired only 8d ago (quiet 8d): not yet ≥W quiet, so never nominated.
+        let e = entry(t0() - 8 * DAY);
+        assert!(!is_forgetting_candidate(&e, &expired, &[], t0(), None));
+        assert!(!is_candidate(
+            State::ShortTermExpired,
+            Some(t0() - 8 * DAY),
+            0.0,
+            None,
+            t0()
+        ));
+        // Missing last_activity vetoes (total and conservative, as before).
+        assert!(!is_candidate(
+            State::ShortTermExpired,
+            None,
+            0.0,
+            None,
+            t0()
+        ));
+        // The pre-freeze theta shape applies to this arm too when supplied.
+        assert!(!is_candidate(
+            State::ShortTermExpired,
+            Some(t0() - FORGETTING_NS),
+            1.0,
+            Some(THETA),
+            t0()
+        ));
+    }
+
+    #[test]
+    fn forgetting_candidate_path_still_vetoed_by_fresh_trail_and_hidden_never() {
+        // Existing behavior pinned: the long path's fresh trail still vetoes.
+        let mut due = state_with(vec![]);
+        due.state = State::ForgettingCandidate;
+        let e = entry(t0() - 90 * DAY);
+        let trail = vec![decoded("x", t0() - DAY, UseKind::Use)];
+        assert!(!is_forgetting_candidate(&e, &due, &trail, t0(), None));
+        // ...and quiet is still a candidate.
+        assert!(is_forgetting_candidate(&e, &due, &[], t0(), None));
+        // Hidden states are never candidates, however quiet (predicate-level; the fold
+        // cannot produce a hidden ShortTermExpired, but the gate must not admit them).
+        for state in [State::Wrong, State::Archived, State::Dropped] {
+            let mut hidden = state_with(vec![]);
+            hidden.state = state;
+            assert!(
+                !is_forgetting_candidate(&e, &hidden, &[], t0(), None),
+                "{state:?}"
+            );
+            assert!(
+                !is_candidate(state, Some(t0() - FORGETTING_NS), 0.0, None, t0()),
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

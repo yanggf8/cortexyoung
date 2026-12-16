@@ -238,7 +238,8 @@ recorded_at/key/id tiebreaks, with the global ≤5 cap taken after ordering and 
 read degrading to the old order — on these unmeasured constants by owner decision, while
 SessionStart, wake and layer-1 (`--keys`) ordering stay score-free. `score_basis=unmeasured`
 stays on displayed scores and the freeze gate governs constant values only, never ranking's
-existence. Candidacy remains time-due + activity-veto only and θ inert until the
+existence. Candidacy remains (long time-due or short-term-expired long-quiet, #31) +
+activity-veto only and θ inert until the
 freeze gate (≥500 real `use` rows and ≥4 weeks since t2 landed 2026-12-14, not met before
 2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
 surface that reads the fold at once and returns only via `restore`. Since 2b the same fold carries

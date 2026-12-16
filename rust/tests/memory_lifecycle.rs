@@ -2327,6 +2327,40 @@ fn whole_system_review_activity_veto_and_bounded_use_read() {
 }
 
 #[test]
+fn review_short_term_expired_quiet_at_least_sixty_days_is_candidate() {
+    // #31: an expired short quiet ≥60d is flagged a forgetting candidate (and counted),
+    // while a recently-expired short is not. The fold state stays short_term_expired.
+    let f = Fixture::new();
+    // Epoch 90d ago: entries recorded after epoch-7d are short-tier, expiring +7d.
+    f.lifecycle("on000031", "on", None, f.now - 90 * DAY);
+    // Recorded 70d ago: short, expired 63d ago, quiet 70d with no trail.
+    f.entry(
+        "aaaaaaa31f0",
+        "k-old-short-quiet",
+        "plain claim",
+        f.now - 70 * DAY,
+    );
+    // Recorded 15d ago: short, expired 8d ago, quiet only 15d.
+    f.entry(
+        "bbbbbbb31f0",
+        "k-recent-short",
+        "plain claim",
+        f.now - 15 * DAY,
+    );
+    let v = review(&f, false);
+    assert_eq!(ids(&v, "items"), ["aaaaaaa31f0", "bbbbbbb31f0"], "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items[0]["state"], "short_term_expired", "{v}");
+    assert_eq!(items[0]["forgetting_candidate"], true, "{v}");
+    assert_eq!(items[1]["state"], "short_term_expired", "{v}");
+    assert_eq!(items[1]["forgetting_candidate"], false, "{v}");
+    assert_eq!(v["candidates"], 1, "{v}");
+    // Fold states do not change: no entry became a forgetting_candidate state.
+    assert_eq!(v["counts"]["short_term_expired"], 2, "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 0, "{v}");
+}
+
+#[test]
 fn whole_system_review_excludes_wrong_entries_from_dues() {
     let f = Fixture::enabled();
     f.entry("fffff999f0", "k-wrong", "plain claim", f.now - 70 * DAY);
