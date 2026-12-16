@@ -565,7 +565,8 @@ from the events, the ledger and the clock on every read.
 - **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
   real post-t2 data passes the gate — ≥500 real hit+use rows and ≥4 weeks since t2 landed
   (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
-  <snapshot> [--source real|simulated]` over a throwaway snapshot copy (read-only; simulated
+  <dump.sql> [--source real|simulated]` over the output of `turso db shell <db> .dump` (a
+  `turso db export` file is refused: SQLite cannot read it and recent rows sit outside it; simulated
   rows, the default, never count toward the gate, and the tool never freezes a constant).
   As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
   the row count. If real data never separates the constants, the markers stay permanently

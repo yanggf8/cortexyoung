@@ -18,7 +18,7 @@
 //!   cort-evals cost-collect  [--day YYYY-MM-DD] [--claude-dir DIR]
 //!                            [--out-dir DIR] [--force]
 //!   cort-evals cost-trial    --file PAIRS.json
-//!   cort-evals strength-replay --db SNAPSHOT.db [--source real|simulated] [--now YYYY-MM-DD]
+//!   cort-evals strength-replay --db SNAPSHOT [--source real|simulated] [--now YYYY-MM-DD]
 //!                            (2c §10: use-row distribution + exposure audit + freeze-gate verdict
 //!                            over a throwaway snapshot copy, read-only; never freezes a constant)
 
@@ -130,7 +130,7 @@ const UPTAKE_FLAGS: &[&str] = &[
 ];
 
 const STRENGTH_REPLAY_FLAGS: &[&str] = &["--db", "--source", "--now"];
-const USAGE_STRENGTH_REPLAY: &str = "usage: cort-evals strength-replay --db SNAPSHOT.db [--source real|simulated] [--now YYYY-MM-DD]  (2c §10 measurement over a throwaway snapshot copy of the shared database: use-row score/last-activity distributions scored by cort's memory_strength at its unmeasured placeholder constants, a simulated shown-only exposure contrast, and the freeze gate's verdict (>=500 real hit+use rows and >=4 weeks since t2 landed 2026-12-14). The snapshot is opened read-only and nothing is written; --source defaults to simulated, and simulated rows never count toward the gate. This tool never freezes a constant)";
+const USAGE_STRENGTH_REPLAY: &str = "usage: cort-evals strength-replay --db SNAPSHOT [--source real|simulated] [--now YYYY-MM-DD]  (2c §10 measurement over a throwaway snapshot copy of the shared database: use-row score/last-activity distributions scored by cort's memory_strength at its unmeasured placeholder constants, a simulated shown-only exposure contrast, and the freeze gate's verdict (>=500 real hit+use rows and >=4 weeks since t2 landed 2026-12-14). SNAPSHOT is the SQL file from `turso db shell <db> .dump` or a plain SQLite file, not a `turso db export`; it is only read; --source defaults to simulated, and simulated rows never count toward the gate. This tool never freezes a constant)";
 
 const RECALL_HITS_FLAGS: &[&str] = &["--dir", "--project", "--days", "--ledger"];
 const USAGE_RECALL_HITS: &str = "usage: cort-evals recall-hits [--dir DIR] [--project NAME] [--days N] [--ledger FILE]  (hit-count distribution of real `cort memory recall` results in Claude Code transcripts; read-only. --ledger FILE, the JSON of `cort memory list`, replays each recall's query against that ledger snapshot; the ledger belongs to one project, so --ledger without --project mixes projects. A command holding a `--keys` call is left out and its `--keys` calls are counted in `skipped_keys`)";
@@ -1085,14 +1085,14 @@ fn strength_replay_main(argv: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         i128::try_from(now.as_nanos()).map_err(|e| e.to_string())?
     };
-    let (rows, table_present) =
+    let (rows, table_present, input_kind) =
         cort_evals::strength_replay::read_snapshot_rows(Path::new(&db_path))?;
     let mut report = cort_evals::strength_replay::report(&rows, provenance, now_ns);
     if let Some(map) = report.as_object_mut() {
         map.insert(
             "input".to_string(),
             json!({
-                "kind": "snapshot_db_read_only",
+                "kind": input_kind,
                 "path": db_path,
                 "use_table_present": table_present,
             }),

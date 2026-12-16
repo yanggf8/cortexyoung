@@ -90,14 +90,55 @@ pub struct RawUseRow {
     pub kind: String,
 }
 
-/// Read every `project_memory_use` row from a snapshot database, read-only. A snapshot with no
+/// The 16 bytes every SQLite-family database file starts with.
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Open the `--db` input read-only: a SQLite file, or the SQL text `turso db shell <db> .dump`
+/// prints, replayed into memory. `turso db export` is refused by name. It writes tursodb's MVCC
+/// format (header version bytes 255, which SQLite rejects as "not a database") and leaves recent
+/// rows in a separate `.db-log`, so rewriting the header to open it would silently undercount the
+/// gate: 132 of 134 live rows when tried on i51149R3050, 2026-12-16. The second value names the
+/// input kind for the report.
+fn open_snapshot(path: &Path) -> Result<(rusqlite::Connection, &'static str), String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| at(&e))?;
+    if bytes.starts_with(SQLITE_MAGIC) {
+        // Offsets 18/19: file format write/read version, 1 (rollback) or 2 (WAL) in SQLite.
+        if bytes.get(18..20).is_some_and(|v| v.iter().any(|b| *b > 2)) {
+            return Err(at(
+                &"a tursodb MVCC file (`turso db export`), which SQLite cannot read and whose \
+                  recent rows sit in its .db-log; use `turso db shell <db> .dump > FILE.sql` and \
+                  pass that file",
+            ));
+        }
+        return rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map(|conn| (conn, "snapshot_db_read_only"))
+        .map_err(|e| at(&format!("cannot open snapshot read-only: {e}")));
+    }
+    let sql = String::from_utf8(bytes)
+        .map_err(|_| at(&"neither a SQLite database nor a SQL text dump"))?;
+    if !sql.contains("BEGIN TRANSACTION;") {
+        return Err(at(&"neither a SQLite database nor a `.dump` SQL file"));
+    }
+    let conn = rusqlite::Connection::open_in_memory().map_err(|e| at(&e))?;
+    conn.execute_batch(&sql)
+        .map_err(|e| at(&format!("cannot replay the SQL dump: {e}")))?;
+    // A dump is one BEGIN..COMMIT; still inside it means the file was cut short.
+    if !conn.is_autocommit() {
+        return Err(at(&"the SQL dump is truncated (no final COMMIT)"));
+    }
+    Ok((conn, "sql_dump"))
+}
+
+/// Read every `project_memory_use` row from a snapshot (see [`open_snapshot`]). A snapshot with no
 /// use table (a pre-t2 copy) reads as zero rows with `table_present: false` — §3's posture
 /// ("no use, ever"), reported rather than errored, because §10.1's distribution arm is meant to
 /// run on snapshots of any age. Any other storage failure is an error naming the path.
-pub fn read_snapshot_rows(path: &Path) -> Result<(Vec<RawUseRow>, bool), String> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("{}: cannot open snapshot read-only: {e}", path.display()))?;
+pub fn read_snapshot_rows(path: &Path) -> Result<(Vec<RawUseRow>, bool, &'static str), String> {
+    let (conn, kind) = open_snapshot(path)?;
     let table_present: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_memory_use')",
@@ -107,7 +148,7 @@ pub fn read_snapshot_rows(path: &Path) -> Result<(Vec<RawUseRow>, bool), String>
         .map_err(|e| format!("{}: {e}", path.display()))?
         != 0;
     if !table_present {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, kind));
     }
     let mut stmt = conn
         .prepare(
@@ -128,7 +169,7 @@ pub fn read_snapshot_rows(path: &Path) -> Result<(Vec<RawUseRow>, bool), String>
     for row in rows {
         out.push(row.map_err(|e| format!("{}: {e}", path.display()))?);
     }
-    Ok((out, true))
+    Ok((out, true, kind))
 }
 
 /// Nearest-rank quantile over an ascending-sorted slice: rank `ceil(p·n)`, 1-based. `None` on an
@@ -502,14 +543,20 @@ mod tests {
             )
             .unwrap();
         }
-        let (rows, present) = read_snapshot_rows(&db_path).unwrap();
+        let (rows, present, _) = read_snapshot_rows(&db_path).unwrap();
         assert!(present);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, "hit"); // ORDER BY entry, day, kind
                                          // The read leaves the file alone: it still opens read-write afterwards.
         let bare = dir.path().join("bare.db");
-        rusqlite::Connection::open(&bare).unwrap();
-        let (rows, present) = read_snapshot_rows(&bare).unwrap();
+        // A zero-byte file is what a failed dump leaves behind: refused, never "no use rows".
+        std::fs::write(&bare, "").unwrap();
+        assert!(read_snapshot_rows(&bare).is_err());
+        rusqlite::Connection::open(&bare)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        let (rows, present, _) = read_snapshot_rows(&bare).unwrap();
         assert!(!present);
         assert!(rows.is_empty());
     }
@@ -520,5 +567,34 @@ mod tests {
         assert_eq!(quantile(&sorted, 0.5), Some(3.0));
         assert_eq!(quantile(&sorted, 0.9), Some(5.0));
         assert_eq!(quantile(&[], 0.5), None);
+    }
+
+    #[test]
+    fn a_sql_dump_reads_whole_and_a_truncated_or_mvcc_input_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dump.sql");
+        let body = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n\
+            CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT);\n\
+            INSERT INTO project_memory_use VALUES('p','a','2026-12-14','hit');\n\
+            INSERT INTO project_memory_use VALUES('p','a','2026-12-14','use');\n";
+        std::fs::write(&path, format!("{body}COMMIT;\n")).unwrap();
+        let (rows, present, kind) = read_snapshot_rows(&path).unwrap();
+        assert_eq!((rows.len(), present, kind), (2, true, "sql_dump"));
+
+        // Cut short: a partial count must never reach the gate.
+        std::fs::write(&path, body).unwrap();
+        let error = read_snapshot_rows(&path).unwrap_err();
+        assert!(error.contains("truncated"), "{error}");
+
+        std::fs::write(&path, "not a dump").unwrap();
+        assert!(read_snapshot_rows(&path).is_err());
+
+        // `turso db export`: SQLite magic, header version bytes 255.
+        let mut mvcc = SQLITE_MAGIC.to_vec();
+        mvcc.extend([0x10, 0x00, 0xff, 0xff]);
+        mvcc.resize(4096, 0);
+        std::fs::write(&path, mvcc).unwrap();
+        let error = read_snapshot_rows(&path).unwrap_err();
+        assert!(error.contains(".dump"), "{error}");
     }
 }
