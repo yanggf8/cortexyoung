@@ -120,8 +120,12 @@ fn ledger_suffix(ledger: &MemoryLedger, hit: &MemoryHit) -> String {
         Some(until) => format!(" [waiting since {}]", clean_text(until)),
         None => String::new(),
     };
+    // Visibility degrade (2026-12-16): a long-quiet-expired hit says so in the same
+    // suffix. SessionStart's own pool excludes such entries before the cut, so this
+    // fires only on a hit a caller marked outside that pool.
+    let stale_suffix = if hit.stale { " [stale]" } else { "" };
     format!(
-        " {}{due_suffix}{waiting_suffix}",
+        " {}{due_suffix}{waiting_suffix}{stale_suffix}",
         clean_text(&crate::lifecycle_store::id_ref(ledger, &hit.entry.id))
     )
 }

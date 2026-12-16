@@ -3,7 +3,9 @@
 Status: draft, 2026-12-13; revised the same day after external review (5 BLOCK, 3 SHOULD on
 revision 1) and owner rulings A1–A3 recorded below and in §0. **Amended 2026-12-15: owner
 ruling A4 reverses D4 — strength now ranks explicit recall (§4.2, §4.3, §14 D4); the freeze
-gate (#25) still governs constant values only.** Implements phase 2c of
+gate (#25) still governs constant values only. Amended 2026-12-16 (A5 below): long-quiet-expired
+visibility degrade — SessionStart stops pushing, explicit recall demotes and marks, wake marks.**
+Implements phase 2c of
 `2026-11-15-memory-tiers-phase2-design.md` (its §"2c: use and strength (sketch)", which this spec
 supersedes by reference) under the owner directive of 2026-12-13 below, on top of phase 1a
 (`2026-11-14-memory-tiers-phase1a-design.md`, shipped), phase 2a cloud search (shipped),
@@ -52,6 +54,16 @@ rule that a time budget (here: a decay constant) is measured before it is writte
   freeze gate (#25) still governs the constant **values** (and θ in candidacy); it does not
   re-litigate ranking's existence, and `score_basis=unmeasured` stays on every displayed
   score until the freeze.
+- **A5 — long-quiet-expired visibility degrade (2026-12-16), owner-approved after #31.** An
+  entry whose fold state is `short_term_expired` and whose `last_activity` (§5.1: record,
+  promote/restore, hit/use trail) is the whole shipped window `W` old is *long-quiet expired*:
+  SessionStart leaves it out of the pushed shown set (before the cut, never counted omitted,
+  trail read as one more optional pipeline statement per scope, fail-open when dropped),
+  explicit layer-2 recall demotes it below fresh hits within its tier and marks it
+  `stale: true` in JSON only, wake related-memory lines mark it ` [stale]` without
+  excluding or demoting it, and layer-1 `--keys` (JSON and `--lean` alike) is unchanged
+  and unmarked. Visibility only: no fold state,
+  score, candidacy or auto-archive change, and SessionStart still writes no use rows.
 
 ## 0. Scope
 
@@ -95,6 +107,8 @@ Not in scope:
 - **No change to SessionStart's read pipeline or budgets.** `hook-recall` neither reads the use
   table nor writes to it (§2.3, §5.1). Its weekend line stays caller-project + global (§7.3);
   widening it is a SessionStart-reads-everything change nobody has measured a need for.
+  *(Amended 2026-12-16, A5: the pipeline gained the two optional trail reads the degrade
+  needs — budgets, ordering and the no-write rule unchanged.)*
 - **Anchors (1b) untouched.** 1b has not shipped (contradiction 5); until it does there is no
   anchor state to exempt. §5.2 states the one-line hook 1b will add.
 

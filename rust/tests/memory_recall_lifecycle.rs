@@ -750,3 +750,32 @@ fn recall_bad_tag_filter_is_refused() {
         );
     }
 }
+
+/// Visibility degrade (2026-12-16) through the public recall seam: a long-quiet-expired
+/// full match (recorded 70d ago, switch on 80d ago, one `use` 65d ago so it outscores
+/// the fresh hit) is demoted below the fresh hit within the tier and alone carries
+/// `stale: true` in the JSON.
+#[test]
+fn explicit_recall_demotes_and_marks_a_long_quiet_expired_hit() {
+    let f = Fixture::new();
+    let now = now_ns();
+    f.lifecycle("on1", "on", None, now - 80 * DAY);
+    f.entry("fresh001", "aaa-fresh", "storematch words here", now - DAY);
+    f.entry(
+        "stale001",
+        "zzz-stale",
+        "storematch words here",
+        now - 70 * DAY,
+    );
+    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))");
+    let day = cort::memory_tiers::utc_iso(now - 65 * DAY)[..10].to_string();
+    f.sql(&format!(
+        "INSERT INTO project_memory_use VALUES ('{}', 'stale001', '{day}', 'use')",
+        f.project()
+    ));
+    let recall = f.recall("storematch", false);
+    assert_eq!(ids(&recall), ["fresh001", "stale001"], "{recall}");
+    let hits = recall["hits"].as_array().unwrap();
+    assert!(hits[0].get("stale").is_none(), "{}", hits[0]);
+    assert_eq!(hits[1]["stale"], json!(true), "{}", hits[1]);
+}

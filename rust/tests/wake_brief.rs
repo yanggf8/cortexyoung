@@ -521,6 +521,88 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
 }
 
 #[test]
+fn related_line_marks_a_long_quiet_expired_hit_without_excluding_it() {
+    // Visibility degrade (2026-12-16): with the lifecycle switch on 80d ago, an entry
+    // recorded 70d ago is short-term-expired and quiet ≥60d (empty trail table, so fold
+    // activity is the last activity). Its related line carries ` [stale]` and still
+    // shows; the fresh hit for the same words carries no mark.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let now = now_ns();
+    let day = 86_400_000_000_000i128;
+    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)");
+    f.insert_table(
+        "project_memory_lifecycle",
+        "on1",
+        &json!({"id":"on1","kind":"on","entry":null,"recorded_at":(now - 80 * day).to_string()}),
+    );
+    for (id, key, recorded) in [
+        ("stale01", "stale-widget", now - 70 * day),
+        ("fresh01", "fresh-widget", now - day),
+    ] {
+        f.insert_table(
+            "project_memory",
+            id,
+            &json!({"id":id,"key":key,"claim":"deploywidget explained","source":"s","source_line":1,
+                "source_sha256":"","unsourced":true,"recorded_at":recorded.to_string()}),
+        );
+    }
+    f.snap("dev", "s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    let stale_line = t
+        .lines()
+        .find(|line| line.starts_with("- stale-widget:"))
+        .unwrap_or_else(|| panic!("the stale related line shows: {t}"));
+    assert!(stale_line.ends_with(" [stale]"), "{stale_line}");
+    let fresh_line = t
+        .lines()
+        .find(|line| line.starts_with("- fresh-widget:"))
+        .expect("the fresh related line");
+    assert!(!fresh_line.contains("[stale]"), "{fresh_line}");
+    assert_eq!(result.related_outcome, Some("hits"));
+}
+
+#[test]
+fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
+    // The first related hit alone blows the 1200-byte section budget: its claim is cut,
+    // but the line keeps ` <id8> [stale]` — the suffix length is reserved before the cut
+    // (the waiting suffix's precedent), never spent past the cap.
+    let f = Fixture::new();
+    f.claim("dev", "s1");
+    let now = now_ns();
+    let day = 86_400_000_000_000i128;
+    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)");
+    f.insert_table(
+        "project_memory_lifecycle",
+        "on1",
+        &json!({"id":"on1","kind":"on","entry":null,"recorded_at":(now - 80 * day).to_string()}),
+    );
+    f.insert_table(
+        "project_memory",
+        "stale01",
+        &json!({"id":"stale01","key":"stale-widget","claim":format!("deploywidget {}", "x".repeat(2000)),
+            "source":"s","source_line":1,"source_sha256":"","unsourced":true,
+            "recorded_at":(now - 70 * day).to_string()}),
+    );
+    f.snap("dev", "s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact, None);
+    let t = text(&result);
+    let section = t
+        .split("related memory (from your in-flight items):")
+        .nth(1)
+        .expect("the related section");
+    let section = section.split("\nmore:").next().unwrap();
+    assert!(section.len() <= 1200, "{} bytes: {section}", section.len());
+    let line = section
+        .lines()
+        .find(|line| line.starts_with("- stale-widget:"))
+        .expect("the cut stale line");
+    assert!(line.ends_with(" stale01 [stale]"), "{line}");
+    assert_eq!(result.related_hits, 1);
+}
+
+#[test]
 fn related_query_skips_a_bare_background_item_and_prefers_snap_over_seed() {
     let f = Fixture::new();
     f.claim("dev", "s1");

@@ -93,6 +93,17 @@ no score, ordering or hit emission (Strength, below). A superseded waiting entry
 from every read surface as before, so the marker disappears once a result supersedes it.
 ```
 
+Since 2026-12-16 a `short_term_expired` entry with no activity for the whole 60-day window
+(record, promote, restore, hit or use — the same `last_activity` candidacy uses) is
+*long-quiet expired*, and visibility degrades rather than the entry vanishing: explicit
+layer-2 hits are demoted below fresh hits within their tier (tier selection unchanged,
+caps unchanged, still returned when room remains) and carry `stale: true` in JSON — absent
+otherwise, the `waiting_until` convention (JSON only: `--keys --lean` has no stale suffix
+and stays five fields, and layer-1 rows are neither demoted nor marked).
+SessionStart stops pushing such entries (below) and wake related-memory lines append
+` [stale]` without excluding or demoting them. This is visibility only: the entry stays
+in the ledger, candidacy and review are unchanged, and nothing is archived automatically.
+
 `cort memory --help` lists every memory verb with all of its options, rendered from the parser;
 `cort memory <verb> --help` (or a group such as `notes`) answers with just that part.
 
@@ -309,7 +320,15 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
   4-entry ceiling (roughly 2–3 whole lessons fit). Global and project lines alike carry their
   entry id8 token after the evidence parenthesis (2c §2.2.1), riding through the byte cut.
-  SessionStart writes no use rows for either: shown is not use.
+  SessionStart writes no use rows for either: shown is not use. Since 2026-12-16 the
+  pipeline also reads the hit/use trails (one more optional statement per scope, project
+  component and global namespace, last in the pipeline, inside the same deadline) and
+  leaves long-quiet-expired entries out of the pushed shown set before the cut: they do
+  not count as omitted, the freed quota shows the entries behind them, and the caps and
+  ordering are unchanged. A trail statement dropped on an SQL error, or rows that do not
+  decode, drops only that scope's exclusion — the undegraded set is pushed, fail-open —
+  and the exclusion itself is neither a use nor a hit. Fresh-expired entries (quiet under
+  60 days) are shown exactly as before.
 - **Source checking degrades, never fails.** In the origin checkout a global hit's cited line
   is checked exactly like a project hit's (edit it there and the label moves). In any other
   checkout the cited file is usually absent, so the hit still shows, labelled
@@ -515,8 +534,14 @@ from the events, the ledger and the clock on every read.
   partial never outranks full), then matched terms, then score, then the old
   recorded_at/key/id tiebreaks, the global ≤5 cap taken after ordering, hit emission
   unchanged, and a failed score read degrading to the pre-amendment order — on these
-  unmeasured constants by owner decision. SessionStart, wake and `--keys` order are
-  unchanged and read no scores; the loop is bounded by shown≠hit (SessionStart writes no
+  unmeasured constants by owner decision. Since 2026-12-16 (visibility degrade) a
+  long-quiet-expired hit ranks below the fresh hits of its own tier, above score, and
+  carries `stale: true` (the global cap takes the same key first, from the hit's own
+  mark); a failed trail read degrades to no demotion and no marking, exactly as a failed
+  score read degrades the score order, and the score computation itself is untouched.
+  SessionStart, wake and `--keys` order are unchanged and read no scores (SessionStart
+  reads the trails only for the exclusion above, never for ordering); the loop is bounded
+  by shown≠hit (SessionStart writes no
   rows, a hit requires an explicit full-term match). The #29 waiting-expired marking
   (`waiting_until` on a hit, `[waiting since <date>]` on SessionStart/wake lines) is
   display-only pre-freeze: it changes no score, ordering or hit/use emission, and whether an
@@ -528,7 +553,8 @@ from the events, the ledger and the clock on every read.
   from invented constants", never as a measurement. Hidden entries keep their trail but it is
   inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
   resumes, aged normally. The fold's `forgetting_candidate` is *time-due* only (SessionStart
-  labels from it alone and never reads use rows); review's `forgetting_candidate` flag is the
+  labels from it alone; since 2026-12-16 it reads use rows only for the long-quiet
+  exclusion above, never for labels or ordering); review's `forgetting_candidate` flag is the
   stricter *candidate* — (long-term time-due, or a `short_term_expired` entry whose last
   activity — record, promote, restore or any use row — is ≥60 days ago, #31) plus no activity
   within the same 60 days — so a yesterday-used entry still reads due at SessionStart yet is
@@ -612,8 +638,9 @@ from the events, the ledger and the clock on every read.
   what-if dues from either side (and no line at all when the caller is off and the global
   namespace is off or due-free). The line deliberately stays caller + global even though
   `cort memory review` enumerates the whole system, so its count can be smaller than the
-  review queue on a fleet with dues elsewhere; SessionStart never reads use rows, so its
-  due labels are the fold's time-due ones (Strength above). The usage row
+  review queue on a fleet with dues elsewhere; SessionStart's due labels are the fold's
+  time-due ones (its trail read since 2026-12-16 decides only the long-quiet exclusion,
+  Strength above). The usage row
   records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}`, plus
   `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
   due entry cut short by the byte budget keeps its suffix after the ` ...`.

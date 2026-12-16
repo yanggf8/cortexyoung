@@ -155,6 +155,13 @@ pub struct MemoryHit {
     /// the hit is a waiting memory past its expected-result date. Serialized as
     /// `waiting_until` only in that case.
     pub waiting_until: Option<String>,
+    /// Visibility degrade (2026-12-16): the entry is long-quiet expired (see
+    /// `memory_strength::is_long_quiet_expired`) — a `short_term_expired` entry with no
+    /// activity for the whole shipped window. Set only on explicit/wake hits whose caller
+    /// computed the trail-backed predicate; serialized as `stale: true` only then, absent
+    /// otherwise (the `waiting_until` convention). Never set on layer-1 hits, which are not
+    /// demoted or marked.
+    pub stale: bool,
 }
 
 impl Serialize for MemoryHit {
@@ -208,6 +215,11 @@ impl Serialize for MemoryHit {
         fields.remove("waiting_until");
         if let Some(waiting) = &self.waiting_until {
             fields.insert("waiting_until".into(), waiting.clone().into());
+        }
+        // Visibility degrade: `stale: true` only on a long-quiet-expired hit; absent
+        // otherwise, exactly like `waiting_until` above.
+        if self.stale {
+            fields.insert("stale".into(), true.into());
         }
         fields.serialize(serializer)
     }
@@ -592,6 +604,7 @@ pub(crate) fn recall_ledger_view_in_tags(
         haystack,
         tag_filters,
         None,
+        None,
         now_ns(),
     )
 }
@@ -599,6 +612,9 @@ pub(crate) fn recall_ledger_view_in_tags(
 /// `recall_ledger_view_in_tags` under explicit-recall strength ordering (2c §4.2 as amended
 /// 2026-12-15, owner reversal of D4): only `memory_store`'s explicit layer-2 paths pass
 /// `Some(scores)`; SessionStart, wake and layer 1 pass `None` and keep their order.
+/// `stale` is the visibility-degrade context (2026-12-16): explicit layer 2 passes the
+/// demoting form, wake the mark-only form, layer 1 and SessionStart-through-this-seam
+/// `None` (SessionStart excludes through `recall_ledger_for_hook_stale` instead).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recall_ledger_view_in_tags_scored(
     root: &Path,
@@ -612,6 +628,7 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
+    stale: Option<&StaleContext<'_>>,
     now_ns: i128,
 ) -> MemoryRecall {
     recall_ledger_inner(
@@ -627,6 +644,7 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
         haystack,
         tag_filters,
         scores,
+        stale,
         now_ns,
     )
     .0
@@ -636,11 +654,22 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
 /// level, resolved by the caller before its network wait so no subprocess runs after it.
 /// Under an enabled lifecycle view hidden entries are removed before the sort and the cut and
 /// do not count as omitted; `None` or a disabled view is today's behaviour.
-pub(crate) fn recall_ledger_for_hook(
+/// The SessionStart shown-set cut under the visibility degrade (2026-12-16): `stale_ids` names
+/// the long-quiet-expired entries the SessionStart pipeline computed from the trail; they
+/// leave the shown pool before the 20-entry cut and do not count as omitted, freeing the
+/// quota for the entries behind them. They stay in the ledger and in explicit recall.
+/// `None` (the trail read was dropped) is today's pushed set, fail-open.
+pub(crate) fn recall_ledger_for_hook_stale(
     top: &Path,
     ledger: &MemoryLedger,
     view: Option<&crate::memory_lifecycle::LifecycleView>,
+    stale_ids: Option<&HashSet<String>>,
 ) -> (MemoryRecall, usize) {
+    let context = stale_ids.map(|ids| StaleContext {
+        ids,
+        exclude: true,
+        demote: false,
+    });
     recall_ledger_inner(
         top,
         "",
@@ -654,6 +683,7 @@ pub(crate) fn recall_ledger_for_hook(
         Haystack::KeyClaim,
         &[],
         None,
+        context.as_ref(),
         now_ns(),
     )
 }
@@ -695,6 +725,59 @@ type Selected<'a> = Vec<(&'a MemoryEntry, Option<Vec<String>>)>;
 /// D4): `scores` maps entry id → decayed strength over its use rows. `None` (SessionStart,
 /// wake, layer 1) and a missing id both read as 0, which reproduces the pre-amendment order
 /// byte for byte.
+/// The long-quiet-expired visibility-degrade context (2026-12-16), computed by the caller
+/// from the trail-backed predicate (`memory_strength::is_long_quiet_expired_entry`) and
+/// threaded beside `scores`: the caller owns the trail read, this module only applies it.
+/// `exclude` drops the ids from the pool before any cut (the SessionStart shown set, where
+/// they do not count as omitted — the hidden cut's treatment); `demote` orders them after
+/// their fresh tier-mates within the same tier (explicit recall; tier selection itself —
+/// full before partial — is untouched). A context with neither flag is mark-only: hits
+/// carry `stale: true` and nothing else changes (the wake brief). `None` — the default at
+/// every pre-degrade seam, layer 1 included — is today's behaviour byte for byte.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaleContext<'a> {
+    pub ids: &'a HashSet<String>,
+    pub exclude: bool,
+    pub demote: bool,
+}
+
+impl<'a> StaleContext<'a> {
+    /// Explicit recall: demote within the tier (and mark).
+    pub(crate) fn demote(ids: &'a HashSet<String>) -> Self {
+        Self {
+            ids,
+            exclude: false,
+            demote: true,
+        }
+    }
+
+    /// Wake related-memory: mark only — no exclusion, no demotion.
+    pub(crate) fn mark_only(ids: &'a HashSet<String>) -> Self {
+        Self {
+            ids,
+            exclude: false,
+            demote: false,
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+}
+
+/// Fresh before stale: `a` stale ranks after `b` fresh; two of a kind stay equal so the
+/// keys below (score, then the pre-amendment tiebreaks) still decide within each group.
+fn stale_cmp(
+    stale: Option<&StaleContext<'_>>,
+    a: &MemoryEntry,
+    b: &MemoryEntry,
+) -> std::cmp::Ordering {
+    match stale {
+        Some(context) if context.demote => context.contains(&a.id).cmp(&context.contains(&b.id)),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
 fn score_of(scores: Option<&HashMap<String, f64>>, id: &str) -> f64 {
     scores
         .and_then(|scores| scores.get(id))
@@ -726,12 +809,18 @@ fn score_desc(
 /// then the pre-amendment tiebreaks (recorded_at desc, id asc); the 5-cap truncates after this
 /// ordering. Full-term ordering lives in the callers (score desc, then key/id) because
 /// `recall_selection_in` and the rendered recall sort full hits for display.
+///
+/// Visibility degrade (2026-12-16): when `stale` demotes, long-quiet-expired entries rank
+/// after fresh ones *within* the tier — in partials, right below matched count and above
+/// score; the tier itself and the 5-cap are untouched (a demoted entry is still returned
+/// whenever the cap has room).
 fn select_terms<'a>(
     terms: &[String],
     active: &[&'a MemoryEntry],
     allow_partial: bool,
     hay: Haystack,
     scores: Option<&HashMap<String, f64>>,
+    stale: Option<&StaleContext<'_>>,
 ) -> (Selected<'a>, bool) {
     let mut selected: Selected<'a> = active
         .iter()
@@ -772,6 +861,7 @@ fn select_terms<'a>(
             // §4.2 as amended 2026-12-15: matched count, then score, then the old tiebreaks.
             count(b_terms)
                 .cmp(&count(a_terms))
+                .then_with(|| stale_cmp(stale, a, b))
                 .then_with(|| score_desc(scores, a, b))
                 .then(b.recorded_at.cmp(&a.recorded_at))
                 .then(a.id.cmp(&b.id))
@@ -812,13 +902,35 @@ pub fn recall_selection_in_scored(
     haystack: Haystack,
     scores: Option<&HashMap<String, f64>>,
 ) -> (Vec<String>, bool) {
+    recall_selection_in_scored_stale(query, active, haystack, scores, None)
+}
+
+/// `recall_selection_in_scored` under the visibility degrade (2026-12-16): `stale_ids`
+/// names the long-quiet-expired entries, demoted within their tier (below matched count in
+/// partials; above score in full hits) exactly as `recall_ledger_inner` demotes them, so
+/// the evals replay grades the shipped ordering. `None` is the undegraded order.
+pub fn recall_selection_in_scored_stale(
+    query: &str,
+    active: &[MemoryEntry],
+    haystack: Haystack,
+    scores: Option<&HashMap<String, f64>>,
+    stale_ids: Option<&HashSet<String>>,
+) -> (Vec<String>, bool) {
+    let context = stale_ids.map(|ids| StaleContext {
+        ids,
+        exclude: false,
+        demote: true,
+    });
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
     let refs: Vec<&MemoryEntry> = active.iter().collect();
-    let (mut selected, partial) = select_terms(&terms, &refs, true, haystack, scores);
+    let (mut selected, partial) =
+        select_terms(&terms, &refs, true, haystack, scores, context.as_ref());
     if !partial {
         selected.sort_by(|(a, _), (b, _)| {
-            // §4.2 as amended 2026-12-15: score desc, then key/id as before.
-            score_desc(scores, a, b)
+            // Visibility degrade, then §4.2 as amended 2026-12-15: stale last within the
+            // tier, score desc, then key/id as before.
+            stale_cmp(context.as_ref(), a, b)
+                .then_with(|| score_desc(scores, a, b))
                 .then(a.key.cmp(&b.key))
                 .then(a.id.cmp(&b.id))
         });
@@ -843,6 +955,7 @@ fn recall_ledger_inner(
     haystack: Haystack,
     tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
+    stale: Option<&StaleContext<'_>>,
     now_ns: i128,
 ) -> (MemoryRecall, usize) {
     let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
@@ -862,6 +975,12 @@ fn recall_ledger_inner(
     let state_of = |id: &str| view.and_then(|v| v.state_of(id));
     if !include_hidden {
         active.retain(|entry| !state_of(&entry.id).is_some_and(|s| s.is_hidden()));
+    }
+    // Visibility degrade: the SessionStart pool drops its long-quiet-expired entries
+    // before the sort, the cut and the omitted count (only the hook seam sets `exclude`;
+    // explicit recall demotes instead, wake only marks).
+    if let Some(context) = stale.filter(|context| context.exclude && !include_hidden) {
+        active.retain(|entry| !context.contains(&entry.id));
     }
     // 2b §4.2: the tag filter cuts the pool the hidden cut left, before `select_terms` —
     // partial candidates included — decided by the fold's one `tag_matches`.
@@ -883,7 +1002,8 @@ fn recall_ledger_inner(
     if let Some(n) = limit {
         active.truncate(n);
     }
-    let (selected, partial) = select_terms(&terms, &active, limit.is_none(), haystack, scores);
+    let (selected, partial) =
+        select_terms(&terms, &active, limit.is_none(), haystack, scores, stale);
     let mut hits = Vec::new();
     for (entry, matched_terms) in selected {
         let source = if entry.unsourced {
@@ -950,14 +1070,20 @@ fn recall_ledger_inner(
             // #29: display-only waiting expiry — the hit carries the date only when it
             // is already past; scoring and ordering are untouched (see docs/memory.md).
             waiting_until: expired_waiting_until(entry, now_ns),
+            // Visibility degrade: the caller computed this entry long-quiet expired from
+            // its trail; layer 1 (no context) and every undegraded seam leave it false.
+            stale: stale.is_some_and(|context| context.contains(&entry.id)),
         });
     }
     if !partial {
         hits.sort_by(|a, b| {
-            // §4.2 as amended 2026-12-15 (owner reversal of D4): score desc first, then the
-            // pre-amendment key/id order — with `scores` None or all-zero this is byte-identical
-            // to the old sort. Partials keep `select_terms`' order (matched, score, recency).
-            score_desc(scores, &a.entry, &b.entry)
+            // Visibility degrade (2026-12-16): stale last within the full tier, then
+            // §4.2 as amended 2026-12-15 (owner reversal of D4): score desc, then the
+            // pre-amendment key/id order — with `scores` None or all-zero and no stale
+            // demotion this is byte-identical to the old sort. Partials keep
+            // `select_terms`' order (matched, stale, score, recency).
+            stale_cmp(stale, &a.entry, &b.entry)
+                .then_with(|| score_desc(scores, &a.entry, &b.entry))
                 .then(a.entry.key.cmp(&b.entry.key))
                 .then(a.entry.id.cmp(&b.entry.id))
         });
@@ -1310,6 +1436,145 @@ mod tests {
     }
 
     #[test]
+    fn stale_demotion_orders_fresh_first_and_marks_only_the_stale_hit() {
+        // Visibility degrade (2026-12-16): the stale entry outscores the fresh one, yet
+        // ranks below it within the full tier and alone carries `stale: true`.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries: vec![
+                recall_fixture("fresh", "aaa", "alpha beta", "9"),
+                recall_fixture("stale1", "zzz", "alpha beta", "1"),
+            ],
+        };
+        let scores: HashMap<String, f64> = [("stale1".to_string(), 9.0)].into_iter().collect();
+        let stale_ids: HashSet<String> = ["stale1".to_string()].into_iter().collect();
+        let recall = recall_ledger_view_in_tags_scored(
+            dir.path(),
+            "alpha beta",
+            &ledger,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Haystack::KeyClaim,
+            &[],
+            Some(&scores),
+            Some(&StaleContext::demote(&stale_ids)),
+            NOW,
+        );
+        let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["fresh", "stale1"]);
+        let by_id: HashMap<&str, serde_json::Value> = recall
+            .hits
+            .iter()
+            .map(|h| (h.entry.id.as_str(), serde_json::to_value(h).unwrap()))
+            .collect();
+        assert_eq!(by_id["stale1"]["stale"], serde_json::json!(true));
+        assert!(by_id["fresh"].get("stale").is_none(), "{}", by_id["fresh"]);
+        // Without the context the score decides, exactly as before the degrade.
+        let plain = recall_ledger_view_in_tags_scored(
+            dir.path(),
+            "alpha beta",
+            &ledger,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Haystack::KeyClaim,
+            &[],
+            Some(&scores),
+            None,
+            NOW,
+        );
+        let ids: Vec<_> = plain.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["stale1", "fresh"]);
+        assert!(plain.hits.iter().all(|h| !h.stale));
+    }
+
+    #[test]
+    fn stale_partial_stays_below_fresh_partial_at_equal_matched_count() {
+        // Within the partial tier the degrade sits below matched count and above score:
+        // a 3-term fresh hit still leads, then the fresh 2-term hit, then the stale
+        // 2-term hit however high it scores — all returned, the stale one marked.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries: vec![
+                recall_fixture("m3", "m3", "alpha beta gamma", "01"),
+                recall_fixture("fresh2", "fresh2", "alpha beta", "02"),
+                recall_fixture("stale2", "stale2", "alpha beta", "99"),
+            ],
+        };
+        let scores: HashMap<String, f64> = [("stale2".to_string(), 9.0)].into_iter().collect();
+        let stale_ids: HashSet<String> = ["stale2".to_string()].into_iter().collect();
+        let recall = recall_ledger_view_in_tags_scored(
+            dir.path(),
+            "alpha beta gamma delta",
+            &ledger,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Haystack::KeyClaim,
+            &[],
+            Some(&scores),
+            Some(&StaleContext::demote(&stale_ids)),
+            NOW,
+        );
+        assert_eq!(recall.match_kind.as_deref(), Some("partial"));
+        let ids: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, ["m3", "fresh2", "stale2"]);
+        assert!(recall.hits[2].stale);
+        assert!(!recall.hits[0].stale && !recall.hits[1].stale);
+    }
+
+    #[test]
+    fn hook_cut_excludes_stale_without_counting_it_omitted() {
+        // SessionStart (2026-12-16): the stale ids leave the pool before the 20-entry
+        // cut, so the entry behind the cut is shown instead and the excluded one never
+        // counts as omitted. A fresh-expired id not in the set stays shown.
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<MemoryEntry> = (1..=21)
+            .map(|i| {
+                recall_fixture(
+                    &format!("e{i:02}"),
+                    &format!("k{i:02}"),
+                    "claim",
+                    &format!("{i:02}"),
+                )
+            })
+            .collect();
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries,
+        };
+        let stale_ids: HashSet<String> = ["e21".to_string()].into_iter().collect();
+        let (shown, omitted) =
+            recall_ledger_for_hook_stale(dir.path(), &ledger, None, Some(&stale_ids));
+        let ids: Vec<&str> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(shown.hits.len(), 20);
+        assert!(!ids.contains(&"e21"), "{ids:?}");
+        assert!(ids.contains(&"e01"), "the freed slot shows e01: {ids:?}");
+        // 21 entries, 1 excluded, 20 shown: nothing omitted — the excluded never counts.
+        assert_eq!(omitted, 0);
+        assert!(shown.hits.iter().all(|h| !h.stale));
+        // Fail-open: no trail read at all (None) is the undegraded shown set.
+        let (undegraded, omitted_none) =
+            recall_ledger_for_hook_stale(dir.path(), &ledger, None, None);
+        let ids: Vec<&str> = undegraded
+            .hits
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect();
+        assert!(ids.contains(&"e21") && !ids.contains(&"e01"));
+        assert_eq!(omitted_none, 1);
+    }
+
+    #[test]
     fn recall_partial_caps_and_orders_by_score_recency_and_id() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = MemoryLedger {
@@ -1439,7 +1704,7 @@ mod tests {
             Some("shared_database".into()),
         ))
         .unwrap();
-        let (hook, omitted) = recall_ledger_for_hook(dir.path(), &ledger, None);
+        let (hook, omitted) = recall_ledger_for_hook_stale(dir.path(), &ledger, None, None);
         assert_eq!(omitted, 0);
         assert_eq!(serde_json::to_value(hook).unwrap(), normal);
         assert!(normal.get("match").is_none());
@@ -1848,7 +2113,8 @@ mod tests {
         assert_eq!(hits[0]["id"], "y1");
         assert_eq!(hits[0]["lifecycle"], "wrong");
         // The SessionStart view (the hook's read) excludes it too.
-        let (shown, _) = recall_ledger_for_hook(dir.path(), &ledger_of(&both), Some(&view));
+        let (shown, _) =
+            recall_ledger_for_hook_stale(dir.path(), &ledger_of(&both), Some(&view), None);
         let ids: Vec<_> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
         assert_eq!(ids, ["x1"]);
     }

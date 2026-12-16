@@ -3687,7 +3687,12 @@ fn run_related(
                     Some(until) => format!(" [waiting since {}]", clean(until)),
                     None => String::new(),
                 };
-                let line = format!("{head} {id8}{waiting_suffix}");
+                // Visibility degrade (2026-12-16): a long-quiet-expired related hit is
+                // marked, never excluded or demoted — these lines are targeted context
+                // for the handoff items they were recalled for. The mark rides the hit
+                // (`recalled_with` computes it trail-backed, mark-only for wake).
+                let stale_suffix = if hit.stale { " [stale]" } else { "" };
+                let line = format!("{head} {id8}{waiting_suffix}{stale_suffix}");
                 if bytes + line.len() + 1 > MAX_RELATED_BYTES {
                     if shown_hits > 0 {
                         break;
@@ -3700,13 +3705,13 @@ fn run_related(
                     // empty.
                     let avail = MAX_RELATED_BYTES
                         .saturating_sub(bytes + 1)
-                        .saturating_sub(id8.len() + 1 + waiting_suffix.len());
+                        .saturating_sub(id8.len() + 1 + waiting_suffix.len() + stale_suffix.len());
                     let cut = first_bytes(&head, avail);
                     if cut.is_empty() {
                         break;
                     }
                     shown_hits += 1;
-                    lines.push(format!("{cut} {id8}{waiting_suffix}"));
+                    lines.push(format!("{cut} {id8}{waiting_suffix}{stale_suffix}"));
                     break;
                 }
                 bytes += line.len() + 1;

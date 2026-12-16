@@ -3684,6 +3684,30 @@ mod search {
     }
 
     #[test]
+    fn keys_lean_never_suffixes_a_hit() {
+        // Visibility degrade (2026-12-16, review fix): the `stale` mark is JSON-only on
+        // layer-2 hits; `--keys --lean` lines are unchanged — exactly five TAB fields
+        // and no suffix, even if a crafted row carries `stale: true`.
+        let report = json!({
+            "ledger_status": "present",
+            "hits": [
+                {"key":"fresh-key","id":"fresh01","recorded_at_utc":"2026-11-01T00:00:00Z"},
+                {"key":"stale-key","id":"stale01","recorded_at_utc":"2026-09-01T00:00:00Z","stale":true},
+            ],
+            "next": "cort memory recall \"deploy\"",
+        });
+        let lean = memory_store::render_keys_lean(&report);
+        assert_eq!(
+            lean,
+            "fresh-key\tfresh01\t2026-11-01T00:00:00Z\t-\t-\n\
+             stale-key\tstale01\t2026-09-01T00:00:00Z\t-\t-\n\
+             cort memory recall \"deploy\"\n"
+        );
+        assert_five_fields(&lean);
+        assert!(!lean.contains("[stale]"), "{lean}");
+    }
+
+    #[test]
     fn keys_lean_status_lines() {
         let f = fixture();
         let next = format!("cort memory recall \"deploy zzz\" --also {OTHER}");

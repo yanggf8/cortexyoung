@@ -11,8 +11,9 @@
 //! Hidden entries are left out on both sides, as a plain `recall` leaves them out. Both reads
 //! create any of the five memory tables that are missing (`CREATE TABLE IF NOT EXISTS`) and write
 //! nothing else. Since 2c A4 (2026-12-15) both selectors are the scored variants when the report
-//! threads one `project_strength_scores` map per scope into both sides alike, so the replay
-//! grades the strength ordering shipped recall applies (§4.2); the map's own read is the
+//! threads one `project_strength_and_stale` pair per scope into both sides alike, so the replay
+//! grades the strength ordering shipped recall applies (§4.2) and, since 2026-12-16, its
+//! long-quiet-expired demotion; the pair's own read is the
 //! harness's, outside the selectors' trips/rows accounting.
 //!
 //! The same replay runs a second time bound to `GLOBAL_PROJECT` (#20 t6): explicit recall merges
@@ -41,7 +42,8 @@
 
 use crate::recall_hits::{queries, Found};
 use cort::memory_store::{
-    project_strength_scores, select_search_scored_with, select_whole_scored_with, Ledger,
+    project_strength_and_stale, select_search_scored_stale_with, select_whole_scored_stale_with,
+    Ledger,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -142,8 +144,11 @@ pub fn report(
     // scope, read once through the shipped bounded read, threaded identically into both
     // selectors — the replay grades the ordering shipped recall applies, with no eval-side
     // copy of the sort. A failed read degrades to all-zero scores on both sides alike.
-    let project_scores = project_strength_scores(ledger, project, now_ns);
-    let global_scores = project_strength_scores(ledger, global, now_ns);
+    // Visibility degrade (2026-12-16): the same one read per scope also names its
+    // long-quiet-expired ids, threaded identically — the replay grades the demotion
+    // shipped recall applies, and a failed read degrades to no demotion on both sides.
+    let (project_scores, project_stale) = project_strength_and_stale(ledger, project, now_ns);
+    let (global_scores, global_stale) = project_strength_and_stale(ledger, global, now_ns);
     let mut groups: BTreeMap<&'static str, Group> = BTreeMap::new();
     let mut mismatches = Vec::new();
     let mut equal = 0u64;
@@ -168,14 +173,30 @@ pub fn report(
         };
         let group = group_of(query);
         let started = Instant::now();
-        let base =
-            select_whole_scored_with(ledger, project, query, false, &[], now_ns, &project_scores)
-                .map_err(|e| failed("baseline", e, equal))?;
+        let base = select_whole_scored_stale_with(
+            ledger,
+            project,
+            query,
+            false,
+            &[],
+            now_ns,
+            &project_scores,
+            &project_stale,
+        )
+        .map_err(|e| failed("baseline", e, equal))?;
         let baseline_ms = elapsed_ms(started);
         let started = Instant::now();
-        let got =
-            select_search_scored_with(ledger, project, query, false, &[], now_ns, &project_scores)
-                .map_err(|e| failed("replay", e, equal))?;
+        let got = select_search_scored_stale_with(
+            ledger,
+            project,
+            query,
+            false,
+            &[],
+            now_ns,
+            &project_scores,
+            &project_stale,
+        )
+        .map_err(|e| failed("replay", e, equal))?;
         let ms = elapsed_ms(started);
         let g = groups.entry(group).or_default();
         g.queries += 1;
@@ -200,15 +221,31 @@ pub fn report(
         // whose component is itself alone. Trips are counted per scope, so ≤2 holds for the
         // global search exactly as for the project search.
         let started = Instant::now();
-        let gbase =
-            select_whole_scored_with(ledger, global, query, false, &[], now_ns, &global_scores)
-                .map_err(|e| failed("global-baseline", e, equal))?;
+        let gbase = select_whole_scored_stale_with(
+            ledger,
+            global,
+            query,
+            false,
+            &[],
+            now_ns,
+            &global_scores,
+            &global_stale,
+        )
+        .map_err(|e| failed("global-baseline", e, equal))?;
         let gbaseline_ms = elapsed_ms(started);
         global_present |= gbase.rows > 0;
         let started = Instant::now();
-        let ggot =
-            select_search_scored_with(ledger, global, query, false, &[], now_ns, &global_scores)
-                .map_err(|e| failed("global-replay", e, equal))?;
+        let ggot = select_search_scored_stale_with(
+            ledger,
+            global,
+            query,
+            false,
+            &[],
+            now_ns,
+            &global_scores,
+            &global_stale,
+        )
+        .map_err(|e| failed("global-replay", e, equal))?;
         let gms = elapsed_ms(started);
         let g = global_groups.entry(group).or_default();
         g.queries += 1;
@@ -510,8 +547,8 @@ mod tests {
             project: &str,
             query: &str,
         ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
-            let scores = project_strength_scores(&self.ledger, project, self.now);
-            let whole = select_whole_scored_with(
+            let (scores, stale) = project_strength_and_stale(&self.ledger, project, self.now);
+            let whole = select_whole_scored_stale_with(
                 &self.ledger,
                 project,
                 query,
@@ -519,9 +556,10 @@ mod tests {
                 &[],
                 self.now,
                 &scores,
+                &stale,
             )
             .unwrap();
-            let search = select_search_scored_with(
+            let search = select_search_scored_stale_with(
                 &self.ledger,
                 project,
                 query,
@@ -529,6 +567,7 @@ mod tests {
                 &[],
                 self.now,
                 &scores,
+                &stale,
             )
             .unwrap();
             (whole, search)
@@ -666,6 +705,48 @@ mod tests {
         // The transcript replay itself (scores threaded through `report`) still grades equal
         // on this ledger, now under the scored ordering.
         let report = f.report(&["scoreneedle"]).unwrap();
+        assert_eq!(report["equal"], 1, "{report}");
+        assert!(
+            report["mismatches"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+    }
+
+    /// Visibility degrade (2026-12-16): a long-quiet-expired hit (switch on 80d ago,
+    /// recorded 70d ago, one `use` 65d ago so it outscores the fresh hit) is demoted
+    /// below the fresh hit on BOTH scored selectors alike, and the transcript replay
+    /// (`report`, threading `project_strength_and_stale`) still grades equal.
+    #[test]
+    fn scored_stale_replay_demotes_a_long_quiet_expired_hit_on_both_selectors() {
+        let f = Fixture::new();
+        f.life("on1", "on", None, 80);
+        f.entry_in(
+            PROJECT,
+            "fresh001",
+            "aaa-fresh",
+            "staleneedle claim",
+            json!({"recorded_at": (f.now - DAY).to_string()}),
+        );
+        f.entry_in(
+            PROJECT,
+            "stale001",
+            "zzz-stale",
+            "staleneedle claim",
+            json!({"recorded_at": (f.now - 70 * DAY).to_string()}),
+        );
+        f.seed_use(PROJECT, "stale001", 65, "use");
+        // Shipped parity point: the stale set names exactly the quiet entry.
+        let (_, stale) = project_strength_and_stale(&f.ledger, PROJECT, f.now);
+        assert!(stale.contains("stale001"), "{stale:?}");
+        assert!(!stale.contains("fresh001"), "{stale:?}");
+        let (whole, search) = f.scored_pair(PROJECT, "staleneedle");
+        assert_eq!(whole.ids, ["fresh001", "stale001"], "{whole:?}");
+        assert_eq!(
+            (search.ids, search.partial),
+            (whole.ids, whole.partial),
+            "replay grades the shipped demotion"
+        );
+        let report = f.report(&["staleneedle"]).unwrap();
         assert_eq!(report["equal"], 1, "{report}");
         assert!(
             report["mismatches"].as_array().unwrap().is_empty(),

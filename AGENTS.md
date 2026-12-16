@@ -227,13 +227,15 @@ bytes) and dated reminders (`cort remind`, 800 bytes, listed from the day before
 their instant when filed with a time of day, until closed, placed right after the ledger entries) come from the same pipeline; each of notes,
 questions and reminders is dropped on its own SQL error without taking the others (a dropped
 reminders read still prints one line saying so); a non-SQL error in any statement fails the whole
-read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and on an enabled project it leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). That count stays caller + global even though `cort memory
+read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and since 2026-12-16 two trail reads beside it (the project component's and the global namespace's `project_memory_use` rows, each dropped alone on an SQL error or an undecodable row, the project one likewise never sent in the unaliased retry) name the long-quiet-expired entries — `short_term_expired` with no activity (record, promote, restore, hit or use) for the whole 60-day window — which SessionStart then leaves out of the pushed shown set without counting them as omitted, freeing the 20-entry/6000-byte quota for the entries behind them; a dropped trail read fails open to the undegraded set, the entries stay in the ledger and in explicit recall, and SessionStart ordering and labels stay the fold's. On an enabled project the lifecycle read leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (its count is the enabled caller's dues plus the enabled global namespace's dues, each entry once, no what-if dues from either side). That count stays caller + global even though `cort memory
 review` is whole-system since 2c t4 — every enabled component folded once, a foreign
 component that fails to decode isolated in `unreadable_components` instead of aborting the
 queue, settling commands carrying `--project <stored-id>` or `--scope global` — and review's
 scores there and in `list` are display-only `score_basis=unmeasured` placeholders that filter
 nothing; since 2026-12-15 (2c A4, reversing D4) the same scores also order explicit layer-2
-recall below the term-match keys — tier, then matched terms, then score, then the old
+recall below the term-match keys — tier, then matched terms, then long-quiet-expired entries last within
+the tier (since 2026-12-16; such hits carry `stale: true`, wake related-memory lines the same
+` [stale]` suffix without demotion, and layer-1 `--keys` is neither demoted nor marked), then score, then the old
 recorded_at/key/id tiebreaks, with the global ≤5 cap taken after ordering and a failed score
 read degrading to the old order — on these unmeasured constants by owner decision, while
 SessionStart, wake and layer-1 (`--keys`) ordering stay score-free. `score_basis=unmeasured`

@@ -204,7 +204,7 @@ fn pipeline_reads_ledger_and_other_machine_notes_without_writes() {
     assert!(rendered.text.contains("[nohost]"));
     assert!(rendered.text.contains("[host-one]"));
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap()[0].len(), 10);
+    assert_eq!(requests.lock().unwrap()[0].len(), 12);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn missing_notes_schema_retries_ledger_and_creates_nothing() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10, 4]
+        vec![12, 4]
     );
     assert!(requests.lock().unwrap()[1][0].contains("project IN (WITH RECURSIVE"));
     read_only.store(false, Ordering::SeqCst);
@@ -287,7 +287,7 @@ fn missing_host_table_keeps_ledger_and_does_not_create_host_table() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10, 4]
+        vec![12, 4]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -327,7 +327,7 @@ fn missing_alias_table_retries_full_pipeline_and_keeps_notes() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![10, 9]
+        vec![12, 10]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -362,7 +362,7 @@ fn missing_alias_and_notes_tables_retries_unaliased_ledger_only() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![10, 9, 4]
+        vec![12, 10, 4]
     );
     assert!(requests[0][0].contains("project IN (WITH RECURSIVE"));
     assert!(requests[1][0].contains("project = ?"));
@@ -528,7 +528,7 @@ fn notes_failure_without_budget_for_retry_is_timeout() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
 }
 fn config(data: &Path, url: &str) {
@@ -1327,6 +1327,7 @@ fn render_orders_and_caps_entries() {
             children: None,
             path: None,
             waiting_until: None,
+            stale: false,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1387,6 +1388,7 @@ fn render_orders_and_caps_entries() {
             children: None,
             path: None,
             waiting_until: None,
+            stale: false,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -1626,7 +1628,7 @@ fn questions_block_follows_ledger_and_precedes_notes() {
     ), "{text}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 10);
+    assert_eq!(requests[0].len(), 12);
     assert!(requests[0][3].contains("project_questions WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -1668,7 +1670,7 @@ fn questions_only_project_still_injects() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10, 4]
+        vec![12, 4]
     );
 }
 
@@ -1704,7 +1706,7 @@ fn missing_questions_table_keeps_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -1739,7 +1741,7 @@ fn notes_failure_keeps_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![10, 4]
+        vec![12, 4]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -1936,7 +1938,7 @@ fn notes_then_questions_failure_keeps_the_ledger() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![10, 2]
+        vec![12, 2]
     );
     assert!(requests[1][0].contains("project_memory"));
 }
@@ -2050,7 +2052,7 @@ fn reminders_read_with_pinned_now() {
     assert_eq!(reminders[2].label, "in 3d");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].len(), 10);
+    assert_eq!(requests[0].len(), 12);
     assert!(requests[0][4].contains("project_reminders WHERE project IN (WITH RECURSIVE"));
 }
 
@@ -2085,7 +2087,7 @@ fn reminders_failing_alone_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
 }
 
@@ -2120,7 +2122,7 @@ fn questions_and_reminders_failing_together_keep_ledger_and_notes() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
 }
 
@@ -2152,7 +2154,7 @@ fn notes_and_reminders_failing_together_keep_ledger_and_questions() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![10, 4]
+        vec![12, 4]
     );
     assert!(requests[1][1].contains("project_questions"));
 }
@@ -2188,7 +2190,7 @@ fn missing_reminders_table_keeps_everything_else() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -2245,7 +2247,7 @@ fn undecodable_reminder_row_drops_block_not_ledger() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
 }
 
@@ -2506,6 +2508,7 @@ fn every_block_full_stays_within_9500_bytes() {
             children: None,
             path: None,
             waiting_until: None,
+            stale: false,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -3139,6 +3142,7 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         children: None,
         path: None,
         waiting_until: None,
+        stale: false,
     }
 }
 
@@ -3191,7 +3195,7 @@ fn lifecycle_sql_error_drops_only_that_read_and_prints_nothing() {
     assert_eq!(session.notes.len(), 15);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![10]);
+    assert_eq!(request_sizes(&requests), vec![12]);
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(!rendered.text.contains("lifecycle"));
     assert!(!rendered.text.contains("await review"));
@@ -3222,7 +3226,7 @@ fn notes_and_lifecycle_fail_together() {
     assert_eq!(session.recall.hits.len(), 20);
     assert_eq!(session.questions.as_ref().unwrap().len(), 1);
     assert_eq!(session.reminders.as_ref().unwrap().len(), 1);
-    assert_eq!(request_sizes(&requests), vec![10, 5]);
+    assert_eq!(request_sizes(&requests), vec![12, 5]);
 }
 
 #[test]
@@ -3239,7 +3243,7 @@ fn notes_failing_alone_keeps_a_lifecycle_that_read() {
     read_only.store(true, Ordering::SeqCst);
     let session = read_session(&db, SAT_NOON);
     assert!(session.lifecycle.as_ref().unwrap().enabled);
-    assert_eq!(request_sizes(&requests), vec![10, 7]);
+    assert_eq!(request_sizes(&requests), vec![12, 7]);
 }
 
 #[test]
@@ -3310,6 +3314,222 @@ fn hidden_removed_before_cut() {
     assert!(rendered.text.contains("[e05]"));
     assert!(rendered.text.contains("[e24]"));
     assert!(!rendered.text.contains("[e25]"));
+}
+
+#[test]
+fn long_quiet_expired_entries_leave_the_shown_set_trail_decides() {
+    // Visibility degrade (2026-12-16): with the switch on 80d ago, an entry recorded 70d
+    // ago is short-term-expired and quiet ≥60d — it leaves the pushed set (without
+    // counting as omitted), exactly-60d-quiet too. A recently-expired entry (8d quiet)
+    // and a fresh one stay, and a 70d entry with a hit today stays too: the trail read,
+    // not fold activity alone, decides.
+    let (db, read_only, _) = database();
+    seed_entries(
+        &db,
+        &[
+            ("quiet-expired", "old", SAT_NOON - 70 * NS_PER_DAY),
+            ("edge-60d", "edge", SAT_NOON - 60 * NS_PER_DAY),
+            ("hit-today", "hit", SAT_NOON - 70 * NS_PER_DAY),
+            ("recent-expired", "recent", SAT_NOON - 8 * NS_PER_DAY),
+            ("fresh-one", "fresh", SAT_NOON - HOUR_NS),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
+    );
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES ('ledger', 'hit-today', '2026-11-14', 'hit')",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let ids: Vec<&str> = session
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"quiet-expired"), "{ids:?}");
+    assert!(
+        !ids.contains(&"edge-60d"),
+        "exactly 60d quiet degrades: {ids:?}"
+    );
+    assert!(ids.contains(&"hit-today"), "a hit today vetoes: {ids:?}");
+    assert!(ids.contains(&"recent-expired"), "{ids:?}");
+    assert!(ids.contains(&"fresh-one"), "{ids:?}");
+    assert_eq!(
+        session.omitted, 0,
+        "excluded entries never count as omitted"
+    );
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert_eq!(rendered.entries, 3);
+    assert!(
+        !rendered.text.contains("[quiet-expired]"),
+        "{}",
+        rendered.text
+    );
+    assert!(!rendered.text.contains("[edge-60d]"), "{}", rendered.text);
+    assert!(
+        rendered.text.contains("[recent-expired]"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.text.contains("[hit-today]"), "{}", rendered.text);
+}
+
+#[test]
+fn missing_use_table_fails_open_to_the_undegraded_shown_set() {
+    // No project_memory_use table: the trail statement fails SQL alone, the exclusion
+    // drops with it, and the long-quiet-expired entry is pushed exactly as before —
+    // the pipeline still answers in one request and creates nothing.
+    let (db, read_only, requests) = database();
+    seed_entries(
+        &db,
+        &[
+            ("quiet-expired", "old", SAT_NOON - 70 * NS_PER_DAY),
+            ("fresh-one", "fresh", SAT_NOON - HOUR_NS),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
+    );
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let ids: Vec<&str> = session
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(ids.contains(&"quiet-expired"), "{ids:?}");
+    assert!(ids.contains(&"fresh-one"), "{ids:?}");
+    assert_eq!(request_sizes(&requests), vec![12]);
+    read_only.store(false, Ordering::SeqCst);
+    let tables = db
+        .execute(
+            "SELECT name FROM sqlite_master WHERE name='project_memory_use'",
+            vec![],
+        )
+        .unwrap();
+    assert!(tables.rows.is_empty());
+}
+
+#[test]
+fn long_quiet_expired_globals_leave_the_shown_set_on_the_global_trail() {
+    // The global scope carries its own trail read (bound to `GLOBAL_PROJECT`): a
+    // 70d-quiet expired global leaves the pushed globals, while an equally old global
+    // with a hit today (its trail row is under the global namespace) stays.
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("fresh-one", "fresh", SAT_NOON - HOUR_NS)]);
+    seed_empty_optionals(&db, true);
+    let global = cort::memory_store::global_project();
+    for (id, recorded) in [
+        ("gquiet", SAT_NOON - 70 * NS_PER_DAY),
+        ("ghit", SAT_NOON - 70 * NS_PER_DAY),
+        ("gfresh", SAT_NOON - NS_PER_DAY),
+    ] {
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(global.to_string()),
+                cort::remote::Cell::Text(id.into()),
+                cort::remote::Cell::Text(lc_entry(id, "gclaim", recorded)),
+            ],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "CREATE TABLE project_memory_lifecycle (project TEXT, id TEXT, body TEXT)",
+        vec![],
+    )
+    .unwrap();
+    let on = json!({"id":"gon1","kind":"on","entry":null,
+        "recorded_at":(SAT_NOON - 80 * NS_PER_DAY).to_string()});
+    db.execute(
+        "INSERT INTO project_memory_lifecycle VALUES (?, ?, ?)",
+        vec![
+            cort::remote::Cell::Text(global.to_string()),
+            cort::remote::Cell::Text("gon1".into()),
+            cort::remote::Cell::Text(on.to_string()),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES (?, 'ghit', '2026-11-14', 'hit')",
+        vec![cort::remote::Cell::Text(global.to_string())],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let globals = session.globals.as_ref().expect("globals read");
+    let ids: Vec<&str> = globals
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"gquiet"), "{ids:?}");
+    assert!(ids.contains(&"ghit"), "{ids:?}");
+    assert!(ids.contains(&"gfresh"), "{ids:?}");
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert!(!rendered.text.contains("[gquiet]"), "{}", rendered.text);
+    assert!(rendered.text.contains("[ghit]"), "{}", rendered.text);
+}
+
+#[test]
+fn a_non_text_trail_cell_fails_open_to_no_exclusion() {
+    // An undecodable trail row (here a blob `day` cell — a blob sorts after text, so it
+    // passes the `day >= bound` filter and reaches the decoder) drops only the
+    // exclusion: the 70d-quiet expired entry is pushed exactly as before, and the read
+    // still answers. (The table's columns are untyped so the blob stays a blob.)
+    let (db, read_only, _) = database();
+    seed_entries(
+        &db,
+        &[
+            ("quiet-expired", "old", SAT_NOON - 70 * NS_PER_DAY),
+            ("fresh-one", "fresh", SAT_NOON - HOUR_NS),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
+    );
+    db.execute(
+        "CREATE TABLE project_memory_use (project, entry, day, kind)",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES ('ledger', 'quiet-expired', x'323032362d31312d3134', 'hit')",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let ids: Vec<&str> = session
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(ids.contains(&"quiet-expired"), "fail-open: {ids:?}");
+    assert!(ids.contains(&"fresh-one"), "{ids:?}");
 }
 
 #[test]
@@ -4308,7 +4528,7 @@ fn afk_presence_prints_first_in_the_recall_block_and_tags_the_row() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(
@@ -4367,7 +4587,7 @@ fn afk_presence_sql_error_drops_alone_and_keeps_the_ledger() {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![10]
+        vec![12]
     );
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(rendered.text.contains("[id-24]"), "{}", rendered.text);
@@ -5075,7 +5295,7 @@ fn seeded_globals_render_and_global_lifecycle_drop_costs_no_retry() {
     let globals = session.globals.as_ref().expect("globals read");
     assert_eq!(globals.recall.hits.len(), 2);
     assert!(globals.lifecycle.is_none());
-    assert_eq!(request_sizes(&requests), vec![10]);
+    assert_eq!(request_sizes(&requests), vec![12]);
     let sent = requests.lock().unwrap()[0].clone();
     assert!(
         sent[8].contains("project_memory WHERE project = ?"),
@@ -5203,7 +5423,7 @@ fn global_statement_sql_failure_drops_alone_without_retry() {
     let session = read_session(&db, SAT_NOON);
     assert!(session.globals.is_none());
     assert_eq!(session.recall.hits.len(), 1);
-    assert_eq!(request_sizes(&requests), vec![10]);
+    assert_eq!(request_sizes(&requests), vec![12]);
     let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
     assert!(
         !rendered.text.contains("global lessons"),
