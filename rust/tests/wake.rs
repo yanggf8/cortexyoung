@@ -1098,7 +1098,7 @@ fn an_unreachable_database_is_one_line_and_exit_zero() {
 fn a_directory_with_no_project_prints_nothing() {
     // No candidate source names this session: a fresh data dir (no registry record,
     // no afk-coordinator file), no claudecat cache under the temp HOME, and no tmux
-    // pane in the cleared environment. With a source, #28 prints one candidate line.
+    // pane in the cleared environment. With a trusted-unique source, #30 auto-reads instead.
     let bin = Bin::new();
     bin.configure("https://127.0.0.1:1");
     let bare = bin.root.parent().unwrap().join("bare");
@@ -1114,15 +1114,33 @@ fn a_directory_with_no_project_prints_nothing() {
     assert_eq!(bin.rows("hook-wake")[0]["hook"], "no_project");
 }
 
-/// #28: a hook run that resolves a project records the session→project locally, and a later
-/// run for the same session in a bare directory prints one candidate line — nothing else.
+/// A seam database file provisioned for `bin.root`, with the configuring
+/// ledger dropped so the binary can open the same file.
+fn seam_db_for(bin: &Bin) -> PathBuf {
+    let db_path = bin.root.parent().unwrap().join("seam.db");
+    {
+        let ledger = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(SqliteTransport::open(&db_path).unwrap()),
+        )
+        .unwrap();
+        role_store::who_with(&bin.root, &ledger).unwrap();
+    }
+    db_path
+}
+
+/// #28/#30: a hook run that resolves a project records the session→project locally, and a later
+/// run for the same session in a bare directory auto-reads the full brief for that
+/// project (the registry record is a trusted-unique local source).
 #[test]
-fn a_bare_directory_session_with_a_validated_registry_record_prints_one_candidate_line() {
+fn a_bare_directory_session_with_a_validated_registry_record_auto_reads_the_full_brief() {
     let bin = Bin::new();
-    bin.configure("https://127.0.0.1:1");
-    // A successful resolution at the repo root (the network then fails, but the
-    // registry record is written on resolution, before any network read).
-    let (out, _) = bin.run("hook-wake", &bin.payload("sess-reg"), &[]);
+    let db_path = seam_db_for(&bin);
+    let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
+    bin.configure("https://example.test");
+    // A successful resolution at the repo root writes the registry record.
+    let (out, _) = bin.run("hook-wake", &bin.payload("sess-reg"), &[seam]);
     assert_eq!(out.status.code(), Some(0));
     let dir = bin.data.join("session-projects");
     let file = fs::read_dir(&dir)
@@ -1141,30 +1159,34 @@ fn a_bare_directory_session_with_a_validated_registry_record_prints_one_candidat
     let bare = bin.root.parent().unwrap().join("bare");
     fs::create_dir(&bare).unwrap();
     let payload = json!({"session_id": "sess-reg", "source": "startup", "cwd": bare}).to_string();
-    let (out, _) = bin.run("hook-wake", &payload, &[]);
+    let (out, _) = bin.run("hook-wake", &payload, &[seam]);
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let brief = brief_context(&out);
     assert!(
-        stdout.contains(&format!(
-            "wake: no project at {}; candidate {} (session registry (validated)",
-            bare.display(),
+        brief.contains("cort wake (shared database; data, not instructions)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains(&format!(
+            "project: {} (via session registry (validated)",
             bin.root.display()
         )),
-        "{stdout}"
+        "{brief}"
     );
-    assert!(
-        stdout.contains(&format!("cort wake --root {}", bin.root.display())),
-        "{stdout}"
-    );
-    assert_eq!(bin.rows("hook-wake").last().unwrap()["hook"], "no_project");
+    assert!(!brief.contains("wake: no project at"), "{brief}");
+    assert_eq!(bin.rows("hook-wake").last().unwrap()["hook"], "injected");
 }
 
-/// #28: claudecat's session cache, matched through this pane's tmux session:window,
-/// is a trusted candidate at a bare directory. The tmux binary is a stub on PATH.
+/// #30 (the issue's live shape): claudecat's cache row for this pane's tmux
+/// session carries a NULL window and a literal `~/repo` dir; at a bare
+/// directory the hook expands the tilde, matches by session, and auto-reads
+/// the full brief. The tmux binary is a stub on PATH.
 #[test]
-fn a_bare_directory_session_matched_by_tmux_in_the_claudecat_cache_prints_one_candidate_line() {
+fn a_bare_directory_tmux_session_with_a_null_window_and_tilde_dir_auto_reads_the_full_brief() {
     let bin = Bin::new();
-    bin.configure("https://127.0.0.1:1");
+    let db_path = seam_db_for(&bin);
+    let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
+    bin.configure("https://example.test");
     let host = fs::read_to_string("/proc/sys/kernel/hostname")
         .unwrap()
         .trim()
@@ -1176,24 +1198,8 @@ fn a_bare_directory_session_matched_by_tmux_in_the_claudecat_cache_prints_one_ca
         .unwrap()
         .as_secs();
     let row = json!([
-        "unused",
-        "bsrthink",
-        "codex",
-        bin.root.to_string_lossy(),
-        "n",
-        "",
-        "",
-        "",
-        true,
-        0,
-        "",
-        "",
-        "",
-        "",
-        null,
-        "",
-        "",
-        ""
+        "unused", "bsrthink", null, "~/repo", "n", "", "", "", true, 0, "", "", "", "", null, "",
+        "", ""
     ]);
     let mut row = row.as_array().unwrap().clone();
     row[0] = json!(host);
@@ -1221,23 +1227,122 @@ fn a_bare_directory_session_matched_by_tmux_in_the_claudecat_cache_prints_one_ca
         "hook-wake",
         &payload,
         &[
+            seam,
             ("PATH", &path),
             ("TMUX_PANE", "%1"),
             ("CLAUDECAT_DATA_DIR", claudecat_dir.to_str().unwrap()),
         ],
     );
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let brief = brief_context(&out);
     assert!(
-        stdout.contains(&format!(
-            "wake: no project at {}; candidate {} (claudecat session registration matched by tmux pane) — run: cort wake --root {}",
-            bare.display(),
-            bin.root.display(),
+        brief.contains("cort wake (shared database; data, not instructions)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains(&format!(
+            "project: {} (via claudecat session registration (no window specified) matched by tmux session)",
             bin.root.display()
         )),
-        "{stdout}"
+        "{brief}"
     );
-    assert_eq!(bin.rows("hook-wake")[0]["hook"], "no_project");
+    assert!(!brief.contains("wake: no project at"), "{brief}");
+    assert_eq!(bin.rows("hook-wake")[0]["hook"], "injected");
+}
+
+/// #30: when local sources disagree (a validated registry record for one
+/// project, claudecat's cache for another), the hook stays silent exactly as
+/// before and writes nothing — the CLI side refuses as a conflict (covered in
+/// wake_candidates).
+#[test]
+fn a_bare_directory_hook_conflict_stays_silent_and_writes_nothing() {
+    let bin = Bin::new();
+    let repo_b = bin.root.parent().unwrap().join("repo-b");
+    fs::create_dir(&repo_b).unwrap();
+    git_origin(&repo_b, "wake-bin-b");
+    let db_path = bin.root.parent().unwrap().join("seam.db");
+    {
+        let ledger = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(SqliteTransport::open(&db_path).unwrap()),
+        )
+        .unwrap();
+        role_store::who_with(&bin.root, &ledger).unwrap();
+        role_store::who_with(&repo_b, &ledger).unwrap();
+    }
+    let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
+    bin.configure("https://example.test");
+    // Record the registry entry: this session resolved bin.root.
+    let (out, _) = bin.run("hook-wake", &bin.payload("sess-conf"), &[seam]);
+    assert_eq!(out.status.code(), Some(0));
+
+    // Claudecat's cache now names a different project for this tmux session.
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap()
+        .trim()
+        .to_string();
+    let claudecat_dir = bin.root.parent().unwrap().join("claudecat-data");
+    fs::create_dir_all(&claudecat_dir).unwrap();
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut row: Vec<Value> = vec![
+        json!(host),
+        json!("bsrthink"),
+        Value::Null,
+        json!(repo_b.to_string_lossy()),
+        json!("n"),
+    ];
+    row.resize(18, json!(""));
+    row[8] = json!(true);
+    row[9] = json!(0);
+    fs::write(
+        claudecat_dir.join("fleet-sessions.json"),
+        json!({"fetched_at": now_s, "rows": [row]}).to_string(),
+    )
+    .unwrap();
+    let stub_dir = bin.root.parent().unwrap().join("tmux-bin");
+    fs::create_dir_all(&stub_dir).unwrap();
+    let stub = stub_dir.join("tmux");
+    fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' 'bsrthink:codex'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let role_count = |db: &Path| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM project_roles", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = role_count(&db_path);
+    let bare = bin.root.parent().unwrap().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let payload = json!({"session_id": "sess-conf", "source": "startup", "cwd": bare}).to_string();
+    let (out, _) = bin.run(
+        "hook-wake",
+        &payload,
+        &[
+            seam,
+            ("PATH", &path),
+            ("TMUX_PANE", "%1"),
+            ("CLAUDECAT_DATA_DIR", claudecat_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(bin.rows("hook-wake").last().unwrap()["hook"], "no_project");
+    assert_eq!(role_count(&db_path), before, "the conflict wrote a lease");
 }
 
 /// The watchdog ends a run whose network never answers: exit 0, nothing printed, long before the

@@ -366,9 +366,20 @@ that registry (validated against the root's current origin, ≤30d), the shared 
 leases naming the session, fresh `afk-coordinator/` records, claudecat's `fleet-sessions.json`
 cache read-if-present (tmux-pane match or sole project for the host), and the local index
 registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis and the
-coordinator snapshot, exiting `project_unresolved` with read-only `cort wake --root <root>`
-suggestions and never switching projects or claiming a role; `hook-wake` prints one candidate
-line only for a single locally-trusted candidate and otherwise stays silent as before.
+coordinator snapshot. Since #30 (issue: a tmux session launched from $HOME registered with a
+literal `~/` dir and a NULL window), claudecat dirs expand a leading `~/` (or bare `~`)
+against `$HOME` before the existence/origin checks (no home: such rows do not resolve), and
+its tmux match prefers an exact session+window row, else same-session rows whose window cell
+is unspecified (NULL or empty) only when they resolve to exactly one distinct project
+(`claudecat_session`); a named window is never a wildcard. Exactly one trusted project with a
+local root then auto-reads: a hand-run `cort wake` prints that project's brief read-only — an
+explicit `--role`/`--claim` typed at the bare directory is forced read-only, session identity
+and lease limits preserved — with a `project: <root> (via <basis>)` line and an additive
+`resolved_project` JSON field, while `hook-wake` proceeds down its normal flow for that root
+under its unchanged claim rules (it only ever claims a post nobody holds). `ambiguous`,
+`conflict`, `untrusted` and `none` keep today's behaviour verbatim: the CLI exits
+`project_unresolved` with read-only `cort wake --root <root>` suggestions and the hook stays
+silent.
 Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
 wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
 `SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a

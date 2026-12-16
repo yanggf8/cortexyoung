@@ -1010,21 +1010,38 @@ leases or events (one full-table read grouped by project, undecodable components
 unreachable or unconfigured database is reported as `database: "unchecked"` and the local
 sources still speak); fresh `afk-coordinator/` records naming this session, matched through the
 next source's resolved projects (≤7 days by mtime); claudecat's `fleet-sessions.json` cache,
-read-if-present only (fresh ≤7 days, this host's rows, dir exists and resolves; matched by this
-pane's tmux `session:window` when `TMUX_PANE` is set, else trusted only when every fresh row for
-the host resolves to one project — cort never reads claudecat's database, and a machine without
-claudecat simply has no such basis); and this machine's index registry, untrusted. Candidates are
-merged by project with each basis and age, plus the coordinator snapshot (host, state, last seen,
-whether this session holds it) when the database read provided one. One trusted project is
-`unique`; several from one source are `ambiguous`; sources pointing at different projects are a
-`conflict`; none trusted is `untrusted`. `cort wake` then exits non-zero as `project_unresolved`
-with `{cwd, status, database, candidates, suggested_commands}` — the suggestions are read-only
+read-if-present only (fresh ≤7 days, this host's rows, dir exists and resolves; a leading `~/`
+or bare `~` in a cached dir expands against `$HOME` first — with no home such a row does not
+resolve — and the expanded absolute path is the candidate root). With this pane's tmux
+`session:window` (`TMUX_PANE` set; the target splits at its first `:`), an exact session+window
+row wins (`claudecat_tmux`, every exact row emitted, so several projects read as `ambiguous`);
+failing that, same-session rows whose window cell is unspecified (NULL, or empty) are trusted
+as `claudecat_session` only when they resolve to exactly one distinct project — a row naming a
+different window is never a wildcard, and a pane no row names gets no claudecat basis at all.
+Without a tmux target, claudecat is trusted only when every fresh row for the host resolves to
+one project (`claudecat_unique_host`) — cort never reads claudecat's database, and a machine
+without claudecat simply has no such basis; and this machine's index registry, untrusted.
+Candidates are merged by project with each basis and age, plus the coordinator snapshot (host,
+state, last seen, whether this session holds it) when the database read provided one. One
+trusted project is `unique`; several from one source are `ambiguous`; sources pointing at
+different projects are a `conflict`; none trusted is `untrusted`.
+
+Since #30, a `unique` resolution whose candidate has a local root is auto-read instead of
+refusing. A hand-run `cort wake` prints that project's brief read-only — session identity and
+lease rules preserved, and an explicit `--role`/`--claim` typed at the bare directory is
+forced read-only through the auto-read (its lease line says `not claimed (read-only)`; claiming
+needs an explicit `cort wake --root <root>`) — headed by `project: <root> (via <basis>)`, with
+an additive `resolved_project: {root, basis}` field in the JSON. `hook-wake`, given a
+locally-trusted unique (validated registry, fresh afk record, or claudecat — never the
+database-only source, which stays CLI-only), proceeds down its normal wake flow for that root:
+the full brief under the same caps and deadlines and the same claim rules (it only ever claims
+a post nobody holds), with the same `project:` line. Every other status keeps today's
+behaviour verbatim: `cort wake` exits non-zero as `project_unresolved` with `{cwd, status,
+database, candidates, suggested_commands}` — the suggestions are read-only
 `cort wake --root <root>`, never a claim — or, with no candidates at all, keeps the old
 `project needs an origin remote or CORT_MEMORY_PROJECT` message with the indexed roots that do
-not resolve appended. `hook-wake` stays silent except for one line when exactly one candidate is
-trusted by a local source (validated registry, fresh afk record, or claudecat):
-`wake: no project at <cwd>; candidate <root> (<basis>) — run: cort wake --root <root>`; its usage
-row keeps outcome `no_project` unchanged. `cort memory recall` keeps its error.
+not resolve appended; `hook-wake` stays silent with outcome `no_project`. `cort memory recall`
+keeps its error.
 
 | case | before compact / at the end | the next brief shows | the command for the gap |
 |---|---|---|---|

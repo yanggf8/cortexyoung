@@ -1131,6 +1131,12 @@ pub fn run(
         Ok(None) => return with_source(unavailable("not_configured"), source),
         Err(_) => return unreadable("failed", None),
     };
+    // #30: a bare directory with exactly one locally-trusted candidate reads
+    // that project's brief down the normal flow below (same claim rules: the
+    // hook only ever claims a post nobody holds). Any other resolution — and
+    // a candidate with no local root — stays the silent `no_project` return.
+    let mut effective_root = root.to_path_buf();
+    let mut resolved_project: Option<crate::project_candidates::ResolvedProject> = None;
     match crate::memory_store::session_project_ids(root) {
         Ok((project_id, _)) => {
             // #28: remember this session's project locally, so a later session in a
@@ -1142,28 +1148,50 @@ pub fn run(
                 root,
             );
         }
-        // A directory with no project has no roles; a line on every such session would be noise.
-        // #28: the one exception — exactly one trusted local candidate earns one line.
         Err(SessionProjectError::NoProject) => {
             let inputs = crate::project_candidates::production_inputs(false);
-            let line =
-                crate::project_candidates::resolve_local_hook(session, &inputs).hook_line(root);
-            return WakeResult {
-                outcome: "no_project",
-                text: line,
-                resolution: None,
-                lease: None,
-                probes: None,
-                proposal: None,
-                accept_line: None,
-                source: Some(source.as_str()),
-                seeded_lines: 0,
-                related_hits: 0,
-                related_outcome: None,
-                zonein: None,
-                afk_line: Some("unknown"),
-                ask: None,
-            };
+            let resolution = crate::project_candidates::resolve_local_hook(session, &inputs);
+            let auto = resolution.local_trusted_unique().and_then(|c| {
+                c.root.clone().map(|root| {
+                    (
+                        c.project_id.clone(),
+                        crate::project_candidates::ResolvedProject {
+                            root,
+                            basis: c.basis_text(),
+                        },
+                    )
+                })
+            });
+            match auto {
+                Some((project_id, resolved)) => {
+                    crate::project_candidates::record_session_project(
+                        &crate::data_dir::data_dir(),
+                        session,
+                        &project_id,
+                        Path::new(&resolved.root),
+                    );
+                    effective_root = PathBuf::from(&resolved.root);
+                    resolved_project = Some(resolved);
+                }
+                None => {
+                    return WakeResult {
+                        outcome: "no_project",
+                        text: None,
+                        resolution: None,
+                        lease: None,
+                        probes: None,
+                        proposal: None,
+                        accept_line: None,
+                        source: Some(source.as_str()),
+                        seeded_lines: 0,
+                        related_hits: 0,
+                        related_outcome: None,
+                        zonein: None,
+                        afk_line: Some("unknown"),
+                        ask: None,
+                    };
+                }
+            }
         }
         Err(SessionProjectError::Failed(_)) => return unreadable("failed", None),
     }
@@ -1221,7 +1249,7 @@ pub fn run(
     let mut seen = None;
     match wake(
         &ledger,
-        root,
+        &effective_root,
         session,
         source,
         model,
@@ -1242,6 +1270,7 @@ pub fn run(
         transcript_path,
         false,
         headless,
+        resolved_project.as_ref(),
         &mut seen,
     ) {
         Ok(cli) => cli.result,
@@ -1458,6 +1487,7 @@ fn run_with_options(
         None,
         false,
         false,
+        None,
         &mut seen,
     ) {
         Ok(cli) => cli.result,
@@ -1507,11 +1537,31 @@ pub fn run_with_watchdog(
         None,
         false,
         false,
+        None,
         &mut None,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
     }
+}
+
+/// #30's CLI auto-read gate: at a bare directory, the resolution over `inputs`
+/// (with the shared-database matches `ledger` answers) auto-reads only on
+/// `unique` with a local root. Every other status keeps the refusal.
+fn auto_resolved_project(
+    root: &Path,
+    session: &str,
+    inputs: &crate::project_candidates::Inputs,
+    ledger: &Ledger,
+) -> Option<(PathBuf, crate::project_candidates::ResolvedProject)> {
+    if crate::memory_store::session_project_ids(root)
+        != Err(crate::memory_store::SessionProjectError::NoProject)
+    {
+        return None;
+    }
+    let resolved = crate::project_candidates::resolve_with_ledger(session, inputs, Some(ledger))
+        .trusted_unique_project()?;
+    Some((PathBuf::from(&resolved.root), resolved))
 }
 
 /// `cort wake`: prints the same brief as `hook-wake`, read-only by default unless `--role` AND
@@ -1547,9 +1597,19 @@ pub fn run_cli(
         }
     };
     let ledger = ledger.expect("the error arm returned");
-    match run_cli_inner(
-        &ledger,
+    let auto = auto_resolved_project(
         root,
+        &identity.session,
+        &crate::project_candidates::production_inputs(true),
+        &ledger,
+    );
+    let (effective_root, resolved_project) = match &auto {
+        Some((resolved_root, resolved)) => (resolved_root.as_path(), Some(resolved)),
+        None => (root, None),
+    };
+    match run_cli_inner_resolved(
+        &ledger,
+        effective_root,
         &identity.session,
         role,
         claim,
@@ -1568,8 +1628,9 @@ pub fn run_cli(
             std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
             std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
         ),
+        resolved_project,
     ) {
-        Err(error) if is_no_project(root, &error) => {
+        Err(error) if resolved_project.is_none() && is_no_project(root, &error) => {
             Err(crate::project_candidates::unresolved_error(
                 &identity.session,
                 root,
@@ -1590,8 +1651,9 @@ fn is_no_project(root: &Path, error: &LedgerError) -> bool {
 }
 
 /// `cort wake` in a bare directory against a given ledger and candidate inputs
-/// (test seam, #28): the `project_unresolved` refusal, or the brief when the
-/// project does resolve.
+/// (test seam, #28/#30): the auto-read brief when the resolution is a trusted
+/// unique with a root, else the `project_unresolved` refusal (or the brief
+/// when the project does resolve).
 #[doc(hidden)]
 pub fn run_cli_with_candidates(
     ledger: &Ledger,
@@ -1599,13 +1661,32 @@ pub fn run_cli_with_candidates(
     session: &str,
     inputs: &crate::project_candidates::Inputs,
 ) -> Result<CliWake, LedgerError> {
+    run_cli_with_candidates_role(ledger, root, session, None, false, inputs)
+}
+
+/// [`run_cli_with_candidates`] with an explicit role/claim (test seam, #30):
+/// through the auto-read the claim is forced read-only, exactly as `run_cli`.
+#[doc(hidden)]
+pub fn run_cli_with_candidates_role(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    role: Option<&str>,
+    claim: bool,
+    inputs: &crate::project_candidates::Inputs,
+) -> Result<CliWake, LedgerError> {
     let trust = Trust::empty();
-    match run_cli_inner(
+    let auto = auto_resolved_project(root, session, inputs, ledger);
+    let (effective_root, resolved_project) = match &auto {
+        Some((resolved_root, resolved)) => (resolved_root.as_path(), Some(resolved)),
+        None => (root, None),
+    };
+    match run_cli_inner_resolved(
         ledger,
-        root,
+        effective_root,
         session,
-        None,
-        false,
+        role,
+        claim,
         Source::Startup,
         &trust,
         None,
@@ -1616,8 +1697,9 @@ pub fn run_cli_with_candidates(
         None,
         false,
         false,
+        resolved_project,
     ) {
-        Err(error) if is_no_project(root, &error) => Err(
+        Err(error) if resolved_project.is_none() && is_no_project(root, &error) => Err(
             crate::project_candidates::unresolved_error(session, root, inputs, Some(ledger)),
         ),
         other => other,
@@ -1775,10 +1857,52 @@ fn run_cli_inner(
     zonein_only: bool,
     headless: bool,
 ) -> Result<CliWake, LedgerError> {
+    run_cli_inner_resolved(
+        ledger,
+        root,
+        session,
+        role,
+        claim,
+        source,
+        trust,
+        trust_invalid,
+        per_probe,
+        total,
+        seed_base,
+        sides,
+        transcript_path,
+        zonein_only,
+        headless,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cli_inner_resolved(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    role: Option<&str>,
+    claim: bool,
+    source: Source,
+    trust: &Trust,
+    trust_invalid: Option<&str>,
+    per_probe: Duration,
+    total: Duration,
+    seed_base: Option<PathBuf>,
+    sides: crate::zonein::SideReads,
+    transcript_path: Option<&str>,
+    zonein_only: bool,
+    headless: bool,
+    resolved_project: Option<&crate::project_candidates::ResolvedProject>,
+) -> Result<CliWake, LedgerError> {
     if let Some(role) = role {
         role::check_role_name(role)?;
     }
-    let read_only = zonein_only || !(role.is_some() && claim);
+    // #30: an auto-resolved brief is always read-only — an explicit
+    // `--role`/`--claim` typed at the bare directory must not claim or take
+    // over through the resolved root; claiming needs an explicit `--root` run.
+    let read_only = zonein_only || resolved_project.is_some() || !(role.is_some() && claim);
     // A hand-run `cort wake` has no harness filter: its reader is a human or the agent the brief
     // is for, so the accept line prints for it too (#19 §13.5).
     wake(
@@ -1802,6 +1926,7 @@ fn run_cli_inner(
         transcript_path,
         zonein_only,
         headless,
+        resolved_project,
         &mut None,
     )
 }
@@ -2846,6 +2971,9 @@ fn wake(
     // A dispatched/headless run (read once at the edge): it neither shows nor spends the
     // coordinator ask line.
     headless: bool,
+    // #30: the bare-directory project auto-read (`None` on every normal run, whose brief
+    // stays byte-identical): shown as the `project:` head line and `resolved_project`.
+    resolved_project: Option<&crate::project_candidates::ResolvedProject>,
     // Set as soon as the presence read is decoded, so a caller whose wake then fails can still
     // say what it read.
     seen: &mut Option<crate::afk::PresenceRead>,
@@ -3331,6 +3459,7 @@ fn wake(
         // Peeked last, after the probes, and spent only by the caller once stdout took the
         // brief: nothing here writes the marker.
         ask_line: ask.as_ref().map(|_| crate::afk_local::ASK_LINE),
+        resolved_project,
     };
     let brief = render(&view);
     // The brief's caps may have dropped the line: an unshown ask is unspent.
@@ -3786,6 +3915,9 @@ struct View<'a> {
     afk_line: Option<String>,
     /// The coordinator's "are you back?" line (afk §4), right under it.
     ask_line: Option<&'static str>,
+    /// #30: the auto-read bare-directory project, when this brief was read for a
+    /// project the cwd did not name. `None` on every normal brief.
+    resolved_project: Option<&'a crate::project_candidates::ResolvedProject>,
 }
 
 fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
@@ -3922,7 +4054,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
     if let Some(msg) = view.trust_invalid {
         checks_json["trust_file_invalid"] = json!(msg);
     }
-    json!({
+    let mut out = json!({
         "outcome": "injected",
         "session": view.session,
         "host": view.host,
@@ -3939,7 +4071,14 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "handoff": handoff_json,
         "checks": checks_json,
         "brief": brief,
-    })
+    });
+    if let Some(resolved) = view.resolved_project {
+        out["resolved_project"] = json!({
+            "root": resolved.root,
+            "basis": resolved.basis,
+        });
+    }
+    out
 }
 
 /// One value out of the shared database, safe to print on one line: control characters (and the
@@ -4123,6 +4262,13 @@ fn render(view: &View) -> String {
     head.push(HEADER.to_string());
     head.push(format!("session: {}", clean(view.session)));
     head.push(format!("host: {}", clean(view.host)));
+    if let Some(resolved) = view.resolved_project {
+        head.push(format!(
+            "project: {} (via {})",
+            clean(&resolved.root),
+            clean(&resolved.basis)
+        ));
+    }
     let definition = view.role.and_then(|r| view.cast.definitions.get(r));
     let mut sections = vec![
         role_section(view, definition),
@@ -5157,6 +5303,7 @@ mod tests {
             seed_base: None,
             afk_line: None,
             ask_line: None,
+            resolved_project: None,
         };
         let section = related_section(&view);
         assert_eq!(section.full, related.lines);

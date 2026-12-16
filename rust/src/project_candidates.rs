@@ -3,11 +3,12 @@
 //! When `hook-wake` or `cort wake` runs in a directory with no git origin and no
 //! `CORT_MEMORY_PROJECT`, there is no project to read — but the session may still be
 //! recognizably attached to one. This module gathers candidates from five sources,
-//! strongest first, without ever choosing for the caller: it merges by project,
-//! marks each basis trusted or not, and reports `unique`, `ambiguous`, `conflict`
-//! or `untrusted`. Nothing here writes to the shared database or switches project;
-//! the caller's only outputs are a read-only suggestion (`cort wake --root <root>`)
-//! or, for the hook, one line naming that suggestion.
+//! strongest first: it merges by project, marks each basis trusted or not, and
+//! reports `unique`, `ambiguous`, `conflict` or `untrusted`. Nothing here writes to
+//! the shared database. Since #30 exactly one trusted project with a local root
+//! (`unique`) is auto-read by the caller — a hand-run `cort wake` read-only, the
+//! hook under its normal claim rules — while every other status keeps the
+//! read-only suggestion (`cort wake --root <root>`) refusal.
 //!
 //! Sources: (a) a local session→project registry this binary writes whenever a hook
 //! resolves a project for a payload session, validated against the root's current
@@ -28,10 +29,11 @@ pub const REGISTRY_MAX_AGE_NS: i128 = 30 * 86_400_000_000_000;
 pub const AFK_MAX_AGE_S: i64 = 7 * 86_400;
 pub const CLAUDECAT_MAX_AGE_S: i64 = 7 * 86_400;
 
-const LOCAL_TRUSTED_SOURCES: [&str; 4] = [
+const LOCAL_TRUSTED_SOURCES: [&str; 5] = [
     "session_registry",
     "afk_coordinator",
     "claudecat_tmux",
+    "claudecat_session",
     "claudecat_unique_host",
 ];
 
@@ -65,7 +67,7 @@ impl Candidate {
         self.bases.iter().any(|b| b.trusted)
     }
 
-    fn basis_text(&self) -> String {
+    pub fn basis_text(&self) -> String {
         self.bases
             .iter()
             .filter(|b| b.trusted)
@@ -111,6 +113,9 @@ fn basis_label(b: &Basis) -> String {
         "database_session" => "shared database: this session appears in the project's roles",
         "afk_coordinator" => "afk-coordinator record (fresh)",
         "claudecat_tmux" => "claudecat session registration matched by tmux pane",
+        "claudecat_session" => {
+            "claudecat session registration (no window specified) matched by tmux session"
+        }
         "claudecat_unique_host" => {
             "claudecat session registration: the only project registered for this host"
         }
@@ -132,7 +137,9 @@ fn basis_label(b: &Basis) -> String {
 /// Everything the resolvers need from the environment, as plain values so tests can
 /// drive the merge without touching the host's data directories. `indexed` is
 /// `(path, name)` from `db::list_projects()`; `tmux_target` is the resolved
-/// `session:window` string, already looked up by the caller.
+/// `session:window` string, already looked up by the caller. `home` expands a
+/// leading `~/` (or bare `~`) in a claudecat cache dir (#30); empty means no home,
+/// so such rows simply do not resolve.
 #[derive(Clone, Debug)]
 pub struct Inputs {
     pub data_dir: PathBuf,
@@ -141,6 +148,7 @@ pub struct Inputs {
     pub tmux_target: Option<String>,
     pub host: String,
     pub now_ns: i128,
+    pub home: PathBuf,
 }
 
 impl Inputs {
@@ -229,6 +237,10 @@ pub fn production_inputs(with_index: bool) -> Inputs {
         tmux_target: tmux_target(),
         host: crate::measure::host_name(),
         now_ns: crate::afk_snapshot::now_ns(),
+        home: std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_default(),
     }
 }
 
@@ -329,6 +341,20 @@ struct ClaudecatRow {
     window: Option<String>,
 }
 
+/// A claudecat cache dir with a leading `~` expanded against `home` (#30): the
+/// cache stores the literal `~/...` the launcher saw, so an existence or origin
+/// check on those bytes drops a live row. Absolute dirs pass through unchanged;
+/// a `~/` row with no home does not resolve at all.
+fn expand_home(dir: &str, home: &Path) -> Option<PathBuf> {
+    if dir == "~" {
+        (!home.as_os_str().is_empty()).then(|| home.to_path_buf())
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        (!home.as_os_str().is_empty()).then(|| home.join(rest))
+    } else {
+        Some(PathBuf::from(dir))
+    }
+}
+
 /// The fresh rows of claudecat's cache for this host, resolved to projects. Any
 /// decode failure or staleness makes the whole source unavailable — never an error.
 fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
@@ -362,16 +388,18 @@ fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
         let Some(dir) = cell_text(cells, 3) else {
             continue;
         };
-        let dir_path = Path::new(&dir);
-        if !dir_path.exists() {
+        let Some(expanded) = expand_home(&dir, &inputs.home) else {
+            continue;
+        };
+        if !expanded.exists() {
             continue;
         }
-        let Ok(project_id) = crate::memory_store::project_from_git_origin(dir_path) else {
+        let Ok(project_id) = crate::memory_store::project_from_git_origin(&expanded) else {
             continue;
         };
         out.push(ClaudecatRow {
             project_id,
-            dir,
+            dir: expanded.to_string_lossy().into_owned(),
             name: cell_text(cells, 4),
             session: cell_text(cells, 1),
             window: cell_text(cells, 2),
@@ -386,13 +414,21 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
         return Vec::new();
     }
     if let Some(target) = &inputs.tmux_target {
-        let matched: Vec<Raw> = rows
+        // tmux session names cannot contain ':', so the first colon splits the
+        // target unambiguously (#30).
+        let (target_session, target_window) = match target.split_once(':') {
+            Some((session, window)) => (session, Some(window)),
+            None => (target.as_str(), None),
+        };
+        // Exact matches win: session and a named window both equal. A row whose
+        // window cell is null (or empty) never exact-matches.
+        let exact: Vec<Raw> = rows
             .iter()
             .filter(|r| {
-                r.session
-                    .as_deref()
-                    .zip(r.window.as_deref())
-                    .is_some_and(|(s, w)| format!("{s}:{w}") == *target)
+                r.session.as_deref() == Some(target_session)
+                    && r.window
+                        .as_deref()
+                        .is_some_and(|w| !w.is_empty() && Some(w) == target_window)
             })
             .map(|r| Raw {
                 project_id: r.project_id.clone(),
@@ -407,11 +443,42 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
                 coordinator: None,
             })
             .collect();
-        if !matched.is_empty() {
-            return matched;
+        if !exact.is_empty() {
+            return exact;
         }
-        // The pane resolved to a window the cache does not name: the unique-host
-        // shortcut would be guessing, so no claudecat basis at all.
+        // No exact row: same-session rows that never specified a window may
+        // still name this pane — but only when they resolve to exactly one
+        // distinct project. A named window is never a wildcard, so rows for
+        // other windows of this session do not qualify here either.
+        let unspecified: Vec<&ClaudecatRow> = rows
+            .iter()
+            .filter(|r| {
+                r.session.as_deref() == Some(target_session)
+                    && r.window.as_deref().is_none_or(|w| w.is_empty())
+            })
+            .collect();
+        let mut projects: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for r in &unspecified {
+            projects.insert(r.project_id.as_str());
+        }
+        if projects.len() == 1 {
+            let r = unspecified[0];
+            return vec![Raw {
+                project_id: r.project_id.clone(),
+                root: Some(r.dir.clone()),
+                name: r.name.clone(),
+                basis: Basis {
+                    source: "claudecat_session".into(),
+                    trusted: true,
+                    age_s: None,
+                    note: None,
+                },
+                coordinator: None,
+            }];
+        }
+        // The pane resolved but no row names it (or the unspecified rows name
+        // several projects): the unique-host shortcut would be guessing, so no
+        // claudecat basis at all.
         return Vec::new();
     }
     let mut projects: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -539,6 +606,14 @@ pub struct Resolution {
     pub unreadable_components: usize,
 }
 
+/// The one project a `unique` resolution auto-reads (#30): its local root and
+/// the trusted-basis text that named it, shown on the brief's `project:` line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedProject {
+    pub root: String,
+    pub basis: String,
+}
+
 impl Resolution {
     pub fn trusted_unique(&self) -> Option<&Candidate> {
         (self.status == "unique")
@@ -546,25 +621,37 @@ impl Resolution {
             .flatten()
     }
 
-    /// The hook's one line: exactly one trusted-unique candidate whose trust comes
-    /// from a local source (registry, fresh afk record, or claudecat).
-    pub fn hook_line(&self, cwd: &Path) -> Option<String> {
+    /// The candidate #30 auto-reads for a hand-run `cort wake`: the trusted
+    /// unique project, when it has a local root to read. A rootless unique
+    /// (only the database knows it) keeps the refusal — there is nothing local
+    /// to read a brief from.
+    pub fn trusted_unique_project(&self) -> Option<ResolvedProject> {
         let candidate = self.trusted_unique()?;
-        if !candidate
+        Some(ResolvedProject {
+            root: candidate.root.clone()?,
+            basis: candidate.basis_text(),
+        })
+    }
+
+    /// The trusted-unique candidate when its trust comes from a local source
+    /// (registry, fresh afk record, or claudecat): the hook's auto-read gate,
+    /// which never does the shared-database full-table read.
+    pub fn local_trusted_unique(&self) -> Option<&Candidate> {
+        let candidate = self.trusted_unique()?;
+        candidate
             .bases
             .iter()
             .any(|b| b.trusted && LOCAL_TRUSTED_SOURCES.contains(&b.source.as_str()))
-        {
-            return None;
-        }
-        let root = candidate.root.as_ref()?;
-        Some(format!(
-            "wake: no project at {}; candidate {} ({}) — run: cort wake --root {}",
-            cwd.display(),
-            root,
-            candidate.basis_text(),
-            root
-        ))
+            .then_some(candidate)
+    }
+
+    /// [`Self::local_trusted_unique`] as the auto-read root and basis text.
+    pub fn local_trusted_unique_project(&self) -> Option<ResolvedProject> {
+        let candidate = self.local_trusted_unique()?;
+        Some(ResolvedProject {
+            root: candidate.root.clone()?,
+            basis: candidate.basis_text(),
+        })
     }
 
     pub fn suggested_commands(&self) -> Vec<String> {
@@ -703,12 +790,14 @@ pub fn resolve(
 /// `project_unresolved` refusal carrying the candidates when there are any, else
 /// today's message with the indexed roots appended. Read-only: this never writes
 /// to the ledger and never suggests a claim.
-pub fn unresolved_error(
+/// Resolve with the shared-database session matches when `ledger` answered:
+/// the one read every bare-directory surface shares (#28 candidates, #30's
+/// auto-read gate, the refusal below).
+pub fn resolve_with_ledger(
     session: &str,
-    cwd: &Path,
     inputs: &Inputs,
     ledger: Option<&crate::memory_store::Ledger>,
-) -> LedgerError {
+) -> Resolution {
     let (db, database, unreadable) = match ledger {
         Some(ledger) => match crate::role_store::session_matches(ledger, session) {
             Ok((matches, unreadable)) => (matches, "checked", unreadable),
@@ -716,7 +805,16 @@ pub fn unresolved_error(
         },
         None => (Vec::new(), "unchecked", 0),
     };
-    let resolution = resolve(session, inputs, &db, database, unreadable);
+    resolve(session, inputs, &db, database, unreadable)
+}
+
+pub fn unresolved_error(
+    session: &str,
+    cwd: &Path,
+    inputs: &Inputs,
+    ledger: Option<&crate::memory_store::Ledger>,
+) -> LedgerError {
+    let resolution = resolve_with_ledger(session, inputs, ledger);
     if resolution.candidates.is_empty() {
         let mut message = "project needs an origin remote or CORT_MEMORY_PROJECT".to_string();
         if !resolution.indexed_roots.is_empty() {
