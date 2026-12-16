@@ -1187,10 +1187,7 @@ fn a_bare_directory_tmux_session_with_a_null_window_and_tilde_dir_auto_reads_the
     let db_path = seam_db_for(&bin);
     let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
     bin.configure("https://example.test");
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap()
-        .trim()
-        .to_string();
+    let host = cort::measure::host_name();
     let claudecat_dir = bin.root.parent().unwrap().join("claudecat-data");
     fs::create_dir_all(&claudecat_dir).unwrap();
     let now_s = SystemTime::now()
@@ -1278,10 +1275,7 @@ fn a_bare_directory_hook_conflict_stays_silent_and_writes_nothing() {
     assert_eq!(out.status.code(), Some(0));
 
     // Claudecat's cache now names a different project for this tmux session.
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap()
-        .trim()
-        .to_string();
+    let host = cort::measure::host_name();
     let claudecat_dir = bin.root.parent().unwrap().join("claudecat-data");
     fs::create_dir_all(&claudecat_dir).unwrap();
     let now_s = SystemTime::now()
