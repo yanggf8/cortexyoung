@@ -3645,7 +3645,8 @@ pub fn recall_report_counted_with(
             .filter(|hit| hit.scope.as_deref() == Some("global"))
             .count();
         let global_omitted = recall.global_omitted.unwrap_or(0);
-        let value = serde_json::to_value(&recall).unwrap_or(Value::Null);
+        let mut value = serde_json::to_value(&recall).unwrap_or(Value::Null);
+        add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         return Ok(RecallReport {
             value,
@@ -3667,8 +3668,9 @@ pub fn recall_report_counted_with(
             global_omitted,
         })
     } else {
-        let (value, selections, global_hits, global_omitted) =
+        let (mut value, selections, global_hits, global_omitted) =
             recall_many_internal(root, &queries, ledger, req.include_hidden, &tags)?;
+        add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         Ok(RecallReport {
             value,
@@ -3677,6 +3679,33 @@ pub fn recall_report_counted_with(
             global_omitted,
         })
     }
+}
+
+/// The citation prompt on a content answer (#25, on trial with `hook_recall::HEADER`'s): how to
+/// say a hit was relied on. A sole hit gets its finished command, scope included, because a bare
+/// global id is refused as unknown. Several get a placeholder: a prefilled id would be copied for
+/// a hit nobody used. Absent with no hits.
+fn add_when_used(report: &mut Value) {
+    let Some(hits) = report["hits"].as_array().filter(|hits| !hits.is_empty()) else {
+        return;
+    };
+    let sole = match hits.as_slice() {
+        [only] => only["id"].as_str().and_then(|id| id.get(..8)).map(|id| {
+            let scope = if only["scope"] == "global" {
+                " --scope global"
+            } else {
+                ""
+            };
+            format!("{id}{scope}")
+        }),
+        _ => None,
+    };
+    let target = sole.unwrap_or_else(|| {
+        "<first 8 characters of its id> (add --scope global for a global hit)".to_string()
+    });
+    report["when_used"] = json!(format!(
+        "if a hit shapes your answer or action, run: cort memory use {target}"
+    ));
 }
 
 /// The one stderr line `--keys --lean` prints when lifecycle rows could not be read (stdout keeps

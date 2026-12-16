@@ -5061,7 +5061,7 @@ fn globals_render_labelled_with_id8_and_project_share_shrinks() {
     assert!(
         rendered
             .text
-            .contains("global lessons (from other projects; labelled with origin):"),
+            .contains("global lessons (from other projects; labelled with origin; cite with `cort memory use <its id8> --scope global`):"),
         "{}",
         rendered.text
     );

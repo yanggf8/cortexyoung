@@ -3610,9 +3610,9 @@ fn first_bytes(s: &str, max: usize) -> &str {
 /// fresh start (startup/clear, and fork/other, which act as startup).
 fn related_header(source: Source) -> &'static str {
     if source.continues() {
-        "related memory (from your in-flight items):"
+        "related memory (from your in-flight items): if one shapes your work, run cort memory use <its id8>"
     } else {
-        "related memory (from items offered to you):"
+        "related memory (from items offered to you): if one shapes your work, run cort memory use <its id8>"
     }
 }
 
@@ -5246,7 +5246,7 @@ mod tests {
         for source in [Source::Compact, Source::Resume] {
             assert_eq!(
                 related_header(source),
-                "related memory (from your in-flight items):",
+                "related memory (from your in-flight items): if one shapes your work, run cort memory use <its id8>",
                 "{}",
                 source.as_str()
             );
@@ -5254,7 +5254,7 @@ mod tests {
         for source in [Source::Startup, Source::Clear, Source::Fork, Source::Other] {
             assert_eq!(
                 related_header(source),
-                "related memory (from items offered to you):",
+                "related memory (from items offered to you): if one shapes your work, run cort memory use <its id8>",
                 "{} acts as startup",
                 source.as_str()
             );
@@ -5272,7 +5272,7 @@ mod tests {
         };
         let related = Related {
             lines: vec![
-                "related memory (from your in-flight items):".into(),
+                "related memory (from your in-flight items): if one shapes your work, run cort memory use <its id8>".into(),
                 "- k: c (unsourced)".into(),
             ],
             hits: 1,

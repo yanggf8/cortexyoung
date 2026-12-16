@@ -135,8 +135,9 @@ fields, `key`, `id` (the full id, unlike `list --lean`'s 8-character one), `reco
 `ledger absent`; or `no hits`; and `partial "<q>": no key held every term; these rows are
 candidates` for each partial query that has rows -- and the `next` line is last. Status lines and
 `next` hold no TAB, so a reader tells them from hit lines by field count. When lifecycle rows could
-not be read, `--lean` says so in one stderr line instead. A single query without either flag
-answers exactly as before.
+not be read, `--lean` says so in one stderr line instead. A content answer with hits (no
+`--keys`) ends with `when_used`, the `cort memory use` command to run if a hit was relied on: with
+its id when there is one hit, a placeholder otherwise.
 
 `cort memory list [--root <ROOT>] [--epoch <YYYY-MM-DD>] [--lean]` is a read-only listing of the
 active entries (oldest first) with the tier each would get under the two-tier proposal (issue #11,
@@ -521,7 +522,9 @@ from the events, the ledger and the clock on every read.
   excluded; partial-only, >5, `--keys` and `--all`-only hits write nothing, and a failed
   write still returns the full report, counted in the usage row); and `use`, written by
   `cort memory use <id>` when an agent actually relied on the entry — the id8 token on
-  SessionStart project/global lines and wake related-memory lines is the handle — refusing a
+  SessionStart project/global lines and wake related-memory lines is the handle, a global entry
+  needs `--scope global`, and since 2026-12-16 those headers and recall's `when_used` prompt for
+  it (#25, on trial: removed if a week yields under 20 rows) — refusing a
   superseded id (naming its successor) and a hidden entry, answering `already: true` on a
   same-day repeat, and unaffected by the lifecycle switch. SessionStart surfacing and the
   wake brief write **nothing**: being shown is not use, so a shown-but-never-hit entry decays

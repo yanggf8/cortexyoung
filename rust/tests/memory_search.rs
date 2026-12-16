@@ -3508,8 +3508,43 @@ mod search {
         memory_store::recall_report_with(f.root(), req, &f.ledger).unwrap()
     }
 
-    /// The command's branch selection: one query without `--also` or `--keys` is today's
-    /// `recall_all_with` answer, byte for byte as the handler serializes it. (The binary only
+    /// Take the citation prompt (#25) off a content answer: present exactly when there are hits,
+    /// naming the id only when there is one.
+    fn without_prompt(mut report: Value) -> Value {
+        let hits = report["hits"].as_array().unwrap().clone();
+        let prompt = report.as_object_mut().unwrap().remove("when_used");
+        match hits.as_slice() {
+            [] => assert!(prompt.is_none(), "{prompt:?}"),
+            [only] => {
+                let id8 = &only["id"].as_str().unwrap()[..8];
+                let prompt = prompt.unwrap();
+                let command = format!("cort memory use {id8}");
+                assert!(prompt.as_str().unwrap().contains(&command), "{prompt}");
+                assert_eq!(
+                    prompt.as_str().unwrap().ends_with("--scope global"),
+                    only["scope"] == "global"
+                );
+            }
+            _ => {
+                let prompt = prompt.unwrap();
+                assert!(prompt.as_str().unwrap().contains("<first 8"), "{prompt}");
+            }
+        }
+        report
+    }
+
+    #[test]
+    fn a_sole_global_hit_is_prompted_with_its_scope() {
+        let f = fixture();
+        let g = memory_store::global_project().to_string();
+        f.entry_in(&g, "d1000001", "lesson", "alpha lesson", now_ns() - DAY);
+        let v = report(&f, &request("alpha", &[], false, false));
+        assert_eq!(ids(&v), ["d1000001"]);
+        without_prompt(v);
+    }
+
+    /// The command's branch selection: one query without `--also` or `--keys` is the
+    /// `recall_all_with` answer plus the citation prompt, otherwise byte for byte as the handler serializes it. (The binary only
     /// speaks HTTPS, so no process test can serve it a database; the handler adds its own three
     /// fields to this value unchanged.)
     #[test]
@@ -3517,7 +3552,7 @@ mod search {
         let f = rich();
         for query in ["deploy plan", "部署", "alpha zzz"] {
             for include_hidden in [false, true] {
-                let new = report(&f, &request(query, &[], false, include_hidden));
+                let new = without_prompt(report(&f, &request(query, &[], false, include_hidden)));
                 let old = f.old_recall(query, include_hidden).unwrap();
                 assert_eq!(
                     serde_json::to_string_pretty(&new).unwrap(),
@@ -3554,7 +3589,10 @@ mod search {
             5,
             "one search per scope (#20 t3) + the project score read, whose first touch of the use table provisions it (miss + create + retry); the global pool is empty, so no global score read"
         );
-        assert_eq!(report(&f, &request("部署", &queries[1..], false, false)), v);
+        assert_eq!(
+            without_prompt(report(&f, &request("部署", &queries[1..], false, false))),
+            v
+        );
         assert_eq!(v["ledger_status"], "present");
         assert!(v.get("match").is_none(), "{v}");
         assert!(v.get("next").is_none(), "{v}");

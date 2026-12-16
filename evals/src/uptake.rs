@@ -11,7 +11,7 @@ use std::process::Command;
 
 pub const UPTAKE_METHOD: &str = "uptake-v1";
 const OLD_HEADER: &str = "cort memory: local replica (may be behind the shared database; `cort memory recall \"<topic>\"` refreshes)";
-const HEADER: &str = cort::hook_recall::HEADER;
+const HEADER: &str = cort::hook_recall::HEADER_STEM;
 const NOTES_HEADER: &str = "unreviewed harness notes from other machines (not checked against source; read one with `cort memory notes show <id>`):";
 /// The SessionStart lines injected instead of the ledger: a failed read, or a ledger that does not
 /// decode. Either one proves the hook ran.
