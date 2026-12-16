@@ -18,9 +18,13 @@
 //! outcome of t6 (§10 outcome (b)), not a failed ticket.
 //!
 //! The gate arithmetic is §10.3's, with its thresholds restated here as the planning values they
-//! are (not §4.2 constants): t2 has shipped and its writers have run, the fleet holds ≥ 500
-//! `use`-kind rows, and ≥ 4 weeks of real hit+use accumulation have passed since t2 landed
-//! (2026-12-14). Separability analysis over labelled real data is §10.3's backtest proper and is
+//! are (not §4.2 constants): t2 has shipped and its writers have run, the fleet holds ≥ 500 real
+//! hit+use rows, and ≥ 4 weeks of real hit+use accumulation have passed since t2 landed
+//! (2026-12-14). The row arm counts both kinds by owner decision 2026-12-16 (spec §10.3
+//! amendment): explicit `cort memory use` citations were near-zero in practice (use=1, hit=97
+//! in the first 4 days) while hits accumulate automatically, so counting only `use` would make
+//! the gate unreachable regardless of data quality. Separability analysis over labelled real
+//! data is §10.3's backtest proper and is
 //! deliberately not built here: on data that cannot have passed the gate it could only grade the
 //! placeholders against themselves.
 
@@ -43,8 +47,9 @@ const DAY_NS: i128 = 86_400 * 1_000_000_000;
 pub const T2_LANDED_DAY: &str = "2026-12-14";
 
 /// §10.3's gate thresholds (experiment-design planning values, not §4.2 constants): real
-/// `use`-kind rows the fleet must hold, and whole weeks of real accumulation since t2.
-pub const GATE_USE_KIND_ROWS: u64 = 500;
+/// hit+use rows the fleet must hold (both kinds, owner decision 2026-12-16; §10.3 as written
+/// counted `use`-kind only), and whole weeks of real accumulation since t2.
+pub const GATE_ROWS: u64 = 500;
 pub const GATE_WEEKS: u64 = 4;
 const GATE_DAYS: i64 = (GATE_WEEKS * 7) as i64;
 
@@ -155,18 +160,15 @@ fn day_of(day_ns: i128) -> String {
     format_utc(ms)[..10].to_string()
 }
 
-/// The §10.3 freeze gate, pure: real `use`-kind rows and whole days since t2 landed decide it.
+/// The §10.3 freeze gate, pure: real hit+use rows (both kinds; owner decision 2026-12-16,
+/// amending §10.3's as-written `use`-kind count) and whole days since t2 landed decide it.
 /// A `Simulated` provenance zeroes the row count whatever the input held — simulated rows never
 /// freeze a constant (§10.2/§10.3) — and says so in `reasons`. `freeze` is `"gate_met"` only
 /// when every arm holds; the tool itself never freezes anything either way (the freeze is §10
 /// outcome (a)'s separate commit). Exactly-at-threshold counts as met on both arms.
-pub fn freeze_gate(
-    decoded_use_kind_rows: u64,
-    days_since_t2: i64,
-    provenance: Provenance,
-) -> Value {
-    let real_use_kind_rows = match provenance {
-        Provenance::Real => decoded_use_kind_rows,
+pub fn freeze_gate(decoded_hit_use_rows: u64, days_since_t2: i64, provenance: Provenance) -> Value {
+    let rows_real = match provenance {
+        Provenance::Real => decoded_hit_use_rows,
         Provenance::Simulated => 0,
     };
     let mut reasons: Vec<String> = Vec::new();
@@ -176,9 +178,9 @@ pub fn freeze_gate(
              (spec §10.2–§10.3)"
                 .to_string(),
         );
-    } else if real_use_kind_rows < GATE_USE_KIND_ROWS {
+    } else if rows_real < GATE_ROWS {
         reasons.push(format!(
-            "real use-kind rows {real_use_kind_rows} < threshold {GATE_USE_KIND_ROWS}"
+            "real hit+use rows {rows_real} < threshold {GATE_ROWS}"
         ));
     }
     if days_since_t2 < GATE_DAYS {
@@ -191,8 +193,8 @@ pub fn freeze_gate(
         "freeze": if gate_met { "gate_met" } else { "not_met" },
         "gate_met": gate_met,
         "reasons": reasons,
-        "use_kind_rows_real": real_use_kind_rows,
-        "threshold_use_kind_rows": GATE_USE_KIND_ROWS,
+        "rows_real": rows_real,
+        "threshold_rows": GATE_ROWS,
         "t2_landed_day": T2_LANDED_DAY,
         "days_since_t2": days_since_t2,
         "weeks_since_t2": days_since_t2 as f64 / 7.0,
@@ -312,7 +314,9 @@ pub fn report(rows: &[RawUseRow], provenance: Provenance, now_ns: i128) -> Value
         "score_distribution": distribution(scores),
         "last_activity_age_days_distribution": distribution(last_activity_ages),
         "exposure_audit": exposure_audit(now_ns),
-        "freeze_gate": freeze_gate(use_kind_rows as u64, days_since_t2, provenance),
+        // The gate counts decoded rows of BOTH kinds under Real provenance (owner decision
+        // 2026-12-16); the distribution above still reports hit and use separately.
+        "freeze_gate": freeze_gate((hit_rows + use_kind_rows) as u64, days_since_t2, provenance),
     })
 }
 
@@ -401,7 +405,7 @@ mod tests {
 
     #[test]
     fn gate_edges_exactly_at_thresholds() {
-        // Exactly 500 use-kind rows and exactly 28 days: met (§10.3's ≥ on both arms).
+        // Exactly 500 hit+use rows and exactly 28 days: met (§10.3's ≥ on both arms, as amended 2026-12-16).
         let met = freeze_gate(500, 28, Provenance::Real);
         assert_eq!(met["gate_met"], json!(true));
         assert_eq!(met["freeze"], json!("gate_met"));
@@ -418,11 +422,11 @@ mod tests {
 
     #[test]
     fn simulated_rows_never_count_toward_the_gate() {
-        // Even a fixture holding 10,000 use rows reads 0 real rows and not_met, with the
+        // Even a fixture holding 10,000 hit+use rows reads 0 real rows and not_met, with the
         // provenance named as the reason — the A3 failure mode (freeze on simulation) cannot
         // be reached by forgetting a flag, because simulated is the CLI default.
         let gate = freeze_gate(10_000, 365, Provenance::Simulated);
-        assert_eq!(gate["use_kind_rows_real"], json!(0));
+        assert_eq!(gate["rows_real"], json!(0));
         assert_eq!(gate["freeze"], json!("not_met"));
         let reasons = gate["reasons"].as_array().unwrap();
         assert_eq!(reasons.len(), 1);
@@ -452,15 +456,28 @@ mod tests {
     }
 
     #[test]
-    fn real_provenance_counts_use_kind_rows_only() {
+    fn real_provenance_counts_hit_and_use_rows() {
+        // Mixed: one decoded hit (dupes collapse) + one use counts 2 toward the gate
+        // (owner decision 2026-12-16: both kinds count, §10.3 amendment).
         let rows: Vec<RawUseRow> = (0..3)
             .map(|_| raw("a", "2026-12-14", "hit"))
             .chain([raw("a", "2026-12-14", "use")])
             .collect();
-        let report = report(&rows, Provenance::Real, now("2026-12-14"));
-        // One decoded hit (dupes collapse) + one use: §10.3's threshold counts use-kind rows.
-        assert_eq!(report["rows"]["hit"], json!(1));
-        assert_eq!(report["freeze_gate"]["use_kind_rows_real"], json!(1));
+        let mixed_report = report(&rows, Provenance::Real, now("2026-12-14"));
+        assert_eq!(mixed_report["rows"]["hit"], json!(1));
+        assert_eq!(mixed_report["rows"]["use"], json!(1));
+        assert_eq!(mixed_report["freeze_gate"]["rows_real"], json!(2));
+        assert_eq!(mixed_report["freeze_gate"]["threshold_rows"], json!(500));
+        // Hit-only: hits alone count now (they accumulate automatically; use citations ≈ 0).
+        let hit_only = vec![raw("a", "2026-12-13", "hit"), raw("b", "2026-12-14", "hit")];
+        let hit_report = report(&hit_only, Provenance::Real, now("2026-12-14"));
+        assert_eq!(hit_report["rows"]["hit"], json!(2));
+        assert_eq!(hit_report["freeze_gate"]["rows_real"], json!(2));
+        // Use-only: unchanged — a use row still counts 1.
+        let use_only = vec![raw("a", "2026-12-14", "use")];
+        let use_report = report(&use_only, Provenance::Real, now("2026-12-14"));
+        assert_eq!(use_report["rows"]["use"], json!(1));
+        assert_eq!(use_report["freeze_gate"]["rows_real"], json!(1));
     }
 
     #[test]

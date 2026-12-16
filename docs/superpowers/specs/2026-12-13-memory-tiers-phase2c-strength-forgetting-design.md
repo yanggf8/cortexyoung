@@ -991,6 +991,16 @@ arrives:
    that flags replaced entries without flagging the sustained-use population **or reports
    that no cell separates them**.
 
+   **Amended 2026-12-16 (owner decision, issue #25): the row arm now counts hit+use rows
+   together** — ≥500 real hit+use rows (decoded rows of both kinds under Real provenance in
+   `cort-evals strength-replay`), replacing item 3's as-written ≥500 `use`-kind count above,
+   which stands as history. Rationale: explicit `cort memory use` citations are near-zero in
+   practice (live count at decision time: use=1, hit=97 in `project_memory_use` since
+   2026-12-13 — one use row in the first 4 days) while recall hits accumulate automatically;
+   counting only `use` would make the gate unreachable regardless of data quality. Unchanged:
+   the 500 threshold, the ≥4-weeks (≥28 days since t2 landed 2026-12-14) arm, and simulated
+   rows still never count toward the gate (§10.2). The tool still never freezes a constant.
+
 **Outcomes, both honest endpoints:** (a) a cell separates → t6's freeze commit changes the
 constants, drops `score_basis` (JSON field and both lean tokens), enables θ in candidacy and
 review score ordering (§5.2), and records the reading (machine, date, row counts, grid table,

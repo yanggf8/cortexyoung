@@ -537,7 +537,7 @@ from the events, the ledger and the clock on every read.
   deleted automatically). No score threshold (θ) is enforced anywhere: candidacy is
   (long time-due or short-term-expired long-quiet) + activity-veto only until the freeze below.
 - **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
-  real post-t2 data passes the gate — ≥500 real `use`-kind rows and ≥4 weeks since t2 landed
+  real post-t2 data passes the gate — ≥500 real hit+use rows and ≥4 weeks since t2 landed
   (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
   <snapshot> [--source real|simulated]` over a throwaway snapshot copy (read-only; simulated
   rows, the default, never count toward the gate, and the tool never freezes a constant).

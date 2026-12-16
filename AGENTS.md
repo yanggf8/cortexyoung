@@ -240,7 +240,7 @@ SessionStart, wake and layer-1 (`--keys`) ordering stay score-free. `score_basis
 stays on displayed scores and the freeze gate governs constant values only, never ranking's
 existence. Candidacy remains (long time-due or short-term-expired long-quiet, #31) +
 activity-veto only and θ inert until the
-freeze gate (≥500 real `use` rows and ≥4 weeks since t2 landed 2026-12-14, not met before
+freeze gate (≥500 real hit+use rows and ≥4 weeks since t2 landed 2026-12-14, not met before
 2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
 surface that reads the fold at once and returns only via `restore`. Since 2b the same fold carries
 `parent`/`tag` events: the declared parent is stored verbatim, cycle-closing parent events are
