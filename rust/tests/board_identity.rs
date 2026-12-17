@@ -619,11 +619,12 @@ fn the_conflict_line_names_every_candidate_and_the_fix() {
     };
     assert_eq!(
         board_lines(&view, false),
-        vec![format!(
+        vec![
             "board: not read, identity conflict: cortred (claudecat registration, /repo/b), \
              alice (AIB_NAME, project-a); start from the matching project, or correct \
              AIB_NAME or the claudecat registration"
-        )]
+                .to_string()
+        ]
     );
     assert_eq!(
         board_segment(&view, false),
