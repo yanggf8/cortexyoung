@@ -1769,6 +1769,23 @@ fn an_empty_table_read_replaces_only_an_aged_out_snapshot_with_events() {
     assert!(!known(temp.path()).afk);
 }
 
+/// Take the snapshot lock the way a test holder needs it. One non-blocking attempt can find the
+/// lock busy with no writer left: a process another test is spawning holds a copy of the closed
+/// descriptor until its `exec`, and `flock` belongs to the open file, not to the descriptor.
+fn hold_lock(path: &std::path::Path) -> fs::File {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match cort::upgrade::try_exclusive_lock(path) {
+            Ok(held) => return held,
+            Err(error) => assert!(
+                std::time::Instant::now() < deadline,
+                "the snapshot lock stayed busy: {error:?}"
+            ),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_writer_blocked_by_the_lock_gives_up_without_touching_the_file() {
     // Fix2 §1: compare-then-rename is one critical section under an exclusive flock beside
@@ -1781,7 +1798,7 @@ fn a_writer_blocked_by_the_lock_gives_up_without_touching_the_file() {
     cort::afk_snapshot::write(dir, &base, now - 1_000_000).unwrap();
     let before = cort::afk_snapshot::load(dir).unwrap();
     let lock_path = dir.join(".afk-snapshot.lock");
-    let _held = cort::upgrade::try_exclusive_lock(&lock_path).unwrap();
+    let _held = hold_lock(&lock_path);
     let newer = away_then_back(100, Some(200), None);
     let started = std::time::Instant::now();
     cort::afk_snapshot::write(dir, &newer, now).unwrap();
@@ -1805,30 +1822,36 @@ fn a_writer_blocked_by_the_lock_gives_up_without_touching_the_file() {
 fn two_writers_interleaved_through_the_lock_newer_event_wins() {
     // An older writer held at the lock while a newer state is written cannot land after it:
     // both writers load only inside the lock, so the compare sees the winner's file.
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().to_path_buf();
-    let now = now_ns();
-    cort::afk_snapshot::write(&dir, &away_then_back(10, None, None), now - 5_000_000).unwrap();
-    let lock_path = dir.join(".afk-snapshot.lock");
-    let held = cort::upgrade::try_exclusive_lock(&lock_path).unwrap();
-    std::thread::scope(|scope| {
-        let old_dir = dir.clone();
-        let old = scope.spawn(move || {
-            cort::afk_snapshot::write(&old_dir, &away_then_back(20, None, None), now_ns())
+    // A writer may give up after its 200 ms budget by design, so a round that took that long
+    // (a loaded runner) proves nothing either way and is run again.
+    for _ in 0..50 {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let now = now_ns();
+        cort::afk_snapshot::write(&dir, &away_then_back(10, None, None), now - 5_000_000).unwrap();
+        let held = hold_lock(&dir.join(".afk-snapshot.lock"));
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                cort::afk_snapshot::write(&dir, &away_then_back(20, None, None), now_ns())
+            });
+            let new = scope.spawn(|| {
+                cort::afk_snapshot::write(&dir, &away_then_back(20, Some(30), None), now_ns())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            old.join().unwrap().unwrap();
+            new.join().unwrap().unwrap();
         });
-        let new_dir = dir.clone();
-        let new = scope.spawn(move || {
-            cort::afk_snapshot::write(&new_dir, &away_then_back(20, Some(30), None), now_ns())
-        });
-        // Both writers are inside their 200 ms retry budget when the lock frees.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        drop(held);
-        old.join().unwrap().unwrap();
-        new.join().unwrap().unwrap();
-    });
-    let landed = known(&dir);
-    assert_eq!(landed.state_at_ns, Some(30), "{landed:?}");
-    assert!(!landed.afk, "{landed:?}");
+        if started.elapsed() >= std::time::Duration::from_millis(200) {
+            continue;
+        }
+        let landed = known(&dir);
+        assert_eq!(landed.state_at_ns, Some(30), "{landed:?}");
+        assert!(!landed.afk, "{landed:?}");
+        return;
+    }
+    panic!("no round finished inside the writers' 200 ms budget");
 }
 
 /// Hold the seam database exclusively while `run` starts, release after two seconds, and hand
