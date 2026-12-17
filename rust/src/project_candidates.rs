@@ -372,9 +372,12 @@ fn expand_home(dir: &str, home: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The fresh rows of claudecat's cache for this host, resolved to projects. Any
-/// decode failure or staleness makes the whole source unavailable — never an error.
-pub(crate) fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
+/// The fresh raw cell rows of claudecat's cache for this host: the file read, the
+/// freshness check and the host filter of [`claudecat_rows`] with no dir resolution, so
+/// a caller can resolve git origins only for the rows it needs (#32 §3: the board
+/// identity resolves them only for this tmux session's rows). Any decode failure or
+/// staleness makes the whole source unavailable — never an error.
+fn host_cell_rows(inputs: &Inputs) -> Vec<Vec<Value>> {
     let path = inputs.claudecat_dir.join("fleet-sessions.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -392,40 +395,57 @@ pub(crate) fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
     let Some(rows) = value["rows"].as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for row in rows {
-        let Some(cells) = row.as_array() else {
-            continue;
-        };
+    rows.iter()
+        .filter_map(|row| row.as_array())
         // Cell order (claudecat fleet_sessions.rs SESSION_CELLS_OF_HOST_SQL):
         // host, session, window, dir, name, start, ...
-        if cell_text(cells, 0).as_deref() != Some(inputs.host.as_str()) {
-            continue;
-        }
-        let Some(dir) = cell_text(cells, 3) else {
-            continue;
-        };
-        let Some(expanded) = expand_home(&dir, &inputs.home) else {
-            continue;
-        };
-        if !expanded.exists() {
-            continue;
-        }
-        let Ok(project_id) = crate::memory_store::project_from_git_origin(&expanded) else {
-            continue;
-        };
-        out.push(ClaudecatRow {
-            project_id,
-            dir: expanded.to_string_lossy().into_owned(),
-            name: cell_text(cells, 4),
-            session: cell_text(cells, 1),
-            window: cell_text(cells, 2),
-            env: cell_text(cells, 10),
-            group: cell_text(cells, 16),
-            aliases: cell_text(cells, 17),
-        });
+        .filter(|cells| cell_text(cells, 0).as_deref() == Some(inputs.host.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// One cell row as a resolved [`ClaudecatRow`]: the dir expanded and existing, the
+/// project id from its git origin. `None` when the row does not resolve.
+fn resolve_cell_row(cells: &[Value], inputs: &Inputs) -> Option<ClaudecatRow> {
+    let dir = cell_text(cells, 3)?;
+    let expanded = expand_home(&dir, &inputs.home)?;
+    if !expanded.exists() {
+        return None;
     }
-    out
+    let project_id = crate::memory_store::project_from_git_origin(&expanded).ok()?;
+    Some(ClaudecatRow {
+        project_id,
+        dir: expanded.to_string_lossy().into_owned(),
+        name: cell_text(cells, 4),
+        session: cell_text(cells, 1),
+        window: cell_text(cells, 2),
+        env: cell_text(cells, 10),
+        group: cell_text(cells, 16),
+        aliases: cell_text(cells, 17),
+    })
+}
+
+/// The fresh rows of claudecat's cache for this host, resolved to projects. Any
+/// decode failure or staleness makes the whole source unavailable — never an error.
+pub(crate) fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
+    host_cell_rows(inputs)
+        .iter()
+        .filter_map(|cells| resolve_cell_row(cells, inputs))
+        .collect()
+}
+
+/// [`claudecat_rows`] narrowed before any git origin is resolved (#32): only this host's
+/// rows whose session cell is `session`, so the board identity never runs git for
+/// unrelated rows. `None` (no tmux session) resolves nothing.
+pub(crate) fn claudecat_session_rows(inputs: &Inputs, session: Option<&str>) -> Vec<ClaudecatRow> {
+    let Some(session) = session else {
+        return Vec::new();
+    };
+    host_cell_rows(inputs)
+        .iter()
+        .filter(|cells| cell_text(cells, 1).as_deref() == Some(session))
+        .filter_map(|cells| resolve_cell_row(cells, inputs))
+        .collect()
 }
 
 fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {

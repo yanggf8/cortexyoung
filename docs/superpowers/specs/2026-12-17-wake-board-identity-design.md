@@ -92,3 +92,47 @@ verb but `pending`. A bare-directory auto-read with a typed-cell cache resolves 
 ## Not in this part
 
 Accept state, owners, escalation, any write to a board, and repairing `aib`'s IPv6 wait.
+
+## Post-review corrections (2026-12-17, live formats read from the cache and the client)
+
+The first build was reviewed and tried live; these correct it. Where a correction quotes a
+shape, the shape was read from the live cache or the live `aib pending --all-boards --json`
+answer on 2026-12-17.
+
+1. **Cells.** Cell 10 is a JSON object of env strings (`{"AIB_NAME":"..."}`, `{}` when
+   none); the identity takes its `AIB_NAME`. Cell 17 is a JSON array of strings (`[]` when
+   none). Cell 16 stays plain text. Undecodable is absent. A row's env, when set but not a
+   usable name, is the one way a matched row can carry no usable names.
+2. **The conflict order.** The project conflict is checked *before* a row is dropped for
+   having no usable names: a foreign, nameless row still conflicts. Same-session rows
+   without a window that resolve to different projects are a `Conflict` listing them all --
+   not a fall-through to the tmux name -- whether or not this run's project is known. #30's
+   unique-project rule in `project_candidates` is unchanged.
+3. **The degraded `cort zonein` path** resolves the project id locally from the root
+   (`session_project_ids`) whenever that works, so the foreign-project conflict still
+   applies when only the database is missing. When the project truly is unknown, a matched
+   row is still used, with basis `claudecat registration, project not checked`.
+4. **`cort zonein` honours headless** (`CORT_WAKE_CLAIM=0` or an `sdk-*` entrypoint) on
+   both the normal and the degraded path: no `aib`, `board: skipped`. A headless *compact*
+   prints `board: skipped` for every harness; other headless sources stay silent.
+5. **Git is resolved only for this host's rows of this tmux session** when computing the
+   board identity, never for unrelated rows.
+6. **Incomplete (`+`)** is: any board's null `receipt`, its `no_receipt: true`, its own
+   `truncated: true`, a root `truncated: true`, a non-empty `failed` list, or exit 3 --
+   every `exit_3` result is incomplete. The live answer also carries `name`, `reader`,
+   `to` and per-board `no_receipt`/`truncated`, which the reader tolerates.
+7. **No valid response, null counts.** With no complete read the counts in the JSON
+   `board` object (`pending`, `to_you`) are null.
+8. **`To:` parsing** skips an optional leading bare `Re #N` line before the headers; a
+   reply `Re #1\nTo: …` is to-you mail, and `board_title` still reads `Re #1 <next line>`
+   for it.
+9. **Dedup is display-only**: the first `MAX_SEEDED_LINES` seed items (all of them for the
+   uncapped `cort zonein`), the handoff section's items, and the holder's seed at its own
+   cap -- never the unshown tail of a seed.
+10. **The item match** requires the character before the board name to be absent or not one
+    of `[A-Za-z0-9-_.@]` (`devops #42` does not name `ops`), never slices at a non-char
+    boundary (multibyte board names), and still ends the id at a non-digit.
+11. **An invalid host fallback makes no call**: outcome `no_name`, one line
+    `board: not read, no usable board name; set AIB_NAME`.
+12. The fake `aib` records one appended block per invocation, so a test asserts exactly one
+    call, or zero where a call is prohibited.

@@ -1300,26 +1300,36 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `zonein: finished F, running R, quiet Q, open O, wake-ups W; <board>; cort zonein --session <id>`.
 - **Board messages.** Every wake reads pending board mail under a checked identity (#32): `AIB_NAME`
   when set, else claudecat's registration for this tmux session (#30's row match over the cache's
-  typed cells; a row whose dir resolves to another project, matched rows with different name lists,
-  or an `AIB_NAME` that disagrees with the row's first name is a conflict -- no call is made and the
-  brief prints `board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or
-  correct the claudecat registration`), else the tmux session name, else the host name. A headless
-  run never reads the board (a dispatched worker cannot read its owner's mail): compact prints
-  `board: skipped`, every other source prints nothing. The call is
+  typed cells -- cell 10 is a JSON object of env strings whose `AIB_NAME` is taken, cell 17 a JSON
+  array of strings, cell 16 plain text, undecodable meaning absent; git origins are resolved only
+  for this host's rows of this tmux session), else the tmux session name, else the host name. A row
+  whose dir resolves to another project (checked before a row is dropped for having no usable
+  names), same-session rows without a window that resolve to different projects (a conflict listing
+  them all), matched rows with different name lists, or an `AIB_NAME` that disagrees with the row's
+  first name is a conflict -- no call is made and the brief prints
+  `board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the
+  claudecat registration`. A host name that is not itself a valid name makes no call either:
+  `board: not read, no usable board name; set AIB_NAME`. A headless run never reads the board (a
+  dispatched worker cannot read its owner's mail), `cort zonein` included on both its normal and
+  degraded paths: compact prints `board: skipped` for every harness, every other source prints
+  nothing. The call is
   `aib pending --all-boards --to <names,comma> --reader <first> --json` -- `pending` never marks
   anything read, accepts or writes -- in its own process group under a configurable bound
   (`CORT_ZONEIN_BOARD_TIMEOUT_MS`, default 4000 ms; unset, invalid or zero uses the default), with
   the identity resolved inside the call's budget (the tmux lookup costs up to 500 ms) so it never
   delays the pipeline. At most 5 lines,
   `<board> #<id> <MM-DD HH:MM> <author> [to you][ new] <title>` -- mail whose leading `To:` header
-  names one of our names first (case-insensitive, BOM-tolerant, stacked headers count), then
-  broadcasts (`all`, `*`), newest first by `created_at` (milliseconds) in each group; `[new]` when
-  it arrived after the zoneout stamp, and only with a stamp. A message already named as
-  `<board> #<id>` in an active handoff, snap or seed item shown in the brief is not listed again
-  (the id match ends at a non-digit; a bare `#id` never matches). Then a total over **all** messages
+  names one of our names first (case-insensitive, BOM-tolerant, stacked headers count, an optional
+  leading bare `Re #N` line skipped), then broadcasts (`all`, `*`), newest first by `created_at`
+  (milliseconds) in each group; `[new]` when it arrived after the zoneout stamp, and only with a
+  stamp. A message already named as `<board> #<id>` in an item the brief *displays* -- the capped
+  seed and handoff item lines, never a seed's unshown tail -- is not listed again (the board name
+  must start at a token boundary, the id match ends at a non-digit, a bare `#id` never matches,
+  and no slice lands inside a multibyte character). Then a total over **all** messages
   returned, never just the 5 listed: `board: <P> pending for <name> (<N> to you, <M> new; <basis>)`
-  (`<M> new` only with a stamp) -- `<P>+` when the read was incomplete (any board's receipt null,
-  or `truncated: true`), and an incomplete read with nothing found says
+  (`<M> new` only with a stamp) -- `<P>+` when the read was incomplete (a board's null `receipt`,
+  its `no_receipt: true`, its own or the root's `truncated: true`, a non-empty `failed` list, or
+  exit 3 -- every exit 3 is incomplete), and an incomplete read with nothing found says
   `board: none found for <name>, older messages not checked`, never `0 pending`; `, K already in
   the items above` is appended when the dedup above skipped any. A successful read ends with
   `accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show
@@ -1333,9 +1343,13 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   bytes parse), each followed by `; pending unknown, check: aib pending --all-boards --to <names>
   --reader <first>` with validated names only. On a compact under the zonein gate the board part
   sits inside the zonein view; everywhere else it is its own section after the seeded one, its
-  degraded form the one-line segment. `cort zonein`, its degraded paths included, uses the same
-  identity. The `-f json` payload gains an additive `board` object (`names`, `basis`, `outcome`,
-  `pending`, `to_you`, `incomplete`, and `conflict` candidates when any), and the usage row carries
+  degraded form the one-line segment. `cort zonein` uses the same identity, and its degraded
+  paths resolve the project id locally from the root whenever that works (so the foreign-project
+  conflict still applies when only the database is missing); when the project truly is unknown a
+  matched row is still used, with basis `claudecat registration, project not checked`. The
+  `-f json` payload gains an additive `board` object (`names`, `basis`, `outcome`, `pending`,
+  `to_you`, `incomplete`, and `conflict` candidates when any -- `pending` and `to_you` are null
+  without a complete read), and the usage row carries
   `board_outcome`, `board_pending`, `board_new` for every source that made a call. The default
   follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
   parallelised fetches (the machine readings are in spec §4.2). The hook cuts the bound to the

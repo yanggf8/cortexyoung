@@ -415,7 +415,7 @@ fn classified_lines(item: &SeedItem, state: &ItemState) -> Vec<String> {
 }
 
 /// The board part's degraded segment (§4, §12.9, #32 §4): the one-line total, or the
-/// conflict / unavailable shape.
+/// conflict / no-name / unavailable shape.
 pub fn board_segment(board: &BoardView, has_stamp: bool) -> String {
     match board.outcome {
         "skipped" => "board skipped".to_string(),
@@ -423,6 +423,7 @@ pub fn board_segment(board: &BoardView, has_stamp: bool) -> String {
             "board not read, identity conflict: {}",
             board.conflict_text()
         ),
+        "no_name" => "board not read, no usable board name; set AIB_NAME".to_string(),
         "ok" => format!("board {}", board.total_text(has_stamp)),
         _ => format!(
             "board unavailable ({}){}",
@@ -454,6 +455,7 @@ pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
             "board: not read, identity conflict: {}",
             board.conflict_text()
         )],
+        "no_name" => vec!["board: not read, no usable board name; set AIB_NAME".to_string()],
         "ok" | "exit_3" => {
             let mut lines: Vec<String> = board
                 .messages
@@ -501,10 +503,10 @@ pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
 }
 
 /// Drop messages the brief's items already name (#32 §4): a message named as
-/// `<board> #<id>` or `<board>#<id>` in an active handoff, snap or seed item shown in
-/// this brief is not listed again, and the total adds `, N already in the items above`.
-/// The id match ends at a non-digit; a bare `#id` never matches (it may be an issue
-/// number). Totals keep counting every message.
+/// `<board> #<id>` or `<board>#<id>` in an item this brief **displays** (the capped
+/// seed and handoff item lines, never the whole seed) is not listed again, and the total
+/// adds `, N already in the items above`. The id match ends at a non-digit; a bare `#id`
+/// never matches (it may be an issue number). Totals keep counting every message.
 pub fn mark_already_listed(board: &mut BoardView, texts: &[String]) {
     let mut already = 0usize;
     board.messages.retain(|message| {
@@ -519,22 +521,26 @@ pub fn mark_already_listed(board: &mut BoardView, texts: &[String]) {
     board.already = already;
 }
 
-/// Whether `text` names `<board> #<id>` (or without the space) with the id ending at a
-/// non-digit.
+/// Whether `text` names `<board> #<id>` (or without the space): the board name must
+/// start at a token boundary (the character before it absent, or not one of
+/// `[A-Za-z0-9-_.@]` -- `devops #42` does not name `ops`) and the id must end at a
+/// non-digit. `match_indices` yields char boundaries only, so no slice here can land
+/// inside a multibyte character.
 fn text_names_message(text: &str, board: &str, id: &str) -> bool {
     for separator in [" #", "#"] {
         let needle = format!("{board}{separator}{id}");
-        let mut from = 0usize;
-        while let Some(at) = text[from..].find(&needle) {
-            let end = from + at + needle.len();
-            let ends_at_non_digit = text[end..]
+        for (start, _) in text.match_indices(&needle) {
+            let before_ok = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !crate::board_identity::valid_name_char(c));
+            let after_ok = text[start + needle.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_ascii_digit());
-            if ends_at_non_digit {
+            if before_ok && after_ok {
                 return true;
             }
-            from += at + 1;
         }
     }
     false
@@ -1077,7 +1083,8 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// What the board thread sends back: a conflict (no call was made), or the finished run
 /// with the identity it ran under.
 enum BoardAnswer {
-    Conflict(BoardView),
+    /// A resolved view with no call behind it: an identity conflict, or no usable name.
+    Settled(BoardView),
     Ran(BoardRun, Vec<String>, &'static str),
 }
 
@@ -1093,7 +1100,8 @@ pub(crate) struct BoardCall {
 impl BoardCall {
     /// Resolve once at the call's start. `None` is a manual call with a fixed upper cap.
     /// The identity is resolved inside the thread's budget (the tmux lookup costs up to
-    /// 500 ms), and a conflict sends its view without spawning `aib` (#32 §2, §3).
+    /// 500 ms); a conflict or a host name too broken to use sends its view without
+    /// spawning `aib` (#32 §2, §3).
     pub(crate) fn start(wake_deadline: Option<Instant>, project_id: Option<String>) -> BoardCall {
         let started = Instant::now();
         let time_left = wake_deadline.map_or(BOARD_MANUAL_CAP + BOARD_FINISH_RESERVE, |deadline| {
@@ -1114,12 +1122,16 @@ impl BoardCall {
                 let inputs = crate::board_identity::live_inputs(project_id.as_deref());
                 let answer = match crate::board_identity::resolve(&inputs) {
                     crate::board_identity::Identity::Conflict(candidates) => {
-                        BoardAnswer::Conflict(BoardView {
+                        BoardAnswer::Settled(BoardView {
                             outcome: "conflict",
                             conflict: candidates,
                             ..BoardView::skipped()
                         })
                     }
+                    crate::board_identity::Identity::NoName => BoardAnswer::Settled(BoardView {
+                        outcome: "no_name",
+                        ..BoardView::skipped()
+                    }),
                     crate::board_identity::Identity::Names { names, basis } => BoardAnswer::Ran(
                         run_board_until(&mut aib_command(&names), &theirs, started + bound),
                         names,
@@ -1152,7 +1164,7 @@ impl BoardCall {
             BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
         });
         match answer {
-            BoardAnswer::Conflict(view) => view,
+            BoardAnswer::Settled(view) => view,
             BoardAnswer::Ran(run, names, basis) => board_view(&run, stamp_ns, &names, basis),
         }
     }
@@ -1169,6 +1181,7 @@ impl Drop for BoardCall {
 /// `To:` header.
 fn to_names(body: &str) -> Vec<String> {
     let mut names = Vec::new();
+    let mut seen_header = false;
     for line in body
         .strip_prefix('\u{feff}')
         .unwrap_or(body)
@@ -1183,8 +1196,18 @@ fn to_names(body: &str) -> Vec<String> {
             .filter(|head| head.eq_ignore_ascii_case("to:"))
             .and_then(|_| line.get(3..))
         else {
-            break;
+            // An optional leading bare `Re #N` line (a reply) sits before the headers;
+            // anything else ends them.
+            let bare_re = !seen_header
+                && line
+                    .strip_prefix("Re #")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !bare_re {
+                break;
+            }
+            continue;
         };
+        seen_header = true;
         names.extend(
             rest.split(',')
                 .map(str::trim)
@@ -1227,11 +1250,16 @@ pub fn board_view(
     }
     // Exit 3 with nothing printed is every board failing, never bad json.
     if code == 3 && run.stdout.iter().all(u8::is_ascii_whitespace) {
-        return unavailable(outcome, None);
+        let mut view = unavailable(outcome, None);
+        view.plus = true;
+        return view;
     }
     let Some((read, plus)) = read_pending(&run.stdout) else {
         return unavailable("bad_json", None);
     };
+    // Every exit 3 is an incomplete read (#32 review): some board failed, so whatever
+    // came back cannot bound the pending set.
+    let plus = plus || code == 3;
     let ours: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
     let mut messages: Vec<BoardMessage> = read
         .into_iter()
@@ -1275,6 +1303,9 @@ fn basis_or_empty(basis: &str) -> &'static str {
     match basis {
         crate::board_identity::BASIS_AIB_NAME => crate::board_identity::BASIS_AIB_NAME,
         crate::board_identity::BASIS_CLAUDECAT => crate::board_identity::BASIS_CLAUDECAT,
+        crate::board_identity::BASIS_CLAUDECAT_UNCHECKED => {
+            crate::board_identity::BASIS_CLAUDECAT_UNCHECKED
+        }
         crate::board_identity::BASIS_TMUX => crate::board_identity::BASIS_TMUX,
         crate::board_identity::BASIS_HOST => crate::board_identity::BASIS_HOST,
         _ => "",
@@ -1285,18 +1316,26 @@ fn basis_or_empty(basis: &str) -> &'static str {
 /// (milliseconds), its leading `To:` names, and the printed form so far.
 type ReadMessage = (i64, Vec<String>, BoardMessage);
 
-/// `{"truncated":bool,"boards":[{"board","receipt","pending":[{id,author,body,created_at}]}]}`
-/// as messages with their `created_at` (milliseconds) and their leading `To:` names,
-/// deduplicated by `(board, id)`, and whether the read was incomplete (any board's
-/// receipt null, or `truncated: true`). `None` is not that shape.
+/// The live `aib pending --all-boards --json` shape (read 2026-12-17):
+/// `{"name":..,"reader":..,"to":[..],"truncated":bool,"failed":[..],"boards":[{board,
+/// receipt,no_receipt,truncated,pending:[{id,author,body,created_at}]}]}` as messages
+/// with their `created_at` (milliseconds) and their leading `To:` names, deduplicated by
+/// `(board, id)`, and whether the read was incomplete: a root `truncated: true`, any
+/// unreadable board under `failed`, a board's null `receipt`, its `no_receipt: true` or
+/// its own `truncated: true`. `None` is not that shape.
 fn read_pending(stdout: &[u8]) -> Option<(Vec<ReadMessage>, bool)> {
     let value: Value = serde_json::from_slice(stdout).ok()?;
     let mut seen = BTreeSet::new();
     let mut messages = Vec::new();
     let mut plus = value.get("truncated") == Some(&Value::Bool(true));
+    plus |= value
+        .get("failed")
+        .is_some_and(|failed| failed.as_array().is_some_and(|f| !f.is_empty()));
     for entry in value.get("boards")?.as_array()? {
         let board = entry.get("board")?.as_str()?;
         plus |= entry.get("receipt").is_some_and(Value::is_null);
+        plus |= entry.get("no_receipt") == Some(&Value::Bool(true));
+        plus |= entry.get("truncated") == Some(&Value::Bool(true));
         for message in entry.get("pending")?.as_array()? {
             let id = message.get("id")?.as_i64()?;
             let created_ms = message.get("created_at")?.as_i64()?;
@@ -1454,10 +1493,17 @@ impl Outcome {
 /// seeded sections, read-only (it never claims, renews or releases a lease and never runs
 /// probes -- `wake`'s zonein-only mode). When the database is absent or the read fails it
 /// prints from the local file alone, then `roles: unavailable (<failure_outcome word>)`,
-/// role unknown, and still exits 0 through its caller. The board runs on degraded paths too.
+/// role unknown, and still exits 0 through its caller. The board runs on degraded paths
+/// too, under the same identity; a headless run (`CORT_WAKE_CLAIM=0` or an `sdk-*`
+/// entrypoint) reads no board on any path (#32 review).
 pub fn run(input: &Input) -> Result<Outcome, String> {
     let session =
         crate::handoff::normalize_identity("session", input.session.as_deref().unwrap_or(""))?;
+    // The environment is read once here, at the edge, like `cort wake` reads it.
+    let headless = crate::afk_local::is_headless(
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+    );
     // Database absent vs failed (§12.7): only Ok(None)/NoProject are absent; a config
     // error or a failed project read counts as the read failing, as `cort zoneout` reads it.
     let absent_or_failed = match crate::memory_store::session_config() {
@@ -1475,7 +1521,7 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
         },
     );
     if let Some(word) = absent_or_failed {
-        return Ok(degraded(session, &word));
+        return Ok(degraded(session, &word, &input.root, headless));
     }
     let (url, token) = crate::memory_store::session_config()
         .ok()
@@ -1483,13 +1529,14 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
         .expect("config was Some above");
     let ledger = match crate::zoneout::ledger_for(&url, &token) {
         Ok(ledger) => ledger,
-        Err(_) => return Ok(degraded(session, "failed")),
+        Err(_) => return Ok(degraded(session, "failed", &input.root, headless)),
     };
     match crate::wake::run_cli_zonein_with(
         &ledger,
         &input.root,
         &session,
         Some(crate::data_dir::data_dir()),
+        headless,
     ) {
         Ok(cli) => {
             let lines = cli
@@ -1505,23 +1552,38 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
                 counts: cli.result.zonein.clone().unwrap_or_default(),
             })
         }
-        Err(error) => Ok(degraded(session, crate::wake::failure_outcome(&error))),
+        Err(error) => Ok(degraded(
+            session,
+            crate::wake::failure_outcome(&error),
+            &input.root,
+            headless,
+        )),
     }
 }
 
 /// The database-absent/failed rendering (§12.7): the local file alone, role unknown (so
 /// neither `continuing (no role)` nor `snap: none` prints), the scan still run against the
 /// stored transcript path when a stamp is present, then the one `roles:` line. The board
-/// uses the same identity as everywhere else (#32 §3); with no project read here, no
-/// claudecat row can be evidence of this project, so such rows read as unregistered.
-fn degraded(session: String, word: &str) -> Outcome {
-    let call = BoardCall::start(None, None);
+/// uses the same identity as everywhere else (#32 §3); the project id is resolved locally
+/// from the root (`session_project_ids`) whenever that works, so the foreign-project
+/// conflict still applies when only the database is missing. When the project truly is
+/// unknown a matched row still names the reader, with the project-not-checked basis.
+/// A headless run makes no call: `board: skipped`.
+fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome {
+    let project_id = crate::memory_store::session_project_ids(root)
+        .ok()
+        .map(|(project_id, _)| project_id);
+    let call = (!headless).then(|| BoardCall::start(None, project_id));
+    let board_of = |stamp: Option<i64>| match &call {
+        Some(call) => call.join(stamp),
+        None => BoardView::skipped(),
+    };
     let base = crate::data_dir::data_dir();
     let local = crate::seed_store::read_seed(&base, &session).map(|(seed, _bytes)| seed);
     let roles_line = format!("roles: unavailable ({word})");
     match local {
         None => {
-            let board = call.join(None);
+            let board = board_of(None);
             let mut lines = vec!["note: none".to_string(), no_seed_line(Some(&base))];
             lines.extend(board_lines(&board, false));
             lines.push(roles_line);
@@ -1541,7 +1603,9 @@ fn degraded(session: String, word: &str) -> Outcome {
                 None => ScanInput::default(),
             };
             let stamp = seed.zoned_out_at_ns;
-            let mut board = call.join(stamp);
+            let mut board = board_of(stamp);
+            // The verb lists every item (uncapped), so every item's text may name a
+            // message the board must not repeat.
             let texts: Vec<String> = seed.items.iter().map(|item| item.text.clone()).collect();
             mark_already_listed(&mut board, &texts);
             let (note_full, _) = render_note_section(

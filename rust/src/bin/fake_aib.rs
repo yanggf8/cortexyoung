@@ -27,7 +27,17 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(path) = std::env::var_os("FAKE_AIB_ARGFILE") {
-        let _ = std::fs::write(path, args.join("\n"));
+        // One record per invocation, appended: a test can count the calls it caused
+        // (#32 review).
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(args.join("\n").as_bytes());
+            let _ = file.write_all(b"\n\n");
+        }
     }
     let to_me = args == ["pending", "--all-boards", "--to-me", "--json"];
     let to_reader = args.len() == 7

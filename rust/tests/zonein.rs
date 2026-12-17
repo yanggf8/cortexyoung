@@ -1664,12 +1664,24 @@ fn zonein_lists_the_board_through_the_live_call() {
     assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
     assert_eq!(payload["counts"]["board_pending"], json!(6));
     assert_eq!(payload["counts"]["board_new"], json!(2));
-    // The stub ran with the resolved identity, never `--to-me` (#32 §3).
-    let args = fs::read_to_string(&argfile).unwrap();
+    // The stub ran exactly once, with the resolved identity, never `--to-me` (#32 §3).
+    let calls = fake_calls(&argfile);
     assert_eq!(
-        args,
-        format!("pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json")
+        calls,
+        vec![format!(
+            "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
+        )]
     );
+}
+
+/// The fake `aib`'s recorded calls, one record per invocation (#32 review item 14).
+fn fake_calls(argfile: &Path) -> Vec<String> {
+    fs::read_to_string(argfile)
+        .unwrap_or_default()
+        .split("\n\n")
+        .filter(|record| !record.trim().is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// No `aib` on `PATH` (§4.2): one line, and the counts left out.
@@ -1881,16 +1893,22 @@ fn hook_wake_calls_the_board_for_every_source_and_harness_but_not_headless() {
         assert_eq!(out.status.code(), Some(0), "{harness} {source}");
         let printed = String::from_utf8_lossy(&out.stdout);
         assert!(printed.contains("board: 0 pending"), "{harness} {source}");
-        let args = fs::read_to_string(&argfile).unwrap_or_default();
+        // Exactly one call, with the resolved identity (#32 review item 14).
         assert_eq!(
-            args,
-            format!("pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"),
+            fake_calls(&argfile),
+            vec![format!(
+                "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
+            )],
             "{harness} {source}"
         );
     }
-    // Headless: no call at all. Compact prints `board: skipped` inside the zonein view;
+    // Headless: no call at all. Compact prints `board: skipped` for every harness;
     // every other source prints nothing.
-    for (source, expect_line) in [("compact", true), ("startup", false)] {
+    for (harness, source, expect_line) in [
+        ("claude-code", "compact", true),
+        ("claude-code", "startup", false),
+        ("codex", "compact", true),
+    ] {
         let _ = fs::remove_file(&argfile);
         let bin_headless = Bin {
             envs: bin
@@ -1905,17 +1923,23 @@ fn hook_wake_calls_the_board_for_every_source_and_harness_but_not_headless() {
         bin_headless.ledger();
         bin_headless.write_local("s1", &bin.stamped_seed());
         let out = bin_headless.run_stdin(
-            &["hook-wake", "--harness", "claude-code"],
+            &["hook-wake", "--harness", harness],
             &compact_payload(&bin_headless, source),
         );
-        assert_eq!(out.status.code(), Some(0), "headless {source}");
+        assert_eq!(out.status.code(), Some(0), "headless {harness} {source}");
         let printed = String::from_utf8_lossy(&out.stdout);
         if expect_line {
-            assert!(printed.contains("board: skipped"), "headless {source}");
+            assert!(
+                printed.contains("board: skipped"),
+                "headless {harness} {source}"
+            );
         } else {
-            assert!(!printed.contains("board"), "headless {source}");
+            assert!(!printed.contains("board"), "headless {harness} {source}");
         }
-        assert!(!argfile.exists(), "headless {source} called the board");
+        assert!(
+            fake_calls(&argfile).is_empty(),
+            "headless {harness} {source} called the board"
+        );
     }
 }
 

@@ -323,12 +323,20 @@ stamp, the `seeded` section becomes a `zonein` view: each item once
 as `finished <status>`, `running (...)`, `quiet since <HH:MM>` with its `check: tail` line, or `open`
 (wake-ups keep their own line), then the board part. Since #32 (2026-12-17) the board is read on
 **every** source and harness, under a checked identity: `AIB_NAME` when set, else claudecat's
-registration for this tmux session (its cache's typed cells, #30's row match), else the tmux session
-name, else the host -- a row of another project, disagreeing name lists, or an `AIB_NAME` that
+registration for this tmux session (its cache's typed cells -- cell 10 a JSON object of env strings
+whose `AIB_NAME` is taken, cell 17 a JSON array, cell 16 plain text, git origins resolved only for
+this host's rows of this tmux session), else the tmux session
+name, else the host -- a row of another project (checked before a row is dropped for having no
+usable names), same-session rows without a window that resolve to different projects, disagreeing
+name lists, or an `AIB_NAME` that
 disagrees is a conflict that makes no call and prints
 `board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the
-claudecat registration`; a headless run never reads the board (compact prints `board: skipped`,
-other sources print nothing). The call is `aib pending --all-boards --to <names,comma> --reader
+claudecat registration`; a host name that is not a valid name makes no call either
+(`board: not read, no usable board name; set AIB_NAME`); a headless run never reads the board
+(compact prints `board: skipped` on every harness, `cort zonein` included on both its normal and
+degraded paths -- whose project id is resolved locally from the root whenever that works, else the
+row is used with basis `claudecat registration, project not checked` -- and other sources print
+nothing). The call is `aib pending --all-boards --to <names,comma> --reader
 <first> --json` -- never a verb that marks read, accepts or writes --
 under `CORT_ZONEIN_BOARD_TIMEOUT_MS` (default 4000 ms; unset, invalid or zero uses the default;
 hook calls are cut to wake's remaining deadline less 2010 ms for cleanup, join and brief,
@@ -336,12 +344,16 @@ and manual calls cap at 10 s; under 100 ms useful time starts no call; the ident
 the call's budget; NUC #8734's 2026-12-11
 parallel-fetch readings on NUC11i5, i514400RTX4060Ti, Thinkpade15 and MacBook-Pro are in the
 zoneout/zonein spec §4.2) -- at most 5 messages, mail whose leading `To:` header names one of our
-names first (each with its local `MM-DD HH:MM` and `[to you]`), then broadcasts, newest first, and a
-message already named `<board> #<id>` in an item the brief shows is skipped with
+names first (each with its local `MM-DD HH:MM` and `[to you]`, an optional leading bare `Re #N`
+line skipped), then broadcasts, newest first, and a
+message already named `<board> #<id>` in an item the brief *displays* (the capped seed and handoff
+lines, never a seed's unshown tail; the board name must start at a token boundary) is skipped with
 `, N already in the items above` on the total; the total is
 `board: <P> pending for <name> (<N> to you; <basis>)` over all messages, `+` for an incomplete read
-(a null receipt or `truncated: true`; nothing found then reads `none found for <name>, older messages
-not checked`, never `0 pending`), `new` for messages after the stamp, a successful read ends with
+(a board's null receipt, `no_receipt`, its own or the root's `truncated: true`, a non-empty `failed`
+list, or exit 3 -- every exit 3 is incomplete; nothing found then reads `none found for <name>,
+older messages not checked`, never `0 pending`), `new` for messages after the stamp, a successful
+read ends with
 `accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show <board>
 <id>`, and a
 `board: unavailable (<reason>); pending unknown, check: aib pending --all-boards --to <names>

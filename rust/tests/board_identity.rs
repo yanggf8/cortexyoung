@@ -52,7 +52,7 @@ fn inputs(aib_name: Option<&str>, tmux: Option<&str>, rows: Vec<CacheRow>) -> Re
 fn names_of(identity: &Identity) -> (&[String], &'static str) {
     match identity {
         Identity::Names { names, basis } => (names, basis),
-        Identity::Conflict(_) => panic!("expected names, got {identity:?}"),
+        Identity::Conflict(_) | Identity::NoName => panic!("expected names, got {identity:?}"),
     }
 }
 
@@ -228,19 +228,82 @@ fn row_matching_follows_30s_rules() {
     let (names, basis) = names_of(&identity);
     assert_eq!((names[0].as_str(), basis), ("cortred", BASIS_TMUX));
 
-    // Same-session no-window rows of one project match; of two projects, none do.
+    // Same-session no-window rows of one project match.
     let none_a = row("cortred", None, Some("project-a"), Some("/repo/a"));
     let identity = resolve(&inputs(None, Some("cortred:main"), vec![none_a.clone()]));
     let (names, basis) = names_of(&identity);
     assert_eq!((names[0].as_str(), basis), ("cortred", BASIS_CLAUDECAT));
+}
+
+/// Same-session rows without a window that resolve to different projects disagree: a
+/// conflict listing them all (#32 review item 5), not a fall-through to the tmux name --
+/// with or without this run's own project known. #30's unique-project rule in
+/// `project_candidates` is unchanged.
+#[test]
+fn same_session_rows_of_different_projects_conflict() {
+    let none_a = row("cortred", None, Some("project-a"), Some("/repo/a"));
     let none_b = row("cortred", None, Some("project-b"), Some("/repo/b"));
-    let identity = resolve(&inputs(
-        None,
-        Some("cortred:main"),
-        vec![none_a, none_b, other_window],
-    ));
-    let (names, basis) = names_of(&identity);
-    assert_eq!((names[0].as_str(), basis), ("cortred", BASIS_TMUX));
+    for project in [Some("project-a"), None] {
+        let mut resolve_inputs = inputs(
+            None,
+            Some("cortred:main"),
+            vec![none_a.clone(), none_b.clone()],
+        );
+        resolve_inputs.project_id = project.map(str::to_string);
+        let identity = resolve(&resolve_inputs);
+        let Identity::Conflict(candidates) = identity else {
+            panic!("expected a conflict, got {identity:?}")
+        };
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert_eq!(candidates[0].dir, "/repo/a");
+        assert_eq!(candidates[1].dir, "/repo/b");
+    }
+}
+
+/// The project conflict is checked before a row is dropped for having no usable names
+/// (#32 review item 1): a foreign, nameless row still conflicts. The row matches the tmux
+/// session (so its session cell is valid) but its exported `AIB_NAME` is garbage, which is
+/// the one way a matched row can carry no usable name.
+#[test]
+fn a_foreign_nameless_row_still_conflicts() {
+    let nameless_foreign = CacheRow {
+        session: Some("cortred".to_string()),
+        window: Some("main".to_string()),
+        project_id: Some("project-b".to_string()),
+        dir: Some("/repo/b".to_string()),
+        env: Some("bad name!".to_string()),
+        group: Some("also bad".to_string()),
+        aliases: Some("!!".to_string()),
+    };
+    let identity = resolve(&inputs(None, Some("cortred:main"), vec![nameless_foreign]));
+    let Identity::Conflict(candidates) = identity else {
+        panic!("expected a conflict, got {identity:?}")
+    };
+    // The nameless row is listed with an empty name; the conflict stands.
+    assert_eq!(candidates[0].source, BASIS_CLAUDECAT);
+    assert!(candidates[0].name.is_empty(), "{candidates:?}");
+}
+
+/// An invalid host fallback makes no call (#32 review item 13): the outcome word
+/// `no_name` and its one-line fix.
+#[test]
+fn an_invalid_host_makes_no_call() {
+    let mut resolve_inputs = inputs(None, None, Vec::new());
+    resolve_inputs.host = "bad host!".to_string();
+    resolve_inputs.project_id = None;
+    assert_eq!(resolve(&resolve_inputs), Identity::NoName);
+    let view = cort::zonein::BoardView {
+        outcome: "no_name",
+        ..cort::zonein::BoardView::skipped()
+    };
+    assert_eq!(
+        board_lines(&view, false),
+        vec!["board: not read, no usable board name; set AIB_NAME".to_string()]
+    );
+    assert_eq!(
+        board_segment(&view, false),
+        "board not read, no usable board name; set AIB_NAME"
+    );
 }
 
 /// A missing, stale or undecodable cache is no rows: the resolver cannot see it. The
@@ -327,6 +390,30 @@ fn to_headers_parse_and_order_the_groups() {
     );
 }
 
+/// A leading bare `Re #N` line sits before the `To:` headers (#32 review item 11): the
+/// reply still counts as to-you mail against five newer broadcasts, and `board_title`
+/// keeps a sensible title for that form.
+#[test]
+fn a_leading_re_line_precedes_the_to_headers() {
+    let mut broadcasts = Vec::new();
+    for id in 2..=6 {
+        broadcasts.push(wire(id, "To: all\nbroadcast", 10_000 + id));
+    }
+    let mut messages = vec![wire(1, "Re #1\nTo: cortred\nthe answer", 1_000)];
+    messages.extend(broadcasts);
+    let run = run_exit0(&pending(
+        json!([{"board": "ops", "receipt": 1, "pending": messages}]),
+    ));
+    let view = board_view(&run, None, &["cortred".to_string()], BASIS_AIB_NAME);
+    assert_eq!(view.to_you, 1);
+    // The older to-you reply lists first, ahead of every newer broadcast.
+    assert_eq!(view.messages[0].id, "1");
+    assert!(view.messages[0].to_you);
+    assert!(view.messages[1].broadcast);
+    // The title keeps `aib read --titles`' shape for the reply form.
+    assert_eq!(view.messages[0].title, "Re #1 the answer");
+}
+
 /// Dedup by `(board, id)`, and the total over all messages (§12.8 unchanged).
 #[test]
 fn dedup_and_totals_stay_over_every_message() {
@@ -374,6 +461,84 @@ fn zero_with_and_without_an_incomplete_read() {
             board_segment(&view, false),
             "board none found for cortred, older messages not checked"
         );
+    }
+}
+
+/// The live client's shape (read 2026-12-17) marks an incomplete read several ways
+/// (#32 review item 2): one complete board plus one incomplete one, `no_receipt`,
+/// a board's own `truncated`, a root `truncated`, and a non-empty `failed`.
+#[test]
+fn the_live_shape_marks_incomplete_reads() {
+    let live = |boards: Value, extra: Value| -> String {
+        let mut root =
+            json!({"name": "t", "reader": "cortred", "to": ["cortred"], "boards": boards});
+        if let (Some(object), Some(extras)) = (root.as_object_mut(), extra.as_object()) {
+            for (key, value) in extras {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        root.to_string()
+    };
+    let message = wire(1, "To: cortred\nhi", 1_000);
+    // One complete board plus one incomplete (null receipt): incomplete, and the kept
+    // message still reads to-you.
+    let body = live(
+        json!([
+            {"board": "a", "receipt": 8908, "no_receipt": false, "truncated": false,
+             "pending": [message.clone()]},
+            {"board": "b", "receipt": null, "no_receipt": false, "truncated": false,
+             "pending": []},
+        ]),
+        json!({}),
+    );
+    let view = board_view(
+        &run_exit0(&body),
+        None,
+        &["cortred".to_string()],
+        BASIS_AIB_NAME,
+    );
+    assert_eq!((view.outcome, view.pending, view.to_you), ("ok", 1, 1));
+    assert!(view.plus, "a null receipt marks the read incomplete");
+
+    // All-complete boards alone read complete.
+    let body = live(
+        json!([{"board": "a", "receipt": 8908, "no_receipt": false, "truncated": false,
+                "pending": [message]}]),
+        json!({}),
+    );
+    let view = board_view(
+        &run_exit0(&body),
+        None,
+        &["cortred".to_string()],
+        BASIS_AIB_NAME,
+    );
+    assert_eq!(view.pending, 1);
+    assert!(!view.plus, "every board answered");
+
+    // Each remaining cause on its own.
+    for (board_extra, root_extra) in [
+        (json!({"no_receipt": true}), json!({})),
+        (json!({"truncated": true}), json!({})),
+        (json!({}), json!({"truncated": true})),
+        (
+            json!({}),
+            json!({"failed": [{"board": "x", "error": "unreachable"}]}),
+        ),
+    ] {
+        let mut board = json!({"board": "a", "receipt": 8908, "pending": []});
+        if let (Some(object), Some(extras)) = (board.as_object_mut(), board_extra.as_object()) {
+            for (key, value) in extras {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        let body = live(json!([board]), root_extra);
+        let view = board_view(
+            &run_exit0(&body),
+            None,
+            &["cortred".to_string()],
+            BASIS_AIB_NAME,
+        );
+        assert!(view.plus, "{body}");
     }
 }
 
@@ -501,6 +666,27 @@ fn already_named_messages_are_not_listed_again() {
     // Totals still count every message.
     assert_eq!(view.pending, 3);
     assert_eq!(view.to_you, 3);
+
+    // The board name must start at a token boundary, and no slice may land inside a
+    // multibyte character (#32 review item 7): `devops #42` does not name `ops`, and a
+    // `測試 #420` does not name `測試` id 42.
+    let one_message = |board: &str, id: &str| cort::zonein::BoardView {
+        outcome: "ok",
+        messages: vec![BoardMessage {
+            board: board.to_string(),
+            id: id.to_string(),
+            ..BoardMessage::default()
+        }],
+        ..cort::zonein::BoardView::skipped()
+    };
+    let mut view = one_message("ops", "42");
+    mark_already_listed(&mut view, &["devops #42 is another one".to_string()]);
+    assert_eq!(view.already, 0, "devops is not ops");
+    let mut view = one_message("測試", "42");
+    mark_already_listed(&mut view, &["看板上 測試 #420 號".to_string()]);
+    assert_eq!(view.already, 0, "the id runs into a digit");
+    mark_already_listed(&mut view, &["看板上 測試 #42 號".to_string()]);
+    assert_eq!(view.already, 1, "a delimited multibyte board name matches");
 }
 
 /// The message line shape (#32 §4): board, id, local MM-DD HH:MM, author, marks, title.
@@ -641,6 +827,112 @@ fn the_wake_json_gains_an_additive_board_object() {
         row.get("board_outcome").is_none(),
         "a conflict made no call: {row}"
     );
+
+    // Every exit 3 is incomplete, and with no valid response the counts in the JSON
+    // `board` object are null (#32 review item 10).
+    let partial = cort::zonein::BoardRun {
+        end: cort::zonein::BoardEnd::Exited(3),
+        stdout: pending(json!([{"board": "ops", "receipt": 1, "pending": [
+            wire(5, "To: cortred\npartial", 1),
+        ]}]))
+        .as_bytes()
+        .to_vec(),
+        overflowed: false,
+    };
+    let view = board_view(&partial, None, &["cortred".to_string()], BASIS_AIB_NAME);
+    assert_eq!(view.outcome, "exit_3");
+    assert!(view.plus, "an exit 3 read is incomplete");
+    let cli = cort::wake::run_cli_with_seed(
+        &ledger,
+        &root,
+        "s1",
+        None,
+        false,
+        cort::wake::Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &seed_base,
+        cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), view),
+    )
+    .unwrap();
+    assert_eq!(cli.json["board"]["outcome"], json!("exit_3"));
+    assert_eq!(cli.json["board"]["pending"], Value::Null, "{}", cli.json);
+    assert_eq!(cli.json["board"]["to_you"], Value::Null, "{}", cli.json);
+    assert_eq!(cli.json["board"]["incomplete"], json!(true));
+}
+
+/// The dedup uses only the items the brief displays (#32 review item 6): a compact
+/// brief caps its own seed at `MAX_SEEDED_LINES` (8), so a message named only in a seed
+/// item beyond the cap is still listed, while one named inside the cap is not.
+#[test]
+fn dedup_uses_only_displayed_seed_items() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&root).unwrap();
+    git_origin(&root, "board-caps");
+    let ledger = cort::memory_store::Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(cort::remote::SqliteTransport::new().unwrap()),
+    )
+    .unwrap();
+    cort::role_store::who_with(&root, &ledger).unwrap();
+    let seed_base = temp.path().join("seedbase");
+    // Ten items; the brief shows the first eight. Item 1 names one message (suppressed),
+    // item 9 names another (beyond the cap: still listed).
+    let items: Vec<cort::snap_seed::SeedItem> = (0..10)
+        .map(|i| cort::snap_seed::SeedItem {
+            kind: cort::snap_seed::ItemKind::Background,
+            id: format!("t{i}"),
+            text: if i == 1 {
+                "ops #1 settled in the items".to_string()
+            } else if i == 9 {
+                "ops #9 only in the unshown tail".to_string()
+            } else {
+                format!("background t{i}: work")
+            },
+            fire_at_ns: None,
+            output_path: None,
+            zoneout_output_bytes: None,
+            zoneout_output_mtime_ns: None,
+        })
+        .collect();
+    cort::seed_store::write_seed(
+        &seed_base,
+        "s1",
+        &mut cort::snap_seed::Seed {
+            items,
+            ..cort::snap_seed::Seed::default()
+        },
+    )
+    .unwrap();
+    let run = run_exit0(&pending(json!([{"board": "ops", "receipt": 1, "pending": [
+        wire(1, "To: cortred\nin items", 2_000),
+        wire(9, "To: cortred\nin the tail", 1_000),
+    ]}])));
+    let board = board_view(&run, None, &["cortred".to_string()], BASIS_AIB_NAME);
+    let result = cort::wake::run_with_seed(
+        &ledger,
+        &root,
+        "s1",
+        cort::wake::Source::Resume,
+        Some("glm-5.3"),
+        None,
+        None,
+        &seed_base,
+        cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
+    );
+    let t = result.text.as_deref().expect("a brief");
+    assert!(!t.contains("in items"), "named inside the cap: {t}");
+    assert!(t.contains("in the tail"), "named beyond the cap: {t}");
+    assert!(
+        t.contains(
+            "board: 2 pending for cortred (2 to you; AIB_NAME), 1 already in the items above"
+        ),
+        "{t}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -675,9 +967,34 @@ fn typed_null() -> Value {
     json!({"type": "null"})
 }
 
-/// One fleet-sessions row with every cell in claudecat's typed shape (#32 §1): host,
-/// session, window, dir, name, start, ..., env (10), group (16), aliases (17).
+/// The fake `aib`'s recorded calls, one record per invocation, each the argv joined by
+/// newlines (#32 review item 14).
+fn fake_aib_calls(argfile: &Path) -> Vec<String> {
+    fs::read_to_string(argfile)
+        .unwrap_or_default()
+        .split("\n\n")
+        .filter(|record| !record.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// One fleet-sessions row in the live cache's shapes (read 2026-12-17): host, session,
+/// window, dir, name, start, ..., env (10, a JSON object of strings), group (16, plain
+/// text), aliases (17, a JSON array of strings).
 fn typed_row(host: &str, session: &str, window: Option<&str>, dir: &Path) -> Vec<Value> {
+    typed_row_env(host, session, window, dir, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn typed_row_env(
+    host: &str,
+    session: &str,
+    window: Option<&str>,
+    dir: &Path,
+    env: Option<&str>,
+    group: Option<&str>,
+    aliases: Option<&[&str]>,
+) -> Vec<Value> {
     let mut cells: Vec<Value> = (0..18).map(|_| typed_null()).collect();
     cells[0] = typed(host);
     cells[1] = typed(session);
@@ -685,6 +1002,13 @@ fn typed_row(host: &str, session: &str, window: Option<&str>, dir: &Path) -> Vec
         cells[2] = typed(window);
     }
     cells[3] = typed(&dir.display().to_string());
+    // Cell 10: the env as a JSON object of strings (an absent AIB_NAME is `{}`);
+    // cell 17: aliases as a JSON array of strings (none is `[]`).
+    cells[10] = typed(&json!({"AIB_NAME": env}).to_string());
+    if let Some(group) = group {
+        cells[16] = typed(group);
+    }
+    cells[17] = typed(&json!(aliases.unwrap_or(&[])).to_string());
     cells
 }
 
@@ -794,6 +1118,17 @@ impl Bin {
     }
 
     fn run_stdin(&self, args: &[&str], payload: &str, cwd: PathBuf) -> Output {
+        self.run_stdin_with(args, &[], payload, cwd)
+    }
+
+    /// [`Bin::run_stdin`] with extra environment pairs (a headless switch, say).
+    fn run_stdin_with(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        payload: &str,
+        cwd: PathBuf,
+    ) -> Output {
         use std::io::Write;
         let mut command = Command::new(env!("CARGO_BIN_EXE_cort"));
         command
@@ -801,6 +1136,7 @@ impl Bin {
             .env_clear()
             .env("PATH", &self.path)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
+            .envs(extra.iter().copied())
             .env("HOME", self._temp.path())
             .env("CORT_MEMORY_DIR", &self.data)
             .env("CORT_CACHE_DIR", &self.cache)
@@ -821,8 +1157,10 @@ impl Bin {
         child.wait_with_output().unwrap()
     }
 
-    fn args(&self) -> String {
-        fs::read_to_string(&self.argfile).unwrap_or_default()
+    /// The fake `aib`'s recorded calls, one record per invocation (#32 review item 14):
+    /// exactly one entry per call the test caused.
+    fn calls(&self) -> Vec<String> {
+        fake_aib_calls(&self.argfile)
     }
 
     /// The last `hook-wake` usage row, parsed.
@@ -886,8 +1224,8 @@ fn every_source_calls_with_the_resolved_to_and_reader() {
         );
         assert!(brief.contains("[to you] hello"), "{source}: {brief}");
         assert_eq!(
-            with_name.args(),
-            "pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json",
+            with_name.calls(),
+            vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()],
             "{source}"
         );
         // The usage row carries the board fields on every source that made a call
@@ -927,20 +1265,156 @@ fn a_conflict_spawns_no_aib() {
         brief.contains("restart with AIB_NAME=cortred or correct the claudecat registration"),
         "{brief}"
     );
-    assert_eq!(bin.args(), "", "a conflict must not spawn aib");
+    assert!(bin.calls().is_empty(), "a conflict must not spawn aib");
+}
+
+/// The degraded `cort zonein` path resolves the project id locally from the root
+/// (`session_project_ids`) whenever that works, so the foreign-project conflict still
+/// applies when only the database is missing; when the project truly is unknown a
+/// matched row is still used, with the project-not-checked basis (#32 review item 3).
+#[test]
+fn degraded_zonein_resolves_the_project_locally() {
+    // Only the database is missing: the root's origin names this project, and the
+    // registration points at another one -- the conflict stands.
+    let bin = Bin::new();
+    let other_root = bin._temp.path().join("repo-b");
+    fs::create_dir(&other_root).unwrap();
+    git_origin(&other_root, "board-id-b");
+    bin.write_cache(vec![typed_row(
+        &bin.host,
+        "cortred",
+        Some("main"),
+        &other_root,
+    )]);
+    let out = bin.run_stdin(
+        &["zonein", "--session", "s1", "-f", "json"],
+        "{}",
+        bin.root.clone(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let joined = payload["lines"].to_string();
+    assert!(
+        joined.contains(&format!(
+            "board: not read, identity conflict: cortred (claudecat registration, {})",
+            other_root.display()
+        )),
+        "{payload}"
+    );
+    assert!(
+        bin.calls().is_empty(),
+        "no database, no call for a conflict"
+    );
+
+    // The project truly is unknown (a bare directory): the row still names the reader,
+    // with the basis that says the project was not checked.
+    let bare = bin._temp.path().join("bare");
+    fs::create_dir(&bare).unwrap();
+    let out = bin.run_stdin(
+        &["zonein", "--session", "s1", "-f", "json"],
+        "{}",
+        bare.clone(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let joined = payload["lines"].to_string();
+    assert!(
+        joined.contains(
+            "board: 0 pending for cortred (0 to you; claudecat registration, project not checked)"
+        ),
+        "{payload}"
+    );
+    assert_eq!(
+        bin.calls(),
+        vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()],
+        "exactly one call"
+    );
+}
+
+/// `cort zonein` honours headless (`CORT_WAKE_CLAIM=0` or an `sdk-*` entrypoint) on both
+/// the normal and the degraded path: no `aib`, `board: skipped` (#32 review item 4).
+#[test]
+fn headless_zonein_reads_no_board_on_either_path() {
+    for switch in ["CLAUDE_CODE_ENTRYPOINT", "CORT_WAKE_CLAIM"] {
+        let value = match switch {
+            "CLAUDE_CODE_ENTRYPOINT" => "sdk-test",
+            _ => "0",
+        };
+        // Degraded path: no database configured.
+        let bin = Bin::new();
+        let out = bin.run_stdin_with(
+            &["zonein", "--session", "s1", "-f", "json"],
+            &[(switch, value)],
+            "{}",
+            bin.root.clone(),
+        );
+        assert_eq!(out.status.code(), Some(0), "{switch}");
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            payload["lines"].to_string().contains("board: skipped"),
+            "{switch}: {payload}"
+        );
+        assert!(bin.calls().is_empty(), "{switch} called aib headlessly");
+
+        // Normal path: configured, the sqlite seam behind the ledger (`configure`
+        // provisions it).
+        let bin = Bin::new();
+        bin.configure();
+        let out = bin.run_stdin_with(
+            &["zonein", "--session", "s1", "-f", "json"],
+            &[(switch, value)],
+            "{}",
+            bin.root.clone(),
+        );
+        assert_eq!(out.status.code(), Some(0), "{switch}");
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            payload["lines"].to_string().contains("board: skipped"),
+            "{switch}: {payload}"
+        );
+        assert!(
+            !payload["lines"].to_string().contains("roles: unavailable"),
+            "{switch}: the normal path reads the database: {payload}"
+        );
+        assert!(bin.calls().is_empty(), "{switch} called aib headlessly");
+    }
+    // The control: the same configured run without a headless switch makes exactly one
+    // call and reads the board.
+    let bin = Bin::new();
+    bin.configure();
+    let out = bin.run_stdin(
+        &["zonein", "--session", "s1", "-f", "json"],
+        "{}",
+        bin.root.clone(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        payload["lines"]
+            .to_string()
+            .contains("board: 0 pending for cortred"),
+        "{payload}"
+    );
+    assert_eq!(bin.calls().len(), 1, "exactly one call");
 }
 
 /// A claudecat registration of this project names the reader, tmux session unregistered
 /// falls to the session name, and no registration falls to the host (#32 §2 rows 5-7).
 #[test]
 fn the_live_identity_follows_the_table() {
-    // Row 5: a typed-cell registration of this project (with group and aliases).
+    // Row 5: a typed-cell registration of this project, with the live cell shapes --
+    // env `{}`, group text, aliases as a JSON array (#32 review item 1).
     let bin = Bin::new();
     bin.configure();
-    let mut cells = typed_row(&bin.host, "cortred", Some("main"), &bin.root);
-    cells[16] = typed("teamx");
-    cells[17] = typed("al1,al2");
-    bin.write_cache(vec![cells]);
+    bin.write_cache(vec![typed_row_env(
+        &bin.host,
+        "cortred",
+        Some("main"),
+        &bin.root,
+        None,
+        Some("teamx"),
+        Some(&["al1", "al2"]),
+    )]);
     let out = bin.hook("startup", "s1");
     let brief = Bin::brief_of(&out);
     assert!(
@@ -948,8 +1422,42 @@ fn the_live_identity_follows_the_table() {
         "{brief}"
     );
     assert_eq!(
-        bin.args(),
-        "pending\n--all-boards\n--to\ncortred,teamx,al1,al2\n--reader\ncortred\n--json"
+        bin.calls(),
+        vec![
+            "pending\n--all-boards\n--to\ncortred,teamx,al1,al2\n--reader\ncortred\n--json"
+                .to_string()
+        ]
+    );
+
+    // The row's exported AIB_NAME (an env object with the key) replaces the session
+    // name; an undecodable cell is absent, so the session name answers.
+    let bin = Bin::new();
+    bin.configure();
+    let mut cells = typed_row_env(
+        &bin.host,
+        "cortred",
+        Some("main"),
+        &bin.root,
+        Some("nuc"),
+        None,
+        None,
+    );
+    bin.write_cache(vec![cells.clone()]);
+    let brief = Bin::brief_of(&bin.hook("startup", "s1"));
+    assert!(
+        brief.contains("board: 0 pending for nuc (0 to you; claudecat registration)"),
+        "{brief}"
+    );
+    assert_eq!(
+        bin.calls(),
+        vec!["pending\n--all-boards\n--to\nnuc\n--reader\nnuc\n--json".to_string()]
+    );
+    cells[10] = typed("not json");
+    bin.write_cache(vec![cells]);
+    let brief = Bin::brief_of(&bin.hook("startup", "s1"));
+    assert!(
+        brief.contains("board: 0 pending for cortred (0 to you; claudecat registration)"),
+        "{brief}"
     );
 
     // Row 6: no registration for the tmux session.
@@ -965,8 +1473,8 @@ fn the_live_identity_follows_the_table() {
         "{brief}"
     );
     assert_eq!(
-        bin.args(),
-        "pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json"
+        bin.calls(),
+        vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()]
     );
 
     // Row 7: no cache and no tmux pane at all -- the host name (through
@@ -985,8 +1493,10 @@ fn the_live_identity_follows_the_table() {
         "{brief}"
     );
     assert_eq!(
-        bin.args(),
-        format!("pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json")
+        bin.calls(),
+        vec![format!(
+            "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
+        )]
     );
 }
 
@@ -1074,7 +1584,7 @@ fn a_bare_directory_auto_read_resolves_through_typed_cells() {
         "{brief}"
     );
     assert_eq!(
-        bin.args(),
-        "pending\n--all-boards\n--to\nauto1\n--reader\nauto1\n--json"
+        bin.calls(),
+        vec!["pending\n--all-boards\n--to\nauto1\n--reader\nauto1\n--json".to_string()]
     );
 }
