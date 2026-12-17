@@ -138,7 +138,7 @@ the same eight keys (`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `
 `hook_event_name`, `prompt`); only the text differs. The task notification started `<task-notification>`; a
 `ScheduleWakeup` firing replays its `/loop …` line verbatim; a cron firing is the bare stored prompt.
 
-1. **Not a return** (each with a test whose text is an intercepted one): a `WAKE_PREFIXES` entry; a prompt whose
+1. **Not a return** (each with a test whose text is an intercepted one, or for `<agent-message` reconstructed from a stored prompt hash): a `WAKE_PREFIXES` entry; a prompt whose
    text starts `<task-notification>`, or starts `[SYSTEM NOTIFICATION` (NUC's session receives the notification
    wrapped that way, with `<task-notification>` later in the text); a prompt starting `/loop` (a `ScheduleWakeup`
    replay; the supervisor typing `/loop` is excluded too, a small cost); a prompt starting `<cross-session-message`; a prompt starting `<agent-message` (#35).

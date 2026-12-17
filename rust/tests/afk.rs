@@ -1635,6 +1635,13 @@ fn typed_text_that_merely_mentions_an_agent_message_is_still_a_return() {
     );
 }
 
+/// The accepted cost, the same as `/loop`'s: a supervisor whose own prompt *starts* with the
+/// tag is not counted as back. Nobody types it as the first characters by hand.
+#[test]
+fn typed_text_that_starts_with_the_tag_is_not_counted() {
+    not_a_return("<agent-message> is what?");
+}
+
 #[test]
 fn claudecat_wake_prefix_is_not_a_return() {
     not_a_return("[claudecat wake] new messages on the board");
