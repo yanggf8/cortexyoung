@@ -11,6 +11,10 @@
 # foreign head repository, so it never passes either check), and whose head repository is this
 # repository. `workflow_dispatch` triages one run by id, dry by default.
 #
+# Trust: writers of the default branch are trusted. They can change this file, the evals crate
+# and the ccr-config pin, and a `workflow_dispatch` runs this file from the default branch only
+# (checked below); nothing here defends against someone who can already push there.
+#
 # The triaged code never runs here: this job checks out the *default branch*, never the
 # triggering commit — the secrets below must not be reachable from a pushed tree. The only
 # inputs that leave the job are the failed-job log (stripped and capped by `ci-triage` before
@@ -20,7 +24,10 @@
 #   CCR_CONFIG_DEPLOY_KEY — read-only deploy key for the private yanggf8/ccr-config checkout
 #     (m4m = ilogpipe, ccclaude's cc_claude = llm4cc, the board client).
 #   OPENROUTER_API_KEY — the model endpoint ilogpipe grades the failed log against.
-#   AI_BOARD_KEY — written to $HOME/.secrets (mode 600) for the board client.
+#   AI_BOARD_KEY — reaches only the triage step's environment; `cort-evals ci-triage` writes it
+#     to a private temporary HOME/.secrets (mode 600) for the one board post and removes it, so
+#     ilogpipe and gh never see it. Every child starts from a cleared environment plus PATH and
+#     HOME and gets only its own secret.
 #
 # A missing secret, a failed ccr-config checkout or a failed m4m/ccclaude build never stops the
 # triage step: the deterministic parts (runner-unavailable reruns) still work, the summary says
@@ -44,15 +51,25 @@ on:
         default: true
         type: boolean
 
+# One triage per run id; a second trigger for the same run waits rather than cancels, so a
+# rerun already decided is never cut off halfway.
+concurrency:
+  group: ci-triage-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
 jobs:
   triage:
     # Conclusions other than success and skipped; events push (or the dispatch); head
     # repository is this repository. Decided per job inside ci-triage, never from the run
     # conclusion: a run whose macOS jobs were never picked up reads `failure` at the run level
     # while those jobs are `cancelled` with 0 steps.
+    # `cort-evals ci-triage` verifies the run again (workflow path, event, head repository,
+    # status) before it reads a log, reruns or posts; this gate only keeps the job from starting.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' &&
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.conclusion != 'success' &&
        github.event.workflow_run.conclusion != 'skipped' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -60,6 +77,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       actions: write
+      checks: read
       contents: read
     steps:
       # The default branch, never the triggering commit (see the header).
@@ -86,7 +104,7 @@ jobs:
         with:
           workspaces: |
             evals -> target
-            .ccr-config -> .ccr-config/target
+            .ccr-config -> target
 
       - name: build cort-evals
         run: cargo build --release --locked --manifest-path evals/Cargo.toml
@@ -119,7 +137,7 @@ jobs:
             exit 1
           fi
 
-      - name: write the board key file
+      - name: check AI_BOARD_KEY
         id: board_key
         continue-on-error: true
         env:
@@ -129,14 +147,13 @@ jobs:
             echo "::error title=ci-triage::AI_BOARD_KEY is not configured"
             exit 1
           fi
-          umask 077
-          printf 'AI_BOARD_KEY=%s\n' "$AI_BOARD_KEY" > "$HOME/.secrets"
 
       # Free text (run id, repo) reaches the script only through env, never inline.
       - name: triage
         env:
           GH_TOKEN: ${{ github.token }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          AI_BOARD_KEY: ${{ secrets.AI_BOARD_KEY }}
           M4M_TABLE: ${{ github.workspace }}/.ccr-config/m4m.toml
           CI_TRIAGE_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.run_id || github.event.workflow_run.id }}
           CI_TRIAGE_REPO: ${{ github.repository }}

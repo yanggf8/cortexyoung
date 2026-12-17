@@ -21,10 +21,13 @@
 //!   cort-evals strength-replay --db SNAPSHOT [--source real|simulated] [--now YYYY-MM-DD]
 //!                            (2c §10: use-row distribution + exposure audit + freeze-gate verdict
 //!                            over a throwaway snapshot copy, read-only; never freezes a constant)
-//!   cort-evals ci-triage      --run-id ID --repo OWNER/NAME [--dry-run] [--ilogpipe PATH]
-//!                            [--board-client PATH] [--board NAME] [--to NAME[,NAME]]
+//!   cort-evals ci-triage      --run-id ID --repo OWNER/NAME [--workflow PATH] [--dry-run]
+//!                            [--ilogpipe PATH] [--board-client PATH] [--board NAME] [--to NAME[,NAME]]
 //!                            (rerun the transient red `ci` runs, report the rest to the board;
-//!                            decides from the jobs, never the run conclusion; never alters a result)
+//!                            verifies the run first (exit 2 if it is not a failed push of the
+//!                            workflow), decides from the jobs, never the run conclusion; ignores
+//!                            a cancel only when a person's or concurrency is recognised; never
+//!                            alters a result)
 
 use cort_evals::arms::{self, build_args, build_env, build_row, make_jail, AGENT_ARMS};
 use cort_evals::grade::{load_tasks, Task};
