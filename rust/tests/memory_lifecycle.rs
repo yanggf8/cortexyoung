@@ -3278,3 +3278,224 @@ fn parent_and_tag_bind_global_scope_from_a_foreign_root() {
     let (code, _) = refusal(f.parent("610b0009", Some("610b0010")));
     assert_eq!(code, "memory_lifecycle_off");
 }
+
+/// Another machine's plain connection to the same database: no faults, no bookkeeping.
+struct Plain(Arc<SqliteTransport>);
+
+impl Transport for Plain {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+/// The other machine's racing write, shared with the transport that runs it: called with the
+/// INSERT-carrying post's 1-based ordinal just before that post is forwarded (#34).
+type RacingWrite = Arc<Mutex<Box<dyn FnMut(usize) + Send + Sync>>>;
+
+/// Runs another machine's write just before each INSERT into the lifecycle table is forwarded
+/// (#34): the write lands between this machine's fold read and its event INSERT. `inserts`
+/// counts the INSERT-carrying posts, so a test can tell the first from a later one.
+struct Racing {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    inserts: Arc<Mutex<usize>>,
+}
+
+impl Transport for Racing {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+        if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_memory_lifecycle")
+        {
+            let nth = {
+                let mut inserts = self.inserts.lock().unwrap();
+                *inserts += 1;
+                *inserts
+            };
+            (self.write.lock().unwrap())(nth);
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// A ledger over the fixture's database whose every lifecycle INSERT is preceded by `write`,
+/// called with the INSERT's 1-based ordinal. The INSERT-post count comes back.
+fn racing_inserts(
+    inner: &Arc<SqliteTransport>,
+    write: Box<dyn FnMut(usize) + Send + Sync>,
+) -> (Ledger, Arc<Mutex<usize>>) {
+    let inserts = Arc::new(Mutex::new(0));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Racing {
+            inner: inner.clone(),
+            write: Arc::new(Mutex::new(write)),
+            inserts: inserts.clone(),
+        }),
+    )
+    .unwrap();
+    (ledger, inserts)
+}
+
+/// Link `old` to the current project, as a repository rename would leave behind.
+fn link_old(f: &Fixture, old: &str) {
+    f.query(&format!(
+        "INSERT INTO project_aliases VALUES ('{old}', '{}', 'now', 'test')",
+        f.project()
+    ));
+}
+
+/// The other machine's alias removal through the real remove path on a plain second Ledger
+/// over the same database (#34): nothing has crossed the pair at the moment it runs, so it
+/// unlinks.
+fn remove_alias(
+    inner: &Arc<SqliteTransport>,
+    root: &Path,
+    old: String,
+) -> Box<dyn FnMut(usize) + Send + Sync> {
+    let inner = inner.clone();
+    let root = root.to_path_buf();
+    Box::new(move |nth| {
+        assert_eq!(nth, 1, "the removal lands before the first INSERT only");
+        let second = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(Plain(inner.clone())),
+        )
+        .unwrap();
+        memory_store::alias_remove_with(
+            &root,
+            memory_store::AliasFrom::Project(old.clone()),
+            &second,
+        )
+        .unwrap();
+    })
+}
+
+/// The entry's folded state under `project`'s component, at the fixture's `now`.
+fn fold_state(f: &Fixture, project: &str, id: &str) -> Option<String> {
+    let (data, rows) = f.ledger.read_with_lifecycle(project).unwrap();
+    let view = cort::memory_lifecycle::fold(&data, rows.events, rows.unreadable, f.now, None);
+    view.entries.get(id).map(|s| s.state.as_str().to_string())
+}
+
+/// The entry's folded declared parent under `project`'s component, at the fixture's `now`.
+fn fold_parent(f: &Fixture, project: &str, id: &str) -> Option<String> {
+    let (data, rows) = f.ledger.read_with_lifecycle(project).unwrap();
+    let view = cort::memory_lifecycle::fold(&data, rows.events, rows.unreadable, f.now, None);
+    view.entries.get(id).and_then(|s| s.parent.clone())
+}
+
+/// #34: another machine removed the project alias between mark-wrong's fold read and its
+/// INSERT. The unconditional INSERT landed anyway: the command answered `marked_wrong`, the
+/// entry stayed visible in the old component, and the event folded there as an orphan naming
+/// an entry the ledger lacks.
+#[test]
+fn mark_wrong_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = Fixture::enabled();
+    let old = "3".repeat(64);
+    f.entry_under(&old, "e3400001f0", "k-old", "plain claim", f.now - DAY);
+    link_old(&f, &old);
+    let before = f.count();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), old.clone()));
+    match act_with(
+        f.root(),
+        &racing,
+        Verb::Wrong,
+        "e3400001",
+        quoted("the user corrected it"),
+        None,
+    ) {
+        Err(LedgerError::Refused { code, message, .. }) => {
+            assert_eq!(code, "reference_moved", "{message}");
+            assert!(message.contains("run it again"), "{message}");
+        }
+        other => panic!("expected reference_moved, got {other:?}"),
+    }
+    assert_eq!(f.count(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    // Re-linked, the entry still stands un-wrong and orphan-free in the old component.
+    link_old(&f, &old);
+    assert_eq!(
+        fold_state(&f, &old, "e3400001f0").as_deref(),
+        Some("short_term")
+    );
+}
+
+/// #34: a parent event written under the current project whose named parent lives on the far
+/// side -- the child stays in reach, the parent does not, and the guard must still refuse.
+#[test]
+fn parent_event_with_parent_on_the_far_side_refuses_reference_moved() {
+    let f = Fixture::enabled();
+    let old = "4".repeat(64);
+    f.entry("c3400002f0", "k-child", "plain claim", f.now - DAY);
+    f.entry_under(
+        &old,
+        "b3400003f0",
+        "k-parent",
+        "plain claim",
+        f.now - 45 * DAY,
+    );
+    link_old(&f, &old);
+    let before = f.count();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), old.clone()));
+    match set_parent_with(f.root(), &racing, "c3400002", Some("b3400003"), None) {
+        Err(LedgerError::Refused { code, message, .. }) => {
+            assert_eq!(code, "reference_moved", "{message}");
+            assert!(message.contains("run it again"), "{message}");
+        }
+        other => panic!("expected reference_moved, got {other:?}"),
+    }
+    assert_eq!(f.count(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    link_old(&f, &old);
+    assert_eq!(fold_parent(&f, &f.project(), "c3400002f0"), None);
+}
+
+/// #34's honest case: an event for an entry stored under the old project id, written while
+/// the alias still stands, must keep landing -- the guard reads the whole component, so it
+/// must not refuse what the fold could see.
+#[test]
+fn mark_wrong_across_an_intact_alias_still_lands() {
+    let f = Fixture::enabled();
+    let old = "6".repeat(64);
+    f.entry_under(
+        &old,
+        "e3400004f0",
+        "k-old-intact",
+        "plain claim",
+        f.now - DAY,
+    );
+    link_old(&f, &old);
+    let before = f.count();
+    let v = act_with(
+        f.root(),
+        &f.ledger,
+        Verb::Wrong,
+        "e3400004",
+        quoted("wrong everywhere"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(state(&v), "wrong");
+    assert_eq!(f.count(), before + 1);
+    // The event landed under the current id while the entry lives under the old one.
+    let rows = f.query(&format!(
+        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{}' AND body LIKE '%\"kind\":\"wrong\"%'",
+        f.project()
+    ));
+    assert_eq!(count_of(&rows), 1, "{rows}");
+    assert_eq!(
+        fold_state(&f, &old, "e3400004f0").as_deref(),
+        Some("wrong")
+    );
+}

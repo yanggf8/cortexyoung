@@ -15,7 +15,7 @@ use crate::memory_lifecycle::{
     LifecycleView, ParentRefusal, State, MAX_ANCESTORS,
 };
 use crate::memory_store::{
-    execute_provisioned, outcome_unknown, project, resolve_one, Ledger, LedgerError,
+    execute_provisioned, outcome_unknown, project, resolve_one, Ledger, LedgerError, COMPONENT,
 };
 use crate::memory_strength::{
     decode_use_rows, is_forgetting_candidate, last_activity, strength, DecodedUse, UseRow,
@@ -314,25 +314,91 @@ pub(crate) fn new_event_with(
     }
 }
 
-/// Insert one event by id. A lost response is settled by reading the id back: found means it
-/// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
+/// Every ledger entry the event names: the entry it acts on (`entry`), the entry covering a
+/// release (`superseded_by`) and the declared parent (`parent`), deduplicated in declaration
+/// order. An event naming nothing (the enable switch) inserts unguarded.
+fn named_ids(event: &LifecycleEvent) -> Vec<&str> {
+    fn push<'a>(named: &mut Vec<&'a str>, id: Option<&'a str>) {
+        if let Some(id) = id {
+            if !named.contains(&id) {
+                named.push(id);
+            }
+        }
+    }
+    let mut named: Vec<&str> = Vec::new();
+    push(&mut named, event.entry.as_deref());
+    push(&mut named, event.superseded_by.as_deref());
+    push(&mut named, event.parent.as_deref());
+    named
+}
+
+/// Insert one event by id. An event that names entries (#34) inserts only while every named
+/// entry still stands in the component of the namespace it is written to, checked inside the
+/// same statement over `project_memory` (the `record --supersedes` rule): a project link
+/// another machine removed between the fold read and this INSERT refuses here instead of
+/// landing beside entries it can no longer reach. Zero affected rows are told apart by
+/// reading the event id back — the id already exists keeps its refusal, an absent id is the
+/// `reference_moved` refusal — and a lost response is still settled by reading the id back.
 fn write_event(ledger: &Ledger, project: &str, event: &LifecycleEvent) -> Result<(), LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    let args = vec![
-        Cell::Text(project.into()),
-        Cell::Text(event.id.clone()),
-        Cell::Text(body),
-    ];
-    match execute_provisioned(ledger.db(), INSERT, args) {
-        Ok(result) if result.affected_row_count == 1 => Ok(()),
-        Ok(result) if result.affected_row_count == 0 => Err(refuse(
+    let named = named_ids(event);
+    let (sql, args) = if named.is_empty() {
+        (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        )
+    } else {
+        let placeholders = vec!["?"; named.len()].join(", ");
+        let sql = format!("INSERT OR IGNORE INTO project_memory_lifecycle (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(DISTINCT id) FROM project_memory WHERE project IN ({COMPONENT}) AND id IN ({placeholders})) = {}", named.len());
+        let mut args = vec![
+            Cell::Text(project.into()),
+            Cell::Text(event.id.clone()),
+            Cell::Text(body),
+            Cell::Text(project.into()),
+        ];
+        args.extend(named.iter().map(|id| Cell::Text((*id).into())));
+        (sql, args)
+    };
+    let already_exists = || {
+        refuse(
             "memory_event_exists",
             format!(
                 "lifecycle event {} already exists; nothing was written",
                 event.id
             ),
             json!({"id": event.id}),
-        )),
+        )
+    };
+    match execute_provisioned(ledger.db(), &sql, args) {
+        Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 => {
+            if named.is_empty() {
+                return Err(already_exists());
+            }
+            match ledger.db().execute(
+                FIND,
+                vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
+            ) {
+                Ok(found) if !found.rows.is_empty() => Err(already_exists()),
+                Ok(_) => Err(refuse(
+                    "reference_moved",
+                    format!(
+                        "the project link changed while this command ran; lifecycle event {} names entries that are no longer in the bound namespace's component; nothing was written; run it again",
+                        event.id
+                    ),
+                    json!({
+                        "id": event.id,
+                        "entry": event.entry,
+                        "named": named,
+                    }),
+                )),
+                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            }
+        }
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),

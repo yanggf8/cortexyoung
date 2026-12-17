@@ -931,6 +931,272 @@ fn alias_from(f: &Fixture, old: &str) -> Result<memory_store::AliasOutcome, Ledg
     memory_store::alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger)
 }
 
+/// Another machine's plain connection to the same database: no faults, no bookkeeping.
+struct Plain(Arc<SqliteTransport>);
+
+impl Transport for Plain {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+/// The other machine's racing write, shared with the transport that runs it: called with the
+/// INSERT-carrying post's 1-based ordinal just before that post is forwarded (#34).
+type RacingWrite = Arc<Mutex<Box<dyn FnMut(usize) + Send + Sync>>>;
+
+/// Runs another machine's write just before each INSERT into the reminder table is forwarded
+/// (#34): the write lands between this machine's fold read and its event INSERT. `inserts`
+/// counts the INSERT-carrying posts, so a test can tell the first from a later one.
+struct Racing {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    inserts: Arc<Mutex<usize>>,
+}
+
+impl Transport for Racing {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_reminders") {
+            let nth = {
+                let mut inserts = self.inserts.lock().unwrap();
+                *inserts += 1;
+                *inserts
+            };
+            (self.write.lock().unwrap())(nth);
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// A ledger over the fixture's database whose every reminder INSERT is preceded by `write`,
+/// called with the INSERT's 1-based ordinal. The INSERT-post count comes back.
+fn racing_inserts(
+    inner: &Arc<SqliteTransport>,
+    write: Box<dyn FnMut(usize) + Send + Sync>,
+) -> (Ledger, Arc<Mutex<usize>>) {
+    let inserts = Arc::new(Mutex::new(0));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Racing {
+            inner: inner.clone(),
+            write: Arc::new(Mutex::new(write)),
+            inserts: inserts.clone(),
+        }),
+    )
+    .unwrap();
+    (ledger, inserts)
+}
+
+/// The other machine's alias removal through the real remove path on a plain second Ledger
+/// over the same database (#34): nothing has crossed the pair at the moment it runs, so it
+/// unlinks.
+fn remove_alias(
+    inner: &Arc<SqliteTransport>,
+    root: &Path,
+    old: &'static str,
+) -> Box<dyn FnMut(usize) + Send + Sync> {
+    let inner = inner.clone();
+    let root = root.to_path_buf();
+    Box::new(move |nth| {
+        assert_eq!(nth, 1, "the removal lands before the first INSERT only");
+        let second = Ledger::with_transport(
+            "https://example.test",
+            "test",
+            Box::new(Plain(inner.clone())),
+        )
+        .unwrap();
+        memory_store::alias_remove_with(&root, AliasFrom::Project(old.into()), &second).unwrap();
+    })
+}
+
+/// The #34 race on one reminder verb: the add lives under the old project id, the alias is
+/// removed between the verb's fold read and its INSERT, and the refusal must name
+/// `reference_moved` with nothing written. Returns the fixture with the alias re-linked, so a
+/// caller can assert the reminder still stands where it did. `run` gets the racing ledger,
+/// the fixture's root and the seeded reminder's id.
+fn race_refuses_reference_moved(
+    run: impl FnOnce(&Ledger, &Path, &str) -> Result<Value, LedgerError>,
+) -> Fixture {
+    let f = Fixture::new();
+    let id = added_id(&f.add_on("NUC boot auto-recovery", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let before = f.rows();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let err = message(run(&racing, f.root(), &id).unwrap_err());
+    assert!(err.starts_with("reference_moved"), "{err}");
+    assert!(err.contains("run it again"), "{err}");
+    assert_eq!(f.rows(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        0,
+        "the removal landed"
+    );
+    alias_from(&f, "old-repo").unwrap();
+    f
+}
+
+/// #34: a close whose add lives under the old project id.
+#[test]
+fn close_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = race_refuses_reference_moved(|ledger, root, id| {
+        remind_store::close_with(
+            root,
+            id,
+            CloseReason::Moot,
+            None,
+            None,
+            None,
+            None,
+            false,
+            ledger,
+            None,
+        )
+    });
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34: the same race on a defer.
+#[test]
+fn defer_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = race_refuses_reference_moved(|ledger, root, id| {
+        remind_store::defer_with(root, id, &on_in_days(10), None, None, false, ledger)
+    });
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34: the same race on an edit.
+#[test]
+fn edit_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = race_refuses_reference_moved(|ledger, root, id| {
+        remind_store::edit_with(
+            root,
+            id,
+            "NUC boot auto-recovery, revised",
+            None,
+            None,
+            false,
+            ledger,
+        )
+    });
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(
+        listed["reminders"][0]["text"], "NUC boot auto-recovery",
+        "{listed}"
+    );
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34: the same race on a duplicate's close, whose `--of` names the kept reminder.
+#[test]
+fn duplicate_close_of_on_the_far_side_refuses_reference_moved() {
+    let f = Fixture::new();
+    let kept = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(4)));
+    let dup = added_id(&f.add_on("Rerun the flaky afk test tomorrow", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let before = f.rows();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let err = message(
+        remind_store::close_with(
+            f.root(),
+            &dup,
+            CloseReason::Duplicate,
+            Some(kept),
+            None,
+            None,
+            None,
+            false,
+            &racing,
+            None,
+        )
+        .unwrap_err(),
+    );
+    assert!(err.starts_with("reference_moved"), "{err}");
+    assert_eq!(f.rows(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    alias_from(&f, "old-repo").unwrap();
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"].as_array().unwrap().len(), 2, "{listed}");
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34: the same race on a superseded close, whose `--by` names the newer reminder.
+#[test]
+fn superseded_close_by_on_the_far_side_refuses_reference_moved() {
+    let f = Fixture::new();
+    let old_id = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(3)));
+    let newer = added_id(&f.add_on("Rerun the flaky afk test after the fix", &on_in_days(5)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let before = f.rows();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let err = message(
+        remind_store::close_with(
+            f.root(),
+            &old_id,
+            CloseReason::Superseded,
+            None,
+            Some(newer),
+            None,
+            None,
+            false,
+            &racing,
+            None,
+        )
+        .unwrap_err(),
+    );
+    assert!(err.starts_with("reference_moved"), "{err}");
+    assert_eq!(f.rows(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    alias_from(&f, "old-repo").unwrap();
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"].as_array().unwrap().len(), 2, "{listed}");
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34: the same race on `add --supersedes`'s paired close. The add names nothing and lands;
+/// the close's guard holds on the target reminder, now on the far side, so the pair settles
+/// `AddedOnly`: the answer names the still-open target and the command that closes it.
+#[test]
+fn add_supersedes_after_a_racing_alias_remove_lands_the_add_only() {
+    let f = Fixture::new();
+    let target = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let before = f.rows();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let mut a = args("Rerun the flaky afk test after the fix", &on_in_days(5));
+    a.supersedes = Some(target.clone());
+    let out = remind_store::add_with(f.root(), a, &racing).unwrap();
+    assert_eq!(out["outcome"], "added", "{out}");
+    assert_eq!(out["superseded_close_failed"], true, "{out}");
+    assert_eq!(f.rows(), before + 1, "the add landed, the close did not");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    alias_from(&f, "old-repo").unwrap();
+    let listed = f.list(ListFilter::Open);
+    assert_eq!(listed["reminders"].as_array().unwrap().len(), 2, "{listed}");
+    assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
 #[test]
 fn reminders_only_old_id_accepts_alias_add() {
     let f = Fixture::new();

@@ -705,6 +705,17 @@ refusal, and after the last attempt the answer is `alias_changed` -- nothing was
 again. If a ledger read fails with `supersedes missing id`, the usual cause is a removed
 alias; adding it back repairs the read.
 
+The other side of that race is the write. A question, reminder or lifecycle event that names
+other rows — the question an answer or close acts on, a duplicate's `--of`, an answer's
+`--replace` list, a reminder event's reminder and its `of`/`by`/`retracts`, a lifecycle event's
+entry, `superseded_by` or parent — inserts only while every named id still stands in the
+component of the project it is written to, checked inside the same statement (`record
+--supersedes`' rule). An alias another machine removed between the command's read and its
+insert therefore refuses `reference_moved`: nothing was written, run it again. Events naming
+nothing (a new question, a reminder add, the lifecycle switch) keep the plain insert, and
+`cort remind add --supersedes` names its own add in the same request, so a raced pair settles
+as `superseded_close_failed` with the closing command instead.
+
 ## Questions for the human
 
 `cort question` is a per-repo bag of questions only the human can answer, so an agent files one
