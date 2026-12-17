@@ -17,13 +17,14 @@
 #
 # The triaged code never runs here: this job checks out the *default branch*, never the
 # triggering commit — the secrets below must not be reachable from a pushed tree. The only
-# inputs that leave the job are the failed-job log (stripped and capped by `ci-triage` before
-# it reaches the model endpoint) and the board post body.
+# things that leave the job are a fixed-wording summary of the run (counts and vocabulary
+# words, at most 2048 bytes, no log text, names or paths) sent to the model endpoint, and the
+# board post body (which does name the failing tests).
 #
 # Three secrets, each scoped to the step that needs it:
 #   CCR_CONFIG_DEPLOY_KEY — read-only deploy key for the private yanggf8/ccr-config checkout
 #     (m4m = ilogpipe, ccclaude's cc_claude = llm4cc, the board client).
-#   OPENROUTER_API_KEY — the model endpoint ilogpipe grades the failed log against.
+#   OPENROUTER_API_KEY — the model endpoint ilogpipe grades the run summary against.
 #   AI_BOARD_KEY — reaches only the triage step's environment; `cort-evals ci-triage` writes it
 #     to a private temporary HOME/.secrets (mode 600) for the one board post and removes it, so
 #     ilogpipe and gh never see it. Every child starts from a cleared environment plus PATH and

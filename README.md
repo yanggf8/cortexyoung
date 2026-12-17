@@ -1138,11 +1138,16 @@ at the run level while those jobs are `cancelled` with 0 steps and the others `s
   nothing failed. Any other wording, "canceled by the runner" included, is reported.
 
 `ci.yml` stays unchanged and its result is never altered — triage can rerun a run or report it,
-never turn red into green. The failed-job log (ANSI and `gh`'s `job\tstep\ttimestamp message`
-prefix stripped; failing test names, panics with their windows and generic errors first, then a
-tail with its own budget; capped at 8192 bytes) is sent to an **external model endpoint**
-through `ilogpipe` (m4m from the private `yanggf8/ccr-config` checkout, `M4M_TABLE` pointing at
-its `m4m.toml`); nothing else leaves the job. Everything from GitHub, the log or a child that
+never turn red into green. The model behind `ilogpipe` (m4m from the private
+`yanggf8/ccr-config` checkout, `M4M_TABLE` pointing at its `m4m.toml`) is an external endpoint,
+and it **never receives log text**: its input is a summary of at most 2048 bytes in fixed
+wording — the attempt, counts of succeeded/failed/cancelled jobs, per failed job its platform
+and failed step (from the run's step conclusions), and counts from the failed log by category
+(failed tests, panics, compile errors, lint errors, format differences, timeouts, network
+errors, out of disk, killed or out of memory, runner lost; zeros stated). No test name, path,
+message, branch or title leaves the job through it; the JSON report records the text as
+`model_input`. The board post (an AI-Board message, not the model) still names the failing
+tests and error lines. Everything from GitHub, the log or a child that
 reaches a post, the summary or stdout is one line (control characters and Unicode line
 separators to spaces, `@` before a word character defanged, log excerpts inside backticks);
 child stderr is never quoted.

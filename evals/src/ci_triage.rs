@@ -46,11 +46,18 @@
 //! `AI_BOARD_KEY` for that one post and removed afterwards, so `ilogpipe` can never read it.
 //!
 //! Every child process runs under [`Cmd::timeout`] and its whole process group is killed at that
-//! bound; stdout and stderr are drained at the same time. The log handed to ilogpipe is built
-//! from the failed-job log alone (ANSI and the real `job\tstep\ttimestamp message` prefix
-//! stripped; failing test names first, then panics with their windows, then generic errors,
-//! with a separate tail budget; capped at [`LOG_CAP`] bytes on a char boundary); nothing from
-//! the environment goes into it.
+//! bound; stdout and stderr are drained at the same time.
+//!
+//! The model never reads log text. ilogpipe's stdin is a summary (`build_summary`, at most
+//! [`MODEL_INPUT_CAP`] bytes) made only of fixed wording and numbers: the attempt, counts of
+//! succeeded/failed/cancelled jobs, per failed job its platform (linux, macos, other) and failed
+//! step (installer, fmt, clippy, test, release build, shellcheck, smoke, other — mapped from the
+//! step conclusions in the `jobs` JSON, not from the log's step column, which is often
+//! `UNKNOWN STEP`), and counts of the failed log by category (`count_log`: failed tests,
+//! panics, compile and lint errors, format differences, timeouts, network errors, out of disk,
+//! killed or out of memory, runner lost; zeros stated). No test name, path, message, branch,
+//! title or any other string from GitHub or the log is copied into it; the report records it as
+//! `model_input`. The board post still quotes failing test and error lines (`failing_lines`).
 //!
 //! The bounds below are chosen against the workflow job's `timeout-minutes: 20`, first cut —
 //! none is measured yet (AGENTS.md on time budgets applies when one of them starts to bite).
@@ -62,7 +69,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: cort-evals ci-triage --run-id ID --repo OWNER/NAME [--workflow PATH] [--dry-run] [--ilogpipe PATH] [--board-client PATH] [--board NAME] [--to NAME[,NAME]]  (triage one completed `ci` run: verifies it first (workflow path, event push, head repository, completed, not successful; otherwise exit 2 and nothing else), reads it and its failed log with gh (GH_TOKEN from the environment), decides from the jobs — never the run conclusion — whether to rerun the failed jobs (runner-unavailable cancellations on attempt 1-2, an ilogpipe RETRYABLE on attempt 1 with a board note) or report to the board, and does only that; a cancelled run is ignored only when a person's or a concurrency cancel is recognised. --ilogpipe (default: ilogpipe on PATH) gets the stripped, capped failure log on stdin under a 60 s bound and answers one JSON object with verdict OK|RETRYABLE|ATTENTION|BLOCK; anything but RETRYABLE, and every failure mode, is a report. Default --workflow is .github/workflows/ci.yml, --board-client llm4cc on PATH (it gets a private HOME with .secrets built from AI_BOARD_KEY), --board claude-code, --to cortred. --dry-run prints the decision and the post body (a JSON string field) and does nothing. Exit 0: carried out, dry run or ignore; 1: a rerun or post was needed and failed, or the run could not be read; 2: usage or the run is not triageable)";
+pub const USAGE: &str = "usage: cort-evals ci-triage --run-id ID --repo OWNER/NAME [--workflow PATH] [--dry-run] [--ilogpipe PATH] [--board-client PATH] [--board NAME] [--to NAME[,NAME]]  (triage one completed `ci` run: verifies it first (workflow path, event push, head repository, completed, not successful; otherwise exit 2 and nothing else), reads it and its failed log with gh (GH_TOKEN from the environment), decides from the jobs — never the run conclusion — whether to rerun the failed jobs (runner-unavailable cancellations on attempt 1-2, an ilogpipe RETRYABLE on attempt 1 with a board note) or report to the board, and does only that; a cancelled run is ignored only when a person's or a concurrency cancel is recognised. --ilogpipe (default: ilogpipe on PATH) gets a summary on stdin (fixed wording and counts only, at most 2048 bytes; no log text, names or paths) under a 60 s bound and answers one JSON object with verdict OK|RETRYABLE|ATTENTION|BLOCK; anything but RETRYABLE, and every failure mode, is a report. Default --workflow is .github/workflows/ci.yml, --board-client llm4cc on PATH (it gets a private HOME with .secrets built from AI_BOARD_KEY), --board claude-code, --to cortred. --dry-run prints the decision and the post body (a JSON string field) and does nothing. Exit 0: carried out, dry run or ignore; 1: a rerun or post was needed and failed, or the run could not be read; 2: usage or the run is not triageable)";
 
 // --- bounds ------------------------------------------------------------------------------------
 
@@ -105,22 +112,20 @@ const RUNNER_UNAVAILABLE_ALL_OF: [&str; 2] = ["not acquired by", "runner"];
 /// Annotation wordings that name a deliberate cancel, matched as case-insensitive substrings:
 /// a higher priority waiting request is what a newer run of the same concurrency group causes.
 /// A person's cancel is recognised separately (`canceled by @<login>`, see
-/// [`says_deliberate_cancel`]). No real sample of either exists here (the ten runs were all
-/// runner-unavailable): anything else, "canceled by the runner" included, is reported.
+/// [`says_deliberate_cancel`]). The concurrency wording is measured (claudecat run
+/// 49475703249: "Canceling since a higher priority waiting request for CI-refs/heads/main
+/// exists"); a person's cancel has no real sample yet. Anything else, "canceled by the
+/// runner" included, is reported.
 const DELIBERATE_CANCEL_MARKERS: &[&str] = &["canceling since a higher priority waiting request"];
 const ILOGPIPE_VERDICTS: [&str; 4] = ["OK", "RETRYABLE", "ATTENTION", "BLOCK"];
 
-// --- log trimming constants --------------------------------------------------------------------
+// --- log constants ----------------------------------------------------------------------------
 
-/// How much of the trimmed log reaches ilogpipe, at most.
-pub const LOG_CAP: usize = 8192;
-/// The part of [`LOG_CAP`] reserved for the tail, so early matching lines cannot push the end
-/// of the log (the run's own summary) out.
-pub const TAIL_BUDGET: usize = 2048;
-/// Lines kept after a `panicked` line (the panic context/backtrace).
-pub const PANIC_WINDOW: usize = 15;
-/// Tail lines always kept (within [`TAIL_BUDGET`] and whatever the head left unused).
-pub const TAIL_LINES: usize = 30;
+/// The model's whole input, at most. The text is fixed vocabulary and numbers, so it is far
+/// below this; the bound is a backstop.
+pub const MODEL_INPUT_CAP: usize = 2048;
+/// Failed jobs listed one by one in the model input; the rest are counted.
+const SUMMARY_JOBS_LISTED: usize = 8;
 
 /// The `gh` log prefix is `job\tstep\ttimestamp<space>message`; the timestamp is ISO-8601 UTC.
 fn looks_like_timestamp(field: &str) -> bool {
@@ -188,6 +193,257 @@ fn panic_thread_name(line: &str) -> Option<&str> {
     Some(rest.split_once('\'')?.0)
 }
 
+// --- the model's input: a summary, never log text -------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Installer,
+    Fmt,
+    Clippy,
+    Test,
+    ReleaseBuild,
+    Shellcheck,
+    Smoke,
+    Other,
+}
+
+impl StepKind {
+    fn word(self) -> &'static str {
+        match self {
+            StepKind::Installer => "installer",
+            StepKind::Fmt => "fmt",
+            StepKind::Clippy => "clippy",
+            StepKind::Test => "test",
+            StepKind::ReleaseBuild => "release build",
+            StepKind::Shellcheck => "shellcheck",
+            StepKind::Smoke => "smoke",
+            StepKind::Other => "other",
+        }
+    }
+}
+
+/// A step name from the job's `steps` mapped to the fixed vocabulary; the name itself goes no
+/// further. The names are `ci.yml`'s (checked against run 49989789979's steps): anything not
+/// recognised, including the "ensure rustfmt + clippy" toolchain step, is `other`.
+pub fn step_kind(name: &str) -> StepKind {
+    let n = name.to_lowercase();
+    if n.starts_with("ensure ") {
+        StepKind::Other
+    } else if n.contains("installer") || n.starts_with("install shellcheck") {
+        StepKind::Installer
+    } else if n.contains("rustfmt") {
+        StepKind::Fmt
+    } else if n.contains("clippy") {
+        StepKind::Clippy
+    } else if n.contains("cargo test") {
+        StepKind::Test
+    } else if n.contains("release build") {
+        StepKind::ReleaseBuild
+    } else if n.contains("shellcheck") {
+        StepKind::Shellcheck
+    } else if n.contains("smoke") {
+        StepKind::Smoke
+    } else {
+        StepKind::Other
+    }
+}
+
+fn platform_word(job_name: &str) -> &'static str {
+    let n = job_name.to_lowercase();
+    if n.contains("ubuntu") || n.contains("linux") {
+        "linux"
+    } else if n.contains("macos") {
+        "macos"
+    } else {
+        "other"
+    }
+}
+
+/// What the failed log holds, by fixed category: counts only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogCounts {
+    pub lines: usize,
+    pub failed_tests: usize,
+    pub panics: usize,
+    pub compile_errors: usize,
+    pub lint_errors: usize,
+    pub format_diffs: usize,
+    pub timeouts: usize,
+    pub network_errors: usize,
+    pub out_of_disk: usize,
+    pub killed: usize,
+    pub runner_lost: usize,
+}
+
+/// A libtest line or a line that is only a test's result: its name is free text and must never
+/// count as an infrastructure signal ("test network_timeout ... ok").
+fn is_test_line(line: &str) -> bool {
+    let t = line.trim_end();
+    t.starts_with("test ") || t.ends_with("... ok") || t.ends_with("... ignored")
+}
+
+/// `needle` followed by a status that means a server problem: 429 or 5xx.
+fn has_http_server_error(lower: &str) -> bool {
+    [
+        "returned error: ",
+        "http error ",
+        "http status ",
+        "status code: ",
+        "http/1.1 ",
+        "http/2 ",
+    ]
+    .iter()
+    .any(|needle| {
+        lower.match_indices(needle).any(|(at, _)| {
+            let digits: String = lower[at + needle.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.len() == 3 && (digits == "429" || digits.starts_with('5'))
+        })
+    })
+}
+
+fn says_network_error(lower: &str) -> bool {
+    [
+        "connection reset",
+        "connection refused",
+        "could not resolve host",
+        "failed to lookup address",
+        "temporary failure in name resolution",
+        "ssl_error",
+        "ssl connect error",
+        "tls handshake",
+        "certificate verify failed",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+        || has_http_server_error(lower)
+}
+
+/// Count the failed log by category. Each line counts in at most one category, from the line
+/// forms that mean it; test lines count only as failed tests (a passing test whose name says
+/// "timeout" or "network" counts as nothing). Reuses the prefix stripping and the line
+/// classifier of the post.
+pub fn count_log(raw: &str) -> LogCounts {
+    let lines = clean_lines(raw);
+    let mut counts = LogCounts {
+        lines: lines.len(),
+        ..LogCounts::default()
+    };
+    let mut named: HashSet<&str> = HashSet::new();
+    for line in &lines {
+        match failure_kind(line) {
+            Some(LineKind::TestFailed) => {
+                if let Some(name) = failed_test_name(line) {
+                    if named.insert(name) {
+                        counts.failed_tests += 1;
+                    }
+                }
+                continue;
+            }
+            Some(LineKind::Panic) => {
+                counts.panics += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if is_test_line(line) || line.starts_with("thread '") {
+            continue;
+        }
+        let t = line.trim_start();
+        let lower = t.to_lowercase();
+        let error_shaped = ["error:", "##[error]", "curl:", "fatal:"]
+            .iter()
+            .any(|p| lower.starts_with(p));
+        if t.starts_with("error[E") {
+            counts.compile_errors += 1;
+        } else if t.starts_with("= note:") && (t.contains("`-D ") || t.contains("#[deny(")) {
+            counts.lint_errors += 1;
+        } else if t.starts_with("Diff in ") {
+            counts.format_diffs += 1;
+        } else if lower.contains("no space left on device") {
+            counts.out_of_disk += 1;
+        } else if lower.contains("received a shutdown signal")
+            || lower.contains("lost communication with the server")
+        {
+            counts.runner_lost += 1;
+        } else if t == "Killed"
+            || lower.contains("signal: 9")
+            || lower.contains("sigkill")
+            || lower.contains("out of memory")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("memory allocation of")
+        {
+            counts.killed += 1;
+        } else if lower.contains("exceeded the maximum execution time")
+            || (error_shaped && (lower.contains("timed out") || lower.contains("timeout")))
+        {
+            counts.timeouts += 1;
+        } else if says_network_error(&lower) {
+            counts.network_errors += 1;
+        }
+    }
+    counts
+}
+
+/// The text ilogpipe reads: fixed wording, numbers and vocabulary words only, the same shape
+/// every time. Nothing from GitHub or the log is copied into it (no names, paths, messages,
+/// branch or title); zero counts are stated so an absence is visible.
+pub fn build_summary(attempt: Option<u64>, jobs: &[JobRow], counts: &LogCounts) -> String {
+    let count = |c: &str| jobs.iter().filter(|j| j.conclusion == c).count();
+    let failed: Vec<&JobRow> = jobs
+        .iter()
+        .filter(|j| FAILED_CONCLUSIONS.contains(&j.conclusion.as_str()))
+        .collect();
+    let mut out = String::from("CI run summary.\n");
+    match attempt {
+        Some(n) => out.push_str(&format!("Attempt: {n}.\n")),
+        None => out.push_str("Attempt: unknown.\n"),
+    }
+    out.push_str(&format!(
+        "Jobs: {} succeeded, {} failed, {} cancelled.\n",
+        count("success"),
+        failed.len(),
+        count(CANCELLED)
+    ));
+    for (i, job) in failed.iter().take(SUMMARY_JOBS_LISTED).enumerate() {
+        let step = job
+            .failed_steps
+            .first()
+            .copied()
+            .unwrap_or(StepKind::Other)
+            .word();
+        out.push_str(&format!(
+            "Failed job {}: platform {}, failed step {}.\n",
+            i + 1,
+            platform_word(&job.name),
+            step
+        ));
+    }
+    if failed.len() > SUMMARY_JOBS_LISTED {
+        out.push_str(&format!(
+            "Failed jobs not listed: {}.\n",
+            failed.len() - SUMMARY_JOBS_LISTED
+        ));
+    }
+    out.push_str(&format!("Failed log lines examined: {}.\n", counts.lines));
+    out.push_str(&format!(
+        "Failed log counts: failed tests {}, panics {}, compile errors {}, lint errors {}, format differences {}, timeouts {}, network errors {}, out of disk {}, killed or out of memory {}, runner lost or shut down {}.\n",
+        counts.failed_tests,
+        counts.panics,
+        counts.compile_errors,
+        counts.lint_errors,
+        counts.format_diffs,
+        counts.timeouts,
+        counts.network_errors,
+        counts.out_of_disk,
+        counts.killed,
+        counts.runner_lost
+    ));
+    cap_bytes(&out, MODEL_INPUT_CAP)
+}
+
 // --- one-line text -------------------------------------------------------------------------------
 
 /// Free text from GitHub, the log or a child as one inert line: control characters and Unicode
@@ -226,6 +482,8 @@ pub struct JobRow {
     pub database_id: i64,
     pub name: String,
     pub conclusion: String,
+    /// The failed steps of the job, already mapped to the fixed vocabulary (never the names).
+    pub failed_steps: Vec<StepKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -536,6 +794,14 @@ pub fn parse_run_view(raw: &[u8]) -> Result<RunView, String> {
                 database_id,
                 name: name.to_string(),
                 conclusion: conclusion.to_string(),
+                failed_steps: j["steps"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|st| matches!(st["conclusion"].as_str(), Some("failure" | "timed_out")))
+                    .map(|st| step_kind(st["name"].as_str().unwrap_or_default()))
+                    .collect(),
             }),
             _ => malformed_jobs += 1,
         }
@@ -586,7 +852,7 @@ pub fn parse_model(raw: &[u8]) -> Option<ModelAnswer> {
     })
 }
 
-// --- log trimming -------------------------------------------------------------------------------
+// --- log cleaning -------------------------------------------------------------------------------
 
 fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
     // One-pass state machine: CSI (ESC [ ... 0x40..=0x7E) and OSC (ESC ] ... BEL/ST) sequences
@@ -655,107 +921,15 @@ fn cap_bytes(text: &str, cap: usize) -> String {
     text[..end].to_string()
 }
 
-/// The failed-job log as ilogpipe receives it: ANSI and `gh`'s prefix stripped; the lines that
-/// show the failure first — failing test names, then panics with a [`PANIC_WINDOW`]-line
-/// window, then generic errors — selected over the whole log within the head budget; then the tail, which has its own
-/// budget (at least [`TAIL_BUDGET`] bytes) so early matches cannot push the end out; all
-/// capped at [`LOG_CAP`] bytes on a char boundary.
-pub fn trim_log(raw: &str) -> String {
-    let lines = clean_lines(raw);
-    let tail_start = lines.len().saturating_sub(TAIL_LINES);
-
-    let mut order: Vec<usize> = Vec::new();
-    let mut seen = vec![false; lines.len()];
-    let mut take = |i: usize, order: &mut Vec<usize>| {
-        if !seen[i] {
-            seen[i] = true;
-            order.push(i);
-        }
-    };
-    for kind in [LineKind::TestFailed, LineKind::Panic, LineKind::Generic] {
-        for (i, line) in lines.iter().enumerate() {
-            if failure_kind(line) == Some(kind) {
-                take(i, &mut order);
-                if kind == LineKind::Panic {
-                    for j in i + 1..(i + 1 + PANIC_WINDOW).min(lines.len()) {
-                        take(j, &mut order);
-                    }
-                }
-            }
-        }
-    }
-
-    let head_budget = LOG_CAP - TAIL_BUDGET - 1;
-    let mut head: Vec<String> = Vec::new();
-    let mut in_head = vec![false; lines.len()];
-    let mut used = 0usize;
-    for i in order {
-        let line = &lines[i];
-        let cost = line.len() + usize::from(!head.is_empty());
-        if used + cost > head_budget {
-            let room = head_budget.saturating_sub(used + usize::from(!head.is_empty()));
-            if room > 0 {
-                head.push(cap_bytes(line, room));
-            }
-            break;
-        }
-        used += cost;
-        head.push(line.clone());
-        in_head[i] = true;
-    }
-    let head_text = head.join("\n");
-
-    // The tail: the last lines that fit what the head left over (never under TAIL_BUDGET).
-    let tail_budget = LOG_CAP - head_text.len() - usize::from(!head_text.is_empty());
-    let mut tail: Vec<&str> = Vec::new();
-    let mut tail_used = 0usize;
-    // Priority selection ran over the whole log, so a tail line may already be in the head:
-    // the overlap is dropped here rather than shown twice.
-    for line in (tail_start..lines.len())
-        .rev()
-        .filter(|&i| !in_head[i])
-        .map(|i| lines[i].as_str())
-    {
-        let cost = line.len() + usize::from(!tail.is_empty());
-        if tail_used + cost > tail_budget {
-            if tail.is_empty() {
-                // One enormous last line: keep its start rather than nothing.
-                tail.push(cap_bytes_ref(line, tail_budget));
-            }
-            break;
-        }
-        tail_used += cost;
-        tail.push(line);
-    }
-    tail.reverse();
-    let tail_text = tail.join("\n");
-    if head_text.is_empty() {
-        tail_text
-    } else {
-        format!("{head_text}\n{tail_text}")
-    }
-}
-
-/// `cap_bytes` for a borrowed line that must stay a `&str` of the same lifetime.
-fn cap_bytes_ref(text: &str, cap: usize) -> &str {
-    if text.len() <= cap {
-        return text;
-    }
-    let mut end = cap;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 const POST_MAX_LINES: usize = 5;
 const POST_LINE_CAP: usize = 200;
 
 /// Up to [`POST_MAX_LINES`] failure lines for the post body, each cut to [`POST_LINE_CAP`]
 /// bytes on a char boundary: failing test names first (each once), then a panic only when its
 /// thread is not a test already named, then generic errors.
-pub fn failing_lines(trimmed: &str) -> Vec<String> {
-    let lines: Vec<&str> = trimmed.lines().collect();
+pub fn failing_lines(raw: &str) -> Vec<String> {
+    let cleaned = clean_lines(raw);
+    let lines: Vec<&str> = cleaned.iter().map(String::as_str).collect();
     let mut out: Vec<&str> = Vec::new();
     let mut named: HashSet<&str> = HashSet::new();
     for line in &lines {
@@ -1175,7 +1349,7 @@ fn gh_rerun_cmd(run_id: u64, repo: &str, env: &Env) -> Cmd {
     gh_cmd(args, RERUN_BOUND, STDERR_CAP, env)
 }
 
-/// `ilogpipe --json` with the trimmed log on stdin. Every failure mode collapses into
+/// `ilogpipe --json` with the summary on stdin. Every failure mode collapses into
 /// [`ModelInput::Failed`] with the cause named in fixed words — and every one of them decides
 /// `Report`.
 fn ask_ilogpipe(path: &str, input: &str, runner: &dyn CmdRunner, env: &Env) -> ModelInput {
@@ -1503,7 +1677,8 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
     }
 
     let reading = read_jobs(&view.jobs, view.malformed_jobs, &annotations);
-    let mut trimmed_log: Option<String> = None;
+    let mut raw_log: Option<String> = None;
+    let mut model_input: Option<String> = None;
     let model = match reading {
         JobsReading::Failed => {
             match describe(
@@ -1511,9 +1686,12 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
                 "gh run view --log-failed",
             ) {
                 Ok(raw) => {
-                    let trimmed = trim_log(&String::from_utf8_lossy(&raw));
-                    trimmed_log = Some(trimmed.clone());
-                    Some(ask_ilogpipe(&opts.ilogpipe, &trimmed, runner, env))
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let summary = build_summary(view.attempt, &view.jobs, &count_log(&text));
+                    raw_log = Some(text);
+                    let asked = ask_ilogpipe(&opts.ilogpipe, &summary, runner, env);
+                    model_input = Some(summary);
+                    Some(asked)
                 }
                 Err(e) => Some(ModelInput::Skipped(format!("failed log unavailable: {e}"))),
             }
@@ -1522,7 +1700,7 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
     };
     let decision = decide(&reading, view.attempt, model.as_ref());
 
-    let lines = failing_lines(trimmed_log.as_deref().unwrap_or(""));
+    let lines = failing_lines(raw_log.as_deref().unwrap_or(""));
     let cancelled_names: Vec<String> = cancelled.iter().map(|j| j.name.clone()).collect();
     let post_for = |kind: PostKind, headline: &str| {
         build_post(&PostInput {
@@ -1661,6 +1839,7 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
         "dry_run": opts.dry_run,
         "errors": errors.iter().map(|e| one_line(e)).collect::<Vec<_>>(),
         "post_body": post_body,
+        "model_input": model_input,
         "machine": machine(),
     });
     Outcome {
@@ -1859,6 +2038,7 @@ mod tests {
             database_id: db,
             name: name.to_string(),
             conclusion: conclusion.to_string(),
+            failed_steps: Vec::new(),
         }
     }
 
@@ -2082,6 +2262,20 @@ mod tests {
                 "wording {wording}"
             );
         }
+    }
+
+    /// The three annotations of the cancelled job of claudecat run 49475703249 (a real
+    /// concurrency cancel): two failures and the macOS capacity notice.
+    const REAL_CONCURRENCY_ANNOTATIONS: &str = r#"[{"annotation_level":"failure","title":"","message":"Canceling since a higher priority waiting request for CI-refs/heads/main exists"},{"annotation_level":"failure","title":"","message":"Process completed with exit code 1."},{"annotation_level":"notice","title":"","message":"Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]"#;
+
+    #[test]
+    fn a_real_concurrency_cancel_is_deliberate() {
+        let jobs = vec![job(1, "cort (macos-latest)", "cancelled")];
+        let map = map_of(vec![(
+            1,
+            parse_annotations(REAL_CONCURRENCY_ANNOTATIONS.as_bytes()).unwrap(),
+        )]);
+        assert_eq!(read_jobs(&jobs, 0, &map), JobsReading::Deliberate);
     }
 
     #[test]
@@ -2326,66 +2520,7 @@ mod tests {
         assert_eq!(excerpt("a`b\nc @d"), "`a'b c @\u{200b}d`");
     }
 
-    // -- log trimming -----------------------------------------------------------------------------
-
-    #[test]
-    fn ansi_codes_and_the_gh_log_prefix_are_stripped() {
-        let raw = "cort (macos-latest)\tUNKNOWN STEP\t2026-12-17T08:41:29.1234567Z \x1b[31merror\x1b[0m[E0308]: mismatched types\nplain line without any prefix\n";
-        let trimmed = trim_log(raw);
-        assert!(
-            trimmed.contains("error[E0308]: mismatched types"),
-            "{trimmed}"
-        );
-        assert!(!trimmed.contains('\x1b'), "{trimmed}");
-        assert!(!trimmed.contains("2026-12-17T08"), "{trimmed}");
-        assert!(
-            trimmed.contains("plain line without any prefix"),
-            "{trimmed}"
-        );
-    }
-
-    #[test]
-    fn a_line_whose_tabs_are_not_the_gh_prefix_survives_intact() {
-        // Three tabs but no timestamp in field three: not a gh prefix, keep the line whole.
-        let trimmed = trim_log("a\tb\tc\t d");
-        assert!(trimmed.contains("a\tb\tc\t d"), "{trimmed}");
-    }
-
-    #[test]
-    fn a_panicked_line_opens_a_fifteen_line_window() {
-        // 60 context lines, so the always-kept tail (last 30) cannot mask the window's edge.
-        let mut lines: Vec<String> = vec!["thread 'main' panicked at 'boom'".to_string()];
-        for i in 0..60 {
-            lines.push(format!("context line {i}"));
-        }
-        let trimmed = trim_log(&lines.join("\n"));
-        assert!(trimmed.contains("panicked at"), "{trimmed}");
-        assert!(trimmed.contains("context line 14"), "{trimmed}");
-        assert!(!trimmed.contains("context line 15"), "{trimmed}");
-    }
-
-    #[test]
-    fn the_tail_is_kept_even_when_no_line_matches() {
-        let lines: Vec<String> = (0..80).map(|i| format!("quiet line {i}")).collect();
-        let trimmed = trim_log(&lines.join("\n"));
-        assert!(trimmed.contains("quiet line 79"), "{trimmed}");
-        assert!(trimmed.contains("quiet line 50"), "{trimmed}");
-        assert!(!trimmed.contains("quiet line 20"), "{trimmed}");
-    }
-
-    #[test]
-    fn the_cap_cuts_at_a_char_boundary_and_never_exceeds_8192() {
-        let hit = format!("test {} ... FAILED", "語".repeat(2000));
-        let mut lines = vec![hit.clone(), hit];
-        lines.extend((0..40).map(|i| format!("error: tail {i} 語言文字列")));
-        let joined = lines.join("\n");
-        assert!(joined.len() > LOG_CAP);
-        let trimmed = trim_log(&joined);
-        assert!(trimmed.len() <= LOG_CAP, "{}", trimmed.len());
-        assert!(trimmed.is_char_boundary(trimmed.len()));
-        assert!(trimmed.contains("... FAILED"), "head kept");
-        assert!(trimmed.contains("error: tail 39"), "tail kept");
-    }
+    // -- log cleaning and the post's lines ---------------------------------------------------------
 
     // -- the real `gh run view --log-failed` shape (real-macos-fail.log, run of 2026-12-16) --------
 
@@ -2418,24 +2553,6 @@ mod tests {
     }
 
     #[test]
-    fn the_real_gh_prefix_and_the_first_lines_bom_are_stripped() {
-        let trimmed = trim_log(&real_log());
-        assert!(!trimmed.contains("UNKNOWN STEP"), "{trimmed}");
-        assert!(!trimmed.contains("2026-12-16T02"), "{trimmed}");
-        assert!(!trimmed.contains('\u{feff}'), "{trimmed}");
-        assert!(
-            trimmed.contains("error: test failed, to rerun"),
-            "{trimmed}"
-        );
-        // The BOM sits between the second tab and the timestamp of a job's first line.
-        let all = trim_log(&format!(
-            "{}\nnoise\n",
-            "cort (macos-latest)\tUNKNOWN STEP\t\u{feff}2026-12-16T02:03:23.1237660Z error: first line"
-        ));
-        assert!(all.starts_with("error: first line"), "{all}");
-    }
-
-    #[test]
     fn a_passing_test_whose_name_says_error_is_never_a_failure_line() {
         for line in [
             "test measure_store::tests::commit_failure_rolls_back_and_returns_the_commit_error ... ok",
@@ -2461,7 +2578,7 @@ mod tests {
 
     #[test]
     fn the_post_lines_name_the_failing_tests_once_and_never_a_passing_one() {
-        let lines = failing_lines(&trim_log(&real_log()));
+        let lines = failing_lines(&real_log());
         assert_eq!(
             lines[0],
             "test a_bare_directory_tmux_session_with_a_null_window_and_tilde_dir_auto_reads_the_full_brief ... FAILED"
@@ -2493,7 +2610,7 @@ mod tests {
             ),
         ]
         .join("\n");
-        let lines = failing_lines(&trim_log(&log));
+        let lines = failing_lines(&log);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("panicked at"), "{lines:?}");
     }
@@ -2514,43 +2631,204 @@ mod tests {
     }
 
     #[test]
-    fn early_matches_cannot_push_the_tail_out_of_the_model_input() {
-        // 400 distinct failing test lines (~30 KiB) then the run's own summary at the end.
-        let mut lines: Vec<String> = (0..400)
-            .map(|i| format!("test module::case_number_{i:04}_with_a_longish_name ... FAILED"))
-            .collect();
-        lines.push("test result: FAILED. 0 passed; 400 failed; finished in 1s".to_string());
-        lines.push("error: test failed, to rerun pass `--test tail_marker`".to_string());
-        let trimmed = trim_log(&lines.join("\n"));
-        assert!(trimmed.len() <= LOG_CAP, "{}", trimmed.len());
-        assert!(trimmed.contains("--test tail_marker"), "tail lost");
-        assert!(trimmed.contains("case_number_0000"), "head lost");
-        assert!(
-            trimmed.find("case_number_0000").unwrap() < trimmed.find("--test tail_marker").unwrap()
+    fn the_real_gh_prefix_ansi_and_the_first_lines_bom_are_stripped() {
+        let lines = clean_lines(&real_log());
+        assert_eq!(lines[0], "Current runner version: '2.338.2'");
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("UNKNOWN STEP") && !l.contains("2026-12-16T02")));
+        assert!(lines
+            .iter()
+            .any(|l| l == "error: test failed, to rerun pass `--test wake`"));
+        let raw = gh_line(
+            "2026-12-17T08:41:29.1234567Z",
+            "\x1b[31merror\x1b[0m[E0308]: x",
+        );
+        assert_eq!(clean_lines(&raw), vec!["error[E0308]: x".to_string()]);
+        // Three tabs but no timestamp in field three: not a gh prefix, kept whole.
+        assert_eq!(clean_lines("a\tb\tc\t d"), vec!["a\tb\tc\t d".to_string()]);
+    }
+
+    // -- the model's input: a summary ---------------------------------------------------------------
+
+    fn steps_job(db: i64, name: &str, conclusion: &str, step: &str) -> String {
+        format!(
+            r#"{{"databaseId":{db},"name":"{name}","conclusion":"{conclusion}","steps":[{{"name":"Set up job","number":1,"conclusion":"success"}},{{"name":"{step}","number":2,"conclusion":"failure"}},{{"name":"later","number":3,"conclusion":"skipped"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn step_names_map_to_the_fixed_vocabulary_by_the_real_ci_step_names() {
+        for (name, want) in [
+            (
+                "install via installer (pinned ast-grep + cort)",
+                StepKind::Installer,
+            ),
+            ("installer self-check", StepKind::Installer),
+            ("install shellcheck (macOS)", StepKind::Installer),
+            ("rustfmt", StepKind::Fmt),
+            ("clippy (warnings are errors)", StepKind::Clippy),
+            ("cargo test", StepKind::Test),
+            (
+                "release build (needed by smoke tests 14-15)",
+                StepKind::ReleaseBuild,
+            ),
+            ("evals release build", StepKind::ReleaseBuild),
+            ("shellcheck", StepKind::Shellcheck),
+            ("offline install smoke test", StepKind::Smoke),
+            ("ensure rustfmt + clippy", StepKind::Other),
+            ("Set up job", StepKind::Other),
+            ("bash -n (syntax check)", StepKind::Other),
+            ("", StepKind::Other),
+        ] {
+            assert_eq!(step_kind(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_failed_step_comes_from_the_steps_json_not_the_log() {
+        let view = parse_run_view(
+            run_view_json(
+                &steps_job(7, "cort (macos-latest)", "failure", "cargo test"),
+                1,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(view.jobs[0].failed_steps, vec![StepKind::Test]);
+        // A job without steps still parses; its failed step reads as other in the summary.
+        let view = parse_run_view(
+            run_view_json(r#"{"databaseId":7,"name":"x","conclusion":"failure"}"#, 1).as_bytes(),
+        )
+        .unwrap();
+        assert!(view.jobs[0].failed_steps.is_empty());
+    }
+
+    #[test]
+    fn the_summary_has_one_fixed_shape_with_zero_counts_stated() {
+        let jobs = vec![
+            job(1, "cort (ubuntu-latest)", "success"),
+            JobRow {
+                failed_steps: vec![StepKind::Test],
+                ..job(2, "cort (macos-latest)", "failure")
+            },
+            JobRow {
+                failed_steps: vec![],
+                ..job(3, "weird job", "timed_out")
+            },
+            job(4, "cort-evals (macos-latest)", "cancelled"),
+        ];
+        let counts = LogCounts {
+            lines: 10,
+            failed_tests: 2,
+            panics: 2,
+            ..LogCounts::default()
+        };
+        let text = build_summary(Some(1), &jobs, &counts);
+        assert_eq!(
+            text,
+            "CI run summary.\n\
+Attempt: 1.\n\
+Jobs: 1 succeeded, 2 failed, 1 cancelled.\n\
+Failed job 1: platform macos, failed step test.\n\
+Failed job 2: platform other, failed step other.\n\
+Failed log lines examined: 10.\n\
+Failed log counts: failed tests 2, panics 2, compile errors 0, lint errors 0, format differences 0, timeouts 0, network errors 0, out of disk 0, killed or out of memory 0, runner lost or shut down 0.\n"
+        );
+        assert!(build_summary(None, &jobs, &counts).contains("Attempt: unknown."));
+    }
+
+    #[test]
+    fn the_summary_never_exceeds_its_cap_however_many_jobs_failed() {
+        let jobs: Vec<JobRow> = (0..500).map(|i| job(i, "j", "failure")).collect();
+        let text = build_summary(Some(1), &jobs, &LogCounts::default());
+        assert!(text.len() <= MODEL_INPUT_CAP, "{}", text.len());
+        assert!(text.contains("Failed jobs not listed: 492."), "{text}");
+    }
+
+    #[test]
+    fn the_real_failed_log_counts_by_category() {
+        let c = count_log(&real_log());
+        assert_eq!(c.lines, 12);
+        assert_eq!(c.failed_tests, 2);
+        assert_eq!(c.panics, 2);
+        assert_eq!(
+            LogCounts {
+                lines: 0,
+                failed_tests: 0,
+                panics: 0,
+                ..c.clone()
+            },
+            LogCounts::default(),
+            "nothing else was counted: {c:?}"
         );
     }
 
     #[test]
-    fn failing_test_lines_come_before_generic_error_lines_in_the_model_input() {
+    fn each_category_counts_only_from_line_forms_that_mean_it() {
         let log = [
-            "error: could not compile `x`",
-            "test a::first ... FAILED",
-            "thread 'a::first' (1) panicked at t.rs:1:1:",
+            // Passing tests whose names say the words: nothing.
+            "test net::network_timeout_is_retried ... ok",
+            "test net::connection_refused_maps_to_error ... ok",
+            "test disk::no_space_left_on_device_is_reported ... ignored",
+            // A failing test with such a name: a failed test, nothing else.
+            "test net::connection_reset_timeout ... FAILED",
+            "thread 'net::connection_reset_timeout' (1) panicked at src/n.rs:1:1:",
+            "error[E0308]: mismatched types",
+            "error[E0425]: cannot find value",
+            "error: could not compile `x` (lib) due to 2 previous errors",
+            "= note: `-D warnings` implied by `-D clippy::all`",
+            "    = note: `#[deny(dead_code)]` on by default",
+            "Diff in src/main.rs:12:",
+            "error: operation timed out",
+            "##[error]The job exceeded the maximum execution time of 360 minutes.",
+            "curl: (28) Operation timed out after 30000 milliseconds",
+            "curl: (7) Failed to connect: Connection refused",
+            "warning: spurious network error: Connection reset by peer",
+            "curl: (6) Could not resolve host: static.crates.io",
+            "error: failed to get successful HTTP response: returned error: 503",
+            "fatal: unable to access: The requested URL returned error: 429",
+            "error: SSL connect error",
+            "write failed: No space left on device",
+            "Killed",
+            "memory allocation of 4096 bytes failed",
+            "The runner has received a shutdown signal.",
+            "The hosted runner lost communication with the server.",
+            "an ordinary line about timeout settings",
+            "returned error: 404",
         ]
         .join("\n");
-        // Pad so the always-kept tail does not cover everything.
-        let padded = format!(
-            "{log}\n{}",
-            (0..80)
-                .map(|i| format!("quiet {i}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+        let c = count_log(&log);
+        assert_eq!(c.failed_tests, 1, "{c:?}");
+        assert_eq!(c.panics, 1, "{c:?}");
+        assert_eq!(c.compile_errors, 2, "{c:?}");
+        assert_eq!(c.lint_errors, 2, "{c:?}");
+        assert_eq!(c.format_diffs, 1, "{c:?}");
+        assert_eq!(c.timeouts, 3, "{c:?}");
+        assert_eq!(c.network_errors, 6, "{c:?}");
+        assert_eq!(c.out_of_disk, 1, "{c:?}");
+        assert_eq!(c.killed, 2, "{c:?}");
+        assert_eq!(c.runner_lost, 2, "{c:?}");
+    }
+
+    #[test]
+    fn the_summary_for_the_real_log_is_what_ilogpipe_reads() {
+        let jobs = vec![JobRow {
+            failed_steps: vec![StepKind::Test],
+            ..job(1, "cort (macos-latest)", "failure")
+        }];
+        let fake = FakeRunner::new(vec![ok(
+            r#"{"verdict":"RETRYABLE","confidence":0.7,"reason":""}"#,
+        )]);
+        let summary = build_summary(Some(1), &jobs, &count_log(&real_log()));
+        let input = ask_ilogpipe("ilogpipe", &summary, &fake, &test_env());
+        assert!(matches!(input, ModelInput::Answer(_)));
+        let call = &fake.calls()[0];
+        assert_eq!(call.args, vec!["--json".to_string()]);
+        assert_eq!(
+            String::from_utf8(call.stdin.clone().unwrap()).unwrap(),
+            summary
         );
-        let trimmed = trim_log(&padded);
-        let test_at = trimmed.find("test a::first ... FAILED").unwrap();
-        let panic_at = trimmed.find("panicked at").unwrap();
-        let error_at = trimmed.find("error: could not compile").unwrap();
-        assert!(test_at < panic_at && panic_at < error_at, "{trimmed}");
     }
 
     // -- the model call ---------------------------------------------------------------------------
@@ -2575,26 +2853,6 @@ mod tests {
             // Fixed words only: the child's stderr never survives into the input.
             assert_eq!(input, ModelInput::Failed(want.to_string()));
         }
-    }
-
-    #[test]
-    fn the_trimmed_log_is_what_reaches_ilogpipe_stdin() {
-        let raw = gh_line(
-            "2026-12-17T08:41:29.1Z",
-            "\x1b[31mtest a::b ... FAILED\x1b[0m",
-        );
-        let fake = FakeRunner::new(vec![ok(
-            r#"{"verdict":"RETRYABLE","confidence":0.7,"reason":""}"#,
-        )]);
-        let input = ask_ilogpipe("ilogpipe", &trim_log(&raw), &fake, &test_env());
-        assert!(matches!(input, ModelInput::Answer(_)));
-        let call = &fake.calls()[0];
-        assert_eq!(call.program, "ilogpipe");
-        assert_eq!(call.args, vec!["--json".to_string()]);
-        let stdin = String::from_utf8(call.stdin.clone().unwrap()).unwrap();
-        assert!(stdin.contains("test a::b ... FAILED"), "{stdin}");
-        assert!(!stdin.contains('\x1b'), "{stdin}");
-        assert!(!stdin.contains("2026-12-17T08"), "{stdin}");
     }
 
     // -- the post ---------------------------------------------------------------------------------
@@ -3014,55 +3272,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_test_in_the_last_thirty_lines_keeps_its_place_before_generic_errors() {
-        // Short log: everything is within 30 lines. The generic error comes first in the log
-        // but the failing test must come first in the model input.
-        let short = [
-            "error: could not compile `x`",
-            "something",
-            "test a::first ... FAILED",
-            "test result: FAILED. 0 passed; 1 failed",
-        ]
-        .join("\n");
-        let trimmed = trim_log(&short);
-        assert!(
-            trimmed.find("test a::first ... FAILED").unwrap()
-                < trimmed.find("error: could not compile").unwrap(),
-            "{trimmed}"
-        );
-        assert_eq!(
-            trimmed.matches("test a::first ... FAILED").count(),
-            1,
-            "{trimmed}"
-        );
-        assert_eq!(
-            trimmed.matches("error: could not compile").count(),
-            1,
-            "{trimmed}"
-        );
-    }
-
-    #[test]
-    fn a_failing_test_followed_by_long_trailing_output_is_not_lost() {
-        // Enough generic errors to fill the head budget, so the tail keeps only its own
-        // reserved share.
-        let mut lines: Vec<String> = (0..80)
-            .map(|i| format!("error: filler {i:02} {}", "y".repeat(90)))
-            .collect();
-        lines.push("test a::flaky_one ... FAILED".to_string());
-        // 29 trailing lines of ~150 bytes: more than the tail budget holds.
-        lines.extend((0..29).map(|i| format!("trailing output {i:02} {}", "x".repeat(130))));
-        let trimmed = trim_log(&lines.join("\n"));
-        assert!(
-            trimmed.contains("test a::flaky_one ... FAILED"),
-            "{trimmed}"
-        );
-        assert!(trimmed.contains("trailing output 28"), "{trimmed}");
-        assert!(trimmed.len() <= LOG_CAP, "{}", trimmed.len());
-        assert_eq!(trimmed.matches("test a::flaky_one ... FAILED").count(), 1);
-    }
-
-    #[test]
     fn a_failed_rerun_posts_the_report_with_that_fact_and_exits_one() {
         let fake = FakeRunner::new(vec![
             ok(&meta_ok()),
@@ -3357,6 +3566,69 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("@e") && !body.contains("@t"), "{body:?}");
+    }
+
+    /// Strings that must never reach the model: each is copied from a field GitHub or the log
+    /// controls.
+    const MARKERS: [&str; 7] = [
+        "sk-FAKEKEY123456",
+        "/home/secretuser/project/src/lib.rs",
+        "@mentionmarker",
+        "marker_test_name_xyz",
+        "branch-marker-q",
+        "job-marker-name",
+        "step-marker-name",
+    ];
+
+    fn marker_log() -> String {
+        [
+            "test marker_test_name_xyz ... FAILED",
+            "thread 'marker_test_name_xyz' (1) panicked at /home/secretuser/project/src/lib.rs:3:4:",
+            "assertion failed: token == \"sk-FAKEKEY123456\" ping @mentionmarker",
+            "error: test failed, to rerun pass `--test marker_test_name_xyz`",
+            "curl: (7) Failed to connect: Connection refused",
+            "error: step-marker-name timed out",
+            "test result: FAILED. 0 passed; 1 failed",
+        ]
+        .iter()
+        .map(|m| gh_line("2026-12-16T02:09:17.2369660Z", m))
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    #[test]
+    fn nothing_copied_from_the_log_or_github_reaches_the_model() {
+        let view = r#"{"attempt":1,"conclusion":"failure","headSha":"517e3609deadbeef","headBranch":"branch-marker-q","url":"https://example/acts/runs/42","jobs":[{"databaseId":1,"name":"job-marker-name (ubuntu-latest)","conclusion":"failure","steps":[{"name":"step-marker-name","number":1,"conclusion":"failure"}]}]}"#;
+        let fake = FakeRunner::new(vec![
+            ok(&meta_ok()),
+            ok(view),
+            ok(&marker_log()),
+            ok(r#"{"verdict":"ATTENTION","confidence":0.6,"reason":""}"#),
+            ok("posted"),
+        ]);
+        let out = go(&base_args(), &fake);
+        assert_eq!(out.exit, 0);
+        let stdin = String::from_utf8(
+            fake.calls()
+                .iter()
+                .find(|c| c.program == "ilogpipe")
+                .expect("the model was asked")
+                .stdin
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        for marker in MARKERS {
+            assert!(
+                !stdin.contains(marker),
+                "{marker} reached the model: {stdin}"
+            );
+        }
+        assert!(stdin.len() <= 2048, "{}", stdin.len());
+        assert!(stdin.is_ascii(), "{stdin}");
+        // The record shows what the model was asked, and the post still names the test.
+        assert_eq!(out.report["model_input"], stdin.as_str());
+        assert!(fake.posts()[0].body.contains("marker_test_name_xyz"));
     }
 
     #[test]
