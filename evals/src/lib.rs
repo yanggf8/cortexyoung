@@ -6,6 +6,7 @@
 
 pub mod arms;
 pub mod capture_gap;
+pub mod ci_triage;
 pub mod cost_audit;
 pub mod cost_trial;
 pub mod demand;
