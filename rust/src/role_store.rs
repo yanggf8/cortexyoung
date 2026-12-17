@@ -398,7 +398,7 @@ fn write_event(
                 Ok(_) => Err(LedgerError::Refused {
                     code: "reference_moved",
                     message: format!(
-                        "the project link changed while this command ran; role event {} was not written; nothing was written; run it again",
+                        "the project link changed while this command ran; role event {} was not written; run it again",
                         event.id
                     ),
                     detail: json!({"event": event.id, "kind": kind_name(event.kind)}),

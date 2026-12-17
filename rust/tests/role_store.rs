@@ -3133,6 +3133,7 @@ fn a_partial_renew_refused_for_a_moved_link_names_the_renewal_that_landed() {
             ..
         } => {
             assert!(message.contains("renew of dev WAS written"), "{message}");
+            assert!(!message.contains("nothing was written"), "{message}");
             assert!(message.contains("run it again"), "{message}");
         }
         other => panic!("expected reference_moved, got {other:?}"),
