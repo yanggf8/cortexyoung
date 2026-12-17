@@ -1493,6 +1493,15 @@ fn the_live_identity_follows_the_table() {
     let out = bin.hook("startup", "s1");
     let brief = Bin::brief_of(&out);
     let host = &bin.host;
+    // A CI runner's host name can be over the 64 characters a board name may have.
+    if !cort::board_identity::valid_name(host) {
+        assert!(
+            brief.contains("board: not read, no usable board name; set AIB_NAME"),
+            "{brief}"
+        );
+        assert!(bin.calls().is_empty());
+        return;
+    }
     assert!(
         brief.contains(&format!(
             "board: 0 pending for {host} (0 to you; host name only; mail to a session name is not seen)"

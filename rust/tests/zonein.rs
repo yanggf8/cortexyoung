@@ -791,6 +791,10 @@ fn liveness_missing_and_symlinked_outputs_are_open() {
 // The verb, against the real binary (the sqlite seam, like `zoneout.rs`).
 // ---------------------------------------------------------------------------
 
+/// The board name every process here reads under. Never the host name: a CI runner's can be
+/// longer than a board name may be.
+const READER: &str = "reader";
+
 struct Bin {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -873,6 +877,7 @@ impl Bin {
             .args(args)
             .env_clear()
             .env("PATH", &self.path)
+            .env("AIB_NAME", READER)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("HOME", self.root.parent().unwrap())
             .env("CORT_MEMORY_DIR", &self.data)
@@ -894,6 +899,7 @@ impl Bin {
             .args(args)
             .env_clear()
             .env("PATH", &self.path)
+            .env("AIB_NAME", READER)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .env("HOME", self.root.parent().unwrap())
             .env("CORT_MEMORY_DIR", &self.data)
@@ -1053,10 +1059,8 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
         .map(|line| line.as_str().unwrap())
         .collect();
     assert_eq!(lines.first(), Some(&"note: none"), "{lines:?}");
-    let host = cort::measure::host_name();
-    let total = format!(
-        "board: 0 pending for {host} (0 to you; host name only; mail to a session name is not seen)"
-    );
+    let host = READER;
+    let total = format!("board: 0 pending for {host} (0 to you; AIB_NAME)");
     assert!(lines.contains(&total.as_str()), "{lines:?}");
     assert_eq!(
         lines.last(),
@@ -1633,7 +1637,7 @@ fn zonein_lists_the_board_through_the_live_call() {
             wire(2, "older still", old - 6),
         ]},
     ]));
-    let host = cort::measure::host_name();
+    let host = READER;
     let payload = bin.zonein_json();
     let lines = lines_of(&payload);
     let board: Vec<&str> = lines
@@ -1656,9 +1660,7 @@ fn zonein_lists_the_board_through_the_live_call() {
     }
     assert_eq!(
         board[5],
-        format!(
-            "board: 6+ pending for {host} (0 to you, 2 new; host name only; mail to a session name is not seen)"
-        ),
+        format!("board: 6+ pending for {host} (0 to you, 2 new; AIB_NAME)"),
         "{lines:?}"
     );
     assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
@@ -1699,7 +1701,7 @@ fn zonein_without_aib_says_no_aib() {
     std::os::unix::fs::symlink(git, only_git.join("git")).unwrap();
     bin.path = only_git.into_os_string();
     let payload = bin.zonein_json();
-    let host = cort::measure::host_name();
+    let host = READER;
     let line = format!(
         "board: unavailable (no aib); pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
     );
@@ -1752,8 +1754,8 @@ fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
         let payload = bin.zonein_json();
         let lines = lines_of(&payload);
         // Every failure line names the manual command with the resolved identity's
-        // validated names (#32 §4): the host fallback, no AIB_NAME and no tmux here.
-        let host = cort::measure::host_name();
+        // validated names (#32 §4): a fixed AIB_NAME, as a CI host name may be no valid name.
+        let host = READER;
         let with_check = format!(
             "{line}; pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
         );
@@ -1807,7 +1809,7 @@ fn zonein_kills_a_hanging_board_at_its_bound() {
         elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
         "{elapsed:?}"
     );
-    let host = cort::measure::host_name();
+    let host = READER;
     let line = format!(
         "board: unavailable (timeout); pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
     );
@@ -1850,10 +1852,10 @@ fn hook_wake_compact_carries_the_board() {
             .any(|l| l.starts_with("ops #9 ") && l.ends_with(" alice [new] Re #7 agreed")),
         "{brief}"
     );
-    let host = cort::measure::host_name();
+    let host = READER;
     assert!(
         brief.contains(&format!(
-            "board: 1 pending for {host} (0 to you, 1 new; host name only; mail to a session name is not seen)"
+            "board: 1 pending for {host} (0 to you, 1 new; AIB_NAME)"
         )),
         "{brief}"
     );
@@ -1876,7 +1878,7 @@ fn hook_wake_calls_the_board_for_every_source_and_harness_but_not_headless() {
     let argfile = bin.root.parent().unwrap().join("aib-args");
     bin.envs
         .push(("FAKE_AIB_ARGFILE", argfile.display().to_string()));
-    let host = cort::measure::host_name();
+    let host = READER;
     for (harness, source) in [
         ("claude-code", "startup"),
         ("claude-code", "resume"),
