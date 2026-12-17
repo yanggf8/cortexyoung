@@ -1032,6 +1032,17 @@ and `project_wake_checks` rows alongside memory, question, reminder and lifecycl
 `alias remove` refuses (`alias_in_use`) when removing the link would split a role's, a lease
 session's, or a wake check's history across components.
 
+**Guarded writes across the component (#36).** Every role verb that reads the component and then
+writes compares the two inside the INSERT itself: the read returns the component's project ids in
+the same pipeline (the component statement first, so a link that changes between the two read
+statements refuses instead of passing a mismatched pair), and the INSERT re-derives the component
+and lets the row land only while it still has exactly those members. A link another machine
+removed *or added* in that gap answers `reference_moved`: nothing was written, run it again. A
+plain `define` — which reads no events — reads the component ids alone for the same guard, and
+the one ungated write is a `lost_claim` withdrawal, which must always land beside the claim it
+withdraws. `hook-sleep`'s end pipeline keeps its plain INSERT: after a removed link its release
+still lands in the current project, beside the events this session itself wrote.
+
 ## Session wake
 
 `SessionStart` runs a second hook, `cort hook-wake`, beside `hook-recall`: it reads the

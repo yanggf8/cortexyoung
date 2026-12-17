@@ -414,6 +414,108 @@ fn a_stale_holder_is_reported_and_never_taken_automatically() {
     );
 }
 
+/// #36: another machine removed the project alias between the claim's read and its INSERT
+/// while hook-wake ran. The refusal is one lease line -- never a claimed, renewed or held
+/// lease -- and the rest of the brief stands.
+#[test]
+fn hook_wake_under_a_racing_alias_remove_shows_the_refusal_and_keeps_the_brief() {
+    let f = Fixture::new();
+    f.define("dev", |a| {
+        a.duties = Some("build the thing".into());
+    });
+    f.assign_here("dev");
+    f.sql("UPDATE project_roles SET project = 'old-repo'");
+    memory_store::alias_add_with(
+        f.root(),
+        memory_store::AliasFrom::Project("old-repo".into()),
+        &f.ledger,
+    )
+    .unwrap();
+    /// Another machine's plain connection to the same database.
+    struct Plain(Arc<SqliteTransport>);
+    impl Transport for Plain {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            self.0.post(url, body, headers)
+        }
+    }
+    /// The other machine's unlink just before each role INSERT is forwarded.
+    struct Racing {
+        inner: Arc<SqliteTransport>,
+        root: PathBuf,
+    }
+    impl Transport for Racing {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_roles") {
+                let second = Ledger::with_transport(
+                    "https://example.test",
+                    "test",
+                    Box::new(Plain(self.inner.clone())),
+                )
+                .unwrap();
+                memory_store::alias_remove_with(
+                    &self.root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &second,
+                )
+                .unwrap();
+            }
+            self.inner.post(url, body, headers)
+        }
+    }
+    let racing = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Racing {
+            inner: f.inner.clone(),
+            root: f.root().to_path_buf(),
+        }),
+    )
+    .unwrap();
+    let result = wake::run_with(
+        &racing,
+        f.root(),
+        "session-1",
+        Source::Startup,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(result.outcome, "injected", "{result:?}");
+    assert_eq!(result.resolution, Some("assigned"), "{result:?}");
+    assert_eq!(result.lease, Some("refused"), "{result:?}");
+    let t = text(&result);
+    assert!(t.contains("\nlease: refused (reference_moved)\n"), "{t}");
+    assert!(!t.contains("lease: claimed"), "{t}");
+    assert!(!t.contains("lease: renewed"), "{t}");
+    assert!(!t.contains("lease: refused: dev held"), "{t}");
+    assert!(t.contains("\nrole: dev (assigned)\n"), "{t}");
+    assert!(t.contains("\nduties: build the thing\n"), "{t}");
+    assert_within_caps(t);
+    assert!(
+        t.ends_with("more: cort role who · cort memory recall \"<topic>\""),
+        "{t}"
+    );
+    assert_eq!(f.count("claim"), 0, "no claim landed: {:?}", f.events());
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        0,
+        "the removal landed"
+    );
+}
+
 #[test]
 fn a_headless_session_or_claim_off_reads_the_brief_and_never_claims() {
     assert_eq!(

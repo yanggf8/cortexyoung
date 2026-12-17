@@ -3202,9 +3202,17 @@ fn wake(
     } else {
         match (&role, &continuing) {
             (None, _) => LeaseStep::Nothing,
-            (Some(_), Some(_)) => match role_store::renew_with(root, &identity, None, ledger)? {
-                outcome if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
-                _ => LeaseStep::Nothing,
+            (Some(_), Some(_)) => match role_store::renew_with(root, &identity, None, ledger) {
+                Ok(outcome) if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
+                Ok(_) => LeaseStep::Nothing,
+                // #36: the component changed under the renew; nothing was written and a
+                // re-run settles it. One lease line -- never a renewed lease, and never a
+                // broken brief.
+                Err(LedgerError::Refused {
+                    code: "reference_moved",
+                    ..
+                }) => LeaseStep::Refused("reference_moved".into()),
+                Err(error) => return Err(error),
             },
             (Some(role), None) if how == "explicit" => {
                 claim_step(ledger, root, &identity, role, &cast)?
