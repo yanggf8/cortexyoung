@@ -342,6 +342,11 @@ pub struct WakeResult {
     /// (`ok` or `exit_3`). Absent when no call ran (a seam, a headless run) or the
     /// identity conflicted. Never board text.
     pub board: Option<BoardRow>,
+    /// The dispatch call's fields for the usage row (#32 part 2 §4), present whenever a
+    /// call ran: the outcome word, and the counts when it answered (`ok`). Absent when
+    /// no call ran (a seam, a headless run, a conflict) or no name resolved. Never board
+    /// text.
+    pub dispatch: Option<DispatchRow>,
     /// The coordinator ask this brief shows, unspent: the caller (the hook in `main`) commits
     /// it as soon as stdout took the output, so a watchdog win, an
     /// error after the peek, or the brief's caps dropping the line spends nothing. `None`
@@ -356,6 +361,17 @@ pub struct BoardRow {
     pub outcome: &'static str,
     pub pending: Option<usize>,
     pub new: Option<usize>,
+}
+
+/// The usage row's dispatch fields (#32 part 2 §4): a closed outcome word and, when the
+/// call answered, counts. `dispatch_accepted` is the accepted-**by-you** count (the
+/// reader's own in-progress work, `dispatch_view`'s `accepted_by_you`), not every
+/// accepted row; rows taken by others are not measured here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchRow {
+    pub outcome: &'static str,
+    pub open: Option<usize>,
+    pub accepted: Option<usize>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -944,9 +960,10 @@ pub fn row_fields(result: &WakeResult) -> Value {
     if let Some(zonein) = &result.zonein {
         if let Some(zonein_fields) = zonein.to_value().as_object() {
             for (key, value) in zonein_fields {
-                // The board fields come from `result.board` alone (#32 §4): every source
-                // that made a call carries them, not only a compact under the gate.
-                if key.starts_with("board_") {
+                // The board and dispatch fields come from `result.board` and
+                // `result.dispatch` alone (#32 §4): every source that made a call carries
+                // them, not only a compact under the gate.
+                if key.starts_with("board_") || key.starts_with("dispatch_") {
                     continue;
                 }
                 fields.insert(key.clone(), value.clone());
@@ -960,6 +977,15 @@ pub fn row_fields(result: &WakeResult) -> Value {
         }
         if let Some(new) = board.new {
             fields.insert("board_new".into(), json!(new));
+        }
+    }
+    if let Some(dispatch) = &result.dispatch {
+        fields.insert("dispatch_outcome".into(), Value::from(dispatch.outcome));
+        if let Some(open) = dispatch.open {
+            fields.insert("dispatch_open".into(), json!(open));
+        }
+        if let Some(accepted) = dispatch.accepted {
+            fields.insert("dispatch_accepted".into(), json!(accepted));
         }
     }
     Value::Object(fields)
@@ -992,6 +1018,7 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         zonein: None,
         afk_line: Some("unknown"),
         board: None,
+        dispatch: None,
         ask: None,
     }
 }
@@ -1218,6 +1245,7 @@ pub fn run(
                         zonein: None,
                         afk_line: Some("unknown"),
                         board: None,
+                        dispatch: None,
                         ask: None,
                     };
                 }
@@ -3500,6 +3528,14 @@ fn wake(
             board_texts.extend(seed.items.iter().take(cap).map(|item| item.text.clone()));
         }
         crate::zonein::mark_already_listed(&mut board, &board_texts);
+        // The dispatch rules ride the same displayed texts (#32 part 2 §3): a message
+        // listed as a dispatch is not also listed as unread mail (the mail total still
+        // counts it), and a dispatch row an item names keeps its line without the title,
+        // ending `(item above)`.
+        if board.dispatch.outcome != "skipped" {
+            crate::zonein::mark_dispatch_listed(&mut board);
+            crate::zonein::mark_dispatch_named_in_items(&mut board.dispatch, &board_texts);
+        }
     }
     let ask = match (ask_base, &afk) {
         (Some(base), crate::afk::PresenceRead::Known(status)) if !headless => {
@@ -3576,6 +3612,13 @@ fn wake(
             pending: matches!(board.outcome, "ok" | "exit_3").then_some(board.pending),
             new: matches!(board.outcome, "ok" | "exit_3").then_some(board.new),
         });
+    // The usage row's dispatch fields (#32 part 2 §4): the same gate as the board's -- a
+    // dispatch call ran whenever the board call did, under the same identity.
+    let dispatch_row = board_row.is_some().then(|| DispatchRow {
+        outcome: board.dispatch.outcome,
+        open: matches!(board.dispatch.outcome, "ok").then_some(board.dispatch.open),
+        accepted: matches!(board.dispatch.outcome, "ok").then_some(board.dispatch.accepted_by_you),
+    });
     let result = WakeResult {
         outcome: "injected",
         text: Some(brief),
@@ -3591,6 +3634,7 @@ fn wake(
         zonein,
         afk_line: Some(afk.tag()),
         board: board_row,
+        dispatch: dispatch_row,
         ask: ask_commit,
     };
     Ok(CliWake { json, result })
@@ -4184,6 +4228,30 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
             "incomplete": view.board.plus || view.board.outcome != "ok",
             "conflict": view.board.conflict.iter().map(|candidate| json!({
                 "name": candidate.name, "source": candidate.source, "dir": candidate.dir,
+            })).collect::<Vec<_>>(),
+        });
+    }
+    // The additive `dispatches` object (#32 part 2 §4): the second call's answer with
+    // its own outcome -- one call failing leaves the other's lines intact, so its
+    // counts are its own. Counts are null when the call did not answer (`ok`),
+    // `incomplete` says whether they are a lower bound, and `items` are the listed
+    // rows. Absent when no call was made (the same gate as the usage row's fields).
+    if view.board.dispatch.outcome != "skipped" {
+        let counted = view.board.dispatch.outcome == "ok";
+        let dispatch = &view.board.dispatch;
+        out["dispatches"] = json!({
+            "outcome": dispatch.outcome,
+            "accepted_by_you": counted.then_some(dispatch.accepted_by_you),
+            "open": counted.then_some(dispatch.open),
+            "by_others": counted.then_some(dispatch.by_others),
+            "incomplete": dispatch.plus || dispatch.outcome != "ok",
+            "items": dispatch.lines.iter().map(|line| json!({
+                "board": line.board,
+                "id": line.id,
+                "state": line.state,
+                "assignee": (!line.assignees.is_empty()).then(|| line.assignees.join(",")),
+                "at": line.at_ms,
+                "title": line.title,
             })).collect::<Vec<_>>(),
         });
     }

@@ -1353,9 +1353,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   its `no_receipt: true`, its own or the root's `truncated: true`, a non-empty `failed` list, or
   exit 3 -- every exit 3 is incomplete), and an incomplete read with nothing found says
   `board: none found for <name>, older messages not checked`, never `0 pending`; `, K already in
-  the items above` is appended when the dedup above skipped any. A successful read ends with
-  `accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show
-  <board> <id>`. The title follows `aib read --titles`' rule: skip blank lines and `To:`
+  the items above` is appended when the dedup above skipped any. The title follows `aib read
+  --titles`' rule: skip blank lines and `To:`
   header lines (case-insensitive), keep a `Re #N` line with the first non-blank line after it,
   `(no title)` when nothing is left, cut to 80 bytes. Any failure is one line, never blocking the
   brief: `board: unavailable (no aib)`, `(exit 2: no AIB_NAME, or an aib without pending)`,
@@ -1363,7 +1362,37 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   listed and this line takes the total's place, since a total would be short -- `(timeout)`,
   `(exit <n>)` or `(bad json)` (output past the 1 MiB cap counts as bad json even if the kept
   bytes parse), each followed by `; pending unknown, check: aib pending --all-boards --to <names>
-  --reader <first>` with validated names only. On a compact under the zonein gate the board part
+  --reader <first>` with validated names only.
+  **Dispatch state** (#32 part 2, 2026-12-18, ccr-config#12): beside `pending`, the same
+  section also prints what `aib dispatch list --all-boards --to <names,comma> --reader <first>
+  --json` answered -- read-only, and cort never runs `mark`, `accept`, `done` or `cancel`
+  either. The two calls run at the same time under the same bound, the same names and one
+  identity (resolved once), and every end of the run (normal, watchdog, drop) kills both
+  process groups; each call keeps its own outcome, so one failing leaves the other's lines
+  intact. A row is *ours* when it is `accepted` and its assignee is one of our names
+  (case-insensitive) or it is `open`; an accepted row of another name, or of no assignee,
+  is counted (`taken by others`) and never listed. At most 5 lines, accepted by you first
+  then open, oldest `accepted_at`/`marked_at` first:
+  `claude-code #10527 accepted by cortred 12-18 00:20: <title>` /
+  `claude-code #10530 open since 12-18 00:31 from ainews@nuc11i5: <title>`.
+  Rows of one message for several of our names (`each`) are one line when their states
+  agree (the merged line takes the oldest time and every acceptor); disagreeing rows keep
+  their own lines. A message listed as a dispatch is not also listed as unread mail (the
+  mail total still counts it), and a row already named `<board> #<id>` in a displayed item
+  keeps its line without the title, ending `(item above)` -- the state is the new fact.
+  The total is `dispatches: 1 accepted by you, 2 open, 3 taken by others; read one: aib show
+  <board> <id>`; zero says `dispatches: none open or accepted for <names> (only marked
+  messages count)` (a `done` or `cancelled` row is known and excluded without `+`);
+  `truncated: true` gains `+` on every number, and an incomplete read with nothing found
+  says `dispatches: none found for <names>, more not checked`, never a zero. A row with a
+  missing or unknown field its line needs (board, id, state) or an unknown state word marks
+  the answer incomplete (`+`), never a smaller total; unknown extra fields are ignored. A
+  failed call is one line, `dispatches: unknown (<reason>), check: aib dispatch list
+  --all-boards --to <names> --reader <first>` with validated names only, reason `timeout`,
+  `aib missing`, `aib too old` (exit 2), `board server too old` (exit 4), `connection failed`
+  (exit 3) or `bad answer` -- never zero, never "none". The degraded one-line form is
+  ` · dispatches 1 accepted by you, 2 open` (or ` · dispatches unknown (<reason>)`) after
+  the board segment. On a compact under the zonein gate the board part
   sits inside the zonein view; everywhere else it is its own section after the seeded one, its
   degraded form the one-line segment. `cort zonein` uses the same identity, and its degraded
   paths resolve the project id locally from the root whenever that works (so the foreign-project
@@ -1371,8 +1400,12 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   matched row is still used, with basis `claudecat registration, project not checked`. The
   `-f json` payload gains an additive `board` object (`names`, `basis`, `outcome`, `pending`,
   `to_you`, `incomplete`, and `conflict` candidates when any -- `pending` and `to_you` are null
-  unless `outcome` is `ok`, and a lower bound when `incomplete` is true), and the usage row carries
-  `board_outcome`, `board_pending`, `board_new` for every source that made a call. The default
+  unless `outcome` is `ok`, and a lower bound when `incomplete` is true) and an additive
+  `dispatches` object (`outcome`, `accepted_by_you`, `open`, `by_others`, `incomplete`, and
+  `items` of the listed rows -- board, id, state, assignee, at, title -- counts null when
+  unknown, absent when no call was made), and the usage row carries
+  `board_outcome`, `board_pending`, `board_new` and `dispatch_outcome`, `dispatch_open`,
+  `dispatch_accepted` (the accepted-by-you count) for every source that made a call. The default
   follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
   parallelised fetches (the machine readings are in spec §4.2). The hook cuts the bound to the
   time left before the smaller of wake's 8 s deadline and its watchdog, reserving 2010 ms:
