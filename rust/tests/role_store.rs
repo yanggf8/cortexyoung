@@ -7,7 +7,7 @@ use cort::memory_store::{self, Ledger, LedgerError};
 use cort::remote::{RemoteError, SqliteTransport, Transport};
 use cort::role_store::{self, Identity};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2384,4 +2384,766 @@ fn who_json_is_the_pinned_machine_contract_for_none_live_and_stale() {
     let lean = role_store::render_lean("who", &who);
     assert_eq!(lean.lines().count(), 1, "{lean}");
     assert_eq!(lean.split('\t').count(), 8, "{lean:?}");
+}
+
+// #36: the alias races. `claim` in one project of a linked pair reads the whole component,
+// decides from it, and another machine changes the link before the INSERT: without the write
+// guard the claim lands in this project alone while the far side keeps (or gets) its own
+// holder -- two live holders across the split components -- and a `release` or `renew` of a
+// lease whose rows live on the far side lands here, does nothing there, and reports success.
+
+/// Another machine's plain connection to the same database: no faults, no bookkeeping.
+struct Plain(Arc<SqliteTransport>);
+
+impl Transport for Plain {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+fn plain_ledger(inner: &Arc<SqliteTransport>) -> Ledger {
+    Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Plain(inner.clone())),
+    )
+    .unwrap()
+}
+
+/// The other machine's racing write, shared with the transport that runs it: called with the
+/// INSERT-carrying post's 1-based ordinal just before that post is forwarded (#36).
+type RacingWrite = Arc<Mutex<Box<dyn FnMut(usize) + Send + Sync>>>;
+
+/// Runs the other machine's write just before each INSERT into the roles table is forwarded
+/// (#36): the write lands between this machine's read and its event INSERT. `inserts` counts
+/// the INSERT-carrying posts, so a test can tell the first from a later one.
+struct Racing {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    inserts: Arc<Mutex<usize>>,
+}
+
+impl Transport for Racing {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_roles") {
+            let nth = {
+                let mut inserts = self.inserts.lock().unwrap();
+                *inserts += 1;
+                *inserts
+            };
+            (self.write.lock().unwrap())(nth);
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// A ledger over the fixture's database whose every role INSERT is preceded by `write`,
+/// called with the INSERT's 1-based ordinal. The INSERT-post count comes back.
+fn racing_inserts(
+    inner: &Arc<SqliteTransport>,
+    write: Box<dyn FnMut(usize) + Send + Sync>,
+) -> (Ledger, Arc<Mutex<usize>>) {
+    let inserts = Arc::new(Mutex::new(0));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Racing {
+            inner: inner.clone(),
+            write: Arc::new(Mutex::new(write)),
+            inserts: inserts.clone(),
+        }),
+    )
+    .unwrap();
+    (ledger, inserts)
+}
+
+fn alias_from(f: &Fixture, old: &str) -> Result<memory_store::AliasOutcome, LedgerError> {
+    memory_store::alias_add_with(
+        f.root(),
+        memory_store::AliasFrom::Project(old.into()),
+        &f.ledger,
+    )
+}
+
+/// Moves every role event to `old` and links the two ids: the component spans both, the rows
+/// live on the far side only.
+fn linked_far_side(f: &Fixture, old: &str) {
+    f.query(&format!("UPDATE project_roles SET project = '{old}'"))
+        .unwrap();
+    alias_from(f, old).unwrap();
+}
+
+/// The other machine's alias removal through the real remove path on a plain second Ledger
+/// over the same database (#36): nothing has crossed the pair at the moment it runs, so it
+/// unlinks.
+fn remove_alias(
+    inner: &Arc<SqliteTransport>,
+    root: &Path,
+    old: &'static str,
+) -> Box<dyn FnMut(usize) + Send + Sync> {
+    let inner = inner.clone();
+    let root = root.to_path_buf();
+    Box::new(move |nth| {
+        assert_eq!(nth, 1, "the removal lands before the first INSERT only");
+        memory_store::alias_remove_with(
+            &root,
+            memory_store::AliasFrom::Project(old.into()),
+            &plain_ledger(&inner),
+        )
+        .unwrap();
+    })
+}
+
+/// The other machine's alias add, the same shape.
+fn add_alias(
+    inner: &Arc<SqliteTransport>,
+    root: &Path,
+    old: &'static str,
+) -> Box<dyn FnMut(usize) + Send + Sync> {
+    let inner = inner.clone();
+    let root = root.to_path_buf();
+    Box::new(move |nth| {
+        assert_eq!(nth, 1, "the add lands before the first INSERT only");
+        memory_store::alias_add_with(
+            &root,
+            memory_store::AliasFrom::Project(old.into()),
+            &plain_ledger(&inner),
+        )
+        .unwrap();
+    })
+}
+
+/// The fold over one project's rows alone: what a machine whose component is that project
+/// alone would see (#36).
+fn fold_alone(f: &Fixture, project: &str) -> cort::role::Cast {
+    let rows = f
+        .query(&format!(
+            "SELECT body FROM project_roles WHERE project = '{project}'"
+        ))
+        .unwrap();
+    let events = rows
+        .iter()
+        .map(|row| cort::role::parse_event(row[0]["value"].as_str().unwrap()).unwrap())
+        .collect();
+    cort::role::fold(events, now_ns())
+}
+
+/// #36: another machine removed the project alias between this claim's read and its INSERT.
+/// The unconditional INSERT landed anyway: the claim stood in this project alone, and once
+/// the far side claimed its own holder one role had two live holders across the split
+/// components.
+#[test]
+fn claim_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    linked_far_side(&f, "old-repo");
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let (code, detail) = refused(
+        role_store::claim_with(
+            f.root(),
+            "dev",
+            &f.identity("session-a"),
+            None,
+            None,
+            &racing,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved", "{detail}");
+    assert!(detail["event"].as_str().is_some(), "{detail}");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        0,
+        "the removal landed"
+    );
+    // The far side claims its own holder afterwards: the two components never both show a
+    // live holder created by this race.
+    f.query(&raw_insert(
+        "old-repo",
+        &json!({
+            "id": "57c1000000000001", "kind": "claim", "role": "dev",
+            "session": "far-session", "host": "far-host",
+            "recorded_at": now_ns().to_string(),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(f.who()["holders"], json!([]), "this side holds nothing");
+    let far = fold_alone(&f, "old-repo");
+    let dev = &far.leases["dev"];
+    assert_eq!(dev.session, "far-session");
+    assert_eq!(dev.state, cort::role::LeaseState::Live);
+}
+
+/// #36: the same race on a release -- the lease it ends lives on the far side of the link.
+#[test]
+fn release_of_a_lease_on_the_far_side_after_a_racing_remove_refuses_reference_moved() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    linked_far_side(&f, "old-repo");
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let (code, _) = refused(
+        role_store::release_with(
+            f.root(),
+            "dev",
+            &f.identity("session-a"),
+            None,
+            Some("sleep".into()),
+            None,
+            None,
+            &racing,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    // The far side's lease still stands there: the release did not reach it, and this side
+    // shows no holder at all.
+    let far = fold_alone(&f, "old-repo");
+    assert_eq!(far.leases["dev"].state, cort::role::LeaseState::Live);
+    assert_eq!(f.who()["holders"], json!([]));
+}
+
+/// #36: the same race on a renew of a lease held through the far side's rows.
+#[test]
+fn renew_of_a_lease_on_the_far_side_after_a_racing_remove_refuses_reference_moved() {
+    let f = Fixture::new();
+    f.claim("dev", "session-a").unwrap();
+    linked_far_side(&f, "old-repo");
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let (code, _) = refused(
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &racing).unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    let far = fold_alone(&f, "old-repo");
+    assert_eq!(far.leases["dev"].state, cort::role::LeaseState::Live);
+}
+
+/// #36: the same race on an assign -- the card it assigns for lives on the far side.
+#[test]
+fn assign_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    linked_far_side(&f, "old-repo");
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let (code, _) = refused(
+        role_store::assign_with(
+            f.root(),
+            "dev",
+            "nuc",
+            &f.identity("plain"),
+            Some("human"),
+            None,
+            &racing,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+}
+
+/// #36: the same race on a plain define, which reads no events -- its guard reads the
+/// component ids alone.
+#[test]
+fn define_after_a_racing_alias_remove_refuses_reference_moved() {
+    let f = Fixture::new();
+    define_card(&f, "ops");
+    linked_far_side(&f, "old-repo");
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let (code, _) = refused(
+        role_store::define_with(
+            f.root(),
+            cort::role::DefineArgs {
+                role: "dev".into(),
+                duties: Some("build".into()),
+                ..Default::default()
+            },
+            None,
+            &racing,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+}
+
+/// #36: a link ADDED in the same gap is refused the same way. The far side holds a live
+/// lease this project's read could not see; without the guard the claim landed anyway and the
+/// re-read withdrew it, writing two rows against a component the decision never read.
+#[test]
+fn claim_after_a_racing_alias_add_refuses_reference_moved() {
+    let f = Fixture::new();
+    f.query(&raw_insert(
+        "other-repo",
+        &json!({
+            "id": "57c2000000000001", "kind": "claim", "role": "dev",
+            "session": "far-session", "host": "far-host",
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        }),
+    ))
+    .unwrap();
+    let before = f.events();
+    let (racing, inserts) = racing_inserts(&f.inner, add_alias(&f.inner, f.root(), "other-repo"));
+    let (code, _) = refused(
+        role_store::claim_with(
+            f.root(),
+            "dev",
+            &f.identity("session-a"),
+            None,
+            None,
+            &racing,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(*inserts.lock().unwrap(), 1);
+    // The raced add stands: linked by hand again, the far side's holder is the only one.
+    alias_from(&f, "other-repo").unwrap();
+    let who = f.who();
+    let sessions: Vec<&str> = who["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(sessions, ["far-session"], "{who}");
+}
+
+/// #36 r2: the link appears for the events read and vanishes again. On the unfixed
+/// two-statement read (component first, then events) this transport splits the read post,
+/// forwards the component half, adds the far-side link, then forwards the events half -- so
+/// ids {A} pair with the events of {A, far} -- and removes the link again just before the
+/// INSERT, whose guard then sees the component it expects and passes. The one-statement read
+/// (the component LEFT JOIN project_roles) is one snapshot: whichever side of the add it runs
+/// on, the ids and the events agree, and the removal before the INSERT refuses.
+struct AddVanish {
+    inner: Arc<SqliteTransport>,
+    root: PathBuf,
+    added: Mutex<bool>,
+    removed: Mutex<bool>,
+}
+
+fn half_post(req: &Value) -> Vec<u8> {
+    json!({"requests": [req.clone(), {"type": "close"}]})
+        .to_string()
+        .into_bytes()
+}
+
+impl Transport for AddVanish {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        if text.contains("INSERT OR IGNORE INTO project_roles") {
+            if !*self.removed.lock().unwrap() {
+                *self.removed.lock().unwrap() = true;
+                memory_store::alias_remove_with(
+                    &self.root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &plain_ledger(&self.inner),
+                )
+                .unwrap();
+            }
+            return self.inner.post(url, body, headers);
+        }
+        if !text.contains("WITH RECURSIVE") || !text.contains("project_roles") {
+            return self.inner.post(url, body, headers);
+        }
+        let mut added = self.added.lock().unwrap();
+        if *added {
+            return self.inner.post(url, body, headers);
+        }
+        let add = || {
+            memory_store::alias_add_with(
+                &self.root,
+                memory_store::AliasFrom::Project("old-repo".into()),
+                &plain_ledger(&self.inner),
+            )
+            .unwrap();
+        };
+        let value: Value = serde_json::from_slice(body).unwrap();
+        let requests = value["requests"].as_array().unwrap().clone();
+        if requests.len() >= 3 {
+            // The unfixed read: [component, events, close]. The component half forwards
+            // alone (the link still absent), the link lands, then the events half.
+            let first: Value =
+                serde_json::from_slice(&self.inner.post(url, &half_post(&requests[0]), headers)?)
+                    .unwrap();
+            add();
+            let second: Value =
+                serde_json::from_slice(&self.inner.post(url, &half_post(&requests[1]), headers)?)
+                    .unwrap();
+            *added = true;
+            let mut results = first["results"].as_array().unwrap().clone();
+            results.pop();
+            let mut tail = second["results"].as_array().unwrap().clone();
+            let close = tail.pop().unwrap();
+            results.push(tail.pop().unwrap());
+            results.push(close);
+            Ok(json!({"results": results}).to_string().into_bytes())
+        } else {
+            // The one-statement read: the link lands before the single snapshot.
+            add();
+            *added = true;
+            self.inner.post(url, body, headers)
+        }
+    }
+}
+
+/// #36 r2: ids {A} paired with the events of {A, far} let a claim take over a far-side
+/// stale lease through a guard that only ever saw {A}.
+#[test]
+fn a_link_that_appears_for_the_events_read_and_vanishes_again_never_pairs() {
+    let f = Fixture::new();
+    // A stale lease on the far side, unlinked: this project's component cannot see it.
+    f.query(&raw_insert(
+        "old-repo",
+        &json!({
+            "id": "57c4000000000001", "kind": "claim", "role": "dev",
+            "session": "gone-session", "host": "old-host",
+            "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+        }),
+    ))
+    .unwrap();
+    let before = f.events();
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(AddVanish {
+            inner: f.inner.clone(),
+            root: f.root().to_path_buf(),
+            added: Mutex::new(false),
+            removed: Mutex::new(false),
+        }),
+    )
+    .unwrap();
+    let (code, _) = refused(
+        role_store::claim_with(
+            f.root(),
+            "dev",
+            &f.identity("session-a"),
+            None,
+            None,
+            &ledger,
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(code, "reference_moved");
+    assert_eq!(f.events(), before, "nothing was written");
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        0,
+        "the link vanished again before the INSERT"
+    );
+}
+
+/// #36's one ungated write: the withdrawal of a claim this command has just written must land
+/// beside that claim in the same project whatever the component did meanwhile. The rival's
+/// claim lands just before ours is forwarded; the link is removed just before the withdrawal's
+/// INSERT; the withdrawal still lands. Every `dev` row lives in this project and the link's
+/// own reason (an `ops` card) on the far side, so the raced removal is legal: it separates
+/// nothing.
+#[test]
+fn a_lost_claim_withdrawal_lands_even_when_the_link_was_removed_after_the_claim() {
+    let f = Fixture::new();
+    let ops = define_card(&f, "ops");
+    let ops_id = ops["definition"]["definition_id"].as_str().unwrap();
+    f.query(&format!(
+        "UPDATE project_roles SET project = 'old-repo' WHERE id = '{ops_id}'"
+    ))
+    .unwrap();
+    alias_from(&f, "old-repo").unwrap();
+    define_card(&f, "dev");
+    let rival = json!({
+        "id": "57c3000000000001", "kind": "claim", "role": "dev",
+        "session": "earlier-session", "host": "other-host",
+        "recorded_at": (now_ns() - 2_000_000_000).to_string(),
+    });
+    let project = memory_store::project(f.root()).unwrap();
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let rival_project = project.clone();
+    let (racing, _inserts) = racing_inserts(
+        &f.inner,
+        Box::new(move |nth| match nth {
+            // The rival's claim lands just before ours is forwarded; its earlier recorded_at
+            // wins the fold either way.
+            1 => {
+                let insert = json!({
+                    "requests": [
+                        {"type":"execute","stmt":{"sql": raw_insert(&rival_project, &rival), "args":[]}},
+                        {"type":"close"}
+                    ]
+                })
+                .to_string();
+                inner
+                    .post("https://example.test", insert.as_bytes(), &[])
+                    .unwrap();
+            }
+            // The removal lands just before the withdrawal's INSERT: the link is gone, and
+            // the withdrawal is not gated on the component.
+            2 => {
+                memory_store::alias_remove_with(
+                    &root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &plain_ledger(&inner),
+                )
+                .unwrap();
+            }
+            _ => panic!("two role INSERTs only, saw {nth}"),
+        }),
+    );
+    match role_store::claim_with(
+        f.root(),
+        "dev",
+        &f.identity("session-late"),
+        None,
+        None,
+        &racing,
+    )
+    .unwrap_err()
+    {
+        LedgerError::Refused { code, message, .. } => {
+            assert_eq!(code, "role_held", "{message}");
+            let id = f
+                .events()
+                .iter()
+                .find(|e| e["kind"] == "claim" && e["session"] == "session-late")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                message.contains(&format!(
+                    "claim event {id} and its lost_claim release were written"
+                )),
+                "{message}"
+            );
+        }
+        other => panic!("expected role_held, got {other:?}"),
+    }
+    // The withdrawal really landed, in this project, beside the claim it withdraws.
+    let release = f
+        .query("SELECT project, body FROM project_roles")
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row[0]["value"].as_str().unwrap().to_string(),
+                serde_json::from_str::<Value>(row[1]["value"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .find(|(_, event)| event["why"] == "lost_claim")
+        .expect("the withdrawal landed");
+    assert_eq!(release.0, project);
+    assert_eq!(release.1["role"], "dev");
+    assert_eq!(release.1["session"], "session-late");
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        0,
+        "the removal landed"
+    );
+}
+
+/// #36's honest case: an intact link lets every verb work across it, the card and the lease
+/// rows living on the far side.
+#[test]
+fn an_intact_link_lets_every_role_verb_work_across_it() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    linked_far_side(&f, "old-repo");
+    // A define written across the intact link, into this project, with the card of `dev`
+    // living on the far side.
+    let out = define_card(&f, "ops");
+    assert_eq!(out["outcome"], "defined", "{out}");
+    let show = role_store::show_with(f.root(), Some("dev"), &f.ledger).unwrap();
+    assert_eq!(show["role"]["duties"], "a card", "{show}");
+    let out = f.assign("dev", "nuc", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "assigned", "{out}");
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    assert_eq!(out["lease"]["session"], "session-a", "{out}");
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["roles"], json!(["dev"]), "{renewed}");
+    release_own(&f, "dev", "session-a");
+    assert!(f.who()["holders"].as_array().unwrap().is_empty());
+    role_store::unassign_with(
+        f.root(),
+        "dev",
+        "nuc",
+        &f.identity("plain"),
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let out = undefine(&f, "dev", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "undefined", "{out}");
+}
+
+/// #36's other honest case: an unlinked project keeps working under the same guard.
+#[test]
+fn an_unlinked_project_still_works_under_the_write_guard() {
+    let f = Fixture::new();
+    define_card(&f, "dev");
+    let out = f.assign("dev", "nuc", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "assigned", "{out}");
+    let out = f.claim("dev", "session-a").unwrap();
+    assert_eq!(out["outcome"], "claimed", "{out}");
+    let renewed =
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap();
+    assert_eq!(renewed["roles"], json!(["dev"]), "{renewed}");
+    release_own(&f, "dev", "session-a");
+    role_store::unassign_with(
+        f.root(),
+        "dev",
+        "nuc",
+        &f.identity("plain"),
+        Some("human"),
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let out = undefine(&f, "dev", "plain", Some("human")).unwrap();
+    assert_eq!(out["outcome"], "undefined", "{out}");
+}
+
+/// Two stale leases of one session, both the renew loop's to write (#36 r2's defect-5 tests).
+fn two_stale_leases(f: &Fixture) {
+    for (id, role) in [("57d5e00000000001", "dev"), ("57d5e00000000002", "ops")] {
+        f.insert_event(&json!({
+            "id": id, "kind": "claim", "role": role,
+            "session": "session-a", "host": "old-host",
+            "recorded_at": (now_ns() - 45 * 60_000_000_000).to_string(),
+        }));
+    }
+}
+
+/// #36 r2: the renew of `dev` landed; the renew of `ops` never did. The error must name the
+/// renewal that was written and must not reach the CLI's "nothing was written" text.
+#[test]
+fn a_partial_renew_that_was_not_recorded_names_the_renewal_that_landed() {
+    let f = Fixture::new();
+    two_stale_leases(&f);
+    // Post 1 the read, 2 the renew of dev (lands), 3 the renew of ops: lost, never landing.
+    f.arm(3, Action::TimeoutOnly);
+    let error = message(
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap_err(),
+    );
+    assert!(error.contains("renew of dev WAS written"), "{error}");
+    assert!(error.contains("was not"), "{error}");
+    assert!(!error.contains("nothing was written"), "{error}");
+    assert_eq!(f.kinds(), ["claim", "claim", "renew"], "{:?}", f.events());
+}
+
+/// #36 r2: the renew of `ops` may or may not have landed. The error keeps that uncertainty
+/// and still names the renewal of `dev` that did land.
+#[test]
+fn a_partial_renew_with_an_unknown_outcome_keeps_it_uncertain() {
+    let f = Fixture::new();
+    two_stale_leases(&f);
+    // Posts 3 (the ops renew insert) and 4 (its read-back) both lost.
+    f.arm(3, Action::TimeoutOnly);
+    f.arm(4, Action::TimeoutOnly);
+    let error = message(
+        role_store::renew_with(f.root(), &f.identity("session-a"), None, &f.ledger).unwrap_err(),
+    );
+    assert!(error.contains("renew of dev WAS written"), "{error}");
+    assert!(
+        error.contains("may or may not have been written"),
+        "{error}"
+    );
+    assert!(!error.contains("nothing was written"), "{error}");
+    assert_eq!(f.kinds(), ["claim", "claim", "renew"], "{:?}", f.events());
+}
+
+/// #36 r2: the link moved after the first renewal. The refusal keeps its code (wake matches
+/// it) and names the renewal that landed before it.
+#[test]
+fn a_partial_renew_refused_for_a_moved_link_names_the_renewal_that_landed() {
+    let f = Fixture::new();
+    // The link's own reason (a web card) on the far side; every dev and ops row stays here,
+    // so the raced removal is legal.
+    let web = define_card(&f, "web");
+    let web_id = web["definition"]["definition_id"].as_str().unwrap();
+    f.query(&format!(
+        "UPDATE project_roles SET project = 'old-repo' WHERE id = '{web_id}'"
+    ))
+    .unwrap();
+    alias_from(&f, "old-repo").unwrap();
+    two_stale_leases(&f);
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let (racing, _inserts) = racing_inserts(
+        &f.inner,
+        Box::new(move |nth| match nth {
+            // The renew of dev: the link still stands.
+            1 => {}
+            // Just before the renew of ops: the link is gone.
+            2 => {
+                memory_store::alias_remove_with(
+                    &root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &plain_ledger(&inner),
+                )
+                .unwrap();
+            }
+            _ => panic!("two renew INSERTs only, saw {nth}"),
+        }),
+    );
+    match role_store::renew_with(f.root(), &f.identity("session-a"), None, &racing).unwrap_err() {
+        LedgerError::Refused {
+            code: "reference_moved",
+            message,
+            ..
+        } => {
+            assert!(message.contains("renew of dev WAS written"), "{message}");
+            assert!(!message.contains("nothing was written"), "{message}");
+            assert!(message.contains("run it again"), "{message}");
+        }
+        other => panic!("expected reference_moved, got {other:?}"),
+    }
+    // The web define (the link's reason), the two stale claims, and dev's renew: ops holds
+    // its stale claim unrenewed.
+    assert_eq!(
+        f.kinds(),
+        ["define", "claim", "claim", "renew"],
+        "{:?}",
+        f.events()
+    );
 }

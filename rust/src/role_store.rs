@@ -1,10 +1,12 @@
 //! Storage for `cort role`: append-only role events in the ledger's Turso database.
-//! Reads cover the project's alias component; writes go under the current project id and use
-//! the ledger's checked-write rule (insert by id, read the id back when the response is lost).
+//! Reads cover the project's alias component and return its project ids; writes go under the
+//! current project id, gated on that component (#36: the INSERT re-derives it and refuses when
+//! the member set changed since the read), and use the ledger's checked-write rule (insert by
+//! id, read the id back when the response is lost).
 
 use crate::memory_store::{
     execute_provisioned, outcome_unknown, pipeline_provisioned, project, Ledger, LedgerError,
-    COMPONENT,
+    COMPONENT, COMPONENT_CTE,
 };
 use crate::remote::{Cell, Stmt};
 use crate::role::{self, kind_name, Cast, Lease, LeaseState, Placement, RoleEvent, RoleEventKind};
@@ -63,20 +65,51 @@ impl Identity {
     }
 }
 
+/// The component and its role events in ONE statement (#36): the recursive component LEFT
+/// JOINs `project_roles`, so the ids and the events are one snapshot — a link that changes
+/// while this command runs can never pair the ids of one component with the events of
+/// another, whatever lands between two statements of a pipeline. A member without events
+/// appears with a NULL body and still names itself in the first column.
 pub(crate) fn read_stmt(project: &str) -> Stmt {
-    let sql = format!("SELECT project, body FROM project_roles WHERE project IN ({COMPONENT})");
+    let sql = format!(
+        "WITH RECURSIVE {COMPONENT_CTE} SELECT proj.p, r.body FROM proj \
+         LEFT JOIN project_roles r ON r.project = proj.p"
+    );
     Stmt::new(sql, vec![Cell::Text(project.into())])
+}
+
+/// The component's project ids alone (#36): one column, one row per member.
+pub(crate) fn component_stmt(project: &str) -> Stmt {
+    Stmt::new(COMPONENT.to_string(), vec![Cell::Text(project.into())])
+}
+
+pub(crate) fn parse_ids(rows: &[Vec<Cell>]) -> Result<Vec<String>, LedgerError> {
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(Cell::Text(id)) = row.first() else {
+            return Err(LedgerError::Message("invalid remote component row".into()));
+        };
+        ids.push(id.clone());
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 pub(crate) fn parse_rows(rows: &[Vec<Cell>]) -> Result<Vec<RoleEvent>, LedgerError> {
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(Cell::Text(body)) = row.get(1) else {
-            return Err(LedgerError::Message("invalid remote role row".into()));
-        };
-        let event = role::parse_event(body)
-            .map_err(|e| LedgerError::Message(format!("invalid remote role row: {e}")))?;
-        events.push(event);
+        match row.get(1) {
+            // A component member with no events: the NULL body names the member, not an
+            // event (#36's LEFT JOIN).
+            Some(Cell::Null) | None => continue,
+            Some(Cell::Text(body)) => {
+                let event = role::parse_event(body)
+                    .map_err(|e| LedgerError::Message(format!("invalid remote role row: {e}")))?;
+                events.push(event);
+            }
+            _ => return Err(LedgerError::Message("invalid remote role row".into())),
+        }
     }
     Ok(events)
 }
@@ -92,6 +125,38 @@ pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>
         .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
         .rows;
     parse_rows(rows)
+}
+
+/// Every role event of the component **and** the component's project ids, from ONE statement
+/// (#36): the read is the component LEFT JOIN `project_roles`, one snapshot, so the ids and
+/// the events can never disagree — a link that appears for the events half and vanishes again
+/// cannot pair ids {A} with the events of {A, far} the way two statements of one pipeline
+/// could.
+pub fn read_events_and_ids_with(
+    ledger: &Ledger,
+    project: &str,
+) -> Result<(Vec<RoleEvent>, Vec<String>), LedgerError> {
+    let results = pipeline_provisioned(ledger.db(), &[read_stmt(project)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
+        .rows;
+    let ids = parse_ids(rows)?;
+    let events = parse_rows(rows)?;
+    Ok((events, ids))
+}
+
+/// The component's project ids alone: the whole network read a plain `define` guards its
+/// INSERT against (#36) — it folds no events, so it reads none.
+fn read_component_with(ledger: &Ledger, project: &str) -> Result<Vec<String>, LedgerError> {
+    let results = pipeline_provisioned(ledger.db(), &[component_stmt(project)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote component result".into()))?
+        .rows;
+    parse_ids(rows)
 }
 
 /// One project whose roles name a session, with its coordinator lease snapshot.
@@ -183,11 +248,13 @@ pub fn session_matches(
     Ok((matches, unreadable))
 }
 
-/// The folded component and the fold's `now`.
-fn load(ledger: &Ledger, project: &str) -> Result<(Cast, i128), LedgerError> {
-    let events = read_events_with(ledger, project)?;
+/// The folded component, the fold's `now`, and the component's project ids as this read saw
+/// them (#36): every guarded write below compares those ids against the component at its own
+/// INSERT.
+fn load(ledger: &Ledger, project: &str) -> Result<(Cast, i128, Vec<String>), LedgerError> {
+    let (events, ids) = read_events_and_ids_with(ledger, project)?;
     let now = crate::remind_store::now_ns()?;
-    Ok((role::fold(events, now), now))
+    Ok((role::fold(events, now), now, ids))
 }
 
 pub(crate) fn new_event(
@@ -229,16 +296,52 @@ pub(crate) fn new_event(
     })
 }
 
-pub(crate) fn insert_stmt(project: &str, event: &RoleEvent) -> Result<Stmt, LedgerError> {
+/// #36's guarded INSERT statement, shared by `write_event` and `insert_stmt` (hook-sleep's end
+/// pipeline): the row lands only while the component of `project` has exactly `ids` as its
+/// members. Same member count and every member one of the read ids — the component at the
+/// write is exactly the one the decision was read from. The ids are bound as parameters,
+/// never spliced; the count is their own length.
+fn guarded_insert_sql(project: &str, id: &str, body: &str, ids: &[String]) -> (String, Vec<Cell>) {
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "WITH RECURSIVE {COMPONENT_CTE} INSERT OR IGNORE INTO project_roles \
+         (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM proj) = ? \
+         AND (SELECT COUNT(*) FROM proj WHERE p IN ({placeholders})) = {}",
+        ids.len()
+    );
+    let mut args = vec![
+        // The CTE's seed comes first in the SQL text, so it binds first.
+        Cell::Text(project.into()),
+        Cell::Text(project.into()),
+        Cell::Text(id.into()),
+        Cell::Text(body.into()),
+        Cell::Int(ids.len() as i64),
+    ];
+    args.extend(ids.iter().map(|id| Cell::Text(id.clone())));
+    (sql, args)
+}
+
+/// The end pipeline's role INSERT (#36 r2): `ids` from the same read that chose the writes —
+/// hook-sleep's own role read — gates the row, and a zero affected-row count means the
+/// release did not land.
+pub(crate) fn insert_stmt(
+    project: &str,
+    event: &RoleEvent,
+    ids: Option<&[String]>,
+) -> Result<Stmt, LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    Ok(Stmt::new(
-        INSERT,
-        vec![
-            Cell::Text(project.into()),
-            Cell::Text(event.id.clone()),
-            Cell::Text(body),
-        ],
-    ))
+    let (sql, args) = match ids {
+        None => (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        ),
+        Some(ids) => guarded_insert_sql(project, &event.id, &body, ids),
+    };
+    Ok(Stmt::new(sql, args))
 }
 
 pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
@@ -248,21 +351,61 @@ pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
     )
 }
 
-/// Insert one event by id. A lost response is settled by reading the id back: found means it
-/// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
-fn write_event(ledger: &Ledger, project: &str, event: &RoleEvent) -> Result<(), LedgerError> {
+/// Insert one event by id. `ids` is the component's project ids as the decision's read saw
+/// them (#36): the INSERT re-derives the current component inside the same statement and lets
+/// the row land only while it has exactly those members, so a project link another machine
+/// removed or added between the read and this write refuses here (`reference_moved`) instead
+/// of landing beside rows the decision can no longer reach. `None` is the one ungated write:
+/// a `lost_claim` withdrawal, which must always be able to land beside the claim this command
+/// has just written in the same project. Zero affected rows are told apart by reading the
+/// event id back — an id already in the table keeps today's message, an absent id is the
+/// refusal — and a lost response is still settled by reading the id back.
+fn write_event(
+    ledger: &Ledger,
+    project: &str,
+    event: &RoleEvent,
+    ids: Option<&[String]>,
+) -> Result<(), LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    let args = vec![
-        Cell::Text(project.into()),
-        Cell::Text(event.id.clone()),
-        Cell::Text(body),
-    ];
-    match execute_provisioned(ledger.db(), INSERT, args) {
-        Ok(result) if result.affected_row_count == 1 => Ok(()),
-        Ok(result) if result.affected_row_count == 0 => Err(LedgerError::Message(format!(
+    let already_exists = || {
+        LedgerError::Message(format!(
             "role event {} already exists; nothing was written",
             event.id
-        ))),
+        ))
+    };
+    let (sql, args) = match ids {
+        None => (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        ),
+        Some(ids) => guarded_insert_sql(project, &event.id, &body, ids),
+    };
+    match execute_provisioned(ledger.db(), &sql, args) {
+        Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 => {
+            if ids.is_none() {
+                return Err(already_exists());
+            }
+            match ledger.db().execute(
+                FIND,
+                vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
+            ) {
+                Ok(found) if !found.rows.is_empty() => Err(already_exists()),
+                Ok(_) => Err(LedgerError::Refused {
+                    code: "reference_moved",
+                    message: format!(
+                        "the project link changed while this command ran; role event {} was not written; run it again",
+                        event.id
+                    ),
+                    detail: json!({"event": event.id, "kind": kind_name(event.kind)}),
+                }),
+                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            }
+        }
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),
@@ -280,6 +423,21 @@ fn write_event(ledger: &Ledger, project: &str, event: &RoleEvent) -> Result<(), 
         },
         Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
     }
+}
+
+/// The refusal when the component this command read is not the one its caller's decision was
+/// read from (#36 r2): wake decides from its own cast, then claims or renews; a link that
+/// changed between the two reads must not let the write land on a component wake never saw.
+/// Nothing was written.
+fn component_moved(expected: Option<&[String]>, read: &[String]) -> Option<LedgerError> {
+    let expected = expected?;
+    (expected != read).then(|| {
+        LedgerError::Refused {
+            code: "reference_moved",
+            message: "the project link changed between the read that chose this action and this command's own read; nothing was written; run it again".into(),
+            detail: json!({"expected": expected, "read": read}),
+        }
+    })
 }
 
 /// §3's authority: only a session holding the live `coordinator` lease, or `--as human`
@@ -436,8 +594,8 @@ pub fn define_with(
     // #19 §2: an agent-proposal define is allowed only when the role is not yet defined, and the
     // store re-reads after writing, as claim does (§13.1).
     let agent = args.as_human.as_deref() == Some(role::AGENT_PROPOSAL);
-    if agent {
-        let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let ids = if agent {
+        let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
         if cast.definitions.contains_key(&args.role) {
             return Err(proposal_refused(
                 format!(
@@ -447,7 +605,12 @@ pub fn define_with(
                 json!({"role": args.role}),
             ));
         }
-    }
+        ids
+    } else {
+        // A plain define has no refusal logic to read events for, but #36's guard still needs
+        // the component: this one statement is its whole network read.
+        read_component_with(ledger, &project)?
+    };
     let mut event = new_event(RoleEventKind::Define, &args.role, harness)?;
     event.role = Some(args.role.clone());
     event.duties = args.duties;
@@ -464,12 +627,13 @@ pub fn define_with(
     event.priority = args.priority;
     event.quote = args.quote;
     event.as_human = args.as_human;
-    write_event(ledger, &project, &event)?;
+    write_event(ledger, &project, &event, Some(&ids))?;
     if agent {
         // A failed re-read is CommittedUnverified, never "not written"; a re-read whose winning
         // definition is not this event means a racing define landed first and the fold ignored
         // ours, so the answer names what stands.
-        let (cast, _) = load(ledger, &project).map_err(|e| committed_unverified(&event.id, e))?;
+        let (cast, _, _) =
+            load(ledger, &project).map_err(|e| committed_unverified(&event.id, e))?;
         let definition = cast
             .definitions
             .get(&args.role)
@@ -555,7 +719,7 @@ pub fn undefine_with(
         });
     }
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
     authority(&cast, &identity.session, as_human)?;
     if !cast.definitions.contains_key(role_name) {
         return Err(LedgerError::Refused {
@@ -599,7 +763,7 @@ pub fn undefine_with(
     if let Some(as_human) = as_human {
         event.as_human = Some(as_human.to_string());
     }
-    write_event(ledger, &project, &event)?;
+    write_event(ledger, &project, &event, Some(&ids))?;
     Ok(json!({"outcome": "undefined", "role": role_name, "event": event.id}))
 }
 
@@ -635,7 +799,7 @@ pub fn show_with(
         role::check_role_name(name)?;
     }
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project)?;
+    let (cast, _, _) = load(ledger, &project)?;
     match role_name {
         // #19 r2: the single-role form carries the same top-level `placements` array as the
         // list form (filtered to this role), so the lean `assigned` line can mark an
@@ -676,7 +840,7 @@ pub fn who(root: &Path) -> Result<Value, LedgerError> {
 
 pub fn who_with(root: &Path, ledger: &Ledger) -> Result<Value, LedgerError> {
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project)?;
+    let (cast, _, _) = load(ledger, &project)?;
     let holders: Vec<Value> = cast
         .leases
         .values()
@@ -711,9 +875,11 @@ fn placement_write(
         });
     }
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
     if as_human == Some(role::AGENT_PROPOSAL) {
-        return proposal_assign(ledger, &project, &cast, role_name, host, identity, harness);
+        return proposal_assign(
+            ledger, &project, &cast, &ids, role_name, host, identity, harness,
+        );
     }
     authority(&cast, &identity.session, as_human)?;
     let mut event = new_event(kind, &format!("{role_name}\0{host}"), harness)?;
@@ -723,7 +889,7 @@ fn placement_write(
     if let Some(as_human) = as_human {
         event.as_human = Some(as_human.to_string());
     }
-    write_event(ledger, &project, &event)?;
+    write_event(ledger, &project, &event, Some(&ids))?;
     let outcome = match kind {
         RoleEventKind::Assign => "assigned",
         _ => "unassigned",
@@ -741,6 +907,7 @@ fn proposal_assign(
     ledger: &Ledger,
     project: &str,
     cast: &Cast,
+    ids: &[String],
     role_name: &str,
     host: &str,
     identity: &Identity,
@@ -800,8 +967,8 @@ fn proposal_assign(
     event.host = Some(host.to_string());
     event.session = Some(identity.session.clone());
     event.as_human = Some(role::AGENT_PROPOSAL.to_string());
-    write_event(ledger, project, &event)?;
-    let (after, _) = load(ledger, project).map_err(|e| committed_unverified(&event.id, e))?;
+    write_event(ledger, project, &event, Some(ids))?;
+    let (after, _, _) = load(ledger, project).map_err(|e| committed_unverified(&event.id, e))?;
     let placement = Placement {
         role: role_name.to_string(),
         host: host.to_string(),
@@ -958,15 +1125,18 @@ pub(crate) fn build_release_event(
 }
 
 /// Append a `release` for `session`'s tenure in `role`, as a loser or a superseded holder does.
+/// `ids` is #36's component guard; a `lost_claim` withdrawal passes `None` (it must land
+/// beside the claim this command just wrote), every other release is gated.
 fn write_release(
     ledger: &Ledger,
     project: &str,
     role_name: &str,
     session: &str,
     why: &str,
+    ids: Option<&[String]>,
 ) -> Result<(), LedgerError> {
     let release = build_release_event(role_name, session, why, None)?;
-    write_event(ledger, project, &release)
+    write_event(ledger, project, &release, ids)
 }
 
 /// The claim `id` is in the table and nothing releases it: the error a failed loser release owes,
@@ -1083,9 +1253,29 @@ pub fn claim_with(
     harness: Option<String>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
+    claim_with_ids(root, role_name, identity, as_human, harness, ledger, None)
+}
+
+/// #36 r2: `expected` is the component a caller read before deciding (wake's own cast read,
+/// the same statement and trip); the claim's own read seeing different members means the link
+/// changed under that decision, and the claim refuses before writing anything. The CLI
+/// `cort role claim` passes `None`: its decision and its read are one request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn claim_with_ids(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+    expected: Option<&[String]>,
+) -> Result<Value, LedgerError> {
     role::check_role_name(role_name)?;
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    if let Some(moved) = component_moved(expected, &ids) {
+        return Err(moved);
+    }
     // §3: a session never holds two roles. A live lease on another role refuses the claim; a
     // stale one is ended first (a `release`, so the fold cannot hand it back on a later renew).
     let others: Vec<&Lease> = cast
@@ -1157,6 +1347,7 @@ pub fn claim_with(
             &stale.role,
             &identity.session,
             "superseded_by_claim",
+            Some(&ids),
         )
         .map_err(|e| after_releases(&released, &format!("the release of {}", stale.role), e))?;
         released.push(stale.role.clone());
@@ -1175,7 +1366,7 @@ pub fn claim_with(
     if let Some(as_human) = as_human {
         event.as_human = Some(as_human.to_string());
     }
-    write_event(ledger, &project, &event)
+    write_event(ledger, &project, &event, Some(&ids))
         .map_err(|e| after_releases(&released, &format!("the claim of {role_name}"), e))?;
     settle_claim(
         ledger, &project, role_name, identity, as_human, &event.id, takeover,
@@ -1200,7 +1391,8 @@ fn settle_claim(
     // it with a release and reports `role_held` (an agent-proposal claim reports
     // `role_proposal_refused`, #19 §13.2). The write is confirmed, so a re-read that fails is a
     // committed-but-unverified claim, never "nothing was written".
-    let (after, _) = load(ledger, project).map_err(|e| committed_unverified(event_id, e))?;
+    let (after, _, after_ids) =
+        load(ledger, project).map_err(|e| committed_unverified(event_id, e))?;
     let winner = held(&after, role_name).filter(|l| l.state != LeaseState::Released);
     match winner {
         Some(lease) if lease.session == identity.session => {
@@ -1214,10 +1406,16 @@ fn settle_claim(
                 .map(|l| (l.role.clone(), l.state))
                 .collect();
             if let Some((other, _)) = others.iter().find(|(_, s)| *s == LeaseState::Live) {
-                write_release(ledger, project, role_name, &identity.session, "lost_claim")
-                    .map_err(|e| {
-                        unreleased_claim(event_id, role_name, &identity.session, &e, true)
-                    })?;
+                // #36's ungated write: the withdrawal of the claim this command just wrote.
+                write_release(
+                    ledger,
+                    project,
+                    role_name,
+                    &identity.session,
+                    "lost_claim",
+                    None,
+                )
+                .map_err(|e| unreleased_claim(event_id, role_name, &identity.session, &e, true))?;
                 return Err(withdrawn(
                     if as_human == Some(role::AGENT_PROPOSAL) {
                         // #19 §13.2: a losing agent-proposal claim reports the proposal refusal,
@@ -1243,6 +1441,7 @@ fn settle_claim(
                     other,
                     &identity.session,
                     "superseded_by_claim",
+                    Some(&after_ids),
                 )
                 .map_err(|e| {
                     let earlier = if done.is_empty() {
@@ -1276,12 +1475,20 @@ fn settle_claim(
             Ok(out)
         }
         winner => {
-            write_release(ledger, project, role_name, &identity.session, "lost_claim").map_err(
-                |e| match winner {
-                    Some(_) => lost_claim_unreleased(event_id, role_name, &e),
-                    None => unreleased_claim(event_id, role_name, &identity.session, &e, false),
-                },
-            )?;
+            // #36's ungated write again: the withdrawal of the claim this command just wrote,
+            // whichever race it lost.
+            write_release(
+                ledger,
+                project,
+                role_name,
+                &identity.session,
+                "lost_claim",
+                None,
+            )
+            .map_err(|e| match winner {
+                Some(_) => lost_claim_unreleased(event_id, role_name, &e),
+                None => unreleased_claim(event_id, role_name, &identity.session, &e, false),
+            })?;
             Err(match winner {
                 Some(lease) => withdrawn(
                     if as_human == Some(role::AGENT_PROPOSAL) {
@@ -1369,7 +1576,7 @@ pub fn release_with(
         });
     }
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
     if target != identity.session {
         authority(&cast, &identity.session, as_human)?;
     }
@@ -1399,7 +1606,7 @@ pub fn release_with(
     if let Some(as_human) = as_human {
         event.as_human = Some(as_human.to_string());
     }
-    write_event(ledger, &project, &event)?;
+    write_event(ledger, &project, &event, Some(&ids))?;
     let mut out = json!({
         "outcome": "released",
         "role": role_name,
@@ -1420,6 +1627,37 @@ pub fn renew(
     renew_with(root, identity, harness, &Ledger::open()?)
 }
 
+/// A renew loop that already wrote some of its roles and then failed (#36 r2): the error must
+/// name the renewals that landed, keep an uncertain outcome uncertain, and never let a plain
+/// `NotRecorded`/`OutcomeUnknown` reach the CLI's "nothing was written" text. A refusal keeps
+/// its code (wake matches `reference_moved`); the uncertain and the not-written cases become
+/// messages that carry both halves.
+fn partial_renew_error(renewed: &[String], error: LedgerError) -> LedgerError {
+    if renewed.is_empty() {
+        return error;
+    }
+    let landed = renewed.join(", ");
+    match error {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => LedgerError::Refused {
+            code,
+            message: format!("{message}; the renew of {landed} WAS written before this failure"),
+            detail,
+        },
+        LedgerError::OutcomeUnknown { id, kind, .. } => LedgerError::Message(format!(
+            "the renew of {landed} WAS written; the renew after it (event {id}) may or may not \
+             have been written (outcome unknown, {kind:?}); run `cort role who` before re-running"
+        )),
+        other => LedgerError::Message(format!(
+            "the renew of {landed} WAS written; the renew after it was not ({other:?}); \
+             run `cort role renew` again"
+        )),
+    }
+}
+
 /// One renew event per role this session still holds — live, or stale because it sat idle past
 /// `stale-after` with nobody taking over (it is still the holder, so the renew revives the
 /// lease). A lease another session took over is never renewed. A session holding none is a
@@ -1430,8 +1668,23 @@ pub fn renew_with(
     harness: Option<String>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
+    renew_with_ids(root, identity, harness, ledger, None)
+}
+
+/// #36 r2: `expected` is the component a caller read before deciding, as in
+/// [`claim_with_ids`]; a renew whose own read sees different members refuses before writing.
+pub(crate) fn renew_with_ids(
+    root: &Path,
+    identity: &Identity,
+    harness: Option<String>,
+    ledger: &Ledger,
+    expected: Option<&[String]>,
+) -> Result<Value, LedgerError> {
     let project = project(root)?;
-    let (cast, _) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    if let Some(moved) = component_moved(expected, &ids) {
+        return Err(moved);
+    }
     // Only roles this session is the holder of (live or stale): the fold ignores a renew by
     // anyone else, so writing one would only look like a heartbeat.
     let standing = cast.held_by(&identity.session);
@@ -1447,7 +1700,8 @@ pub fn renew_with(
         event.host = Some(identity.host.clone());
         event.model = identity.model.clone();
         event.account = Some(identity.account.clone());
-        write_event(ledger, &project, &event)?;
+        write_event(ledger, &project, &event, Some(&ids))
+            .map_err(|error| partial_renew_error(&renewed, error))?;
         renewed.push(lease.role.clone());
     }
     if renewed.is_empty() {
