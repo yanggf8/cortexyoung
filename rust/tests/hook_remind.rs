@@ -831,6 +831,7 @@ fn not_a_return_prompts_never_spawn() {
         "[SYSTEM NOTIFICATION - NOT USER INPUT]",
         "/loop 5m x",
         "<cross-session-message from=\"uds:/x\">\nhi\n</cross-session-message>",
+        "<agent-message from=\"a1\">\n[Subagent hand-back] report\n</agent-message>",
     ] {
         let seen = on_prompt(&data, "s1", prompt, &mut spawns);
         assert!(

@@ -1474,7 +1474,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   it; every reader that prints the state reads the shared database.
 - **May be back.** While the snapshot says AFK, `hook-remind` (Claude Code and Codex; Kimi is not
   wired) looks at each prompt. One that starts with a machine-sent prefix (`[claudecat wake]`,
-  `[NUC wake]`, `<task-notification>`, `[SYSTEM NOTIFICATION`, `/loop`, `<cross-session-message`), or
+  `[NUC wake]`, `<task-notification>`, `[SYSTEM NOTIFICATION`, `/loop`, `<cross-session-message`, `<agent-message`), or
   that carries no text, is not a return. The first other prompt of an AFK period on this machine
   starts a detached `cort afk maybe-back --session <id> --prompt-sha256 <hash> --away-id <id>` -- the
   hash, never the text; not a verb to type -- and prints `the supervisor may be back (an unprefixed
