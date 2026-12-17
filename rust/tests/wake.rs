@@ -1010,6 +1010,8 @@ impl Bin {
             .env("CORT_MEMORY_DIR", &self.data)
             .env("CORT_CACHE_DIR", &self.cache)
             .env("CORT_MACHINE_ID", "wake-test")
+            // A fixed board name: a CI runner's host name can be too long to be one.
+            .env("AIB_NAME", "reader")
             .current_dir(&self.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
