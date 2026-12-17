@@ -5361,6 +5361,22 @@ pub struct AliasRow {
     pub machine: String,
 }
 
+/// The raw row count of each table the alias snapshot reads, over the component (#33): the
+/// conditional remove DELETE compares each one with what it sees when the statement runs, so a
+/// write that landed after this read leaves the edge untouched. `lifecycle` counts every raw
+/// row, including the ones the snapshot's decoding skips as undecodable.
+#[derive(Debug, Default)]
+struct AliasCounts {
+    aliases: u64,
+    bodies: u64,
+    questions: u64,
+    reminders: u64,
+    handoffs: u64,
+    roles: u64,
+    wake_checks: u64,
+    lifecycle: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AliasProject {
     pub project_id: String,
@@ -5385,6 +5401,7 @@ struct AliasSnapshot {
     /// decode is skipped here exactly as the folding read skips it.
     lifecycle: Vec<(String, crate::memory_lifecycle::LifecycleEvent)>,
     ids: Vec<String>,
+    counts: AliasCounts,
 }
 
 impl Ledger {
@@ -5535,6 +5552,18 @@ impl Ledger {
                 lifecycle.extend(events.into_iter().map(|event| (project.clone(), event)));
             }
         }
+        // The raw counts (#33), taken before any decoding above: the remove DELETE's guard
+        // compares them with what the server holds when the statement runs.
+        let counts = AliasCounts {
+            aliases: result(aliases_at)?.rows.len() as u64,
+            bodies: result(bodies_at)?.rows.len() as u64,
+            questions: result(questions_at)?.rows.len() as u64,
+            reminders: result(reminders_at)?.rows.len() as u64,
+            handoffs: result(handoffs_at)?.rows.len() as u64,
+            roles: result(roles_at)?.rows.len() as u64,
+            wake_checks: result(wake_checks_at)?.rows.len() as u64,
+            lifecycle: result(lifecycle_at)?.rows.len() as u64,
+        };
         Ok(AliasSnapshot {
             aliases,
             bodies,
@@ -5545,31 +5574,25 @@ impl Ledger {
             wake_checks,
             lifecycle,
             ids,
+            counts,
         })
     }
 
+    /// The alias add's write: `true` when this statement inserted the row, `false` when the
+    /// pair was already linked. The remove writes through [`Self::alias_remove_edge`] instead.
     fn alias_write(
         &self,
         sql: &str,
         old: &str,
         current: &str,
         args: Vec<Cell>,
-        present_after: bool,
         expected_count: u64,
     ) -> Result<bool, LedgerError> {
-        let pair_args = || {
-            vec![
-                Cell::Text(old.into()),
-                Cell::Text(current.into()),
-                Cell::Text(current.into()),
-                Cell::Text(old.into()),
-            ]
-        };
-        let pair_sql = "SELECT 1 FROM project_aliases WHERE (old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?)";
         match execute_provisioned(&self.db, sql, args) {
             Ok(result) if result.affected_row_count == expected_count => Ok(true),
-            Ok(result) if present_after && result.affected_row_count == 0 => {
-                match self.db.execute(pair_sql, pair_args()) {
+            // The guarded insert wrote nothing: already linked, or a race this answer cannot name.
+            Ok(result) if result.affected_row_count == 0 => {
+                match self.db.execute(PAIR_SQL, pair_args(old, current)) {
                     Ok(result) if !result.rows.is_empty() => Ok(false),
                     Ok(_) => Err(LedgerError::Message(
                         "alias is not linked or changed concurrently".into(),
@@ -5577,31 +5600,60 @@ impl Ledger {
                     Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
                 }
             }
-            // A remove whose count differs from the snapshot raced another machine's add or remove
-            // of one direction: the unlink succeeded if no row is left in either direction.
-            Ok(_) if !present_after => match self.db.execute(pair_sql, pair_args()) {
-                Ok(result) if result.rows.is_empty() => Ok(true),
-                Ok(_) => Err(LedgerError::Message(
-                    "alias is not linked or changed concurrently".into(),
-                )),
-                Err(error) => Err(LedgerError::OutcomeUnknown {
-                    id: old.into(),
-                    key: None,
-                    kind: error.kind,
-                }),
-            },
             Ok(_) => Err(LedgerError::Message(
                 "alias is not linked or changed concurrently".into(),
             )),
-            Err(error) if outcome_unknown(&error) => match self.db.execute(pair_sql, pair_args()) {
-                Ok(result) if result.rows.is_empty() != present_after => Ok(true),
-                Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
-                Err(_) => Err(LedgerError::OutcomeUnknown {
-                    id: old.into(),
-                    key: None,
-                    kind: error.kind,
-                }),
+            // A lost reply after the insert: the pair's presence is the one fact that settles it.
+            Err(error) if outcome_unknown(&error) => {
+                match self.db.execute(PAIR_SQL, pair_args(old, current)) {
+                    Ok(result) if !result.rows.is_empty() => Ok(true),
+                    Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                    Err(_) => Err(LedgerError::OutcomeUnknown {
+                        id: old.into(),
+                        key: None,
+                        kind: error.kind,
+                    }),
+                }
+            }
+            Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+        }
+    }
+
+    /// The conditional remove DELETE (#33): one statement that unlinks the pair only while
+    /// every table the snapshot reads holds, over the component, the raw row count the
+    /// snapshot saw, so a write that landed between the read and the statement leaves the edge
+    /// in place instead of splitting a live reference off the component. A count the snapshot
+    /// cannot explain, or a reply lost after the statement, still settles by the one fact that
+    /// decides the outcome: whether any row links the pair.
+    fn alias_remove_edge(
+        &self,
+        old: &str,
+        current: &str,
+        args: Vec<Cell>,
+        expected_count: u64,
+    ) -> Result<AliasEdge, LedgerError> {
+        match execute_provisioned(&self.db, &alias_remove_sql(), args) {
+            Ok(result) if result.affected_row_count == expected_count => Ok(AliasEdge::Gone),
+            // Nothing was deleted -- the guard refused, or the pair was already gone: the
+            // unlink is done exactly when no row is left in either direction.
+            Ok(_) => match self.db.execute(PAIR_SQL, pair_args(old, current)) {
+                Ok(result) if result.rows.is_empty() => Ok(AliasEdge::Gone),
+                Ok(_) => Ok(AliasEdge::StillLinked),
+                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
             },
+            // A lost reply after the DELETE may have committed: still success when the edge is
+            // gone, the ordinary unknown when it is not.
+            Err(error) if outcome_unknown(&error) => {
+                match self.db.execute(PAIR_SQL, pair_args(old, current)) {
+                    Ok(result) if result.rows.is_empty() => Ok(AliasEdge::Gone),
+                    Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                    Err(_) => Err(LedgerError::OutcomeUnknown {
+                        id: old.into(),
+                        key: None,
+                        kind: error.kind,
+                    }),
+                }
+            }
             Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
         }
     }
@@ -5611,6 +5663,60 @@ const ALIAS_INSERT: &str = "INSERT INTO project_aliases (old_project, new_projec
 const ALIAS_EMPTY: &str = "old project component has no memory, question or reminder rows and no role, handoff, wake check or lifecycle events; the URL may be wrong. Use --from-project with the id cort memory status printed before the rename";
 const ALIAS_COMPATIBILITY: &str =
     "Old binaries see only their own project id; cross-id corrections wait for them to upgrade.";
+/// Whether the two ids are linked, in either direction.
+const PAIR_SQL: &str = "SELECT 1 FROM project_aliases WHERE (old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?)";
+
+fn pair_args(old: &str, current: &str) -> Vec<Cell> {
+    vec![
+        Cell::Text(old.into()),
+        Cell::Text(current.into()),
+        Cell::Text(current.into()),
+        Cell::Text(old.into()),
+    ]
+}
+
+/// Whether `edge` is the `old`–`current` row, in either direction.
+fn alias_is_edge(edge: &AliasRow, old: &str, current: &str) -> bool {
+    (edge.old_project == old && edge.new_project == current)
+        || (edge.old_project == current && edge.new_project == old)
+}
+
+/// What the conditional alias-remove DELETE left behind (#33).
+#[derive(Debug, PartialEq, Eq)]
+enum AliasEdge {
+    /// No row links the two ids any more: this statement deleted it, another machine removed
+    /// it first, or a lost reply's DELETE committed -- the caller's goal holds either way.
+    Gone,
+    /// The statement deleted nothing and the pair is still linked: another machine wrote to
+    /// the linked projects between the caller's snapshot and the statement.
+    StillLinked,
+}
+
+/// The conditional remove DELETE (#33): one statement, over the same component CTE the
+/// snapshot read (`COMPONENT_CTE`, seeded with the current id), that unlinks the pair only
+/// while each table the snapshot reads holds, over that component, the raw row count the
+/// snapshot saw. The aliases count leaves the pair's own rows out, so the condition holds for
+/// both rows when the edge is stored in both directions and one pass removes the two; the
+/// lifecycle count is raw, including the rows the snapshot's decoding skips as undecodable.
+fn alias_remove_sql() -> String {
+    let mut sql = format!(
+        "WITH RECURSIVE {COMPONENT_CTE} DELETE FROM project_aliases WHERE ((old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?)) AND (SELECT COUNT(*) FROM project_aliases WHERE old_project IN (SELECT p FROM proj) AND NOT ((old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?))) = ?"
+    );
+    for table in [
+        "project_memory",
+        "project_questions",
+        "project_reminders",
+        "project_handoffs",
+        "project_roles",
+        "project_wake_checks",
+        "project_memory_lifecycle",
+    ] {
+        sql.push_str(&format!(
+            " AND (SELECT COUNT(*) FROM {table} WHERE project IN (SELECT p FROM proj)) = ?"
+        ));
+    }
+    sql
+}
 
 pub fn alias_add(root: &Path, from: AliasFrom) -> Result<AliasOutcome, LedgerError> {
     alias_add_with(root, from, &Ledger::open()?)
@@ -5679,7 +5785,7 @@ pub fn alias_add_with(
         Cell::Text(current.clone()),
         Cell::Text(old.clone()),
     ];
-    let inserted = ledger.alias_write(ALIAS_INSERT, &old, &current, args, true, 1)?;
+    let inserted = ledger.alias_write(ALIAS_INSERT, &old, &current, args, 1)?;
     Ok(AliasOutcome {
         outcome: if inserted { "linked" } else { "already_linked" },
         old_project: old,
@@ -5716,27 +5822,15 @@ pub fn alias_list_with(root: &Path, ledger: &Ledger) -> Result<AliasList, Ledger
     })
 }
 
-pub fn alias_remove_with(
-    root: &Path,
-    from: AliasFrom,
-    ledger: &Ledger,
-) -> Result<AliasOutcome, LedgerError> {
-    let current = project(root)?;
-    let old = from.id();
-    if old == global_project() || current == global_project() {
-        return Err(refuse_global_alias());
-    }
-    let snapshot = ledger.alias_snapshot(&current).map_err(not_recorded_read)?;
-    let is_edge = |edge: &AliasRow| {
-        (edge.old_project == old && edge.new_project == current)
-            || (edge.old_project == current && edge.new_project == old)
-    };
-    let edge_count = snapshot.aliases.iter().filter(|edge| is_edge(edge)).count();
-    if edge_count == 0 {
-        return Err(LedgerError::Message(
-            "alias is not linked directly to the current project".into(),
-        ));
-    }
+/// The ids and histories removing the `old`–`current` edge would split apart: components
+/// computed with the edge out, then every stored reference checked against the component of
+/// the row that names it. `alias remove`'s refusal list; each retry runs it again over a
+/// fresh snapshot (#33).
+fn alias_crossing(
+    snapshot: &AliasSnapshot,
+    old: &str,
+    current: &str,
+) -> Result<BTreeSet<String>, LedgerError> {
     let mut components = BTreeMap::new();
     for id in &snapshot.ids {
         if components.contains_key(id) {
@@ -5746,7 +5840,7 @@ pub fn alias_remove_with(
         loop {
             let before = reached.len();
             for other in &snapshot.aliases {
-                if is_edge(other) {
+                if alias_is_edge(other, old, current) {
                     continue;
                 }
                 if reached.contains(&other.old_project) || reached.contains(&other.new_project) {
@@ -5967,31 +6061,88 @@ pub fn alias_remove_with(
             }
         }
     }
-    if !crossing.is_empty() {
-        return Err(LedgerError::Message(format!(
-            "alias_in_use: removing the alias would separate referenced ids: {}",
-            crossing.into_iter().collect::<Vec<_>>().join(", ")
-        )));
+    Ok(crossing)
+}
+
+/// How many times `alias remove` may take a fresh snapshot after a concurrent write left the
+/// edge untouched (#33): the first attempt plus two retries.
+const ALIAS_REMOVE_ATTEMPTS: usize = 3;
+
+pub fn alias_remove_with(
+    root: &Path,
+    from: AliasFrom,
+    ledger: &Ledger,
+) -> Result<AliasOutcome, LedgerError> {
+    let current = project(root)?;
+    let old = from.id();
+    if old == global_project() || current == global_project() {
+        return Err(refuse_global_alias());
     }
-    ledger.alias_write(
-        "DELETE FROM project_aliases WHERE (old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?)",
-        &old,
-        &current,
-        vec![
-            Cell::Text(old.clone()),
-            Cell::Text(current.clone()),
-            Cell::Text(current.clone()),
-            Cell::Text(old.clone()),
-        ],
-        false,
-        edge_count as u64,
-    )?;
-    Ok(AliasOutcome {
-        outcome: "removed",
-        old_project: old,
-        current_project: current,
-        compatibility_note: None,
-    })
+    for attempt in 0..ALIAS_REMOVE_ATTEMPTS {
+        let snapshot = ledger.alias_snapshot(&current).map_err(not_recorded_read)?;
+        let edge_count = snapshot
+            .aliases
+            .iter()
+            .filter(|edge| alias_is_edge(edge, &old, &current))
+            .count();
+        if edge_count == 0 {
+            if attempt == 0 {
+                return Err(LedgerError::Message(
+                    "alias is not linked directly to the current project".into(),
+                ));
+            }
+            // The pair left between attempts: another machine removed it first.
+            return Ok(AliasOutcome {
+                outcome: "removed",
+                old_project: old,
+                current_project: current,
+                compatibility_note: None,
+            });
+        }
+        let crossing = alias_crossing(&snapshot, &old, &current)?;
+        if !crossing.is_empty() {
+            return Err(LedgerError::Message(format!(
+                "alias_in_use: removing the alias would separate referenced ids: {}",
+                crossing.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        // The unlink is conditional (#33): the statement deletes nothing unless every
+        // snapshot-read table still holds, over the component, the raw row count this
+        // snapshot saw, with the pair's own rows left out of the aliases count.
+        let mut args = vec![Cell::Text(current.clone())];
+        args.extend(pair_args(&old, &current));
+        args.extend(pair_args(&old, &current));
+        args.push(Cell::Int(
+            (snapshot.counts.aliases - edge_count as u64) as i64,
+        ));
+        for count in [
+            snapshot.counts.bodies,
+            snapshot.counts.questions,
+            snapshot.counts.reminders,
+            snapshot.counts.handoffs,
+            snapshot.counts.roles,
+            snapshot.counts.wake_checks,
+            snapshot.counts.lifecycle,
+        ] {
+            args.push(Cell::Int(count as i64));
+        }
+        match ledger.alias_remove_edge(&old, &current, args, edge_count as u64)? {
+            AliasEdge::Gone => {
+                return Ok(AliasOutcome {
+                    outcome: "removed",
+                    old_project: old,
+                    current_project: current,
+                    compatibility_note: None,
+                });
+            }
+            // A concurrent write left the edge: take a fresh snapshot and run the whole
+            // check again, so a write that now crosses the edge is refused as usual.
+            AliasEdge::StillLinked => {}
+        }
+    }
+    Err(LedgerError::Message(
+        "alias_changed: the linked projects were written to while removing; nothing was removed, run it again".into(),
+    ))
 }
 
 #[doc(hidden)]

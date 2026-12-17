@@ -694,7 +694,14 @@ an entry a newer machine already replaced, which later shows up as a conflict to
 joining that id and the current one, whichever way it was stored; it never deletes entries. It
 refuses (`alias_in_use`) when an entry's `--supersedes` or `resolve` target, or the question an
 answer or close event names (or the answer it replaces, or a duplicate's kept question), would end up on the
-other side. If a ledger read fails with `supersedes missing id`, the usual cause is a removed
+other side. The delete is one conditional statement: it unlinks only while the eight tables the
+removal read (`project_aliases`, `project_memory`, `project_questions`, `project_reminders`,
+`project_handoffs`, `project_roles`, `project_wake_checks`, `project_memory_lifecycle`) still
+hold the row counts that read saw, so a write another machine lands between the read and the
+delete cannot carry a reference across with it. A noticed write sends the whole check again over
+a fresh read, at most three attempts: a crossing found there is the normal `alias_in_use`
+refusal, and after the last attempt the answer is `alias_changed` -- nothing was removed, run it
+again. If a ledger read fails with `supersedes missing id`, the usual cause is a removed
 alias; adding it back repairs the read.
 
 ## Questions for the human

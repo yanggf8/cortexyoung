@@ -1700,6 +1700,332 @@ fn alias_repairs_missing_superseded_id_after_race() {
     assert_eq!(f.ledger.read(&current).unwrap().entries.len(), 2);
 }
 
+/// Another machine's plain connection to the same database: no faults, no bookkeeping.
+struct Plain(Arc<SqliteTransport>);
+
+impl Transport for Plain {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+/// The other machine's racing write, shared with the transport that runs it: called with the
+/// DELETE-post's 1-based ordinal just before the DELETE is forwarded (#33).
+type RacingWrite = Arc<Mutex<Box<dyn FnMut(usize) + Send + Sync>>>;
+
+/// Runs another machine's write just before each alias-removal DELETE is forwarded (#33): the
+/// write lands between this machine's snapshot read and its DELETE. `deletes` counts the
+/// DELETE-carrying posts, so a test can tell a guarded first attempt from a second one.
+struct Racing {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    deletes: Arc<Mutex<usize>>,
+}
+
+impl Transport for Racing {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("DELETE FROM project_aliases") {
+            let nth = {
+                let mut deletes = self.deletes.lock().unwrap();
+                *deletes += 1;
+                *deletes
+            };
+            (self.write.lock().unwrap())(nth);
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// A ledger over the fixture's database whose every alias-removal DELETE is preceded by
+/// `write`, called with the DELETE's 1-based ordinal. The DELETE-post count comes back.
+fn racing_ledger(
+    inner: &Arc<SqliteTransport>,
+    write: Box<dyn FnMut(usize) + Send + Sync>,
+) -> (Ledger, Arc<Mutex<usize>>) {
+    let deletes = Arc::new(Mutex::new(0));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Racing {
+            inner: inner.clone(),
+            write: Arc::new(Mutex::new(write)),
+            deletes: deletes.clone(),
+        }),
+    )
+    .unwrap();
+    (ledger, deletes)
+}
+
+/// #33: another machine's record between the remove's snapshot read and its DELETE. The old
+/// code sent the DELETE unconditionally: the unlink succeeded, the superseded id stayed on the
+/// far side, and the current project's ledger then failed every read with `supersedes missing id`.
+#[test]
+fn alias_remove_race_with_record_refuses_and_keeps_ledger_readable() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let current = f.project();
+    // E1, recorded through the real path, then living only under the old id.
+    let e1 = f.record("choice", "old", None).unwrap();
+    f.sql(&format!(
+        "UPDATE project_memory SET project = 'old' WHERE id = '{}'",
+        e1.id
+    ));
+    f.alias("old", &current);
+    assert_eq!(f.ledger.read(&current).unwrap().entries.len(), 1);
+    // The other machine's write: E2 under the current project, superseding E1, through the
+    // real record path on a second Ledger over the same database.
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let superseded = e1.id.clone();
+    let (racing, deletes) = racing_ledger(
+        &f.inner,
+        Box::new(move |nth| {
+            assert_eq!(nth, 1, "the write lands before the first DELETE only");
+            let second = Ledger::with_transport(
+                "https://example.test",
+                "test",
+                Box::new(Plain(inner.clone())),
+            )
+            .unwrap();
+            memory_store::record_with(
+                &root,
+                "choice",
+                "new",
+                Path::new("decision.md"),
+                1,
+                Some(&superseded),
+                &second,
+            )
+            .unwrap();
+        }),
+    );
+    let refused =
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &racing);
+    // With the edge intact E2's supersession still resolves through it.
+    let read = f.ledger.read(&current).expect("the ledger must still read");
+    assert_eq!(read.entries.len(), 2);
+    let message = match refused {
+        Err(LedgerError::Message(message)) => message,
+        other => panic!("expected alias_in_use, got {other:?}"),
+    };
+    assert!(message.starts_with("alias_in_use"), "{message}");
+    assert!(message.contains(&e1.id), "{message}");
+    assert_eq!(*deletes.lock().unwrap(), 1);
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        1
+    );
+}
+
+/// #33: a concurrent write that crosses nothing still guards the first DELETE off; the retry
+/// reads a fresh snapshot, finds no crossing, and the second DELETE removes the edge.
+#[test]
+fn alias_remove_unrelated_concurrent_write_succeeds_after_retry() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let current = f.project();
+    f.record("one", "A", None).unwrap();
+    f.insert("old", &old_entry("oldentry00", "other"));
+    f.alias("old", &current);
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let (racing, deletes) = racing_ledger(
+        &f.inner,
+        Box::new(move |nth| {
+            if nth > 1 {
+                return;
+            }
+            // An unrelated entry under the current project: a new key, no references.
+            let second = Ledger::with_transport(
+                "https://example.test",
+                "test",
+                Box::new(Plain(inner.clone())),
+            )
+            .unwrap();
+            memory_store::record_with(
+                &root,
+                "unrelated",
+                "elsewhere",
+                Path::new("decision.md"),
+                2,
+                None,
+                &second,
+            )
+            .unwrap();
+        }),
+    );
+    let removed =
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &racing)
+            .unwrap();
+    assert_eq!(removed.outcome, "removed");
+    // The guard refused the first DELETE; only the retry's landed.
+    assert_eq!(*deletes.lock().unwrap(), 2);
+    assert!(memory_store::alias_list_with(f.root(), &f.ledger)
+        .unwrap()
+        .aliases
+        .is_empty());
+    let entries = f.ledger.read(&current).unwrap().entries;
+    assert_eq!(entries.len(), 2);
+}
+
+/// #33: a write before every DELETE keeps the component from ever holding still; after the
+/// last attempt the remove answers `alias_changed`, the edge intact and the ledger readable.
+#[test]
+fn alias_remove_write_on_every_attempt_reports_alias_changed() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let current = f.project();
+    f.record("one", "A", None).unwrap();
+    f.insert("old", &old_entry("oldentry00", "other"));
+    f.alias("old", &current);
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let (racing, deletes) = racing_ledger(
+        &f.inner,
+        Box::new(move |nth| {
+            // A fresh unrelated entry per attempt: nothing ever crosses, but the row counts
+            // never match the snapshot the attempt read.
+            let second = Ledger::with_transport(
+                "https://example.test",
+                "test",
+                Box::new(Plain(inner.clone())),
+            )
+            .unwrap();
+            memory_store::record_with(
+                &root,
+                &format!("unrelated-{nth}"),
+                "elsewhere",
+                Path::new("decision.md"),
+                2,
+                None,
+                &second,
+            )
+            .unwrap();
+        }),
+    );
+    let refused = match memory_store::alias_remove_with(
+        f.root(),
+        AliasFrom::Project("old".into()),
+        &racing,
+    ) {
+        Err(LedgerError::Message(message)) => message,
+        other => panic!("expected alias_changed, got {other:?}"),
+    };
+    assert!(refused.starts_with("alias_changed"), "{refused}");
+    assert_eq!(*deletes.lock().unwrap(), 3);
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        1
+    );
+    // The edge is intact, so the current ledger still reads through it: `one` and the three
+    // writes under the current id, `oldentry00` under the old one.
+    assert_eq!(f.ledger.read(&current).unwrap().entries.len(), 5);
+}
+
+/// One raw statement through the fixture's database, as the other machine's racing write.
+fn raw(inner: &Arc<SqliteTransport>, sql: &str) {
+    let body =
+        json!({"requests":[{"type":"execute","stmt":{"sql":sql,"args":[]}},{"type":"close"}]})
+            .to_string();
+    let response = inner
+        .post("https://example.test", body.as_bytes(), &[])
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(value["results"][0]["type"], "ok", "{value}");
+}
+
+/// #33: a concurrent row in each table the snapshot reads -- every one but `project_aliases`
+/// itself -- guards the first DELETE off, and the retry removes the edge. The lifecycle row is
+/// deliberately undecodable: the guard counts raw rows, including the ones the snapshot's
+/// decoding skips.
+#[test]
+fn alias_remove_notices_a_concurrent_row_in_every_snapshot_table() {
+    use memory_store::AliasFrom;
+    let fresh: cort::memory::MemoryEntry = serde_json::from_value(
+        json!({"id":"fresh0000000001","key":"fresh","claim":"B","source":"decision.md","source_line":1,"source_sha256":"hash","recorded_at":"1"}),
+    )
+    .unwrap();
+    let quote = |body: String| body.replace('\'', "''");
+    let cases: [(&str, String); 7] = [
+        (
+            "project_memory",
+            quote(serde_json::to_string(&fresh).unwrap()),
+        ),
+        (
+            "project_questions",
+            quote(r#"{"id":"qq00000000001","kind":"unknown","recorded_at":"1"}"#.into()),
+        ),
+        (
+            "project_reminders",
+            quote(r#"{"id":"rr00000000001","kind":"unknown","recorded_at":"1"}"#.into()),
+        ),
+        (
+            "project_handoffs",
+            quote(r#"{"id":"hh00000000001","kind":"unknown","recorded_at":"1"}"#.into()),
+        ),
+        (
+            "project_roles",
+            quote(r#"{"id":"ro00000000001","kind":"unknown","recorded_at":"1"}"#.into()),
+        ),
+        (
+            "project_wake_checks",
+            quote(r#"{"id":"ww00000000001","kind":"unknown","recorded_at":"1"}"#.into()),
+        ),
+        // Undecodable on purpose: the snapshot skips it, the guard's raw count does not.
+        ("project_memory_lifecycle", "{not json".into()),
+    ];
+    for (table, body) in cases {
+        let f = Fixture::new();
+        let current = f.project();
+        f.record("one", "A", None).unwrap();
+        f.insert("old", &old_entry("oldentry00", "other"));
+        f.alias("old", &current);
+        let sql = format!("INSERT INTO {table} VALUES ('{current}', 'fresh0000000001', '{body}')");
+        let inner = f.inner.clone();
+        let (racing, deletes) = racing_ledger(
+            &f.inner,
+            Box::new(move |nth| {
+                if nth == 1 {
+                    raw(&inner, &sql);
+                }
+            }),
+        );
+        let removed =
+            memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &racing)
+                .unwrap_or_else(|error| panic!("{table}: {error:?}"));
+        assert_eq!(removed.outcome, "removed", "{table}");
+        // The guard refused the first DELETE; only the retry's landed.
+        assert_eq!(
+            *deletes.lock().unwrap(),
+            2,
+            "{table}: one guarded attempt, one landing"
+        );
+        assert!(
+            memory_store::alias_list_with(f.root(), &f.ledger)
+                .unwrap()
+                .aliases
+                .is_empty(),
+            "{table}"
+        );
+    }
+}
+
 #[test]
 fn supersedes_across_alias_requires_link() {
     let f = Fixture::new();
