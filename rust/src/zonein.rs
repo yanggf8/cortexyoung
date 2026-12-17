@@ -1178,7 +1178,7 @@ impl Drop for BoardCall {
 /// `To:` header.
 fn to_names(body: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut seen_header = false;
+    let mut first = true;
     for line in body
         .strip_prefix('\u{feff}')
         .unwrap_or(body)
@@ -1188,14 +1188,15 @@ fn to_names(body: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
+        let first_line = std::mem::replace(&mut first, false);
         let Some(rest) = line
             .get(..3)
             .filter(|head| head.eq_ignore_ascii_case("to:"))
             .and_then(|_| line.get(3..))
         else {
-            // An optional leading bare `Re #N` line (a reply) sits before the headers;
+            // One bare `Re #N` line (a reply) may open the body, before the headers;
             // anything else ends them.
-            let bare_re = !seen_header
+            let bare_re = first_line
                 && line
                     .strip_prefix("Re #")
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -1204,7 +1205,6 @@ fn to_names(body: &str) -> Vec<String> {
             }
             continue;
         };
-        seen_header = true;
         names.extend(
             rest.split(',')
                 .map(str::trim)

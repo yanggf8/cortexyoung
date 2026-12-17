@@ -1348,7 +1348,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   matched row is still used, with basis `claudecat registration, project not checked`. The
   `-f json` payload gains an additive `board` object (`names`, `basis`, `outcome`, `pending`,
   `to_you`, `incomplete`, and `conflict` candidates when any -- `pending` and `to_you` are null
-  without a complete read), and the usage row carries
+  unless `outcome` is `ok`, and a lower bound when `incomplete` is true), and the usage row carries
   `board_outcome`, `board_pending`, `board_new` for every source that made a call. The default
   follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
   parallelised fetches (the machine readings are in spec §4.2). The hook cuts the bound to the

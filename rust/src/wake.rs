@@ -3464,6 +3464,8 @@ fn wake(
     // at `MAX_SEEDED_LINES` (the uncapped `cort zonein` verb reads every one).
     if board.outcome != "skipped" {
         let mut board_texts: Vec<String> = match &handoff_view {
+            // `cort zonein` prints no handoff section, so nothing there is displayed.
+            _ if zonein_only => Vec::new(),
             HandoffView::Continuation { snap, .. } => {
                 snap.items.iter().map(|item| item.text.clone()).collect()
             }
@@ -4168,9 +4170,9 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "brief": brief,
     });
     // The additive `board` object (#32 §4): who read, on what basis, what came back, and
-    // the conflict candidates when the identity conflicted. Counts appear only on a
-    // complete read: every exit 3 is incomplete, and with no valid response at all the
-    // counts are null.
+    // the conflict candidates when the identity conflicted. Counts appear on `ok`
+    // only, beside `incomplete`, which says whether they are a lower bound; any other
+    // outcome has null counts.
     {
         let counted = view.board.outcome == "ok";
         out["board"] = json!({

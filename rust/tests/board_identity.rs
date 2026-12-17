@@ -399,7 +399,11 @@ fn a_leading_re_line_precedes_the_to_headers() {
     for id in 2..=6 {
         broadcasts.push(wire(id, "To: all\nbroadcast", 10_000 + id));
     }
-    let mut messages = vec![wire(1, "Re #1\nTo: cortred\nthe answer", 1_000)];
+    let mut messages = vec![
+        wire(1, "Re #1\nTo: cortred\nthe answer", 1_000),
+        // Only one reply line may open a body: this `To:` is text, not a header.
+        wire(9, "Re #1\nRe #2\nTo: cortred\nquoted", 900),
+    ];
     messages.extend(broadcasts);
     let run = run_exit0(&pending(
         json!([{"board": "ops", "receipt": 1, "pending": messages}]),

@@ -60,6 +60,8 @@ fn aliases_list(raw: &str) -> Option<String> {
         .iter()
         .map(|entry| entry.as_str())
         .collect::<Option<Vec<&str>>>()?;
+    // Checked one by one, before the join: an element holding a comma is not two names.
+    let names: Vec<&str> = names.into_iter().filter(|name| valid_name(name)).collect();
     Some(names.join(","))
 }
 
@@ -337,5 +339,18 @@ pub(crate) fn live_inputs(project_id: Option<&str>) -> ResolveInputs {
         host,
         project_id: project_id.map(str::to_string),
         rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_alias_holding_a_comma_is_not_two_names() {
+        assert_eq!(
+            aliases_list(r#"["al1","a,b","al2"]"#).as_deref(),
+            Some("al1,al2")
+        );
     }
 }
