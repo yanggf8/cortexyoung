@@ -1616,6 +1616,25 @@ fn not_a_return(text: &str) {
     );
 }
 
+/// Reconstructed 2026-12-18 from a `maybe_back` row's `prompt_sha256` (i514400RTX4060Ti, session
+/// 55e37152, 2026-12-17T16:43:58Z): the SHA-256 the hook stored matches this shape exactly and
+/// not the transcript's text, which adds an `Another Claude session sent a message:` line above
+/// it. A background subagent's hand-back as `UserPromptSubmit` sees it (#35).
+const SUBAGENT_HANDBACK: &str = "<agent-message from=\"ac91c751b0afaf95b\">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to.\n  # report\n</agent-message>";
+
+#[test]
+fn a_subagent_hand_back_is_not_a_return() {
+    not_a_return(SUBAGENT_HANDBACK);
+}
+
+#[test]
+fn typed_text_that_merely_mentions_an_agent_message_is_still_a_return() {
+    assert_eq!(
+        afk::return_kind("what does <agent-message> mean?"),
+        afk::PromptKind::Return
+    );
+}
+
 #[test]
 fn claudecat_wake_prefix_is_not_a_return() {
     not_a_return("[claudecat wake] new messages on the board");

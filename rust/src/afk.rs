@@ -24,13 +24,16 @@ pub fn is_prefixed(prompt: &str) -> bool {
 
 /// What the harness or another program sends as a prompt (§11, intercepted 2026-12-10/11):
 /// a background task notification (bare, or wrapped as a system notification), a
-/// `ScheduleWakeup` replay of its `/loop` line, and another session's `SendMessage`. With
+/// `ScheduleWakeup` replay of its `/loop` line, another session's `SendMessage`, and a
+/// background subagent's hand-back (`<agent-message`, reconstructed 2026-12-18 from a stored
+/// prompt hash, #35). With
 /// [`WAKE_PREFIXES`] these are never the supervisor. A cron firing carries no mark.
-pub const MACHINE_PREFIXES: [&str; 4] = [
+pub const MACHINE_PREFIXES: [&str; 5] = [
     "<task-notification>",
     "[SYSTEM NOTIFICATION",
     "/loop",
     "<cross-session-message",
+    "<agent-message",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

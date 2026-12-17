@@ -141,7 +141,11 @@ the same eight keys (`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `
 1. **Not a return** (each with a test whose text is an intercepted one): a `WAKE_PREFIXES` entry; a prompt whose
    text starts `<task-notification>`, or starts `[SYSTEM NOTIFICATION` (NUC's session receives the notification
    wrapped that way, with `<task-notification>` later in the text); a prompt starting `/loop` (a `ScheduleWakeup`
-   replay; the supervisor typing `/loop` is excluded too, a small cost); a prompt starting `<cross-session-message`.
+   replay; the supervisor typing `/loop` is excluded too, a small cost); a prompt starting `<cross-session-message`; a prompt starting `<agent-message` (#35).
+   Reconstructed 2026-12-18 from a stored `maybe_back` row (i514400RTX4060Ti, session 55e37152,
+   2026-12-17T16:43:58Z): its `prompt_sha256` equals the SHA-256 of `<agent-message from="<task id>">`, a
+   newline, the background subagent's `[Subagent hand-back] ...` body, a newline, `</agent-message>`, and not
+   that of the transcript's text, which carries an extra `Another Claude session sent a message:` line above it.
    Intercepted 2026-12-11 04:53 on mgpu (Claude Code 2.1.341, haiku, temp `--settings`):
    - A Stop hook block (`{"decision":"block","reason":...}`) makes the session continue but fires **no**
      `UserPromptSubmit`, only a second `Stop` with `stop_hook_active: true`. It never reaches `hook-remind` and
