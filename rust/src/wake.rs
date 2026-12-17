@@ -3260,23 +3260,23 @@ fn wake(
     };
 
     // #36 r2: a claim or renew refused because the component moved leaves this brief's cast
-    // stale — the role line, the usage row's resolution word and the local coordinator marker
-    // must not claim the role is held off it. The role is unknown for this brief; the lease
-    // line says to run `cort wake` again.
+    // stale. The role is unknown for this brief -- its line, the usage row's resolution, and
+    // the handoffs and checks picked by role -- and the lease line says to run `cort wake` again.
     let link_moved = matches!(step, LeaseStep::Refused(ref code) if code == "reference_moved");
     let how = if link_moved { "unknown" } else { how };
+    let role = if link_moved { None } else { role };
 
     // The coordinator lease as this hook just saw it, left locally for the prompt hook and
-    // recall, which read no roles (afk §4). A hand-run read-only wake writes nothing.
-    let coordinates = !link_moved
-        && (cast
-            .leases
-            .get(COORDINATOR)
-            .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
-            || (role.as_deref() == Some(COORDINATOR)
-                && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. })));
+    // recall, which read no roles (afk §4). A hand-run read-only wake writes nothing, and a
+    // moved component says nothing about the lease, so the marker stays as the last wake left it.
+    let coordinates = cast
+        .leases
+        .get(COORDINATOR)
+        .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
+        || (role.as_deref() == Some(COORDINATOR)
+            && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }));
     let ask_base = seed_base.as_ref().filter(|_| !read_only);
-    if let Some(base) = ask_base {
+    if let Some(base) = ask_base.filter(|_| !link_moved) {
         crate::afk_local::record_coordinator(base, &project, session, coordinates);
     }
 
@@ -3577,9 +3577,7 @@ fn wake(
     let view = View {
         session,
         host: &identity.host,
-        // #36 r2: never name the role after a reference_moved refusal — the cast under it is
-        // stale, so the brief says unknown instead.
-        role: (!link_moved).then_some(role.as_deref()).flatten(),
+        role: role.as_deref(),
         how,
         resolution: &resolution,
         step: &step,

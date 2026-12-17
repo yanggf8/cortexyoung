@@ -614,6 +614,7 @@ fn a_wake_claim_whose_own_read_sees_another_component_refuses_reference_moved() 
         a.duties = Some("build the thing".into());
     });
     f.assign_here("dev");
+    f.add_check("dev-only-check", "false", None, Some("dev"));
     far_ops_card(&f);
     let racing = add_before_second_read(&f);
     let result = wake::run_with(
@@ -629,6 +630,11 @@ fn a_wake_claim_whose_own_read_sees_another_component_refuses_reference_moved() 
     assert!(
         text(&result).contains("lease: refused (reference_moved"),
         "{}",
+        text(&result)
+    );
+    assert!(
+        !text(&result).contains("\nchecks:") && text(&result).contains("\nrole: unknown\n"),
+        "the role is unknown, so its checks are not this brief's: {}",
         text(&result)
     );
     assert_eq!(f.count("claim"), 0, "no claim landed: {:?}", f.events());
@@ -669,10 +675,10 @@ fn a_wake_renew_whose_own_read_sees_another_component_refuses_reference_moved() 
 }
 
 /// #36 r2: after a reference_moved refusal the brief treats the role as unknown -- the role
-/// line, the usage row's resolution word and the local coordinator marker never claim the
-/// role is held off the stale cast -- and says to run `cort wake` again.
+/// line and the usage row's resolution word never claim the role is held off the stale cast,
+/// and the local coordinator marker is left as it was -- and says to run `cort wake` again.
 #[test]
-fn a_reference_moved_refusal_leaves_the_role_unknown_and_writes_no_coordinator_marker() {
+fn a_reference_moved_refusal_leaves_the_role_unknown_and_the_coordinator_marker_alone() {
     fn skipped_sides() -> cort::zonein::SideReads {
         cort::zonein::SideReads::Provided(
             cort::zonein::ScanInput::default(),
@@ -723,8 +729,8 @@ fn a_reference_moved_refusal_leaves_the_role_unknown_and_writes_no_coordinator_m
     assert!(t.contains("lease: refused (reference_moved"), "{t}");
     assert!(t.contains("run `cort wake` again"), "{t}");
     assert!(
-        !cort::afk_local::holds_coordinator_anywhere(base.path(), "session-1"),
-        "the stale cast must not keep the marker"
+        cort::afk_local::holds_coordinator_anywhere(base.path(), "session-1"),
+        "nothing was written, so the marker the last good wake left stays"
     );
     assert_eq!(f.count("renew"), 0, "no renew landed: {:?}", f.events());
 }

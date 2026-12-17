@@ -1043,9 +1043,9 @@ ungated write is a `lost_claim` withdrawal, which must always land beside the cl
 `hook-wake` reads the ids with its own cast (the same statement and trip) and hands them to the
 claim or renew it makes: when the claim's own read sees different members it refuses the same
 way, the brief prints `role: unknown` with `lease: refused (reference_moved; …; run cort wake
-again)`, the usage row's resolution says `unknown`, and the local coordinator marker is not
-written off the stale cast. `hook-sleep` guards its release INSERTs with the component of its
-own role read: a refused release counts as not released — never `released` or `slept` for that
+again)`, the usage row's resolution says `unknown`, its
+role-bound handoffs and checks are left out, and the local coordinator marker stays as the last
+wake left it. `hook-sleep` guards its release INSERTs with the component of its own role read: a refused release counts as not released — never `released` or `slept` for that
 role — while its handoff writes, single pipeline, lost-reply settlement, exit 0 and `{}`
 stdout stay as they were.
 
