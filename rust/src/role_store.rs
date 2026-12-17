@@ -65,8 +65,16 @@ impl Identity {
     }
 }
 
+/// The component and its role events in ONE statement (#36): the recursive component LEFT
+/// JOINs `project_roles`, so the ids and the events are one snapshot — a link that changes
+/// while this command runs can never pair the ids of one component with the events of
+/// another, whatever lands between two statements of a pipeline. A member without events
+/// appears with a NULL body and still names itself in the first column.
 pub(crate) fn read_stmt(project: &str) -> Stmt {
-    let sql = format!("SELECT project, body FROM project_roles WHERE project IN ({COMPONENT})");
+    let sql = format!(
+        "WITH RECURSIVE {COMPONENT_CTE} SELECT proj.p, r.body FROM proj \
+         LEFT JOIN project_roles r ON r.project = proj.p"
+    );
     Stmt::new(sql, vec![Cell::Text(project.into())])
 }
 
@@ -75,7 +83,7 @@ pub(crate) fn component_stmt(project: &str) -> Stmt {
     Stmt::new(COMPONENT.to_string(), vec![Cell::Text(project.into())])
 }
 
-fn parse_ids(rows: &[Vec<Cell>]) -> Result<Vec<String>, LedgerError> {
+pub(crate) fn parse_ids(rows: &[Vec<Cell>]) -> Result<Vec<String>, LedgerError> {
     let mut ids = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(Cell::Text(id)) = row.first() else {
@@ -91,12 +99,17 @@ fn parse_ids(rows: &[Vec<Cell>]) -> Result<Vec<String>, LedgerError> {
 pub(crate) fn parse_rows(rows: &[Vec<Cell>]) -> Result<Vec<RoleEvent>, LedgerError> {
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(Cell::Text(body)) = row.get(1) else {
-            return Err(LedgerError::Message("invalid remote role row".into()));
-        };
-        let event = role::parse_event(body)
-            .map_err(|e| LedgerError::Message(format!("invalid remote role row: {e}")))?;
-        events.push(event);
+        match row.get(1) {
+            // A component member with no events: the NULL body names the member, not an
+            // event (#36's LEFT JOIN).
+            Some(Cell::Null) | None => continue,
+            Some(Cell::Text(body)) => {
+                let event = role::parse_event(body)
+                    .map_err(|e| LedgerError::Message(format!("invalid remote role row: {e}")))?;
+                events.push(event);
+            }
+            _ => return Err(LedgerError::Message("invalid remote role row".into())),
+        }
     }
     Ok(events)
 }
@@ -114,23 +127,23 @@ pub fn read_events_with(ledger: &Ledger, project: &str) -> Result<Vec<RoleEvent>
     parse_rows(rows)
 }
 
-/// Every role event of the component **and** the component's project ids, in ONE pipeline, so
-/// the ids cost no extra trip (#36). The component statement runs BEFORE the events statement:
-/// a link that changes between the two then pairs the ids (read before the change) with events
-/// read after it, and the INSERT's component guard refuses that mismatched pair; with the
-/// statements reversed, a removal in the same gap would pair fresh ids with the shrunken
-/// component's events and the guard would pass on a decision the ids never vouched for.
+/// Every role event of the component **and** the component's project ids, from ONE statement
+/// (#36): the read is the component LEFT JOIN `project_roles`, one snapshot, so the ids and
+/// the events can never disagree — a link that appears for the events half and vanishes again
+/// cannot pair ids {A} with the events of {A, far} the way two statements of one pipeline
+/// could.
 pub fn read_events_and_ids_with(
     ledger: &Ledger,
     project: &str,
 ) -> Result<(Vec<RoleEvent>, Vec<String>), LedgerError> {
-    let results = pipeline_provisioned(ledger.db(), &[component_stmt(project), read_stmt(project)])
+    let results = pipeline_provisioned(ledger.db(), &[read_stmt(project)])
         .map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != 2 {
-        return Err(LedgerError::Message("missing remote role result".into()));
-    }
-    let ids = parse_ids(&results[0].rows)?;
-    let events = parse_rows(&results[1].rows)?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote role result".into()))?
+        .rows;
+    let ids = parse_ids(rows)?;
+    let events = parse_rows(rows)?;
     Ok((events, ids))
 }
 
@@ -283,16 +296,52 @@ pub(crate) fn new_event(
     })
 }
 
-pub(crate) fn insert_stmt(project: &str, event: &RoleEvent) -> Result<Stmt, LedgerError> {
+/// #36's guarded INSERT statement, shared by `write_event` and `insert_stmt` (hook-sleep's end
+/// pipeline): the row lands only while the component of `project` has exactly `ids` as its
+/// members. Same member count and every member one of the read ids — the component at the
+/// write is exactly the one the decision was read from. The ids are bound as parameters,
+/// never spliced; the count is their own length.
+fn guarded_insert_sql(project: &str, id: &str, body: &str, ids: &[String]) -> (String, Vec<Cell>) {
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "WITH RECURSIVE {COMPONENT_CTE} INSERT OR IGNORE INTO project_roles \
+         (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM proj) = ? \
+         AND (SELECT COUNT(*) FROM proj WHERE p IN ({placeholders})) = {}",
+        ids.len()
+    );
+    let mut args = vec![
+        // The CTE's seed comes first in the SQL text, so it binds first.
+        Cell::Text(project.into()),
+        Cell::Text(project.into()),
+        Cell::Text(id.into()),
+        Cell::Text(body.into()),
+        Cell::Int(ids.len() as i64),
+    ];
+    args.extend(ids.iter().map(|id| Cell::Text(id.clone())));
+    (sql, args)
+}
+
+/// The end pipeline's role INSERT (#36 r2): `ids` from the same read that chose the writes —
+/// hook-sleep's own role read — gates the row, and a zero affected-row count means the
+/// release did not land.
+pub(crate) fn insert_stmt(
+    project: &str,
+    event: &RoleEvent,
+    ids: Option<&[String]>,
+) -> Result<Stmt, LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    Ok(Stmt::new(
-        INSERT,
-        vec![
-            Cell::Text(project.into()),
-            Cell::Text(event.id.clone()),
-            Cell::Text(body),
-        ],
-    ))
+    let (sql, args) = match ids {
+        None => (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        ),
+        Some(ids) => guarded_insert_sql(project, &event.id, &body, ids),
+    };
+    Ok(Stmt::new(sql, args))
 }
 
 pub(crate) fn find_stmt(project: &str, id: &str) -> Stmt {
@@ -333,28 +382,7 @@ fn write_event(
                 Cell::Text(body),
             ],
         ),
-        Some(ids) => {
-            // Same member count and every member one of the read ids: the component at the
-            // write is exactly the one the decision was read from. The ids are bound as
-            // parameters, never spliced; the count is their own length.
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            let sql = format!(
-                "WITH RECURSIVE {COMPONENT_CTE} INSERT OR IGNORE INTO project_roles \
-                 (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM proj) = ? \
-                 AND (SELECT COUNT(*) FROM proj WHERE p IN ({placeholders})) = {}",
-                ids.len()
-            );
-            let mut args = vec![
-                // The CTE's seed comes first in the SQL text, so it binds first.
-                Cell::Text(project.into()),
-                Cell::Text(project.into()),
-                Cell::Text(event.id.clone()),
-                Cell::Text(body),
-                Cell::Int(ids.len() as i64),
-            ];
-            args.extend(ids.iter().map(|id| Cell::Text(id.clone())));
-            (sql, args)
-        }
+        Some(ids) => guarded_insert_sql(project, &event.id, &body, ids),
     };
     match execute_provisioned(ledger.db(), &sql, args) {
         Ok(result) if result.affected_row_count == 1 => Ok(()),
@@ -395,6 +423,21 @@ fn write_event(
         },
         Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
     }
+}
+
+/// The refusal when the component this command read is not the one its caller's decision was
+/// read from (#36 r2): wake decides from its own cast, then claims or renews; a link that
+/// changed between the two reads must not let the write land on a component wake never saw.
+/// Nothing was written.
+fn component_moved(expected: Option<&[String]>, read: &[String]) -> Option<LedgerError> {
+    let expected = expected?;
+    (expected != read).then(|| {
+        LedgerError::Refused {
+            code: "reference_moved",
+            message: "the project link changed between the read that chose this action and this command's own read; nothing was written; run it again".into(),
+            detail: json!({"expected": expected, "read": read}),
+        }
+    })
 }
 
 /// §3's authority: only a session holding the live `coordinator` lease, or `--as human`
@@ -1210,9 +1253,29 @@ pub fn claim_with(
     harness: Option<String>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
+    claim_with_ids(root, role_name, identity, as_human, harness, ledger, None)
+}
+
+/// #36 r2: `expected` is the component a caller read before deciding (wake's own cast read,
+/// the same statement and trip); the claim's own read seeing different members means the link
+/// changed under that decision, and the claim refuses before writing anything. The CLI
+/// `cort role claim` passes `None`: its decision and its read are one request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn claim_with_ids(
+    root: &Path,
+    role_name: &str,
+    identity: &Identity,
+    as_human: Option<&str>,
+    harness: Option<String>,
+    ledger: &Ledger,
+    expected: Option<&[String]>,
+) -> Result<Value, LedgerError> {
     role::check_role_name(role_name)?;
     let project = project(root)?;
     let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    if let Some(moved) = component_moved(expected, &ids) {
+        return Err(moved);
+    }
     // §3: a session never holds two roles. A live lease on another role refuses the claim; a
     // stale one is ended first (a `release`, so the fold cannot hand it back on a later renew).
     let others: Vec<&Lease> = cast
@@ -1564,6 +1627,37 @@ pub fn renew(
     renew_with(root, identity, harness, &Ledger::open()?)
 }
 
+/// A renew loop that already wrote some of its roles and then failed (#36 r2): the error must
+/// name the renewals that landed, keep an uncertain outcome uncertain, and never let a plain
+/// `NotRecorded`/`OutcomeUnknown` reach the CLI's "nothing was written" text. A refusal keeps
+/// its code (wake matches `reference_moved`); the uncertain and the not-written cases become
+/// messages that carry both halves.
+fn partial_renew_error(renewed: &[String], error: LedgerError) -> LedgerError {
+    if renewed.is_empty() {
+        return error;
+    }
+    let landed = renewed.join(", ");
+    match error {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => LedgerError::Refused {
+            code,
+            message: format!("{message}; the renew of {landed} WAS written before this failure"),
+            detail,
+        },
+        LedgerError::OutcomeUnknown { id, kind, .. } => LedgerError::Message(format!(
+            "the renew of {landed} WAS written; the renew after it (event {id}) may or may not \
+             have been written (outcome unknown, {kind:?}); run `cort role who` before re-running"
+        )),
+        other => LedgerError::Message(format!(
+            "the renew of {landed} WAS written; the renew after it was not ({other:?}); \
+             run `cort role renew` again"
+        )),
+    }
+}
+
 /// One renew event per role this session still holds — live, or stale because it sat idle past
 /// `stale-after` with nobody taking over (it is still the holder, so the renew revives the
 /// lease). A lease another session took over is never renewed. A session holding none is a
@@ -1574,8 +1668,23 @@ pub fn renew_with(
     harness: Option<String>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
+    renew_with_ids(root, identity, harness, ledger, None)
+}
+
+/// #36 r2: `expected` is the component a caller read before deciding, as in
+/// [`claim_with_ids`]; a renew whose own read sees different members refuses before writing.
+pub(crate) fn renew_with_ids(
+    root: &Path,
+    identity: &Identity,
+    harness: Option<String>,
+    ledger: &Ledger,
+    expected: Option<&[String]>,
+) -> Result<Value, LedgerError> {
     let project = project(root)?;
     let (cast, _, ids) = load(ledger, &project).map_err(crate::remind_store::not_recorded)?;
+    if let Some(moved) = component_moved(expected, &ids) {
+        return Err(moved);
+    }
     // Only roles this session is the holder of (live or stale): the fold ignores a renew by
     // anyone else, so writing one would only look like a heartbeat.
     let standing = cast.held_by(&identity.session);
@@ -1591,25 +1700,8 @@ pub fn renew_with(
         event.host = Some(identity.host.clone());
         event.model = identity.model.clone();
         event.account = Some(identity.account.clone());
-        write_event(ledger, &project, &event, Some(&ids)).map_err(|error| {
-            // The refusal's "nothing was written" must not swallow the renews of this same
-            // loop that landed before it (#36).
-            match error {
-                LedgerError::Refused {
-                    code: "reference_moved",
-                    message,
-                    detail,
-                } if !renewed.is_empty() => LedgerError::Refused {
-                    code: "reference_moved",
-                    message: format!(
-                        "{message}; the renew of {} WAS written before the refusal",
-                        renewed.join(", ")
-                    ),
-                    detail,
-                },
-                other => other,
-            }
-        })?;
+        write_event(ledger, &project, &event, Some(&ids))
+            .map_err(|error| partial_renew_error(&renewed, error))?;
         renewed.push(lease.role.clone());
     }
     if renewed.is_empty() {

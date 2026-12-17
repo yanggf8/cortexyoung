@@ -1998,18 +1998,22 @@ pub(crate) enum EndWrite<'a> {
 
 /// Execute `ops` in ONE pipeline, checking each statement individually and settling any lost
 /// answer (`outcome_unknown`) with one read-back `FIND` pipeline across the uncertain ids.
-/// Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if committed,
-/// `Some(false)` if confirmed not written, or `None` if still unknown after settlement.
+/// `component` is #36 r2's guard for the role releases, from the same read that chose the
+/// writes: a release whose INSERT the guard refused (zero affected rows) counts as not
+/// released. Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if
+/// committed, `Some(false)` if confirmed not written, or `None` if still unknown after
+/// settlement.
 pub(crate) fn write_end_pipeline(
     ledger: &Ledger,
     project: &str,
+    component: &[String],
     ops: &[EndWrite<'_>],
 ) -> Result<(Vec<Option<bool>>, Option<ErrorKind>), LedgerError> {
     let mut stmts = Vec::with_capacity(ops.len());
     for op in ops {
         stmts.push(match op {
             EndWrite::Handoff(ev) => handoff_store::insert_stmt(project, ev)?,
-            EndWrite::Role(ev) => role_store::insert_stmt(project, ev)?,
+            EndWrite::Role(ev) => role_store::insert_stmt(project, ev, Some(component))?,
         });
     }
     let mut landed = vec![None; ops.len()];
@@ -2194,6 +2198,7 @@ fn run_snap_core(
         ));
     }
     let role_events = role_store::parse_rows(&results[0].rows)?;
+    let component = role_store::parse_ids(&results[0].rows)?;
     let handoff_events = handoff_store::parse_rows(&results[1].rows)?;
     let now = crate::remind_store::now_ns()?;
     let cast = role::fold(role_events, now);
@@ -2298,7 +2303,7 @@ fn run_snap_core(
     let snap_count = snap_events.len();
     let mut ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
     ops.extend(seed_events.iter().map(EndWrite::Handoff));
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             return if joined {
@@ -2459,6 +2464,10 @@ fn run_sleep_core(
         ));
     }
     let role_events = role_store::parse_rows(&results[0].rows)?;
+    // #36 r2: the component of this very read gates the release INSERTs below — a link
+    // removed between the read and the pipeline leaves the lease standing and the outcome
+    // never says `released` or `slept` for it.
+    let component = role_store::parse_ids(&results[0].rows)?;
     let handoff_events = handoff_store::parse_rows(&results[1].rows)?;
     let now = crate::remind_store::now_ns()?;
     let cast = role::fold(role_events, now);
@@ -2725,7 +2734,7 @@ fn run_sleep_core(
         });
     }
 
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             remove_seed_file();
@@ -3127,6 +3136,10 @@ fn wake(
         }
     }
     let role_events = role_store::parse_rows(&required[0].rows)?;
+    // #36 r2: the component ids of the very cast this brief decides from, out of the same
+    // statement and trip — the claim or renew below refuses when its own read sees different
+    // members, so the write can never land on a component this brief never saw.
+    let role_ids = role_store::parse_ids(&required[0].rows)?;
     let handoff_events = handoff_store::parse_rows(&required[1].rows)?;
     let check_events = wake_check_store::parse_rows(&required[2].rows)?;
 
@@ -3202,20 +3215,22 @@ fn wake(
     } else {
         match (&role, &continuing) {
             (None, _) => LeaseStep::Nothing,
-            (Some(_), Some(_)) => match role_store::renew_with(root, &identity, None, ledger) {
-                Ok(outcome) if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
-                Ok(_) => LeaseStep::Nothing,
-                // #36: the component changed under the renew; nothing was written and a
-                // re-run settles it. One lease line -- never a renewed lease, and never a
-                // broken brief.
-                Err(LedgerError::Refused {
-                    code: "reference_moved",
-                    ..
-                }) => LeaseStep::Refused("reference_moved".into()),
-                Err(error) => return Err(error),
-            },
+            (Some(_), Some(_)) => {
+                match role_store::renew_with_ids(root, &identity, None, ledger, Some(&role_ids)) {
+                    Ok(outcome) if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
+                    Ok(_) => LeaseStep::Nothing,
+                    // #36: the component changed under the renew; nothing was written and a
+                    // re-run settles it. One lease line -- never a renewed lease, and never a
+                    // broken brief.
+                    Err(LedgerError::Refused {
+                        code: "reference_moved",
+                        ..
+                    }) => LeaseStep::Refused("reference_moved".into()),
+                    Err(error) => return Err(error),
+                }
+            }
             (Some(role), None) if how == "explicit" => {
-                claim_step(ledger, root, &identity, role, &cast)?
+                claim_step(ledger, root, &identity, role, &cast, &role_ids)?
             }
             (Some(_), None) if no_claim.is_some() => LeaseStep::NotClaimed(no_claim.unwrap_or("")),
             (Some(role), None) => match cast.leases.get(role) {
@@ -3227,7 +3242,7 @@ fn wake(
                         last_seen: lease.last_seen.clone(),
                     }
                 }
-                _ => claim_step(ledger, root, &identity, role, &cast)?,
+                _ => claim_step(ledger, root, &identity, role, &cast, &role_ids)?,
             },
         }
     };
@@ -3244,14 +3259,22 @@ fn wake(
         _ => cast,
     };
 
+    // #36 r2: a claim or renew refused because the component moved leaves this brief's cast
+    // stale — the role line, the usage row's resolution word and the local coordinator marker
+    // must not claim the role is held off it. The role is unknown for this brief; the lease
+    // line says to run `cort wake` again.
+    let link_moved = matches!(step, LeaseStep::Refused(ref code) if code == "reference_moved");
+    let how = if link_moved { "unknown" } else { how };
+
     // The coordinator lease as this hook just saw it, left locally for the prompt hook and
     // recall, which read no roles (afk §4). A hand-run read-only wake writes nothing.
-    let coordinates = cast
-        .leases
-        .get(COORDINATOR)
-        .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
-        || (role.as_deref() == Some(COORDINATOR)
-            && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }));
+    let coordinates = !link_moved
+        && (cast
+            .leases
+            .get(COORDINATOR)
+            .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
+            || (role.as_deref() == Some(COORDINATOR)
+                && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. })));
     let ask_base = seed_base.as_ref().filter(|_| !read_only);
     if let Some(base) = ask_base {
         crate::afk_local::record_coordinator(base, &project, session, coordinates);
@@ -3554,7 +3577,9 @@ fn wake(
     let view = View {
         session,
         host: &identity.host,
-        role: role.as_deref(),
+        // #36 r2: never name the role after a reference_moved refusal — the cast under it is
+        // stale, so the brief says unknown instead.
+        role: (!link_moved).then_some(role.as_deref()).flatten(),
         how,
         resolution: &resolution,
         step: &step,
@@ -3965,15 +3990,17 @@ fn output_meta(path: &str) -> Option<(u64, String)> {
 
 /// Claim `role` and classify the answer. A previous holder that is stale, or that slept, makes the
 /// claim a takeover in the brief (`role_store::claim_with` reports only the stale case). A refusal
-/// is a lease line, not a failure; a transport failure is one.
+/// is a lease line, not a failure; a transport failure is one. `component` is #36 r2's expected
+/// ids from the cast read this brief decided on.
 fn claim_step(
     ledger: &Ledger,
     root: &Path,
     identity: &Identity,
     role: &str,
     before: &Cast,
+    component: &[String],
 ) -> Result<LeaseStep, LedgerError> {
-    match role_store::claim_with(root, role, identity, None, None, ledger) {
+    match role_store::claim_with_ids(root, role, identity, None, None, ledger, Some(component)) {
         Ok(_) => {
             let previous = before
                 .leases
@@ -5042,7 +5069,16 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             clean(host.as_deref().unwrap_or("-")),
             minutes_ago(view.now, last_seen)
         )),
-        LeaseStep::Refused(code) => always.push(format!("lease: refused ({})", clean(code))),
+        LeaseStep::Refused(code) => {
+            // #36 r2: the one refusal whose recovery is the same brief again — the role line
+            // above already says unknown.
+            always.push(if code == "reference_moved" {
+                "lease: refused (reference_moved; the project link changed; run `cort wake` again)"
+                    .to_string()
+            } else {
+                format!("lease: refused ({})", clean(code))
+            });
+        }
         LeaseStep::NotClaimed(why) => always.push(format!("lease: not claimed ({})", clean(why))),
         LeaseStep::ReadOnlyHeld(state) => {
             always.push(format!("lease: held by this session ({})", state.as_str()))

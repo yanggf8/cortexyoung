@@ -1033,15 +1033,21 @@ and `project_wake_checks` rows alongside memory, question, reminder and lifecycl
 session's, or a wake check's history across components.
 
 **Guarded writes across the component (#36).** Every role verb that reads the component and then
-writes compares the two inside the INSERT itself: the read returns the component's project ids in
-the same pipeline (the component statement first, so a link that changes between the two read
-statements refuses instead of passing a mismatched pair), and the INSERT re-derives the component
-and lets the row land only while it still has exactly those members. A link another machine
-removed *or added* in that gap answers `reference_moved`: nothing was written, run it again. A
-plain `define` — which reads no events — reads the component ids alone for the same guard, and
-the one ungated write is a `lost_claim` withdrawal, which must always land beside the claim it
-withdraws. `hook-sleep`'s end pipeline keeps its plain INSERT: after a removed link its release
-still lands in the current project, beside the events this session itself wrote.
+writes compares the two inside the INSERT itself: the read is ONE statement — the component LEFT
+JOIN `project_roles`, one snapshot for the ids and the events together (a member without events
+appears with a NULL body) — and the INSERT re-derives the component and lets the row land only
+while it still has exactly those members. A link another machine removed *or added* between the
+read and the write answers `reference_moved`: nothing was written, run it again. A plain
+`define` — which reads no events — reads the component ids alone for the same guard, and the one
+ungated write is a `lost_claim` withdrawal, which must always land beside the claim it withdraws.
+`hook-wake` reads the ids with its own cast (the same statement and trip) and hands them to the
+claim or renew it makes: when the claim's own read sees different members it refuses the same
+way, the brief prints `role: unknown` with `lease: refused (reference_moved; …; run cort wake
+again)`, the usage row's resolution says `unknown`, and the local coordinator marker is not
+written off the stale cast. `hook-sleep` guards its release INSERTs with the component of its
+own role read: a refused release counts as not released — never `released` or `slept` for that
+role — while its handoff writes, single pipeline, lost-reply settlement, exit 0 and `{}`
+stdout stay as they were.
 
 ## Session wake
 

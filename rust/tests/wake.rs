@@ -14,7 +14,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MINUTE: i128 = 60_000_000_000;
@@ -491,15 +491,20 @@ fn hook_wake_under_a_racing_alias_remove_shows_the_refusal_and_keeps_the_brief()
         None,
     );
     assert_eq!(result.outcome, "injected", "{result:?}");
-    assert_eq!(result.resolution, Some("assigned"), "{result:?}");
+    // #36 r2: the stale cast no longer names the role — unknown, never assigned.
+    assert_eq!(result.resolution, Some("unknown"), "{result:?}");
     assert_eq!(result.lease, Some("refused"), "{result:?}");
     let t = text(&result);
-    assert!(t.contains("\nlease: refused (reference_moved)\n"), "{t}");
+    assert!(
+        t.contains(
+            "\nlease: refused (reference_moved; the project link changed; run `cort wake` again)\n"
+        ),
+        "{t}"
+    );
     assert!(!t.contains("lease: claimed"), "{t}");
     assert!(!t.contains("lease: renewed"), "{t}");
     assert!(!t.contains("lease: refused: dev held"), "{t}");
-    assert!(t.contains("\nrole: dev (assigned)\n"), "{t}");
-    assert!(t.contains("\nduties: build the thing\n"), "{t}");
+    assert!(t.contains("\nrole: unknown\n"), "{t}");
     assert_within_caps(t);
     assert!(
         t.ends_with("more: cort role who · cort memory recall \"<topic>\""),
@@ -513,6 +518,297 @@ fn hook_wake_under_a_racing_alias_remove_shows_the_refusal_and_keeps_the_brief()
             .len(),
         0,
         "the removal landed"
+    );
+}
+
+/// #36 r2: wake resolves the role from its own read, then the claim reads again. A link
+/// another machine added between the two reads must refuse the claim even though the claim's
+/// own read is self-consistent: wake decided on a component it never saw written through.
+/// This transport adds the far-side link just before the SECOND post that reads the roles
+/// component (wake's big read is the first, the claim's or renew's read the second).
+struct AddBeforeSecondRead {
+    inner: Arc<SqliteTransport>,
+    root: PathBuf,
+    reads: Mutex<usize>,
+}
+
+impl Transport for AddBeforeSecondRead {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        if text.contains("WITH RECURSIVE")
+            && text.contains("project_roles")
+            && !text.contains("INSERT")
+        {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            if *reads == 2 {
+                let second = Ledger::with_transport(
+                    "https://example.test",
+                    "test",
+                    Box::new(PlainFar(self.inner.clone())),
+                )
+                .unwrap();
+                memory_store::alias_add_with(
+                    &self.root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &second,
+                )
+                .unwrap();
+            }
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
+/// The far side of #36 r2's wake races: a plain second connection.
+struct PlainFar(Arc<SqliteTransport>);
+
+impl Transport for PlainFar {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+/// A raw define card under the far-side project id, the link's reason to exist.
+fn far_ops_card(f: &Fixture) {
+    let card = json!({
+        "id": "57e2000000000001", "kind": "define", "role": "ops",
+        "duties": "far side work", "recorded_at": now_ns().to_string(),
+    });
+    f.sql(&format!(
+        "INSERT INTO project_roles VALUES ('old-repo', '{}', '{}')",
+        card["id"].as_str().unwrap(),
+        card.to_string().replace('\'', "''")
+    ));
+}
+
+fn add_before_second_read(f: &Fixture) -> Ledger {
+    Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(AddBeforeSecondRead {
+            inner: f.inner.clone(),
+            root: f.root().to_path_buf(),
+            reads: Mutex::new(0),
+        }),
+    )
+    .unwrap()
+}
+
+/// #36 r2: the claim wake makes after its own cast read refuses when the claim's read sees
+/// another component than the wake's did.
+#[test]
+fn a_wake_claim_whose_own_read_sees_another_component_refuses_reference_moved() {
+    let f = Fixture::new();
+    f.define("dev", |a| {
+        a.duties = Some("build the thing".into());
+    });
+    f.assign_here("dev");
+    far_ops_card(&f);
+    let racing = add_before_second_read(&f);
+    let result = wake::run_with(
+        &racing,
+        f.root(),
+        "session-1",
+        Source::Startup,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(result.lease, Some("refused"), "{result:?}");
+    assert!(
+        text(&result).contains("lease: refused (reference_moved"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(f.count("claim"), 0, "no claim landed: {:?}", f.events());
+    assert_eq!(
+        memory_store::alias_list_with(f.root(), &f.ledger)
+            .unwrap()
+            .aliases
+            .len(),
+        1,
+        "the raced add stands"
+    );
+}
+
+/// #36 r2: the same refusal on the renew a resumed wake makes.
+#[test]
+fn a_wake_renew_whose_own_read_sees_another_component_refuses_reference_moved() {
+    let f = Fixture::new();
+    f.define("dev", |a| {
+        a.duties = Some("build the thing".into());
+    });
+    f.assign_here("dev");
+    let first = f.wake("session-1", Source::Startup, None);
+    assert_eq!(first.lease, Some("claimed"), "{first:?}");
+    far_ops_card(&f);
+    let racing = add_before_second_read(&f);
+    let result = wake::run_with(
+        &racing,
+        f.root(),
+        "session-1",
+        Source::Resume,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(result.lease, Some("refused"), "{result:?}");
+    assert_eq!(f.count("renew"), 0, "no renew landed: {:?}", f.events());
+    assert_eq!(f.count("claim"), 1);
+}
+
+/// #36 r2: after a reference_moved refusal the brief treats the role as unknown -- the role
+/// line, the usage row's resolution word and the local coordinator marker never claim the
+/// role is held off the stale cast -- and says to run `cort wake` again.
+#[test]
+fn a_reference_moved_refusal_leaves_the_role_unknown_and_writes_no_coordinator_marker() {
+    fn skipped_sides() -> cort::zonein::SideReads {
+        cort::zonein::SideReads::Provided(
+            cort::zonein::ScanInput::default(),
+            cort::zonein::BoardView::skipped(),
+        )
+    }
+    let f = Fixture::new();
+    f.define("coordinator", |a| {
+        a.duties = Some("run the fleet".into());
+    });
+    f.assign_here("coordinator");
+    let base = tempfile::tempdir().unwrap();
+    // Startup claims the coordinator lease and writes the local marker.
+    let first = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "session-1",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        base.path(),
+        skipped_sides(),
+    );
+    assert_eq!(first.lease, Some("claimed"), "{first:?}");
+    assert!(cort::afk_local::holds_coordinator_anywhere(
+        base.path(),
+        "session-1"
+    ));
+    far_ops_card(&f);
+    let racing = add_before_second_read(&f);
+    let result = wake::run_with_seed(
+        &racing,
+        f.root(),
+        "session-1",
+        Source::Resume,
+        Some("glm-5.3"),
+        None,
+        None,
+        base.path(),
+        skipped_sides(),
+    );
+    assert_eq!(result.lease, Some("refused"), "{result:?}");
+    assert_eq!(result.resolution, Some("unknown"), "{result:?}");
+    let t = text(&result);
+    assert!(!t.contains("(held)"), "{t}");
+    assert!(t.contains("\nrole: unknown\n"), "{t}");
+    assert!(t.contains("lease: refused (reference_moved"), "{t}");
+    assert!(t.contains("run `cort wake` again"), "{t}");
+    assert!(
+        !cort::afk_local::holds_coordinator_anywhere(base.path(), "session-1"),
+        "the stale cast must not keep the marker"
+    );
+    assert_eq!(f.count("renew"), 0, "no renew landed: {:?}", f.events());
+}
+
+/// #36 r2: hook-sleep's release INSERTs are guarded with the component of sleep's own role
+/// read; a link removed before the release leaves the lease standing and the outcome never
+/// says `released` or `slept` for it.
+#[test]
+fn a_sleep_release_after_a_racing_alias_remove_is_not_released() {
+    let f = Fixture::new();
+    // The link's own reason (a web card) on the far side; dev's rows all stay here, so the
+    // raced removal is legal.
+    let web = role_store::define_with(
+        f.root(),
+        DefineArgs {
+            role: "web".into(),
+            ..Default::default()
+        },
+        None,
+        &f.ledger,
+    )
+    .unwrap();
+    let web_id = web["definition"]["definition_id"].as_str().unwrap();
+    f.sql(&format!(
+        "UPDATE project_roles SET project = 'old-repo' WHERE id = '{}'",
+        web_id
+    ));
+    memory_store::alias_add_with(
+        f.root(),
+        memory_store::AliasFrom::Project("old-repo".into()),
+        &f.ledger,
+    )
+    .unwrap();
+    f.assign_here("dev");
+    let claimed = f.wake("session-1", Source::Startup, None);
+    assert_eq!(claimed.lease, Some("claimed"), "{claimed:?}");
+    struct RemoveFar {
+        inner: Arc<SqliteTransport>,
+        root: PathBuf,
+    }
+    impl Transport for RemoveFar {
+        fn post(
+            &self,
+            url: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, cort::remote::RemoteError> {
+            if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_roles") {
+                let second = Ledger::with_transport(
+                    "https://example.test",
+                    "test",
+                    Box::new(PlainFar(self.inner.clone())),
+                )
+                .unwrap();
+                memory_store::alias_remove_with(
+                    &self.root,
+                    memory_store::AliasFrom::Project("old-repo".into()),
+                    &second,
+                )
+                .unwrap();
+            }
+            self.inner.post(url, body, headers)
+        }
+    }
+    let racing = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(RemoveFar {
+            inner: f.inner.clone(),
+            root: f.root().to_path_buf(),
+        }),
+    )
+    .unwrap();
+    let result = wake::run_sleep_with(&racing, f.root(), "session-1", None, "claude-code");
+    if let Ok(res) = result {
+        panic!("a refused release must not report {res:?}");
+    }
+    // The lease still stands and no release landed.
+    let who = role_store::who_with(f.root(), &f.ledger).unwrap();
+    assert_eq!(who["holders"][0]["session"], "session-1", "{who}");
+    assert!(
+        f.events().iter().all(|e| e["kind"] != "release"),
+        "no release landed: {:?}",
+        f.events()
     );
 }
 

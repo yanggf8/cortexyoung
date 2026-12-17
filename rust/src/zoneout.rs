@@ -434,10 +434,12 @@ fn write_events(
         }
     }
     // The `hook-snap`/`hook-sleep` write shape, shared: one pipeline, each statement checked,
-    // a lost answer settled by one read-back across the uncertain ids.
+    // a lost answer settled by one read-back across the uncertain ids. Seed events are
+    // handoff writes, so #36 r2's component guard (the role releases) has nothing to gate
+    // here.
     let ops: Vec<crate::wake::EndWrite<'_>> =
         events.iter().map(crate::wake::EndWrite::Handoff).collect();
-    let (landed, first_error) = match crate::wake::write_end_pipeline(ledger, project, &ops) {
+    let (landed, first_error) = match crate::wake::write_end_pipeline(ledger, project, &[], &ops) {
         Ok(pair) => pair,
         Err(error) => return (0, Some(ledger_error_text(&error))),
     };
