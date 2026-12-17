@@ -1307,8 +1307,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   names), same-session rows without a window that resolve to different projects (a conflict listing
   them all), matched rows with different name lists, or an `AIB_NAME` that disagrees with the row's
   first name is a conflict -- no call is made and the brief prints
-  `board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the
-  claudecat registration`. A host name that is not itself a valid name makes no call either:
+  `board: not read, identity conflict: <candidates>; start from the matching project, or correct AIB_NAME or the claudecat registration`. A host name that is not itself a valid name makes no call either:
   `board: not read, no usable board name; set AIB_NAME`. A headless run never reads the board (a
   dispatched worker cannot read its owner's mail), `cort zonein` included on both its normal and
   degraded paths: compact prints `board: skipped` for every harness, every other source prints

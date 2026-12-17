@@ -44,7 +44,7 @@ A matched row whose dir does not resolve to any project is not evidence of this 
 as unregistered (row 6 or 4), never as a conflict. A missing, stale or undecodable cache is no rows.
 
 `Conflict` makes no board call. It prints each candidate (name, source, project dir) and the fix:
-`board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the claudecat registration`.
+`board: not read, identity conflict: <candidates>; start from the matching project, or correct AIB_NAME or the claudecat registration`.
 
 ## 3. When and how
 

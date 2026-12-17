@@ -261,12 +261,9 @@ impl BoardView {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let fix = self
-            .conflict
-            .first()
-            .map(|candidate| crate::wake::clean(&candidate.name))
-            .unwrap_or_default();
-        format!("{candidates}; restart with AIB_NAME={fix} or correct the claudecat registration")
+        format!(
+            "{candidates}; start from the matching project, or correct AIB_NAME or the claudecat registration"
+        )
     }
 }
 

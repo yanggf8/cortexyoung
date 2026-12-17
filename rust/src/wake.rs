@@ -4179,7 +4179,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
             "outcome": view.board.outcome,
             "pending": counted.then_some(view.board.pending),
             "to_you": counted.then_some(view.board.to_you),
-            "incomplete": view.board.plus,
+            "incomplete": view.board.plus || view.board.outcome != "ok",
             "conflict": view.board.conflict.iter().map(|candidate| json!({
                 "name": candidate.name, "source": candidate.source, "dir": candidate.dir,
             })).collect::<Vec<_>>(),

@@ -617,15 +617,15 @@ fn the_conflict_line_names_every_candidate_and_the_fix() {
         board_lines(&view, false),
         vec![format!(
             "board: not read, identity conflict: cortred (claudecat registration, /repo/b), \
-             alice (AIB_NAME, project-a); restart with AIB_NAME=cortred or correct the \
-             claudecat registration"
+             alice (AIB_NAME, project-a); start from the matching project, or correct \
+             AIB_NAME or the claudecat registration"
         )]
     );
     assert_eq!(
         board_segment(&view, false),
         "board not read, identity conflict: cortred (claudecat registration, /repo/b), \
-         alice (AIB_NAME, project-a); restart with AIB_NAME=cortred or correct the \
-         claudecat registration"
+         alice (AIB_NAME, project-a); start from the matching project, or correct \
+             AIB_NAME or the claudecat registration"
     );
 }
 
@@ -1262,7 +1262,9 @@ fn a_conflict_spawns_no_aib() {
         "{brief}"
     );
     assert!(
-        brief.contains("restart with AIB_NAME=cortred or correct the claudecat registration"),
+        brief.contains(
+            "start from the matching project, or correct AIB_NAME or the claudecat registration"
+        ),
         "{brief}"
     );
     assert!(bin.calls().is_empty(), "a conflict must not spawn aib");

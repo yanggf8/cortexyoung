@@ -330,8 +330,7 @@ name, else the host -- a row of another project (checked before a row is dropped
 usable names), same-session rows without a window that resolve to different projects, disagreeing
 name lists, or an `AIB_NAME` that
 disagrees is a conflict that makes no call and prints
-`board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the
-claudecat registration`; a host name that is not a valid name makes no call either
+`board: not read, identity conflict: <candidates>; start from the matching project, or correct AIB_NAME or the claudecat registration`; a host name that is not a valid name makes no call either
 (`board: not read, no usable board name; set AIB_NAME`); a headless run never reads the board
 (compact prints `board: skipped` on every harness, `cort zonein` included on both its normal and
 degraded paths -- whose project id is resolved locally from the root whenever that works, else the
