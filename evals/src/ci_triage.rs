@@ -331,57 +331,96 @@ pub fn count_log(raw: &str) -> LogCounts {
         lines: lines.len(),
         ..LogCounts::default()
     };
-    let mut named: HashSet<&str> = HashSet::new();
+    // Where infrastructure words are only quoted text: inside a rustfmt diff, and from a test's
+    // `---- NAME stdout ----` header or a `panicked at` line to the end of that failures
+    // section (`failures:`, the result line, or the next test binary).
+    let mut in_diff = false;
+    let mut in_test_output = false;
+    // A tool's own diagnostic and the lines hanging under it (`Caused by:` and its indented
+    // text); one diagnostic counts once however many of its lines carry a marker.
+    let mut in_diagnostic = false;
+    let mut diagnostic_counted = false;
     for line in &lines {
+        let in_diff_now = in_diff && line.starts_with([' ', '+', '-']);
+        in_diff = in_diff_now;
+        if line.starts_with("---- ") && line.ends_with(" ----") {
+            in_test_output = true;
+        } else if line == "failures:"
+            || line.starts_with("test result:")
+            || line.trim_start().starts_with("Running ")
+            || line.starts_with("Doc-tests ")
+        {
+            in_test_output = false;
+        }
         match failure_kind(line) {
             Some(LineKind::TestFailed) => {
-                if let Some(name) = failed_test_name(line) {
-                    if named.insert(name) {
-                        counts.failed_tests += 1;
-                    }
-                }
+                // Every result line counts (one test failing on two platforms is two); only
+                // the post deduplicates names.
+                counts.failed_tests += 1;
                 continue;
             }
             Some(LineKind::Panic) => {
                 counts.panics += 1;
+                in_test_output = true;
                 continue;
             }
             _ => {}
         }
-        if is_test_line(line) || line.starts_with("thread '") {
+        if is_test_line(line) || line.starts_with("thread '") || in_diff_now {
+            in_diagnostic = false;
             continue;
         }
-        let t = line.trim_start();
-        let lower = t.to_lowercase();
-        let error_shaped = ["error:", "##[error]", "curl:", "fatal:"]
+        let lower = line.to_lowercase();
+        let own_diagnostic = ["error:", "##[error]", "curl:", "fatal:", "ssh:"]
             .iter()
-            .any(|p| lower.starts_with(p));
-        if t.starts_with("error[E") {
+            .any(|p| lower.starts_with(p))
+            || lower.starts_with("warning: spurious network error");
+        let hanging = in_diagnostic
+            && (line == "Caused by:" || line.starts_with([' ', '\t']) || line.is_empty());
+        if own_diagnostic {
+            in_diagnostic = true;
+            diagnostic_counted = false;
+        } else if !hanging {
+            in_diagnostic = false;
+        }
+        let t = line.trim_start();
+        if line.starts_with("error[E") {
             counts.compile_errors += 1;
         } else if t.starts_with("= note:") && (t.contains("`-D ") || t.contains("#[deny(")) {
             counts.lint_errors += 1;
-        } else if t.starts_with("Diff in ") {
+        } else if line.starts_with("Diff in ") {
             counts.format_diffs += 1;
-        } else if lower.contains("no space left on device") {
-            counts.out_of_disk += 1;
-        } else if lower.contains("received a shutdown signal")
-            || lower.contains("lost communication with the server")
-        {
-            counts.runner_lost += 1;
-        } else if t == "Killed"
-            || lower.contains("signal: 9")
-            || lower.contains("sigkill")
-            || lower.contains("out of memory")
-            || lower.contains("cannot allocate memory")
-            || lower.contains("memory allocation of")
-        {
-            counts.killed += 1;
-        } else if lower.contains("exceeded the maximum execution time")
-            || (error_shaped && (lower.contains("timed out") || lower.contains("timeout")))
-        {
-            counts.timeouts += 1;
-        } else if says_network_error(&lower) {
-            counts.network_errors += 1;
+            in_diff = true;
+        } else if (own_diagnostic || hanging) && !in_test_output && !diagnostic_counted {
+            let hit = if lower.contains("no space left on device") {
+                counts.out_of_disk += 1;
+                true
+            } else if lower.contains("received a shutdown signal")
+                || lower.contains("lost communication with the server")
+            {
+                counts.runner_lost += 1;
+                true
+            } else if lower.contains("signal: 9")
+                || lower.contains("sigkill")
+                || lower.contains("out of memory")
+                || lower.contains("cannot allocate memory")
+                || lower.contains("memory allocation of")
+            {
+                counts.killed += 1;
+                true
+            } else if lower.contains("exceeded the maximum execution time")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+            {
+                counts.timeouts += 1;
+                true
+            } else if says_network_error(&lower) {
+                counts.network_errors += 1;
+                true
+            } else {
+                false
+            };
+            diagnostic_counted |= hit;
         }
     }
     counts
@@ -2771,9 +2810,6 @@ Failed log counts: failed tests 2, panics 2, compile errors 0, lint errors 0, fo
             "test net::network_timeout_is_retried ... ok",
             "test net::connection_refused_maps_to_error ... ok",
             "test disk::no_space_left_on_device_is_reported ... ignored",
-            // A failing test with such a name: a failed test, nothing else.
-            "test net::connection_reset_timeout ... FAILED",
-            "thread 'net::connection_reset_timeout' (1) panicked at src/n.rs:1:1:",
             "error[E0308]: mismatched types",
             "error[E0425]: cannot find value",
             "error: could not compile `x` (lib) due to 2 previous errors",
@@ -2789,13 +2825,17 @@ Failed log counts: failed tests 2, panics 2, compile errors 0, lint errors 0, fo
             "error: failed to get successful HTTP response: returned error: 503",
             "fatal: unable to access: The requested URL returned error: 429",
             "error: SSL connect error",
-            "write failed: No space left on device",
-            "Killed",
-            "memory allocation of 4096 bytes failed",
-            "The runner has received a shutdown signal.",
-            "The hosted runner lost communication with the server.",
+            "error: write failed: No space left on device",
+            "error: process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)",
+            "error: memory allocation of 4096 bytes failed",
+            "##[error]The runner has received a shutdown signal.",
+            "##[error]The hosted runner lost communication with the server.",
             "an ordinary line about timeout settings",
             "returned error: 404",
+            // A failing test with such a name: a failed test, nothing else (and the section
+            // after its panic is quoted text).
+            "test net::connection_reset_timeout ... FAILED",
+            "thread 'net::connection_reset_timeout' (1) panicked at src/n.rs:1:1:",
         ]
         .join("\n");
         let c = count_log(&log);
@@ -2809,6 +2849,95 @@ Failed log counts: failed tests 2, panics 2, compile errors 0, lint errors 0, fo
         assert_eq!(c.out_of_disk, 1, "{c:?}");
         assert_eq!(c.killed, 2, "{c:?}");
         assert_eq!(c.runner_lost, 2, "{c:?}");
+    }
+
+    #[test]
+    fn the_same_test_failing_on_two_platforms_counts_twice() {
+        let log = [
+            "test wake::a_writer_gives_up ... FAILED",
+            "thread 'wake::a_writer_gives_up' (1) panicked at tests/w.rs:1:1:",
+            "test wake::a_writer_gives_up ... FAILED",
+            "thread 'wake::a_writer_gives_up' (2) panicked at tests/w.rs:1:1:",
+        ]
+        .join("\n");
+        let c = count_log(&log);
+        assert_eq!((c.failed_tests, c.panics), (2, 2), "{c:?}");
+        // Only the post deduplicates names.
+        assert_eq!(failing_lines(&log).len(), 1, "one name, once");
+    }
+
+    #[test]
+    fn infrastructure_words_inside_other_text_count_as_nothing() {
+        let log = [
+            // A rustfmt diff whose content says it.
+            "Diff in src/net.rs:12:",
+            " let msg = \"Connection refused\";",
+            "-    let e = \"out of memory\";",
+            "+    let e = \"timed out\";",
+            // A compiler source excerpt.
+            "error[E0308]: mismatched types",
+            "   --> src/net.rs:12:5",
+            "12 |     let m = \"Connection refused\";",
+            // A failures section: header, panic, assertion text, left/right, captured output.
+            "---- net::t stdout ----",
+            "thread 'net::t' (1) panicked at src/n.rs:1:1:",
+            "assertion failed: out of memory",
+            "  left: \"Connection refused\"",
+            " right: \"No space left on device\"",
+            "error: Connection refused (captured output of the test)",
+            "curl: (7) Failed to connect: Connection refused",
+            "failures:",
+            "    net::t",
+            "test result: FAILED. 0 passed; 1 failed",
+            // Plain lines that are no tool diagnostic.
+            "the build said: connection reset by peer",
+            "Killed",
+        ]
+        .join("\n");
+        let c = count_log(&log);
+        assert_eq!(
+            (
+                c.timeouts,
+                c.network_errors,
+                c.out_of_disk,
+                c.killed,
+                c.runner_lost
+            ),
+            (0, 0, 0, 0, 0),
+            "{c:?}"
+        );
+        assert_eq!(
+            (c.format_diffs, c.compile_errors, c.panics),
+            (1, 1, 1),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn a_tools_own_diagnostic_counts_once_with_its_caused_by_lines() {
+        let log = [
+            "error: failed to download from `https://index.crates.io/x`",
+            "",
+            "Caused by:",
+            "  failed to connect",
+            "  Connection refused (os error 111)",
+            "curl: (6) Could not resolve host: static.crates.io",
+            "warning: spurious network error (2 tries remaining): Connection reset by peer",
+            "ssh: connect to host github.com port 22: Connection refused",
+            "fatal: unable to access: The requested URL returned error: 503",
+            "##[error]No space left on device",
+            "##[error]The runner has received a shutdown signal.",
+            "error: process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)",
+            // The same words after the section ended count again as new diagnostics.
+            "error: operation timed out",
+        ]
+        .join("\n");
+        let c = count_log(&log);
+        assert_eq!(c.network_errors, 5, "{c:?}");
+        assert_eq!(c.out_of_disk, 1, "{c:?}");
+        assert_eq!(c.runner_lost, 1, "{c:?}");
+        assert_eq!(c.killed, 1, "{c:?}");
+        assert_eq!(c.timeouts, 1, "{c:?}");
     }
 
     #[test]
