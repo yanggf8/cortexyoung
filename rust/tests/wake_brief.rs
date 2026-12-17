@@ -1154,9 +1154,13 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
     let board = cort::zonein::BoardView {
         outcome: "ok",
         reason: None,
+        names: vec!["reader".into()],
+        basis: cort::board_identity::BASIS_AIB_NAME,
         pending: 9,
         new: 4,
+        to_you: 2,
         plus: false,
+        already: 0,
         messages: (0..5)
             .map(|i| cort::zonein::BoardMessage {
                 board: "ops".into(),
@@ -1164,8 +1168,12 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
                 author: "alice".into(),
                 title: format!("board title {i}"),
                 is_new: i == 0,
+                created_ms: i,
+                to_you: i < 2,
+                broadcast: false,
             })
             .collect(),
+        conflict: Vec::new(),
     };
     let result = wake::run_with_seed(
         &f.ledger,
@@ -1210,7 +1218,7 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
     // form's header and per-item lines are gone.
     assert!(
         t.contains(
-            "zonein: finished 0, running 0, quiet 8, open 0, wake-ups 0; board 9 pending (4 new); cort zonein --session s1"
+            "zonein: finished 0, running 0, quiet 8, open 0, wake-ups 0; board 9 pending for reader (2 to you, 4 new; AIB_NAME); cort zonein --session s1"
         ),
         "{t}"
     );

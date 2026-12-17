@@ -3,6 +3,7 @@ pub mod afk_local;
 pub mod afk_snapshot;
 pub mod afk_store;
 pub mod ast_grep;
+pub mod board_identity;
 pub mod chunker;
 pub mod collect;
 pub mod coverage;

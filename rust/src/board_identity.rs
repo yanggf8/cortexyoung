@@ -1,0 +1,299 @@
+//! The board reader's identity (#32 part 1, spec
+//! `docs/superpowers/specs/2026-12-17-wake-board-identity-design.md` §2).
+//!
+//! `aib pending --to-me` falls back to the host name, so a dispatch sent `To:` a tmux
+//! session name is never shown to the session working under that name. Before any board
+//! call cort now resolves **who is reading**: `AIB_NAME` when set, else claudecat's
+//! registration for this tmux session, else the tmux session name, else the host. The
+//! resolver is pure over plain inputs ([`ResolveInputs`]); the live reader
+//! ([`live_inputs`]) gathers them inside the board thread's budget, so the tmux lookup
+//! (up to 500 ms) never delays the pipeline.
+//!
+//! A row whose dir does not resolve to a project is not evidence of this project: it
+//! counts as unregistered, never as a conflict. A missing, stale or undecodable cache is
+//! no rows.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// The basis word for an `AIB_NAME` identity (§2 row 4).
+pub const BASIS_AIB_NAME: &str = "AIB_NAME";
+/// The basis word for a claudecat registration (§2 row 5).
+pub const BASIS_CLAUDECAT: &str = "claudecat registration";
+/// The basis word for an unregistered tmux session (§2 row 6).
+pub const BASIS_TMUX: &str = "tmux session, not registered in claudecat";
+/// The basis word for the host-name fallback (§2 row 7).
+pub const BASIS_HOST: &str = "host name only; mail to a session name is not seen";
+
+/// A valid board name (§2): 1-64 chars of `[A-Za-z0-9-_.@]`.
+pub fn valid_name(name: &str) -> bool {
+    let chars = name.chars().count();
+    (1..=64).contains(&chars)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+}
+
+/// One claudecat cache row of this host, reduced to what the identity reads: the session
+/// and window cells, the project id **when its dir resolves** (`None` is an unregistered
+/// row), the row's dir, and the name cells (env `AIB_NAME`, group, aliases).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheRow {
+    pub session: Option<String>,
+    pub window: Option<String>,
+    pub project_id: Option<String>,
+    pub dir: Option<String>,
+    pub env: Option<String>,
+    pub group: Option<String>,
+    pub aliases: Option<String>,
+}
+
+/// One side of an identity conflict, as the brief prints it: a name, where it came from,
+/// and the project dir it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardConflict {
+    pub name: String,
+    pub source: String,
+    pub dir: String,
+}
+
+/// The resolved identity: usable names with their basis, or a conflict the caller must
+/// not paper over -- a conflict makes no board call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Identity {
+    Conflict(Vec<BoardConflict>),
+    Names {
+        names: Vec<String>,
+        basis: &'static str,
+    },
+}
+
+/// Everything the pure resolver needs, as plain values.
+#[derive(Clone, Debug, Default)]
+pub struct ResolveInputs {
+    pub aib_name: Option<String>,
+    pub tmux_target: Option<String>,
+    pub host: String,
+    pub project_id: Option<String>,
+    pub rows: Vec<CacheRow>,
+}
+
+/// A comma-separated name list (`AIB_NAME`, aliases) as valid names, order kept.
+fn split_names(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|name| valid_name(name))
+        .map(str::to_string)
+        .collect()
+}
+
+fn one_name(raw: Option<&str>) -> Vec<String> {
+    raw.map(str::trim)
+        .filter(|name| valid_name(name))
+        .map(|name| vec![name.to_string()])
+        .unwrap_or_default()
+}
+
+/// A row's names (§2): its env `AIB_NAME` when set, else session, group, aliases -- in
+/// that order, deduplicated, invalid ones dropped. `exported_aib_name` replaces the
+/// session name because that is the name claudecat exported as the board identity.
+pub fn row_names(row: &CacheRow) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let push = |names: &mut Vec<String>, name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let env = row.env.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    if let Some(env) = env {
+        for name in split_names(env) {
+            push(&mut names, name);
+        }
+        return names;
+    }
+    for name in one_name(row.session.as_deref()) {
+        push(&mut names, name);
+    }
+    for name in one_name(row.group.as_deref()) {
+        push(&mut names, name);
+    }
+    if let Some(aliases) = row.aliases.as_deref() {
+        for name in split_names(aliases) {
+            push(&mut names, name);
+        }
+    }
+    names
+}
+
+/// #30's row match over the resolved rows: exact session+window first, else same-session
+/// rows with no window -- and the wildcard gate, only when those rows name exactly one
+/// distinct project. A named window is never a wildcard. Without a tmux target no row
+/// matches. Rows whose dir did not resolve are dropped here: they are not evidence of
+/// this project (§2), so they can never match, conflict, or name the reader.
+fn matched_rows<'a>(rows: &'a [CacheRow], tmux_target: Option<&str>) -> Vec<&'a CacheRow> {
+    let Some(target) = tmux_target else {
+        return Vec::new();
+    };
+    let (session, window) = match target.split_once(':') {
+        Some((session, window)) => (session, Some(window)),
+        None => (target, None),
+    };
+    let same_session = |row: &CacheRow| row.session.as_deref() == Some(session);
+    let exact: Vec<&CacheRow> = rows
+        .iter()
+        .filter(|row| {
+            same_session(row)
+                && row
+                    .window
+                    .as_deref()
+                    .is_some_and(|w| !w.is_empty() && Some(w) == window)
+        })
+        .collect();
+    if !exact.is_empty() {
+        return exact
+            .into_iter()
+            .filter(|row| row.project_id.is_some())
+            .collect();
+    }
+    let unspecified: Vec<&CacheRow> = rows
+        .iter()
+        .filter(|row| same_session(row) && row.window.as_deref().is_none_or(|w| w.is_empty()))
+        .filter(|row| row.project_id.is_some())
+        .collect();
+    let projects: BTreeSet<&str> = unspecified
+        .iter()
+        .map(|row| row.project_id.as_deref().unwrap_or_default())
+        .collect();
+    // Every same-project row stays: two of them with different name lists are a
+    // conflict (§2 row 2), not something to paper over by keeping one.
+    if projects.len() == 1 {
+        unspecified
+    } else {
+        Vec::new()
+    }
+}
+
+/// The resolver (§2's table, in order). See the module docs for the reading of each row.
+pub fn resolve(inputs: &ResolveInputs) -> Identity {
+    let env_names = inputs
+        .aib_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|aib| !aib.is_empty())
+        .map(split_names)
+        .unwrap_or_default();
+    let matched: Vec<&CacheRow> = matched_rows(&inputs.rows, inputs.tmux_target.as_deref())
+        .into_iter()
+        .filter(|row| !row_names(row).is_empty())
+        .collect();
+    let row_candidate = |row: &CacheRow| BoardConflict {
+        name: row_names(row).first().cloned().unwrap_or_default(),
+        source: BASIS_CLAUDECAT.to_string(),
+        dir: row
+            .dir
+            .clone()
+            .or_else(|| row.project_id.clone())
+            .unwrap_or_default(),
+    };
+    let mut candidates: Vec<BoardConflict> = matched.iter().map(|row| row_candidate(row)).collect();
+    if !env_names.is_empty() {
+        candidates.push(BoardConflict {
+            name: env_names[0].clone(),
+            source: BASIS_AIB_NAME.to_string(),
+            dir: inputs.project_id.clone().unwrap_or_else(|| "-".to_string()),
+        });
+    }
+    // Row 1: a matched row's dir resolves to another project.
+    if let Some(project) = &inputs.project_id {
+        if matched
+            .iter()
+            .any(|row| row.project_id.as_deref() != Some(project.as_str()))
+        {
+            return Identity::Conflict(candidates);
+        }
+    }
+    // Row 2: the matched rows give more than one distinct name list.
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    for row in &matched {
+        let names = row_names(row);
+        if !lists.contains(&names) {
+            lists.push(names);
+        }
+    }
+    if lists.len() > 1 {
+        return Identity::Conflict(candidates);
+    }
+    // Row 3: AIB_NAME set, a matched row, and their first names differ.
+    if !env_names.is_empty() && !lists.is_empty() && env_names[0] != lists[0][0] {
+        return Identity::Conflict(candidates);
+    }
+    // Row 4: AIB_NAME set.
+    if !env_names.is_empty() {
+        return Identity::Names {
+            names: env_names,
+            basis: BASIS_AIB_NAME,
+        };
+    }
+    // Row 5: a matched row of this project.
+    if let Some(names) = lists.first() {
+        return Identity::Names {
+            names: names.clone(),
+            basis: BASIS_CLAUDECAT,
+        };
+    }
+    // Row 6: no matched row, the tmux session is a valid name.
+    if let Some(target) = inputs.tmux_target.as_deref() {
+        let session = target.split_once(':').map_or(target, |(s, _)| s);
+        if valid_name(session) {
+            return Identity::Names {
+                names: vec![session.to_string()],
+                basis: BASIS_TMUX,
+            };
+        }
+    }
+    // Row 7: the host name.
+    Identity::Names {
+        names: vec![inputs.host.clone()],
+        basis: BASIS_HOST,
+    }
+}
+
+/// The live identity inputs, read inside the board thread's budget (§3): the tmux lookup
+/// and the claudecat cache read happen here, in that thread, never on the pipeline.
+/// `project_id` is this run's project; `None` (a degraded `cort zonein` path) means no
+/// claudecat row can be evidence of this project, so such rows read as unregistered.
+pub(crate) fn live_inputs(project_id: Option<&str>) -> ResolveInputs {
+    let tmux_target = crate::project_candidates::tmux_target();
+    let host = crate::measure::host_name();
+    let inputs = crate::project_candidates::Inputs {
+        data_dir: crate::data_dir::data_dir(),
+        claudecat_dir: crate::project_candidates::claudecat_data_dir(),
+        indexed: Vec::new(),
+        tmux_target: tmux_target.clone(),
+        host: host.clone(),
+        now_ns: crate::afk_snapshot::now_ns(),
+        home: std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    };
+    let rows = crate::project_candidates::claudecat_rows(&inputs)
+        .into_iter()
+        .map(|row| CacheRow {
+            session: row.session,
+            window: row.window,
+            project_id: Some(row.project_id),
+            dir: Some(row.dir),
+            env: row.env,
+            group: row.group,
+            aliases: row.aliases,
+        })
+        .collect();
+    ResolveInputs {
+        aib_name: std::env::var("AIB_NAME").ok(),
+        tmux_target,
+        host,
+        project_id: project_id.map(str::to_string),
+        rows,
+    }
+}

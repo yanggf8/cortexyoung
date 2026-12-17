@@ -337,11 +337,25 @@ pub struct WakeResult {
     /// The supervisor-presence read's tag for the usage row (`afk|present|unknown|dropped`):
     /// counts and closed vocabulary only, never presence text.
     pub afk_line: Option<&'static str>,
+    /// The board call's fields for the usage row (#32 §4), present for every source that
+    /// made a call: the outcome word, and the pending/new counts when it returned any
+    /// (`ok` or `exit_3`). Absent when no call ran (a seam, a headless run) or the
+    /// identity conflicted. Never board text.
+    pub board: Option<BoardRow>,
     /// The coordinator ask this brief shows, unspent: the caller (the hook in `main`) commits
     /// it as soon as stdout took the output, so a watchdog win, an
     /// error after the peek, or the brief's caps dropping the line spends nothing. `None`
     /// when no line was shown. Never in the usage row or the JSON.
     pub ask: Option<crate::afk_local::Ask>,
+}
+
+/// The usage row's board fields (#32 §4): a closed outcome word and, when the call
+/// returned messages, counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardRow {
+    pub outcome: &'static str,
+    pub pending: Option<usize>,
+    pub new: Option<usize>,
 }
 
 /// Outcome of `cort wake` (the CLI brief command): structured JSON plus the usage-row fields.
@@ -930,8 +944,22 @@ pub fn row_fields(result: &WakeResult) -> Value {
     if let Some(zonein) = &result.zonein {
         if let Some(zonein_fields) = zonein.to_value().as_object() {
             for (key, value) in zonein_fields {
+                // The board fields come from `result.board` alone (#32 §4): every source
+                // that made a call carries them, not only a compact under the gate.
+                if key.starts_with("board_") {
+                    continue;
+                }
                 fields.insert(key.clone(), value.clone());
             }
+        }
+    }
+    if let Some(board) = &result.board {
+        fields.insert("board_outcome".into(), Value::from(board.outcome));
+        if let Some(pending) = board.pending {
+            fields.insert("board_pending".into(), json!(pending));
+        }
+        if let Some(new) = board.new {
+            fields.insert("board_new".into(), json!(new));
         }
     }
     Value::Object(fields)
@@ -963,6 +991,7 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         related_outcome: None,
         zonein: None,
         afk_line: Some("unknown"),
+        board: None,
         ask: None,
     }
 }
@@ -1188,6 +1217,7 @@ pub fn run(
                         related_outcome: None,
                         zonein: None,
                         afk_line: Some("unknown"),
+                        board: None,
                         ask: None,
                     };
                 }
@@ -2986,12 +3016,14 @@ fn wake(
     // The trimmed identity session is the canonical one every lookup below uses
     // (the local seed file and the db seed event included), never the raw argument.
     let session = identity.session.as_str();
-    // The zonein side reads (§6): `Live` starts the scan and board threads here -- after the
+    // The zonein side reads (§6, #32 §3): `Live` starts the scan thread here -- after the
     // project and identity, before the main network read -- only on compact under the
-    // zonein gate, so both reads overlap the pipeline. `Provided` spawns nothing.
+    // zonein gate, and the board thread for **every** source and harness, so both reads
+    // overlap the pipeline. A headless run never reads the board: a dispatched worker
+    // must not read its owner's mail. `Provided` spawns nothing.
     // Keep the board guard alive through every fallible operation below.
-    let (mut live_scan, mut provided_scan, live_board, mut board) = match sides {
-        crate::zonein::SideReads::Provided(scan, board) => (None, Some(scan), None, board),
+    let (mut live_scan, mut provided_scan, live_board, mut board, sides_live) = match sides {
+        crate::zonein::SideReads::Provided(scan, board) => (None, Some(scan), None, board, false),
         crate::zonein::SideReads::Live => {
             let handle = (source == Source::Compact && zonein_gate(source, harness)).then(|| {
                 let stored = seed_base.as_ref().and_then(|base| {
@@ -3006,17 +3038,18 @@ fn wake(
                 let rx = crate::zonein::spawn_scan(path, started);
                 (started, rx)
             });
-            let board_call =
-                (source == Source::Compact && zonein_gate(source, harness)).then(|| {
-                    crate::zonein::BoardCall::start(
-                        watchdog.map(|(started, limit)| started + WAKE_DEADLINE.min(limit)),
-                    )
-                });
+            let board_call = (!headless).then(|| {
+                crate::zonein::BoardCall::start(
+                    watchdog.map(|(started, limit)| started + WAKE_DEADLINE.min(limit)),
+                    Some(project.clone()),
+                )
+            });
             (
                 handle,
                 None,
                 board_call,
                 crate::zonein::BoardView::skipped(),
+                true,
             )
         }
     };
@@ -3423,6 +3456,36 @@ fn wake(
     if let Some(call) = &live_board {
         board = call.join(own_seed.as_ref().and_then(|seed| seed.zoned_out_at_ns));
     }
+    // A message already named in an item this brief shows is not listed again (#32 §4):
+    // the active handoff's items (continuation or adoption, the holder's seed included)
+    // and this session's own seed.
+    if board.outcome != "skipped" {
+        let mut board_texts: Vec<String> = match &handoff_view {
+            HandoffView::Continuation { snap, .. } => {
+                snap.items.iter().map(|item| item.text.clone()).collect()
+            }
+            HandoffView::Adoption {
+                adoption,
+                holder_seed,
+                ..
+            } => {
+                let mut texts: Vec<String> = adoption
+                    .items
+                    .iter()
+                    .map(|item| item.text.clone())
+                    .collect();
+                if let Some(seed) = holder_seed {
+                    texts.extend(seed.items.iter().map(|item| item.text.clone()));
+                }
+                texts
+            }
+            HandoffView::None => Vec::new(),
+        };
+        if let Some(seed) = &own_seed {
+            board_texts.extend(seed.items.iter().map(|item| item.text.clone()));
+        }
+        crate::zonein::mark_already_listed(&mut board, &board_texts);
+    }
     let ask = match (ask_base, &afk) {
         (Some(base), crate::afk::PresenceRead::Known(status)) if !headless => {
             crate::afk_local::peek_ask_for(base, &project, session, status)
@@ -3488,6 +3551,13 @@ fn wake(
         + holder_seed
             .as_ref()
             .map_or(0, |seed| seed.items.len().min(MAX_SEEDED_LINES));
+    // The usage row's board fields (#32 §4): every source that made a call. A conflict
+    // made no call; a seam (`Provided`) and a headless run made none either.
+    let board_row = (sides_live && !headless && board.outcome != "conflict").then(|| BoardRow {
+        outcome: board.outcome,
+        pending: matches!(board.outcome, "ok" | "exit_3").then_some(board.pending),
+        new: matches!(board.outcome, "ok" | "exit_3").then_some(board.new),
+    });
     let result = WakeResult {
         outcome: "injected",
         text: Some(brief),
@@ -3502,6 +3572,7 @@ fn wake(
         related_outcome: related.as_ref().map(|r| r.outcome),
         zonein,
         afk_line: Some(afk.tag()),
+        board: board_row,
         ask: ask_commit,
     };
     Ok(CliWake { json, result })
@@ -4077,6 +4148,22 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "checks": checks_json,
         "brief": brief,
     });
+    // The additive `board` object (#32 §4): who read, on what basis, what came back, and
+    // the conflict candidates when the identity conflicted.
+    {
+        let counted = matches!(view.board.outcome, "ok" | "exit_3");
+        out["board"] = json!({
+            "names": view.board.names,
+            "basis": view.board.basis,
+            "outcome": view.board.outcome,
+            "pending": counted.then_some(view.board.pending),
+            "to_you": counted.then_some(view.board.to_you),
+            "incomplete": view.board.plus,
+            "conflict": view.board.conflict.iter().map(|candidate| json!({
+                "name": candidate.name, "source": candidate.source, "dir": candidate.dir,
+            })).collect::<Vec<_>>(),
+        });
+    }
     if let Some(resolved) = view.resolved_project {
         out["resolved_project"] = json!({
             "root": resolved.root,
@@ -4281,6 +4368,7 @@ fn render(view: &View) -> String {
         note_section(view),
         handoff_section(view),
         seeded_section(view),
+        board_section(view),
         checks_section(view),
         // Related memory is last (§5): it degrades first under the caps.
         related_section(view),
@@ -4306,6 +4394,27 @@ fn note_section(view: &View) -> Section {
     let note = view.own_seed.and_then(|seed| seed.note.as_ref());
     let (full, degraded) = crate::zonein::render_note_section(note, view.session, no_note_line);
     Section { full, degraded }
+}
+
+/// The `board` section (#32 §3, §4): after the seeded section, everywhere except a
+/// compact under the zonein gate -- there the board part stays inside the zonein view.
+/// A skipped board (a headless run, or a seam) prints nothing outside that view; its
+/// degraded form is the one-line segment.
+fn board_section(view: &View) -> Section {
+    if view.source == Source::Compact && zonein_gate(view.source, view.harness) {
+        return Section::fixed(Vec::new());
+    }
+    let has_stamp = view
+        .own_seed
+        .and_then(|seed| seed.zoned_out_at_ns)
+        .is_some();
+    match view.board.outcome {
+        "skipped" => Section::fixed(Vec::new()),
+        _ => Section {
+            full: crate::zonein::board_lines(view.board, has_stamp),
+            degraded: vec![crate::zonein::board_segment(view.board, has_stamp)],
+        },
+    }
 }
 
 fn handoff_section(view: &View) -> Section {

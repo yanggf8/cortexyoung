@@ -1029,7 +1029,8 @@ seen <n> min ago` (`not claimed (read-only): ...` instead of `refused:` in a han
 non-coordinator `coordinator: live|stale|none` and, when it is not live, the card's
 `if_coordinator_absent` text; the `note` section (compact and resume under the zonein gate, below);
 the handoff section; this session's seeded section (the `zonein` view in its place after a compact
-with a stamp); the
+with a stamp); a `board` section (below; on a compact under the zonein gate it lives inside the
+zonein view); the
 startup-checks section; a related-memory section last; and
 `more: cort role who · cort memory recall "<topic>"`. A section that does not fit degrades to a
 count line plus a `run cort ...` pointer; no line is ever cut.
@@ -1259,7 +1260,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
 - **After the compact: the `note` section and the zonein view.** The gate is the same everywhere:
   the note section prints on compact and resume, and the zonein view (with the board part) on compact
   only, under claude-code or no harness (`cort wake --source compact`, `cort zonein` by hand); never
-  under Codex or Kimi. A resume keeps the #19 seeded lines and makes no board call.
+  under Codex or Kimi. A resume keeps the #19 seeded lines; the board call runs on every source
+  (below).
   `cort zonein [--session S] [--root P] [-f json|lean]` prints only those two sections by hand,
   read-only like `cort wake` without `--claim` (it never claims, renews or releases a lease and
   never runs probes), with no 8-item cap -- the hook's brief caps at 8, `cort zonein` lists every
@@ -1296,22 +1298,46 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   Wake-up items are outside these states and keep their `wake-up at <HH:MM>` line. The degraded
   form collapses the view to one line keeping every count, zeros included:
   `zonein: finished F, running R, quiet Q, open O, wake-ups W; <board>; cort zonein --session <id>`.
-- **Board messages.** On compact under the same gate, the brief (and `cort zonein`) adds pending
-  board mail from one call, `aib pending --all-boards --to-me --json`, in its own process group
-  under a configurable bound (`CORT_ZONEIN_BOARD_TIMEOUT_MS`, default 4000 ms; unset, invalid or
-  zero uses the default); `pending` never marks anything read. At most 5 lines,
-  `<board> #<id> <author> [new] <title>` (newest first by `created_at`, milliseconds; `[new]` when
-  it arrived after the zoneout stamp, and only with a stamp), then a total over **all** messages
-  returned, never just the 5 listed: `board: <P> pending (<M> new)` -- `<P>+` when any board's
-  receipt is null (aib then checks only that board's last 50 messages). With none pending, one line,
-  `board: 0 pending`. The title follows `aib read --titles`' rule: skip blank lines and `To:`
+- **Board messages.** Every wake reads pending board mail under a checked identity (#32): `AIB_NAME`
+  when set, else claudecat's registration for this tmux session (#30's row match over the cache's
+  typed cells; a row whose dir resolves to another project, matched rows with different name lists,
+  or an `AIB_NAME` that disagrees with the row's first name is a conflict -- no call is made and the
+  brief prints `board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or
+  correct the claudecat registration`), else the tmux session name, else the host name. A headless
+  run never reads the board (a dispatched worker cannot read its owner's mail): compact prints
+  `board: skipped`, every other source prints nothing. The call is
+  `aib pending --all-boards --to <names,comma> --reader <first> --json` -- `pending` never marks
+  anything read, accepts or writes -- in its own process group under a configurable bound
+  (`CORT_ZONEIN_BOARD_TIMEOUT_MS`, default 4000 ms; unset, invalid or zero uses the default), with
+  the identity resolved inside the call's budget (the tmux lookup costs up to 500 ms) so it never
+  delays the pipeline. At most 5 lines,
+  `<board> #<id> <MM-DD HH:MM> <author> [to you][ new] <title>` -- mail whose leading `To:` header
+  names one of our names first (case-insensitive, BOM-tolerant, stacked headers count), then
+  broadcasts (`all`, `*`), newest first by `created_at` (milliseconds) in each group; `[new]` when
+  it arrived after the zoneout stamp, and only with a stamp. A message already named as
+  `<board> #<id>` in an active handoff, snap or seed item shown in the brief is not listed again
+  (the id match ends at a non-digit; a bare `#id` never matches). Then a total over **all** messages
+  returned, never just the 5 listed: `board: <P> pending for <name> (<N> to you, <M> new; <basis>)`
+  (`<M> new` only with a stamp) -- `<P>+` when the read was incomplete (any board's receipt null,
+  or `truncated: true`), and an incomplete read with nothing found says
+  `board: none found for <name>, older messages not checked`, never `0 pending`; `, K already in
+  the items above` is appended when the dedup above skipped any. A successful read ends with
+  `accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show
+  <board> <id>`. The title follows `aib read --titles`' rule: skip blank lines and `To:`
   header lines (case-insensitive), keep a `Re #N` line with the first non-blank line after it,
   `(no title)` when nothing is left, cut to 80 bytes. Any failure is one line, never blocking the
   brief: `board: unavailable (no aib)`, `(exit 2: no AIB_NAME, or an aib without pending)`,
   `(exit 3: connection or a board read failed)` -- on exit 3 the messages it did return are still
   listed and this line takes the total's place, since a total would be short -- `(timeout)`,
   `(exit <n>)` or `(bad json)` (output past the 1 MiB cap counts as bad json even if the kept
-  bytes parse). The default follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
+  bytes parse), each followed by `; pending unknown, check: aib pending --all-boards --to <names>
+  --reader <first>` with validated names only. On a compact under the zonein gate the board part
+  sits inside the zonein view; everywhere else it is its own section after the seeded one, its
+  degraded form the one-line segment. `cort zonein`, its degraded paths included, uses the same
+  identity. The `-f json` payload gains an additive `board` object (`names`, `basis`, `outcome`,
+  `pending`, `to_you`, `incomplete`, and `conflict` candidates when any), and the usage row carries
+  `board_outcome`, `board_pending`, `board_new` for every source that made a call. The default
+  follows NUC #8734's 2026-12-11 readings after ccr-config 5212002
   parallelised fetches (the machine readings are in spec §4.2). The hook cuts the bound to the
   time left before the smaller of wake's 8 s deadline and its watchdog, reserving 2010 ms:
   two 500 ms cleanup waits, two 5 ms polls, 300 ms join grace, and 700 ms for the brief.

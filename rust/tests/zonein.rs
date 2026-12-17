@@ -203,6 +203,32 @@ fn board_msg(board: &str, id: &str, is_new: bool) -> BoardMessage {
         author: "alice".into(),
         title: format!("title {id}"),
         is_new,
+        created_ms: id.parse().unwrap_or(0),
+        to_you: false,
+        broadcast: false,
+    }
+}
+
+/// A `BoardView` in the pre-#32 shape (no names, no basis), for the pure seam.
+fn plain_view(
+    outcome: &'static str,
+    pending: usize,
+    new: usize,
+    plus: bool,
+    messages: Vec<BoardMessage>,
+) -> BoardView {
+    BoardView {
+        outcome,
+        reason: None,
+        names: Vec::new(),
+        basis: "",
+        pending,
+        new,
+        to_you: 0,
+        plus,
+        already: 0,
+        messages,
+        conflict: Vec::new(),
     }
 }
 
@@ -319,7 +345,8 @@ fn stamped_compact_shows_the_note_zonein_liveness_and_counts() {
     assert_eq!(counts.scan_outcome, Some("ok"), "{counts:?}");
     let row = cort::wake::row_fields(&result);
     assert_eq!(row["finished"], json!(1), "{row}");
-    assert_eq!(row["board_outcome"], json!("skipped"), "{row}");
+    // The seam made no call, so the usage row carries no board fields (#32 §4).
+    assert!(row.get("board_outcome").is_none(), "{row}");
     assert!(row.get("board_pending").is_none(), "{row}");
 }
 
@@ -388,14 +415,7 @@ fn no_stamp_compact_form_and_snap_none_rules() {
             note_cleared_at_ns: None,
         },
     );
-    let board = BoardView {
-        outcome: "ok",
-        reason: None,
-        pending: 3,
-        new: 2,
-        plus: false,
-        messages: vec![board_msg("ops", "7", true)],
-    };
+    let board = plain_view("ok", 3, 2, false, vec![board_msg("ops", "7", true)]);
     let result = f.wake(
         "s1",
         Source::Compact,
@@ -409,7 +429,11 @@ fn no_stamp_compact_form_and_snap_none_rules() {
         t.contains("during compact: unknown (no zoneout stamp)"),
         "{t}"
     );
-    assert!(t.contains("ops #7 alice title 7"), "{t}");
+    assert!(
+        t.lines()
+            .any(|l| l.starts_with("ops #7 ") && l.ends_with(" alice title 7")),
+        "{t}"
+    );
     assert!(!t.contains("[new]"), "{t}");
     assert!(t.contains("board: 3 pending"), "{t}");
     assert!(!t.contains("(2 new)"), "{t}");
@@ -560,18 +584,21 @@ fn stamped_board_marks_new_and_the_hook_caps_at_eight_items() {
             note_cleared_at_ns: None,
         },
     );
-    let board = BoardView {
-        outcome: "ok",
-        reason: None,
-        pending: 3,
-        new: 1,
-        plus: true,
-        messages: vec![board_msg("ops", "7", true), board_msg("ops", "8", false)],
-    };
+    let board = plain_view(
+        "ok",
+        3,
+        1,
+        true,
+        vec![board_msg("ops", "7", true), board_msg("ops", "8", false)],
+    );
     let result = f.wake("s1", Source::Compact, None, ScanInput::default(), board);
     let t = text(&result);
-    assert!(t.contains("ops #7 alice [new] title 7"), "{t}");
-    assert!(t.contains("ops #8 alice title 8"), "{t}");
+    // The line carries its local MM-DD HH:MM between the id and the author (#32 §4);
+    // only its ends are asserted, so the test stays zone-independent.
+    let line7 = t.lines().find(|l| l.starts_with("ops #7 ")).expect("7");
+    assert!(line7.ends_with(" alice [new] title 7"), "{t}");
+    let line8 = t.lines().find(|l| l.starts_with("ops #8 ")).expect("8");
+    assert!(line8.ends_with(" alice title 8"), "{t}");
     assert!(t.contains("board: 3+ pending (1 new)"), "{t}");
     assert!(t.contains("open: background t7: work 7"), "{t}");
     assert!(!t.contains("work 8"), "{t}");
@@ -609,16 +636,13 @@ fn continuing_no_role_stays_above_the_zonein_header() {
 }
 
 /// Every §12.9 board degraded form, and §4's zero-counts-kept degraded zonein line, at the
-/// pure renderer (the brief's full forms are covered through the seams above).
+/// pure renderer (the brief's full forms are covered through the seams above). The views
+/// are name-less, so they keep the pre-#32 total shape; the named shapes are #32's own
+/// tests (`tests/board_identity.rs`).
 #[test]
 fn board_degraded_and_full_shapes() {
-    let ok = |pending: usize, new: usize, plus: bool| BoardView {
-        outcome: "ok",
-        reason: None,
-        pending,
-        new,
-        plus,
-        messages: vec![board_msg("ops", "7", true)],
+    let ok = |pending: usize, new: usize, plus: bool| {
+        plain_view("ok", pending, new, plus, vec![board_msg("ops", "7", true)])
     };
     // Degraded segments.
     assert_eq!(
@@ -649,54 +673,39 @@ fn board_degraded_and_full_shapes() {
         cort::zonein::board_segment(&BoardView::skipped(), true),
         "board skipped"
     );
-    let exit3 = BoardView {
-        outcome: "exit_3",
-        reason: None,
-        pending: 1,
-        new: 1,
-        plus: false,
-        messages: vec![board_msg("ops", "9", true)],
-    };
+    let exit3 = plain_view("exit_3", 1, 1, false, vec![board_msg("ops", "9", true)]);
     assert_eq!(
         cort::zonein::board_segment(&exit3, true),
         "board unavailable (exit 3: connection or a board read failed)"
     );
     // Full lines: exit 3 lists its messages, then the unavailable line stands in for the
-    // total; empty pending is one line either way.
+    // total; empty pending is the total plus the accept-state line.
     let exit3_lines = cort::zonein::board_lines(&exit3, true);
-    assert_eq!(exit3_lines[0], "ops #9 alice [new] title 9");
+    assert!(exit3_lines[0].starts_with("ops #9 "), "{exit3_lines:?}");
+    assert!(
+        exit3_lines[0].ends_with(" alice [new] title 9"),
+        "{exit3_lines:?}"
+    );
     assert_eq!(
         exit3_lines[1],
         "board: unavailable (exit 3: connection or a board read failed)"
     );
-    assert_eq!(
-        cort::zonein::board_lines(
-            &BoardView {
-                outcome: "ok",
-                reason: None,
-                pending: 0,
-                new: 0,
-                plus: false,
-                messages: Vec::new(),
-            },
-            true
-        ),
-        vec!["board: 0 pending".to_string()]
+    let ok_zero = cort::zonein::board_lines(&ok(0, 0, false), true);
+    assert_eq!(ok_zero.len(), 3, "{ok_zero:?}");
+    assert!(ok_zero[0].starts_with("ops #7 "), "{ok_zero:?}");
+    assert_eq!(ok_zero[1], "board: 0 pending");
+    assert!(
+        ok_zero[2].starts_with("accepted or unfinished dispatches: unknown"),
+        "{ok_zero:?}"
     );
-    assert_eq!(
-        cort::zonein::board_lines(&ok(2, 1, false), false),
-        vec![
-            "ops #7 alice title 7".to_string(),
-            "board: 2 pending".to_string()
-        ]
-    );
+    let ok_lines = cort::zonein::board_lines(&ok(2, 1, false), false);
+    assert_eq!(ok_lines.len(), 3, "{ok_lines:?}");
+    assert!(ok_lines[0].starts_with("ops #7 "), "{ok_lines:?}");
+    assert_eq!(ok_lines[1], "board: 2 pending");
     let other = BoardView {
         outcome: "exit_other",
         reason: Some("exit 7".into()),
-        pending: 0,
-        new: 0,
-        plus: false,
-        messages: Vec::new(),
+        ..plain_view("exit_other", 0, 0, false, Vec::new())
     };
     assert_eq!(
         cort::zonein::board_lines(&other, true),
@@ -1044,7 +1053,16 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
         .map(|line| line.as_str().unwrap())
         .collect();
     assert_eq!(lines.first(), Some(&"note: none"), "{lines:?}");
-    assert_eq!(lines.last(), Some(&"board: 0 pending"), "{lines:?}");
+    let host = cort::measure::host_name();
+    let total = format!(
+        "board: 0 pending for {host} (0 to you; host name only; mail to a session name is not seen)"
+    );
+    assert!(lines.contains(&total.as_str()), "{lines:?}");
+    assert_eq!(
+        lines.last(),
+        Some(&"accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show <board> <id>"),
+        "{lines:?}"
+    );
     let no_seed = lines.get(1).copied().unwrap_or_default();
     let seeds_dir = bin.data.join("seeds");
     for needle in [
@@ -1590,12 +1608,17 @@ fn lines_of(payload: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `cort zonein` runs the real call (§6): newest first, `new` after the stamp, five lines,
-/// the total over every message, and the §7 counts.
+/// `cort zonein` runs the real call (§6, #32): newest first, `new` after the stamp, five
+/// lines, the total over every message, and the §7 counts. The reader resolved to the
+/// host name (no `AIB_NAME`, no tmux in the test environment), so the stub was called
+/// with `--to <host> --reader <host>` and the total names it (#32 §4).
 #[test]
 fn zonein_lists_the_board_through_the_live_call() {
-    let bin = Bin::new();
+    let mut bin = Bin::new();
     bin.write_local("s1", &bin.stamped_seed());
+    let argfile = bin.root.parent().unwrap().join("aib-args");
+    bin.envs
+        .push(("FAKE_AIB_ARGFILE", argfile.display().to_string()));
     let now = now_ms();
     let old = now - 3_600_000;
     bin.write_board(json!([
@@ -1610,6 +1633,7 @@ fn zonein_lists_the_board_through_the_live_call() {
             wire(2, "older still", old - 6),
         ]},
     ]));
+    let host = cort::measure::host_name();
     let payload = bin.zonein_json();
     let lines = lines_of(&payload);
     let board: Vec<&str> = lines
@@ -1617,21 +1641,35 @@ fn zonein_lists_the_board_through_the_live_call() {
         .map(String::as_str)
         .filter(|l| l.starts_with("ops #") || l.starts_with("dev #") || l.starts_with("board:"))
         .collect();
+    // Each message line carries its local MM-DD HH:MM between id and author, so only its
+    // head and tail are asserted.
+    assert_eq!(board.len(), 6, "{lines:?}");
+    for (line, (head, tail)) in board.iter().zip([
+        ("dev #1 ", " alice [new] freshest"),
+        ("ops #5 ", " alice [new] fresh one"),
+        ("ops #4 ", " alice old"),
+        ("ops #3 ", " alice older"),
+        ("ops #2 ", " alice oldest"),
+    ]) {
+        assert!(line.starts_with(head), "{line}");
+        assert!(line.ends_with(tail), "{line}");
+    }
     assert_eq!(
-        board,
-        vec![
-            "dev #1 alice [new] freshest",
-            "ops #5 alice [new] fresh one",
-            "ops #4 alice old",
-            "ops #3 alice older",
-            "ops #2 alice oldest",
-            "board: 6+ pending (2 new)",
-        ],
+        board[5],
+        format!(
+            "board: 6+ pending for {host} (0 to you, 2 new; host name only; mail to a session name is not seen)"
+        ),
         "{lines:?}"
     );
     assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
     assert_eq!(payload["counts"]["board_pending"], json!(6));
     assert_eq!(payload["counts"]["board_new"], json!(2));
+    // The stub ran with the resolved identity, never `--to-me` (#32 §3).
+    let args = fs::read_to_string(&argfile).unwrap();
+    assert_eq!(
+        args,
+        format!("pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json")
+    );
 }
 
 /// No `aib` on `PATH` (§4.2): one line, and the counts left out.
@@ -1649,10 +1687,11 @@ fn zonein_without_aib_says_no_aib() {
     std::os::unix::fs::symlink(git, only_git.join("git")).unwrap();
     bin.path = only_git.into_os_string();
     let payload = bin.zonein_json();
-    assert!(
-        lines_of(&payload).contains(&"board: unavailable (no aib)".to_string()),
-        "{payload}"
+    let host = cort::measure::host_name();
+    let line = format!(
+        "board: unavailable (no aib); pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
     );
+    assert!(lines_of(&payload).contains(&line), "{payload}");
     assert_eq!(payload["counts"]["board_outcome"], json!("no_aib"));
     assert!(
         payload["counts"].get("board_pending").is_none(),
@@ -1700,7 +1739,13 @@ fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
         fs::write(&bin.board_json, body).unwrap();
         let payload = bin.zonein_json();
         let lines = lines_of(&payload);
-        assert!(lines.contains(&line.to_string()), "{payload}");
+        // Every failure line names the manual command with the resolved identity's
+        // validated names (#32 §4): the host fallback, no AIB_NAME and no tmux here.
+        let host = cort::measure::host_name();
+        let with_check = format!(
+            "{line}; pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
+        );
+        assert!(lines.contains(&with_check), "{payload}");
         assert_eq!(payload["counts"]["board_outcome"], json!(outcome));
         match pending {
             Some(n) => {
@@ -1716,11 +1761,19 @@ fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
             }
         }
         if pending == Some(1) {
-            assert!(lines.contains(&"ops #1 a partial".to_string()), "{payload}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("ops #1 ") && line.ends_with(" a partial")),
+                "{payload}"
+            );
+            // The unavailable line stands in for the total; no other `board:` line exists
+            // (the check clause inside it is not a total).
             assert!(
                 !lines
                     .iter()
-                    .any(|line| line.starts_with("board:") && line.contains("pending")),
+                    .any(|line| line.starts_with("board:")
+                        && !line.starts_with("board: unavailable")),
                 "{payload}"
             );
         }
@@ -1742,10 +1795,11 @@ fn zonein_kills_a_hanging_board_at_its_bound() {
         elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
         "{elapsed:?}"
     );
-    assert!(
-        lines_of(&payload).contains(&"board: unavailable (timeout)".to_string()),
-        "{payload}"
+    let host = cort::measure::host_name();
+    let line = format!(
+        "board: unavailable (timeout); pending unknown, check: aib pending --all-boards --to {host} --reader {host}"
     );
+    assert!(lines_of(&payload).contains(&line), "{payload}");
     assert_eq!(payload["counts"]["board_outcome"], json!("timeout"));
     assert!(payload["counts"].get("board_new").is_none(), "{payload}");
     assert_board_child_gone(&pidfile);
@@ -1759,7 +1813,8 @@ fn compact_payload(bin: &Bin, source: &str) -> String {
     .to_string()
 }
 
-/// The hook's compact brief carries the board and its usage row the §7 fields.
+/// The hook's compact brief carries the board and its usage row the §7 fields (#32 §4:
+/// the total names the reader, here the host fallback).
 #[test]
 fn hook_wake_compact_carries_the_board() {
     let bin = Bin::new();
@@ -1777,8 +1832,19 @@ fn hook_wake_compact_carries_the_board() {
     let brief = printed["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(brief.contains("ops #9 alice [new] Re #7 agreed"), "{brief}");
-    assert!(brief.contains("board: 1 pending (1 new)"), "{brief}");
+    assert!(
+        brief
+            .lines()
+            .any(|l| l.starts_with("ops #9 ") && l.ends_with(" alice [new] Re #7 agreed")),
+        "{brief}"
+    );
+    let host = cort::measure::host_name();
+    assert!(
+        brief.contains(&format!(
+            "board: 1 pending for {host} (0 to you, 1 new; host name only; mail to a session name is not seen)"
+        )),
+        "{brief}"
+    );
     let row = bin.rows("hook-wake").pop().unwrap();
     assert_eq!(row["board_outcome"], json!("ok"), "{row}");
     assert_eq!(row["board_pending"], json!(1), "{row}");
@@ -1786,32 +1852,70 @@ fn hook_wake_compact_carries_the_board() {
     assert!(!row.to_string().contains("agreed"), "{row}");
 }
 
-/// No other source and no other harness starts the board call (§6): the hanging fake would
-/// record its child if it ran at all.
+/// Every source and every harness starts the board call (#32 §3) with the resolved
+/// identity's `--to`/`--reader` and no other verb; a headless run starts none, on compact
+/// and on startup alike (a dispatched worker cannot read its owner's mail).
 #[test]
-fn hook_wake_calls_the_board_only_on_a_claude_code_compact() {
+fn hook_wake_calls_the_board_for_every_source_and_harness_but_not_headless() {
     let mut bin = Bin::new();
     bin.configure();
     bin.ledger();
     bin.write_local("s1", &bin.stamped_seed());
-    let pidfile = bin.hang_board();
+    let argfile = bin.root.parent().unwrap().join("aib-args");
+    bin.envs
+        .push(("FAKE_AIB_ARGFILE", argfile.display().to_string()));
+    let host = cort::measure::host_name();
     for (harness, source) in [
         ("claude-code", "startup"),
         ("claude-code", "resume"),
         ("claude-code", "clear"),
+        ("claude-code", "compact"),
         ("codex", "compact"),
         ("kimi", "compact"),
     ] {
+        let _ = fs::remove_file(&argfile);
         let out = bin.run_stdin(
             &["hook-wake", "--harness", harness],
             &compact_payload(&bin, source),
         );
-        assert_eq!(out.status.code(), Some(0));
-        assert!(
-            !String::from_utf8_lossy(&out.stdout).contains("board"),
+        assert_eq!(out.status.code(), Some(0), "{harness} {source}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(printed.contains("board: 0 pending"), "{harness} {source}");
+        let args = fs::read_to_string(&argfile).unwrap_or_default();
+        assert_eq!(
+            args,
+            format!("pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"),
             "{harness} {source}"
         );
-        assert!(!pidfile.exists(), "{harness} {source} called the board");
+    }
+    // Headless: no call at all. Compact prints `board: skipped` inside the zonein view;
+    // every other source prints nothing.
+    for (source, expect_line) in [("compact", true), ("startup", false)] {
+        let _ = fs::remove_file(&argfile);
+        let bin_headless = Bin {
+            envs: bin
+                .envs
+                .iter()
+                .cloned()
+                .chain([("CLAUDE_CODE_ENTRYPOINT", "sdk-test".to_string())])
+                .collect(),
+            ..Bin::new()
+        };
+        bin_headless.configure();
+        bin_headless.ledger();
+        bin_headless.write_local("s1", &bin.stamped_seed());
+        let out = bin_headless.run_stdin(
+            &["hook-wake", "--harness", "claude-code"],
+            &compact_payload(&bin_headless, source),
+        );
+        assert_eq!(out.status.code(), Some(0), "headless {source}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        if expect_line {
+            assert!(printed.contains("board: skipped"), "headless {source}");
+        } else {
+            assert!(!printed.contains("board"), "headless {source}");
+        }
+        assert!(!argfile.exists(), "headless {source} called the board");
     }
 }
 
@@ -1890,7 +1994,10 @@ fn pending_json(boards: Value) -> String {
 }
 
 fn full_board(run: &BoardRun, stamp: Option<i64>) -> Vec<String> {
-    cort::zonein::board_lines(&cort::zonein::board_view(run, stamp), stamp.is_some())
+    cort::zonein::board_lines(
+        &cort::zonein::board_view(run, stamp, &[], ""),
+        stamp.is_some(),
+    )
 }
 
 #[test]
@@ -1910,18 +2017,23 @@ fn board_json_is_deduplicated_sorted_by_time_and_marked_new() {
             {"board": "b", "receipt": 1, "pending": [wire(3, "newest", 9_000)]},
         ])),
     );
-    let view = cort::zonein::board_view(&run, Some(stamp));
+    let view = cort::zonein::board_view(&run, Some(stamp), &[], "");
     assert_eq!((view.outcome, view.pending, view.new), ("ok", 4, 2));
-    assert_eq!(
-        full_board(&run, Some(stamp)),
-        vec![
-            "b #3 alice [new] newest",
-            "a #3 alice [new] just after",
-            "a #2 alice on the stamp",
-            "a #90 alice high id, old",
-            "board: 4 pending (2 new)",
-        ]
-    );
+    let lines = full_board(&run, Some(stamp));
+    // Each message line carries its local MM-DD HH:MM between id and author (#32 §4);
+    // its board+id head and its tail are asserted, so the test stays zone-independent.
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    for (line, (head, tail)) in lines[..4].iter().zip([
+        ("b #3", "alice [new] newest"),
+        ("a #3", "alice [new] just after"),
+        ("a #2", "alice on the stamp"),
+        ("a #90", "alice high id, old"),
+    ]) {
+        assert!(line.starts_with(&format!("{head} ")), "{line}");
+        assert!(line.ends_with(tail), "{line} vs {tail}");
+    }
+    assert_eq!(lines[4], "board: 4 pending (2 new)");
+    assert!(lines[5].starts_with("accepted or unfinished dispatches: unknown"));
     assert_eq!(
         cort::zonein::board_segment(&view, true),
         "board 4 pending (2 new)"
@@ -1952,7 +2064,7 @@ fn board_titles_follow_the_aib_rule() {
             0,
             &pending_json(json!([{"board": "a", "receipt": 1, "pending": [wire(1, body, 1)]}])),
         );
-        let view = cort::zonein::board_view(&run, None);
+        let view = cort::zonein::board_view(&run, None, &[], "");
         assert_eq!(view.messages[0].title, wanted, "{body:?}");
     }
 }
@@ -1974,7 +2086,7 @@ fn board_json_rejects_wrong_message_field_types() {
             ])),
         );
         assert_eq!(
-            cort::zonein::board_view(&run, None).outcome,
+            cort::zonein::board_view(&run, None, &[], "").outcome,
             "bad_json",
             "{field}"
         );
@@ -1994,8 +2106,9 @@ fn board_text_is_cleaned_and_only_five_lines_list() {
         &pending_json(json!([{"board": "o\nps", "receipt": 1, "pending": pending}])),
     );
     let lines = full_board(&run, None);
-    assert_eq!(lines.len(), 6, "{lines:?}");
-    assert_eq!(lines[0], "o ps #7 ev il author ti tle ");
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert!(lines[0].starts_with("o ps #7 "), "{lines:?}");
+    assert!(lines[0].ends_with(" ev il author ti tle "), "{lines:?}");
     assert_eq!(lines[5], "board: 7 pending");
 }
 
@@ -2009,29 +2122,44 @@ fn a_null_receipt_marks_the_total_and_nothing_pending_reads_zero() {
             {"board": "b", "receipt": null, "pending": []},
         ])),
     );
+    let lines = full_board(&run, stamp);
+    assert_eq!(lines[lines.len() - 2], "board: 1+ pending (1 new)");
     assert_eq!(
-        full_board(&run, stamp).last().unwrap(),
-        "board: 1+ pending (1 new)"
-    );
-    assert_eq!(
-        cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp), true),
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
         "board 1+ pending (1 new)"
     );
     assert_eq!(
-        cort::zonein::board_segment(&cort::zonein::board_view(&run, None), false),
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, None, &[], ""), false),
         "board 1+ pending"
     );
-    for boards in [
-        json!([]),
-        json!([{"board": "b", "receipt": null, "pending": []}]),
-    ] {
-        let run = exited(0, &pending_json(boards));
-        assert_eq!(full_board(&run, stamp), vec!["board: 0 pending"]);
-        assert_eq!(
-            cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp), true),
-            "board 0 pending"
-        );
-    }
+    // A complete read with nothing pending reads `0 pending` (#32 §4) -- but an
+    // incomplete one never does: it says what was not checked. Name-less views have
+    // no name to name.
+    let run = exited(0, &pending_json(json!([])));
+    let lines = full_board(&run, stamp);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], "board: 0 pending");
+    assert_eq!(
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
+        "board 0 pending"
+    );
+    let run = exited(
+        0,
+        &pending_json(json!([{"board": "b", "receipt": null, "pending": []}])),
+    );
+    let lines = full_board(&run, stamp);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], "board: none found, older messages not checked");
+    assert_eq!(
+        cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
+        "board none found, older messages not checked"
+    );
+    // With a name, the none-found line names it.
+    let view = cort::zonein::board_view(&run, None, &["cortred".to_string()], "AIB_NAME");
+    assert_eq!(
+        cort::zonein::board_lines(&view, false)[0],
+        "board: none found for cortred, older messages not checked"
+    );
 }
 
 #[test]
@@ -2098,7 +2226,7 @@ fn board_failure_lines_and_counts() {
         ),
         (overflowed, "bad_json", "board: unavailable (bad json)"),
     ] {
-        let view = cort::zonein::board_view(&run, Some(1));
+        let view = cort::zonein::board_view(&run, Some(1), &[], "");
         assert_eq!(view.outcome, outcome, "{run:?}");
         assert_eq!(
             cort::zonein::board_lines(&view, true),
@@ -2121,10 +2249,11 @@ fn exit_3_lists_the_partial_messages_without_a_total() {
     );
     let lines = full_board(&partial, Some(0));
     assert_eq!(lines.len(), 6, "{lines:?}");
-    assert_eq!(lines[0], "a #7 alice [new] t");
+    assert!(lines[0].starts_with("a #7 "), "{lines:?}");
+    assert!(lines[0].ends_with(" alice [new] t"), "{lines:?}");
     assert_eq!(lines[5], line);
     for (run, count) in [(partial, 7), (exited(3, ""), 0), (exited(3, "\n"), 0)] {
-        let view = cort::zonein::board_view(&run, Some(0));
+        let view = cort::zonein::board_view(&run, Some(0), &[], "");
         assert_eq!(view.outcome, "exit_3", "{run:?}");
         let counts = cort::zonein::build_counts(None, None, None, &view, None, 0);
         assert_eq!(counts.board_pending, Some(count), "{run:?}");
@@ -2361,7 +2490,7 @@ fn board_output_over_the_cap_is_bad_json_even_when_it_parses() {
         assert_eq!(run.end, BoardEnd::Exited(0), "{:?}", run.end);
         assert_eq!(run.stdout.len(), BOARD_OUTPUT_CAP);
         assert_eq!(run.overflowed, over, "{len}");
-        let view = cort::zonein::board_view(&run, None);
+        let view = cort::zonein::board_view(&run, None, &[], "");
         assert_eq!(view.outcome, if over { "bad_json" } else { "ok" });
     }
 }

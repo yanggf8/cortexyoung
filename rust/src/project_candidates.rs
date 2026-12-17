@@ -157,7 +157,7 @@ impl Inputs {
     }
 }
 
-fn claudecat_data_dir() -> PathBuf {
+pub(crate) fn claudecat_data_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("CLAUDECAT_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(v);
     }
@@ -329,16 +329,33 @@ fn cell_text(row: &[Value], index: usize) -> Option<String> {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Number(n)) => Some(n.to_string()),
         Some(Value::Bool(b)) => Some(b.to_string()),
+        // The typed cell claudecat's cache stores (#32): `{"type":"text","value":"..."}`,
+        // a number `value`, or `{"type":"null"}` / a missing or null `value` as `None`.
+        Some(Value::Object(cell)) => {
+            let value = cell.get("value")?;
+            match value {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Null => None,
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
-struct ClaudecatRow {
-    project_id: String,
-    dir: String,
+pub(crate) struct ClaudecatRow {
+    pub(crate) project_id: String,
+    pub(crate) dir: String,
     name: Option<String>,
-    session: Option<String>,
-    window: Option<String>,
+    pub(crate) session: Option<String>,
+    pub(crate) window: Option<String>,
+    /// The row's exported `AIB_NAME` (cell 10), when it set one.
+    pub(crate) env: Option<String>,
+    /// The row's group cell (16).
+    pub(crate) group: Option<String>,
+    /// The row's aliases cell (17), comma-separated as claudecat stored them.
+    pub(crate) aliases: Option<String>,
 }
 
 /// A claudecat cache dir with a leading `~` expanded against `home` (#30): the
@@ -357,7 +374,7 @@ fn expand_home(dir: &str, home: &Path) -> Option<PathBuf> {
 
 /// The fresh rows of claudecat's cache for this host, resolved to projects. Any
 /// decode failure or staleness makes the whole source unavailable — never an error.
-fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
+pub(crate) fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
     let path = inputs.claudecat_dir.join("fleet-sessions.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -403,6 +420,9 @@ fn claudecat_rows(inputs: &Inputs) -> Vec<ClaudecatRow> {
             name: cell_text(cells, 4),
             session: cell_text(cells, 1),
             window: cell_text(cells, 2),
+            env: cell_text(cells, 10),
+            group: cell_text(cells, 16),
+            aliases: cell_text(cells, 17),
         });
     }
     out

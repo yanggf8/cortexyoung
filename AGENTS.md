@@ -321,14 +321,33 @@ between `lease` and `handoff` on compact and resume (with no note, compact
 says `note: none written before this compact` and resume nothing), and on compact only, with a zoneout
 stamp, the `seeded` section becomes a `zonein` view: each item once
 as `finished <status>`, `running (...)`, `quiet since <HH:MM>` with its `check: tail` line, or `open`
-(wake-ups keep their own line), then board messages from `aib pending --all-boards --to-me --json`
+(wake-ups keep their own line), then the board part. Since #32 (2026-12-17) the board is read on
+**every** source and harness, under a checked identity: `AIB_NAME` when set, else claudecat's
+registration for this tmux session (its cache's typed cells, #30's row match), else the tmux session
+name, else the host -- a row of another project, disagreeing name lists, or an `AIB_NAME` that
+disagrees is a conflict that makes no call and prints
+`board: not read, identity conflict: <candidates>; restart with AIB_NAME=<name> or correct the
+claudecat registration`; a headless run never reads the board (compact prints `board: skipped`,
+other sources print nothing). The call is `aib pending --all-boards --to <names,comma> --reader
+<first> --json` -- never a verb that marks read, accepts or writes --
 under `CORT_ZONEIN_BOARD_TIMEOUT_MS` (default 4000 ms; unset, invalid or zero uses the default;
 hook calls are cut to wake's remaining deadline less 2010 ms for cleanup, join and brief,
-and manual calls cap at 10 s; under 100 ms useful time starts no call; NUC #8734's 2026-12-11
+and manual calls cap at 10 s; under 100 ms useful time starts no call; the identity resolves inside
+the call's budget; NUC #8734's 2026-12-11
 parallel-fetch readings on NUC11i5, i514400RTX4060Ti, Thinkpade15 and MacBook-Pro are in the
-zoneout/zonein spec §4.2) -- at most 5 titles plus the total, `new` for messages after the stamp, or a
-`board: unavailable (<reason>)` line when the call is absent, fails, returns bad JSON or times out
-(exit 3 still lists what it returned, in place of the total). Without a stamp the seeded form stays,
+zoneout/zonein spec §4.2) -- at most 5 messages, mail whose leading `To:` header names one of our
+names first (each with its local `MM-DD HH:MM` and `[to you]`), then broadcasts, newest first, and a
+message already named `<board> #<id>` in an item the brief shows is skipped with
+`, N already in the items above` on the total; the total is
+`board: <P> pending for <name> (<N> to you; <basis>)` over all messages, `+` for an incomplete read
+(a null receipt or `truncated: true`; nothing found then reads `none found for <name>, older messages
+not checked`, never `0 pending`), `new` for messages after the stamp, a successful read ends with
+`accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show <board>
+<id>`, and a
+`board: unavailable (<reason>); pending unknown, check: aib pending --all-boards --to <names>
+--reader <first>` line when the call fails, returns bad JSON or times out
+(exit 3 still lists what it returned, in place of the total). Everywhere but a compact under the
+zonein gate the board is its own section after the seeded one. Without a stamp the seeded form stays,
 the brief says `during compact: unknown (no zoneout stamp)`, and the board still shows with no `new`
 marks. When the database cannot be read the brief still prints the local note alone, headed `(from the
 local file; database unreadable)`; no local note means no lines, and whether the database holds one is

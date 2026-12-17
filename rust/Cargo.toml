@@ -28,6 +28,11 @@ path = "src/bin/fake_gate.rs"
 name = "fake_aib"
 path = "src/bin/fake_aib.rs"
 
+# Dev-only stand-in for `tmux` (#32): answers a pane's session:window lookup; never installed.
+[[bin]]
+name = "fake_tmux"
+path = "src/bin/fake_tmux.rs"
+
 # Dev-only stand-in for the external `ilogpipe` log-triage client (#22); never copied into the
 # installed payload, so no test ever reaches the real endpoint.
 [[bin]]

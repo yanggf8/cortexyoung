@@ -84,8 +84,10 @@ impl ScanInput {
     }
 }
 
-/// One board message as the renderer prints it (§4.2): the board's name, the per-board id,
-/// the author and the title line, and whether it arrived after the zoneout stamp.
+/// One board message as the renderer prints it (§4.2, #32 §4): the board's name, the
+/// per-board id, the author and the title line, whether it arrived after the zoneout
+/// stamp, its `created_at` (milliseconds) for the line's local `MM-DD HH:MM`, and what
+/// its leading `To:` header said -- one of our names, or a broadcast (`all`, `*`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardMessage {
     pub board: String,
@@ -93,21 +95,36 @@ pub struct BoardMessage {
     pub author: String,
     pub title: String,
     pub is_new: bool,
+    pub created_ms: i64,
+    pub to_you: bool,
+    pub broadcast: bool,
 }
 
-/// The board part as an input to the pure renderer (§4.2): the outcome word (`ok`, `skipped`,
-/// `no_aib`, `exit_2`, `exit_3`, `timeout`, `exit_other`, `bad_json`), the messages it
-/// returned, the totals over *all* of them (never just the listed ones, §12.8), whether any
-/// board's receipt was null (the `+` mark), and the unavailable reason phrase for the
-/// failure lines.
+/// The board part as an input to the pure renderer (§4.2, #32 §4): the outcome word
+/// (`ok`, `skipped`, `conflict`, `no_aib`, `exit_2`, `exit_3`, `timeout`, `exit_other`,
+/// `bad_json`), the reader's names and their basis, the messages it returned, the totals
+/// over *all* of them (never just the listed ones, §12.8), how many were suppressed as
+/// already named in the brief's items, whether the read was incomplete (any board's
+/// receipt null, or `truncated: true` -- the `+` mark), the unavailable reason phrase
+/// for the failure lines, and the conflict candidates when the identity conflicted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardView {
     pub outcome: &'static str,
     pub reason: Option<String>,
+    /// The reader's names as the call's `--to` list and the total line name them; empty
+    /// when no identity was resolved (the pure seam without one).
+    pub names: Vec<String>,
+    /// The basis word beside the total (`board_identity`'s `BASIS_*`).
+    pub basis: &'static str,
     pub pending: usize,
     pub new: usize,
+    /// Messages over all boards whose leading `To:` header names one of our names.
+    pub to_you: usize,
     pub plus: bool,
+    /// Messages not listed because the brief's items already name them (#32 §4).
+    pub already: usize,
     pub messages: Vec<BoardMessage>,
+    pub conflict: Vec<crate::board_identity::BoardConflict>,
 }
 
 impl BoardView {
@@ -117,10 +134,15 @@ impl BoardView {
         BoardView {
             outcome: "skipped",
             reason: None,
+            names: Vec::new(),
+            basis: "",
             pending: 0,
             new: 0,
+            to_you: 0,
             plus: false,
+            already: 0,
             messages: Vec::new(),
+            conflict: Vec::new(),
         }
     }
 
@@ -139,6 +161,113 @@ impl BoardView {
             other => other.to_string(),
         }
     }
+
+    /// The first valid name, as the total line and `--reader` use it.
+    fn first_name(&self) -> Option<&str> {
+        self.names
+            .iter()
+            .map(String::as_str)
+            .find(|name| crate::board_identity::valid_name(name))
+    }
+
+    /// The manual command a failure names (#32 §4): validated names only.
+    fn manual_command(&self) -> Option<String> {
+        let names: Vec<&str> = self
+            .names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| crate::board_identity::valid_name(name))
+            .collect();
+        let reader = *names.first()?;
+        Some(format!(
+            "aib pending --all-boards --to {} --reader {}",
+            names.join(","),
+            reader
+        ))
+    }
+
+    /// `pending unknown, check: <command>` when the names can build one.
+    fn check_clause(&self) -> String {
+        self.manual_command().map_or_else(String::new, |command| {
+            format!("; pending unknown, check: {command}")
+        })
+    }
+
+    /// The one-line total (without the `board: ` prefix; the degraded segment and the full
+    /// line share it), #32 §4: `18 pending for cortred (4 to you; <basis>)`, the `(M new)`
+    /// mark kept with a stamp and the `+` for an incomplete read; a name-less view keeps
+    /// the pre-#32 shape. Nothing found on an incomplete read never reads `0 pending`.
+    fn total_text(&self, has_stamp: bool) -> String {
+        let plus = if self.plus { "+" } else { "" };
+        if self.pending == 0 && self.plus {
+            return match self.first_name() {
+                Some(name) => format!("none found for {name}, older messages not checked"),
+                None => "none found, older messages not checked".to_string(),
+            };
+        }
+        match self.first_name() {
+            Some(name) => {
+                let mut details = format!("{} to you", self.to_you);
+                if has_stamp {
+                    details.push_str(&format!(", {} new", self.new));
+                }
+                format!(
+                    "{}{} pending for {} ({}; {}){}",
+                    self.pending,
+                    plus,
+                    crate::wake::clean(name),
+                    details,
+                    crate::wake::clean(self.basis),
+                    self.already_suffix()
+                )
+            }
+            None => {
+                let new = if has_stamp && self.pending > 0 {
+                    format!(" ({} new)", self.new)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{} pending{}{}",
+                    self.pending,
+                    plus,
+                    new,
+                    self.already_suffix()
+                )
+            }
+        }
+    }
+
+    fn already_suffix(&self) -> String {
+        if self.already > 0 {
+            format!(", {} already in the items above", self.already)
+        } else {
+            String::new()
+        }
+    }
+
+    /// The conflict line's body after `identity conflict: ` (#32 §2).
+    fn conflict_text(&self) -> String {
+        let candidates = self
+            .conflict
+            .iter()
+            .map(|candidate| {
+                format!(
+                    "{} ({}, {})",
+                    crate::wake::clean(&candidate.name),
+                    crate::wake::clean(&candidate.source),
+                    crate::wake::clean(&candidate.dir)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fix = self
+            .conflict
+            .first()
+            .map(|candidate| crate::wake::clean(&candidate.name))
+            .unwrap_or_default();
+        format!("{candidates}; restart with AIB_NAME={fix} or correct the claudecat registration")
+    }
 }
 
 impl Default for BoardView {
@@ -148,10 +277,12 @@ impl Default for BoardView {
 }
 
 /// Which side reads a `wake()` run takes (§6): `Live` from `wake::run` (the hook) and the
-/// `cort wake` / `cort zonein` CLI entries only -- it starts both threads inside `wake()`
-/// when the source is compact, the zonein view applies and a project was resolved, and never
-/// spawns otherwise. `Provided` from every seam: the scan and board results ride in as
-/// inputs and nothing is spawned.
+/// `cort wake` / `cort zonein` CLI entries only -- it starts the scan thread on compact
+/// under the zonein gate and the board thread for every source (#32 §3). `Provided` from
+/// every seam: the scan and board results ride in as inputs and nothing is spawned. The
+/// `BoardView` carries the reader's names since #32; this is a per-call test seam, never
+/// stored, so the size difference between the variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum SideReads {
     Live,
@@ -283,83 +414,130 @@ fn classified_lines(item: &SeedItem, state: &ItemState) -> Vec<String> {
     }
 }
 
-/// The board part's degraded segment (§4, §12.9): with a stamp the pending counts carry the
-/// `new` part, without one they do not; none pending reads `board 0 pending` in every case.
+/// The board part's degraded segment (§4, §12.9, #32 §4): the one-line total, or the
+/// conflict / unavailable shape.
 pub fn board_segment(board: &BoardView, has_stamp: bool) -> String {
     match board.outcome {
         "skipped" => "board skipped".to_string(),
-        "ok" => {
-            if board.pending == 0 {
-                "board 0 pending".to_string()
-            } else if has_stamp {
-                format!(
-                    "board {}{} pending ({} new)",
-                    board.pending,
-                    if board.plus { "+" } else { "" },
-                    board.new
-                )
-            } else {
-                format!(
-                    "board {}{} pending",
-                    board.pending,
-                    if board.plus { "+" } else { "" }
-                )
-            }
-        }
-        _ => format!("board unavailable ({})", board.reason_text()),
+        "conflict" => format!(
+            "board not read, identity conflict: {}",
+            board.conflict_text()
+        ),
+        "ok" => format!("board {}", board.total_text(has_stamp)),
+        _ => format!(
+            "board unavailable ({}){}",
+            board.reason_text(),
+            board.check_clause()
+        ),
     }
 }
 
-/// The board part's full lines (§4.2): at most 5 message lines, then the total -- except on
-/// exit 3, where the unavailable line takes the total's place and the returned messages are
-/// still listed. `new` marks and the `(M new)` count appear only with a stamp.
+/// One message's local `MM-DD HH:MM` from its `created_at` milliseconds (#32 §4).
+fn mmdd_hhmm(created_ms: i64) -> String {
+    match crate::remind_snapshot::local_parts(i128::from(created_ms) * 1_000_000) {
+        Some((date, time)) => format!("{} {}", date.get(5..).unwrap_or(date.as_str()), time),
+        None => "unknown time".to_string(),
+    }
+}
+
+/// The board part's full lines (§4.2, #32 §4): at most 5 message lines -- to-you mail
+/// first, then broadcasts, newest first in each group -- each carrying its local
+/// `MM-DD HH:MM` and `[to you]` for the first group, then the total -- except on exit 3,
+/// where the unavailable line takes the total's place and the returned messages are
+/// still listed. A successful read ends with the accept-state line (part 2 of #32 waits
+/// for the accept contract, so this part never claims to know who took a dispatch).
+/// `new` marks and the `(M new)` count appear only with a stamp.
 pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
     match board.outcome {
         "skipped" => vec!["board: skipped".to_string()],
+        "conflict" => vec![format!(
+            "board: not read, identity conflict: {}",
+            board.conflict_text()
+        )],
         "ok" | "exit_3" => {
             let mut lines: Vec<String> = board
                 .messages
                 .iter()
                 .take(5)
                 .map(|message| {
-                    let head = format!(
-                        "{} #{} {}",
+                    let mut head = format!(
+                        "{} #{} {} {}",
                         crate::wake::clean(&message.board),
                         crate::wake::clean(&message.id),
+                        mmdd_hhmm(message.created_ms),
                         crate::wake::clean(&message.author)
                     );
-                    let title = crate::wake::clean(&message.title);
-                    if message.is_new && has_stamp {
-                        format!("{head} [new] {title}")
-                    } else {
-                        format!("{head} {title}")
+                    if message.to_you {
+                        head.push_str(" [to you]");
                     }
+                    if message.is_new && has_stamp {
+                        head.push_str(" [new]");
+                    }
+                    format!("{head} {}", crate::wake::clean(&message.title))
                 })
                 .collect();
             if board.outcome == "ok" {
-                lines.push(if board.pending == 0 {
-                    "board: 0 pending".to_string()
-                } else if has_stamp {
-                    format!(
-                        "board: {}{} pending ({} new)",
-                        board.pending,
-                        if board.plus { "+" } else { "" },
-                        board.new
-                    )
-                } else {
-                    format!(
-                        "board: {}{} pending",
-                        board.pending,
-                        if board.plus { "+" } else { "" }
-                    )
-                });
+                lines.push(format!("board: {}", board.total_text(has_stamp)));
+                lines.push(
+                    "accepted or unfinished dispatches: unknown (aib keeps no accept record); \
+                     read one: aib show <board> <id>"
+                        .to_string(),
+                );
             } else {
-                lines.push(format!("board: unavailable ({})", board.reason_text()));
+                lines.push(format!(
+                    "board: unavailable ({}){}",
+                    board.reason_text(),
+                    board.check_clause()
+                ));
             }
             lines
         }
-        _ => vec![format!("board: unavailable ({})", board.reason_text())],
+        _ => vec![format!(
+            "board: unavailable ({}){}",
+            board.reason_text(),
+            board.check_clause()
+        )],
     }
+}
+
+/// Drop messages the brief's items already name (#32 §4): a message named as
+/// `<board> #<id>` or `<board>#<id>` in an active handoff, snap or seed item shown in
+/// this brief is not listed again, and the total adds `, N already in the items above`.
+/// The id match ends at a non-digit; a bare `#id` never matches (it may be an issue
+/// number). Totals keep counting every message.
+pub fn mark_already_listed(board: &mut BoardView, texts: &[String]) {
+    let mut already = 0usize;
+    board.messages.retain(|message| {
+        let named = texts
+            .iter()
+            .any(|text| text_names_message(text, &message.board, &message.id));
+        if named {
+            already += 1;
+        }
+        !named
+    });
+    board.already = already;
+}
+
+/// Whether `text` names `<board> #<id>` (or without the space) with the id ending at a
+/// non-digit.
+fn text_names_message(text: &str, board: &str, id: &str) -> bool {
+    for separator in [" #", "#"] {
+        let needle = format!("{board}{separator}{id}");
+        let mut from = 0usize;
+        while let Some(at) = text[from..].find(&needle) {
+            let end = from + at + needle.len();
+            let ends_at_non_digit = text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_digit());
+            if ends_at_non_digit {
+                return true;
+            }
+            from += at + 1;
+        }
+    }
+    false
 }
 
 /// Whether a resolved note carries any text to print (§4): a note object with no texts is no
@@ -730,9 +908,27 @@ impl BoardRun {
     }
 }
 
-fn aib_command() -> Command {
+/// The board call (#32 §3): `aib pending --all-boards --to <names,comma> --reader
+/// <first> --json` -- never a verb that marks mail read, accepts, or writes. With no
+/// names (the identity-less pure seam) it keeps the pre-#32 `--to-me` shape.
+fn aib_command(names: &[String]) -> Command {
     let mut command = Command::new("aib");
-    command.args(["pending", "--all-boards", "--to-me", "--json"]);
+    match names.first() {
+        Some(reader) => {
+            command.args([
+                "pending",
+                "--all-boards",
+                "--to",
+                &names.join(","),
+                "--reader",
+                reader,
+                "--json",
+            ]);
+        }
+        None => {
+            command.args(["pending", "--all-boards", "--to-me", "--json"]);
+        }
+    }
     command
 }
 
@@ -878,18 +1074,27 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
+/// What the board thread sends back: a conflict (no call was made), or the finished run
+/// with the identity it ran under.
+enum BoardAnswer {
+    Conflict(BoardView),
+    Ran(BoardRun, Vec<String>, &'static str),
+}
+
 /// The live board call: started beside the transcript scan, joined before rendering. It is
 /// also the guard: dropping it, on any path, cancels the call and kills its group.
 pub(crate) struct BoardCall {
     slot: Arc<Mutex<BoardSlot>>,
     started: Instant,
     bound: Duration,
-    rx: mpsc::Receiver<BoardRun>,
+    rx: mpsc::Receiver<BoardAnswer>,
 }
 
 impl BoardCall {
     /// Resolve once at the call's start. `None` is a manual call with a fixed upper cap.
-    pub(crate) fn start(wake_deadline: Option<Instant>) -> BoardCall {
+    /// The identity is resolved inside the thread's budget (the tmux lookup costs up to
+    /// 500 ms), and a conflict sends its view without spawning `aib` (#32 §2, §3).
+    pub(crate) fn start(wake_deadline: Option<Instant>, project_id: Option<String>) -> BoardCall {
         let started = Instant::now();
         let time_left = wake_deadline.map_or(BOARD_MANUAL_CAP + BOARD_FINISH_RESERVE, |deadline| {
             deadline.saturating_duration_since(started)
@@ -906,14 +1111,29 @@ impl BoardCall {
         if let Some(bound) = bound {
             let theirs = Arc::clone(&slot);
             std::thread::spawn(move || {
-                let _ = tx.send(run_board_until(
-                    &mut aib_command(),
-                    &theirs,
-                    started + bound,
-                ));
+                let inputs = crate::board_identity::live_inputs(project_id.as_deref());
+                let answer = match crate::board_identity::resolve(&inputs) {
+                    crate::board_identity::Identity::Conflict(candidates) => {
+                        BoardAnswer::Conflict(BoardView {
+                            outcome: "conflict",
+                            conflict: candidates,
+                            ..BoardView::skipped()
+                        })
+                    }
+                    crate::board_identity::Identity::Names { names, basis } => BoardAnswer::Ran(
+                        run_board_until(&mut aib_command(&names), &theirs, started + bound),
+                        names,
+                        basis,
+                    ),
+                };
+                let _ = tx.send(answer);
             });
         } else {
-            let _ = tx.send(BoardRun::without_output(BoardEnd::TimedOut));
+            let _ = tx.send(BoardAnswer::Ran(
+                BoardRun::without_output(BoardEnd::TimedOut),
+                Vec::new(),
+                "",
+            ));
         }
         BoardCall {
             slot,
@@ -927,11 +1147,14 @@ impl BoardCall {
     pub(crate) fn join(&self, stamp_ns: Option<i64>) -> BoardView {
         let wait = (self.started + self.bound + BOARD_JOIN_GRACE)
             .saturating_duration_since(Instant::now());
-        let run = self.rx.recv_timeout(wait).unwrap_or_else(|_| {
+        let answer = self.rx.recv_timeout(wait).unwrap_or_else(|_| {
             cancel_board(&self.slot);
-            BoardRun::without_output(BoardEnd::TimedOut)
+            BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
         });
-        board_view(&run, stamp_ns)
+        match answer {
+            BoardAnswer::Conflict(view) => view,
+            BoardAnswer::Ran(run, names, basis) => board_view(&run, stamp_ns, &names, basis),
+        }
     }
 }
 
@@ -941,11 +1164,51 @@ impl Drop for BoardCall {
     }
 }
 
-/// One finished call as the renderer's input (§4.2, §12.8).
-pub fn board_view(run: &BoardRun, stamp_ns: Option<i64>) -> BoardView {
+/// The names a leading `To:` header carries, lowercased for matching (a BOM is stripped,
+/// stacked `To:` lines all count, case-insensitive); empty when the body opens with no
+/// `To:` header.
+fn to_names(body: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(body)
+        .lines()
+        .map(str::trim)
+    {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(rest) = line
+            .get(..3)
+            .filter(|head| head.eq_ignore_ascii_case("to:"))
+            .and_then(|_| line.get(3..))
+        else {
+            break;
+        };
+        names.extend(
+            rest.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_ascii_lowercase()),
+        );
+    }
+    names
+}
+
+/// One finished call as the renderer's input (§4.2, §12.8, #32 §4) under the identity it
+/// ran as: to-you and broadcast marks from each body's leading `To:` header, the
+/// to-you-first ordering, and the incomplete mark from a null receipt or `truncated`.
+pub fn board_view(
+    run: &BoardRun,
+    stamp_ns: Option<i64>,
+    names: &[String],
+    basis: &str,
+) -> BoardView {
     let unavailable = |outcome: &'static str, reason: Option<String>| BoardView {
         outcome,
         reason,
+        names: names.to_vec(),
+        basis: basis_or_empty(basis),
         ..BoardView::skipped()
     };
     let code = match run.end {
@@ -966,37 +1229,71 @@ pub fn board_view(run: &BoardRun, stamp_ns: Option<i64>) -> BoardView {
     if code == 3 && run.stdout.iter().all(u8::is_ascii_whitespace) {
         return unavailable(outcome, None);
     }
-    let Some((mut read, plus)) = read_pending(&run.stdout) else {
+    let Some((read, plus)) = read_pending(&run.stdout) else {
         return unavailable("bad_json", None);
     };
-    // Ids are per board, so only the time orders messages across boards.
-    read.sort_by_key(|(created_ms, _)| std::cmp::Reverse(*created_ms));
-    let messages: Vec<BoardMessage> = read
+    let ours: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let mut messages: Vec<BoardMessage> = read
         .into_iter()
-        .map(|(created_ms, mut message)| {
+        .map(|(created_ms, to, mut message)| {
+            message.created_ms = created_ms;
+            message.to_you = to.iter().any(|name| ours.contains(name));
+            message.broadcast = to.iter().any(|name| name == "all" || name == "*");
             message.is_new = stamp_ns
                 .is_some_and(|stamp| i128::from(created_ms) * 1_000_000 > i128::from(stamp));
             message
         })
         .collect();
+    // To-you mail first, then broadcasts, newest first in each group (ids are per board,
+    // so only the time orders messages across boards).
+    messages.sort_by_key(|message| {
+        let group = match (message.to_you, message.broadcast) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        (group, std::cmp::Reverse(message.created_ms))
+    });
+    let to_you = messages.iter().filter(|message| message.to_you).count();
     BoardView {
         outcome,
         reason: None,
+        names: names.to_vec(),
+        basis: basis_or_empty(basis),
         pending: messages.len(),
         new: messages.iter().filter(|message| message.is_new).count(),
+        to_you,
         plus,
         messages,
+        conflict: Vec::new(),
+        already: 0,
     }
 }
 
-/// `{"boards":[{"board","receipt","pending":[{id,author,body,created_at}]}]}` as messages
-/// with their `created_at` (milliseconds), deduplicated by `(board, id)`, and whether any
-/// board's receipt was null. `None` is not that shape.
-fn read_pending(stdout: &[u8]) -> Option<(Vec<(i64, BoardMessage)>, bool)> {
+/// A basis only a real resolution can supply; the empty seam stays empty.
+fn basis_or_empty(basis: &str) -> &'static str {
+    match basis {
+        crate::board_identity::BASIS_AIB_NAME => crate::board_identity::BASIS_AIB_NAME,
+        crate::board_identity::BASIS_CLAUDECAT => crate::board_identity::BASIS_CLAUDECAT,
+        crate::board_identity::BASIS_TMUX => crate::board_identity::BASIS_TMUX,
+        crate::board_identity::BASIS_HOST => crate::board_identity::BASIS_HOST,
+        _ => "",
+    }
+}
+
+/// One message as `read_pending` hands it to `board_view`: its `created_at`
+/// (milliseconds), its leading `To:` names, and the printed form so far.
+type ReadMessage = (i64, Vec<String>, BoardMessage);
+
+/// `{"truncated":bool,"boards":[{"board","receipt","pending":[{id,author,body,created_at}]}]}`
+/// as messages with their `created_at` (milliseconds) and their leading `To:` names,
+/// deduplicated by `(board, id)`, and whether the read was incomplete (any board's
+/// receipt null, or `truncated: true`). `None` is not that shape.
+fn read_pending(stdout: &[u8]) -> Option<(Vec<ReadMessage>, bool)> {
     let value: Value = serde_json::from_slice(stdout).ok()?;
     let mut seen = BTreeSet::new();
     let mut messages = Vec::new();
-    let mut plus = false;
+    let mut plus = value.get("truncated") == Some(&Value::Bool(true));
     for entry in value.get("boards")?.as_array()? {
         let board = entry.get("board")?.as_str()?;
         plus |= entry.get("receipt").is_some_and(Value::is_null);
@@ -1010,12 +1307,14 @@ fn read_pending(stdout: &[u8]) -> Option<(Vec<(i64, BoardMessage)>, bool)> {
             let body = message.get("body")?.as_str()?;
             messages.push((
                 created_ms,
+                to_names(body),
                 BoardMessage {
                     board: board.to_string(),
                     id: id.to_string(),
                     author: author.to_string(),
                     title: board_title(body),
                     is_new: false,
+                    ..BoardMessage::default()
                 },
             ));
         }
@@ -1212,9 +1511,11 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
 
 /// The database-absent/failed rendering (§12.7): the local file alone, role unknown (so
 /// neither `continuing (no role)` nor `snap: none` prints), the scan still run against the
-/// stored transcript path when a stamp is present, then the one `roles:` line.
+/// stored transcript path when a stamp is present, then the one `roles:` line. The board
+/// uses the same identity as everywhere else (#32 §3); with no project read here, no
+/// claudecat row can be evidence of this project, so such rows read as unregistered.
 fn degraded(session: String, word: &str) -> Outcome {
-    let call = BoardCall::start(None);
+    let call = BoardCall::start(None, None);
     let base = crate::data_dir::data_dir();
     let local = crate::seed_store::read_seed(&base, &session).map(|(seed, _bytes)| seed);
     let roles_line = format!("roles: unavailable ({word})");
@@ -1239,14 +1540,17 @@ fn degraded(session: String, word: &str) -> Outcome {
                 }
                 None => ScanInput::default(),
             };
-            let board = call.join(seed.zoned_out_at_ns);
+            let stamp = seed.zoned_out_at_ns;
+            let mut board = call.join(stamp);
+            let texts: Vec<String> = seed.items.iter().map(|item| item.text.clone()).collect();
+            mark_already_listed(&mut board, &texts);
             let (note_full, _) = render_note_section(
                 seed.note.as_ref(),
                 &session,
                 Some("note: none written before this compact"),
             );
             // One classification pass serves the rendered lines and the counts alike.
-            let stamped = seed.zoned_out_at_ns.is_some();
+            let stamped = stamp.is_some();
             let states: Option<Vec<ItemState>> = stamped.then(|| {
                 seed.items
                     .iter()
@@ -1256,7 +1560,7 @@ fn degraded(session: String, word: &str) -> Outcome {
             let (seeded_full, _) = seeded_section_lines(&SeededRender {
                 items: &seed.items,
                 from_local: true,
-                stamp_ns: seed.zoned_out_at_ns,
+                stamp_ns: stamp,
                 ends: &scan.ends,
                 states: states.as_deref(),
                 board: &board,
@@ -1298,13 +1602,19 @@ mod tests {
         };
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            let _ = tx.send(BoardRun {
-                end: BoardEnd::Exited(0),
-                stdout: br#"{"boards":[]}"#.to_vec(),
-                overflowed: false,
-            });
+            let _ = tx.send(BoardAnswer::Ran(
+                BoardRun {
+                    end: BoardEnd::Exited(0),
+                    stdout: br#"{"boards":[]}"#.to_vec(),
+                    overflowed: false,
+                },
+                vec!["reader".to_string()],
+                crate::board_identity::BASIS_AIB_NAME,
+            ));
         });
-        assert_eq!(call.join(None).outcome, "ok");
+        let view = call.join(None);
+        assert_eq!(view.outcome, "ok");
+        assert_eq!(view.names, vec!["reader".to_string()]);
         sender.join().unwrap();
     }
 
