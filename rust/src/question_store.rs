@@ -17,6 +17,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const INSERT: &str = "INSERT OR IGNORE INTO project_questions (project, id, body) VALUES (?, ?, ?)";
 const FIND: &str = "SELECT 1 FROM project_questions WHERE project = ? AND id = ?";
+
+/// Every question-table row the event names: the question an answer or close acts on
+/// (`question`), a duplicate's kept question (`of`), the questions an `add --force` re-asks
+/// (`reasks`) and the answers an answer replaces (`replaces`), deduplicated in declaration
+/// order. An event naming nothing inserts unguarded.
+fn named_ids(event: &QuestionEvent) -> Vec<&str> {
+    fn push<'a>(named: &mut Vec<&'a str>, id: Option<&'a str>) {
+        if let Some(id) = id {
+            if !named.contains(&id) {
+                named.push(id);
+            }
+        }
+    }
+    let mut named: Vec<&str> = Vec::new();
+    push(&mut named, event.question.as_deref());
+    push(&mut named, event.of.as_deref());
+    for id in &event.reasks {
+        push(&mut named, Some(id));
+    }
+    for id in &event.replaces {
+        push(&mut named, Some(id));
+    }
+    named
+}
 const NS_PER_DAY: i128 = 86_400_000_000_000;
 const DEFAULT_STALE_DAYS: u64 = 14;
 const EVENTS_REPORTED_ABOVE: usize = 2000;
@@ -172,21 +196,61 @@ fn new_event(
     })
 }
 
-/// Insert one event by id. A lost response is settled by reading the id back: found means it
-/// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
+/// Insert one event by id. An event that names other rows (#34) inserts only while every named
+/// id still stands in the component of the project it is written to, checked inside the same
+/// statement (the `record --supersedes` rule): a project link another machine removed between
+/// the fold read and this INSERT refuses here instead of landing beside rows it can no longer
+/// reach. Zero affected rows are told apart by reading the event id back — the id already
+/// exists keeps its message, an absent id is the `reference_moved` refusal — and a lost
+/// response is still settled by reading the id back.
 fn write_event(ledger: &Ledger, project: &str, event: &QuestionEvent) -> Result<(), LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    let args = vec![
-        Cell::Text(project.into()),
-        Cell::Text(event.id.clone()),
-        Cell::Text(body),
-    ];
-    match execute_provisioned(ledger.db(), INSERT, args) {
-        Ok(result) if result.affected_row_count == 1 => Ok(()),
-        Ok(result) if result.affected_row_count == 0 => Err(LedgerError::Message(format!(
+    let named = named_ids(event);
+    let (sql, args) = if named.is_empty() {
+        (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        )
+    } else {
+        let placeholders = vec!["?"; named.len()].join(", ");
+        let sql = format!("INSERT OR IGNORE INTO project_questions (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(DISTINCT id) FROM project_questions WHERE project IN ({COMPONENT}) AND id IN ({placeholders})) = {}", named.len());
+        let mut args = vec![
+            Cell::Text(project.into()),
+            Cell::Text(event.id.clone()),
+            Cell::Text(body),
+            Cell::Text(project.into()),
+        ];
+        args.extend(named.iter().map(|id| Cell::Text((*id).into())));
+        (sql, args)
+    };
+    let already_exists = || {
+        LedgerError::Message(format!(
             "question event {} already exists; nothing was written",
             event.id
-        ))),
+        ))
+    };
+    match execute_provisioned(ledger.db(), &sql, args) {
+        Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 => {
+            if named.is_empty() {
+                return Err(already_exists());
+            }
+            match ledger.db().execute(
+                FIND,
+                vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
+            ) {
+                Ok(found) if !found.rows.is_empty() => Err(already_exists()),
+                Ok(_) => Err(LedgerError::Message(format!(
+                    "reference_moved: the project link changed while this command ran; question event {} names rows that are no longer in this project's component; nothing was written; run it again",
+                    event.id
+                ))),
+                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            }
+        }
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),

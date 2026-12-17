@@ -171,19 +171,25 @@ impl<'a> Snap<'a> {
     }
 
     /// Write `event`, then settle the snapshot: confirmed adds it, a refusal keeps the read's
-    /// events, and an unknown outcome writes nothing.
+    /// events, and an unknown outcome writes nothing. A `reference_moved` refusal (#34) instead
+    /// re-settles from a fresh read: the read this snapshot was built from spanned a component
+    /// another machine has since split, and saving it would keep surfacing reminders that left
+    /// this project.
     fn write(&self, ledger: &Ledger, event: &ReminderEvent) -> Result<(), LedgerError> {
         let result = write_event(ledger, self.project, event);
         match &result {
             Ok(()) => self.save(Some(event)),
             Err(LedgerError::OutcomeUnknown { .. }) => {}
+            Err(error) if is_reference_moved(error) => self.resave(ledger),
             Err(_) => self.save(None),
         }
         result
     }
 
     /// Write the add and its superseded close in one pipeline request, settling the
-    /// snapshot from what actually landed.
+    /// snapshot from what actually landed. A close the guard refused because the project link
+    /// changed (#34) settles the same way as a `reference_moved` refusal: the add is in the
+    /// fresh read (it landed under this project), the far-side target is not.
     fn write_pair(
         &self,
         ledger: &Ledger,
@@ -193,12 +199,44 @@ impl<'a> Snap<'a> {
         let result = write_pair_events(ledger, self.project, add, close);
         match &result {
             Ok(PairWrite::Written) => self.save_many(&[add.clone(), close.clone()]),
-            Ok(PairWrite::AddedOnly | PairWrite::AddedOnlyCloseUnknown) => self.save(Some(add)),
+            Ok(PairWrite::AddedOnly {
+                reference_moved: true,
+            }) => self.resave(ledger),
+            Ok(PairWrite::AddedOnly {
+                reference_moved: false,
+            })
+            | Ok(PairWrite::AddedOnlyCloseUnknown) => self.save(Some(add)),
             Err(LedgerError::OutcomeUnknown { .. }) => {}
             Err(_) => self.save(None),
         }
         result
     }
+
+    /// Settle the snapshot from a fresh read of the component as it now stands (#34): the
+    /// events this snapshot was built from span the component as it was before another
+    /// machine removed the project link. A failed read saves nothing -- a missing snapshot is
+    /// repaired by the next successful read, a stale one keeps lying until then.
+    fn resave(&self, ledger: &Ledger) {
+        if self.dry_run {
+            return;
+        }
+        let Ok(events) = read_events_with(ledger, self.project) else {
+            return;
+        };
+        let now = now_ns().unwrap_or(self.now);
+        let snapshot = crate::remind_snapshot::Snapshot::new(
+            self.project,
+            now,
+            crate::remind_snapshot::snapshot_events(&fold(events, now).reminders),
+        );
+        let _ = crate::remind_snapshot::write_snapshot(&crate::data_dir::data_dir(), &snapshot);
+    }
+}
+
+/// Whether an error is the #34 guard refusal: the project link changed under the command and
+/// nothing was written.
+fn is_reference_moved(error: &LedgerError) -> bool {
+    matches!(error, LedgerError::Message(m) if m.starts_with("reference_moved"))
 }
 
 fn new_event(
@@ -235,21 +273,92 @@ fn new_event(
     })
 }
 
-/// Insert one event by id. A lost response is settled by reading the id back: found means it
-/// landed, absent means it did not, and an unreadable answer is `OutcomeUnknown` with the id.
-fn write_event(ledger: &Ledger, project: &str, event: &ReminderEvent) -> Result<(), LedgerError> {
-    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    let args = vec![
+/// Every reminder-table row the event names: the reminder an event acts on (`reminder`), a
+/// duplicate's kept reminder (`of`), a superseded close's newer reminder (`by`) and a
+/// retracted note's event (`retracts`), deduplicated in declaration order. An add names
+/// nothing and inserts unguarded.
+fn named_ids(event: &ReminderEvent) -> Vec<&str> {
+    fn push<'a>(named: &mut Vec<&'a str>, id: Option<&'a str>) {
+        if let Some(id) = id {
+            if !named.contains(&id) {
+                named.push(id);
+            }
+        }
+    }
+    let mut named: Vec<&str> = Vec::new();
+    push(&mut named, event.reminder.as_deref());
+    push(&mut named, event.of.as_deref());
+    push(&mut named, event.by.as_deref());
+    push(&mut named, event.retracts.as_deref());
+    named
+}
+
+/// The INSERT statement for `event` under `project`: the plain form for an event that names
+/// nothing, and (#34) the guarded form for one that does — it inserts only while every guard
+/// id still stands in the component of `project` (the `record --supersedes` rule), so a
+/// project link another machine removed between the fold read and this INSERT refuses here
+/// instead of landing beside rows it can no longer reach.
+fn insert_sql(
+    project: &str,
+    event: &ReminderEvent,
+    body: String,
+    guard: Vec<&str>,
+) -> (String, Vec<Cell>) {
+    if guard.is_empty() {
+        return (
+            INSERT.to_string(),
+            vec![
+                Cell::Text(project.into()),
+                Cell::Text(event.id.clone()),
+                Cell::Text(body),
+            ],
+        );
+    }
+    let placeholders = vec!["?"; guard.len()].join(", ");
+    let sql = format!("INSERT OR IGNORE INTO project_reminders (project, id, body) SELECT ?, ?, ? WHERE (SELECT COUNT(DISTINCT id) FROM project_reminders WHERE project IN ({COMPONENT}) AND id IN ({placeholders})) = {}", guard.len());
+    let mut args = vec![
         Cell::Text(project.into()),
         Cell::Text(event.id.clone()),
         Cell::Text(body),
+        Cell::Text(project.into()),
     ];
-    match execute_provisioned(ledger.db(), INSERT, args) {
-        Ok(result) if result.affected_row_count == 1 => Ok(()),
-        Ok(result) if result.affected_row_count == 0 => Err(LedgerError::Message(format!(
+    args.extend(guard.iter().map(|id| Cell::Text((*id).into())));
+    (sql, args)
+}
+
+/// Insert one event by id, guarded as [`insert_sql`] describes. Zero affected rows are told
+/// apart by reading the event id back — the id already exists keeps its message, an absent id
+/// is the `reference_moved` refusal — and a lost response is still settled by reading the id
+/// back.
+fn write_event(ledger: &Ledger, project: &str, event: &ReminderEvent) -> Result<(), LedgerError> {
+    let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
+    let named = named_ids(event);
+    let guarded = !named.is_empty();
+    let (sql, args) = insert_sql(project, event, body, named);
+    let already_exists = || {
+        LedgerError::Message(format!(
             "reminder event {} already exists; nothing was written",
             event.id
-        ))),
+        ))
+    };
+    match execute_provisioned(ledger.db(), &sql, args) {
+        Ok(result) if result.affected_row_count == 1 => Ok(()),
+        Ok(result) if result.affected_row_count == 0 => {
+            if !guarded {
+                return Err(already_exists());
+            }
+            match ledger.db().execute(
+                FIND,
+                vec![Cell::Text(project.into()), Cell::Text(event.id.clone())],
+            ) {
+                Ok(found) if !found.rows.is_empty() => Err(already_exists()),
+                Ok(_) => Err(LedgerError::Message(format!(
+                    "reference_moved: the project link changed while this command ran; reminder event {} names rows that are no longer in this project's component; nothing was written; run it again",
+                    event.id
+                ))),
+                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+            }
+        }
         Ok(_) => Err(LedgerError::Message(
             "insert affected more than one row".into(),
         )),
@@ -275,24 +384,26 @@ pub enum PairWrite {
     /// Both events are in the database.
     Written,
     /// The add landed but its superseded close did not: the older reminder is still
-    /// open and the caller is told the exact command that closes it.
-    AddedOnly,
+    /// open and the caller is told the exact command that closes it. `reference_moved`
+    /// is set only when the close's guard refused it inside the answered pipeline (the
+    /// zero count plus the absent id proved it, #34): the project link changed, so that
+    /// command cannot resolve both ids until the link is back.
+    AddedOnly { reference_moved: bool },
     /// The add landed and the close could not be read back: the older reminder may
     /// still be open (or may have been closed already), and the caller is told the
     /// exact command that closes it either way.
     AddedOnlyCloseUnknown,
 }
 
+/// The pair pipeline's INSERT for one event, guarded on every id it names (#34): the pipeline
+/// runs the add first, so the close's guard already sees the add it names in `by`, and a
+/// close whose add did not land -- a refused first statement, a server that ran only the
+/// second -- is refused in its turn instead of closing the old reminder by a replacement
+/// that does not exist.
 fn insert_stmt(project: &str, event: &ReminderEvent) -> Result<Stmt, LedgerError> {
     let body = serde_json::to_string(event).map_err(|e| LedgerError::Message(e.to_string()))?;
-    Ok(Stmt::new(
-        INSERT,
-        vec![
-            Cell::Text(project.into()),
-            Cell::Text(event.id.clone()),
-            Cell::Text(body),
-        ],
-    ))
+    let (sql, args) = insert_sql(project, event, body, named_ids(event));
+    Ok(Stmt::new(&sql, args))
 }
 
 /// Whether `id` is in the database. An unreadable answer is `OutcomeUnknown` for it,
@@ -341,7 +452,11 @@ fn write_pair_events(
             }
             match find_id(ledger, project, &close.id, kind) {
                 Ok(true) => Ok(PairWrite::Written),
-                Ok(false) => Ok(PairWrite::AddedOnly),
+                // A lost reply cannot confirm why the close is absent, so this AddedOnly
+                // carries no reference_moved claim.
+                Ok(false) => Ok(PairWrite::AddedOnly {
+                    reference_moved: false,
+                }),
                 Err(_) => Ok(PairWrite::AddedOnlyCloseUnknown),
             }
         };
@@ -351,12 +466,31 @@ fn write_pair_events(
             Ok(PairWrite::Written)
         }
         Ok(results) => {
-            // An insert that affected no row is an id collision: refuse by naming
+            // An insert that affected no row is an id collision — refuse by naming
             // the event, exactly as `write_event` does, rather than settling to
-            // `Written` on the strength of the pre-existing row.
-            // Each statement ran on its own, so the other one may have landed: say so.
+            // `Written` on the strength of the pre-existing row — or (#34) a guarded
+            // close whose named rows left the component. The id read tells those
+            // apart, and when it fails the zero count still proves the close is not
+            // in the database: the pair stands as `AddedOnlyCloseUnknown`, never a
+            // plain `AddedOnly` claiming to know why. Each statement ran on its own,
+            // so the other one may have landed either way.
             for (event, result) in std::iter::zip([add, close], &results) {
                 if result.affected_row_count == 0 {
+                    if !named_ids(event).is_empty() {
+                        match find_id(ledger, project, &event.id, crate::remote::ErrorKind::Sql) {
+                            // The pre-existing row is the collision the message names.
+                            Ok(true) => {}
+                            // No row and a guard that can refuse: the guard refused it.
+                            Ok(false) => {
+                                return Ok(PairWrite::AddedOnly {
+                                    reference_moved: true,
+                                })
+                            }
+                            // The zero count already proves the close is not in the database;
+                            // only why it is not stays unreadable.
+                            Err(_) => return Ok(PairWrite::AddedOnlyCloseUnknown),
+                        }
+                    }
                     let written: Vec<&str> = std::iter::zip([add, close], &results)
                         .filter(|(_, r)| r.affected_row_count == 1)
                         .map(|(e, _)| e.id.as_str())
@@ -613,7 +747,26 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
         out["superseded"] = json!(target_id);
         match snap.write_pair(ledger, &event, close)? {
             PairWrite::Written => {}
-            PairWrite::AddedOnly => {
+            PairWrite::AddedOnly {
+                reference_moved: true,
+            } => {
+                // #34: the close's guard refused it because the project link changed, so
+                // the closing command cannot resolve both ids until the link is back --
+                // say that, not a bare retry that would refuse the same way.
+                let command = format!(
+                    "cort remind close {target_id} --reason superseded --by {}",
+                    event.id
+                );
+                out["superseded_close_failed"] = json!(true);
+                out["close_command"] = json!(command.clone());
+                out["message"] = json!(format!(
+                    "the project link changed while this command ran; the new reminder {} was added but {} is no longer in this project's component and stays open; the link is restored with cort memory alias add, and the closing command works once it is back: {command}",
+                    event.id, target_id
+                ));
+            }
+            PairWrite::AddedOnly {
+                reference_moved: false,
+            } => {
                 let command = format!(
                     "cort remind close {target_id} --reason superseded --by {}",
                     event.id
