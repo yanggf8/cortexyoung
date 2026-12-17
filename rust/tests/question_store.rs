@@ -538,6 +538,15 @@ fn move_events_to(f: &Fixture, old: &str) {
         .unwrap();
 }
 
+/// Moves one question's events to `old`, leaving the others where they are (#34 r2: a race
+/// test's far side must be the rows the event names second, not all of them).
+fn move_event_to(f: &Fixture, id: &str, old: &str) {
+    f.query(&format!(
+        "UPDATE project_questions SET project = '{old}' WHERE id = '{id}'"
+    ))
+    .unwrap();
+}
+
 fn alias_from(f: &Fixture, old: &str) -> Result<memory_store::AliasOutcome, LedgerError> {
     memory_store::alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger)
 }
@@ -748,14 +757,16 @@ fn answer_after_a_racing_alias_remove_refuses_reference_moved() {
     assert!(relisted.get("orphan_events").is_none(), "{relisted}");
 }
 
-/// #34: a duplicate's close names two rows on the far side -- the closed question and the kept
-/// one (`--of`) -- and the guard must refuse when either left the component.
+/// #34: a duplicate's close names two rows -- the closed question and the kept one (`--of`)
+/// -- and the guard must refuse when either left the component. Only the kept one moves to
+/// the old id (#34 r2): the closed question stays in reach, so a guard on the primary id
+/// alone would let this through.
 #[test]
 fn duplicate_close_of_on_the_far_side_refuses_reference_moved() {
     let f = Fixture::new();
     let kept = added_id(&f.add("Should the recall deadline move to 4300 ms?"));
     let dup = added_id(&f.add("Should the notes upload retry on timeout?"));
-    move_events_to(&f, "old-repo");
+    move_event_to(&f, &kept, "old-repo");
     alias_from(&f, "old-repo").unwrap();
     let before = f.rows();
     let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));

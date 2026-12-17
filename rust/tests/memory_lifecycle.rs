@@ -3494,8 +3494,5 @@ fn mark_wrong_across_an_intact_alias_still_lands() {
         f.project()
     ));
     assert_eq!(count_of(&rows), 1, "{rows}");
-    assert_eq!(
-        fold_state(&f, &old, "e3400004f0").as_deref(),
-        Some("wrong")
-    );
+    assert_eq!(fold_state(&f, &old, "e3400004f0").as_deref(), Some("wrong"));
 }

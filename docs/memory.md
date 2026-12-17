@@ -712,9 +712,13 @@ entry, `superseded_by` or parent — inserts only while every named id still sta
 component of the project it is written to, checked inside the same statement (`record
 --supersedes`' rule). An alias another machine removed between the command's read and its
 insert therefore refuses `reference_moved`: nothing was written, run it again. Events naming
-nothing (a new question, a reminder add, the lifecycle switch) keep the plain insert, and
-`cort remind add --supersedes` names its own add in the same request, so a raced pair settles
-as `superseded_close_failed` with the closing command instead.
+nothing (a new question, a reminder add, the lifecycle switch) keep the plain insert.
+`cort remind add --supersedes` writes its close in the same request as the add it names, and
+the close guards that add too — the request runs the add first, so the guard sees it, and a
+close whose add did not land is refused instead of closing the old reminder by a replacement
+that does not exist. A raced pair therefore keeps the new add and reports
+`superseded_close_failed` with the closing command, saying the project link changed and the
+command works once the link is back (`cort memory alias add`).
 
 ## Questions for the human
 

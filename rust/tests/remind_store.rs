@@ -30,6 +30,10 @@ enum Action {
     /// Forward only the second statement of a pipeline (plus its close), then lose the
     /// answer: an `add --supersedes` close lands without its add.
     ForwardSecondThenTimeout,
+    /// Forward only the second statement of a pipeline (plus its close), then answer the
+    /// first with an ordinary SQLITE_BUSY error entry: the add is refused while its close
+    /// runs alone.
+    ForwardSecondThenBusy,
     /// Land the first statement's row first (so the forwarded insert collides with it),
     /// then forward the whole post unchanged.
     CollideFirst,
@@ -123,6 +127,22 @@ impl Transport for Wrapped {
                 let transport = SqliteTransport::new().unwrap();
                 transport.fail_next_status(504);
                 Err(transport.post(url, body, headers).unwrap_err())
+            }
+            Some(Action::ForwardSecondThenBusy) => {
+                let mut value: Value = serde_json::from_slice(body).unwrap();
+                let requests = value["requests"].as_array().unwrap().clone();
+                value["requests"] =
+                    json!([requests[1].clone(), requests[requests.len() - 1].clone()]);
+                let response = self
+                    .inner
+                    .post(url, value.to_string().as_bytes(), headers)?;
+                let landed: Value = serde_json::from_slice(&response).unwrap();
+                let out = json!({"results": [
+                    {"type": "error", "error": {"code": "SQLITE_BUSY", "message": "SQLITE_BUSY"}, "response": null},
+                    landed["results"][0].clone(),
+                    {"type": "ok", "response": null},
+                ]});
+                Ok(out.to_string().into_bytes())
             }
             Some(Action::CollideFirst) => {
                 let mut value: Value = serde_json::from_slice(body).unwrap();
@@ -927,6 +947,15 @@ fn move_events_to(f: &Fixture, old: &str) {
         .unwrap();
 }
 
+/// Moves one reminder's events to `old`, leaving the others where they are (#34 r2: a race
+/// test's far side must be the rows the event names second, not all of them).
+fn move_event_to(f: &Fixture, id: &str, old: &str) {
+    f.query(&format!(
+        "UPDATE project_reminders SET project = '{old}' WHERE id = '{id}'"
+    ))
+    .unwrap();
+}
+
 fn alias_from(f: &Fixture, old: &str) -> Result<memory_store::AliasOutcome, LedgerError> {
     memory_store::alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger)
 }
@@ -1019,6 +1048,42 @@ fn remove_alias(
     })
 }
 
+/// The #34 pair race with an unreadable follow-up (#34 r2): the removal lands just before
+/// the INSERT-carrying post, and the first post after it -- the close id's read-back -- loses
+/// its reply without running.
+struct RacingLostFind {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    inserts: Arc<Mutex<usize>>,
+    failed: Mutex<bool>,
+}
+
+impl Transport for RacingLostFind {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("INSERT OR IGNORE INTO project_reminders") {
+            let nth = {
+                let mut inserts = self.inserts.lock().unwrap();
+                *inserts += 1;
+                *inserts
+            };
+            (self.write.lock().unwrap())(nth);
+            return self.inner.post(url, body, headers);
+        }
+        if !*self.failed.lock().unwrap() && *self.inserts.lock().unwrap() >= 1 {
+            *self.failed.lock().unwrap() = true;
+            let transport = SqliteTransport::new().unwrap();
+            transport.fail_next_status(504);
+            return Err(transport.post(url, body, headers).unwrap_err());
+        }
+        self.inner.post(url, body, headers)
+    }
+}
+
 /// The #34 race on one reminder verb: the add lives under the old project id, the alias is
 /// removed between the verb's fold read and its INSERT, and the refusal must name
 /// `reference_moved` with nothing written. Returns the fixture with the alias re-linked, so a
@@ -1105,13 +1170,15 @@ fn edit_after_a_racing_alias_remove_refuses_reference_moved() {
     assert!(listed.get("orphan_events").is_none(), "{listed}");
 }
 
-/// #34: the same race on a duplicate's close, whose `--of` names the kept reminder.
+/// #34: the same race on a duplicate's close, whose `--of` names the kept reminder. Only the
+/// kept one moves to the old id (#34 r2): the closed reminder stays in reach, so a guard on
+/// the primary id alone would let this through.
 #[test]
 fn duplicate_close_of_on_the_far_side_refuses_reference_moved() {
     let f = Fixture::new();
     let kept = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(4)));
     let dup = added_id(&f.add_on("Rerun the flaky afk test tomorrow", &on_in_days(3)));
-    move_events_to(&f, "old-repo");
+    move_event_to(&f, &kept, "old-repo");
     alias_from(&f, "old-repo").unwrap();
     let before = f.rows();
     let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
@@ -1139,13 +1206,15 @@ fn duplicate_close_of_on_the_far_side_refuses_reference_moved() {
     assert!(listed.get("orphan_events").is_none(), "{listed}");
 }
 
-/// #34: the same race on a superseded close, whose `--by` names the newer reminder.
+/// #34: the same race on a superseded close, whose `--by` names the newer reminder. Only the
+/// newer one moves to the old id (#34 r2): the reminder being closed stays in reach, so a
+/// guard on the primary id alone would let this through.
 #[test]
 fn superseded_close_by_on_the_far_side_refuses_reference_moved() {
     let f = Fixture::new();
     let old_id = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(3)));
     let newer = added_id(&f.add_on("Rerun the flaky afk test after the fix", &on_in_days(5)));
-    move_events_to(&f, "old-repo");
+    move_event_to(&f, &newer, "old-repo");
     alias_from(&f, "old-repo").unwrap();
     let before = f.rows();
     let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
@@ -1175,7 +1244,9 @@ fn superseded_close_by_on_the_far_side_refuses_reference_moved() {
 
 /// #34: the same race on `add --supersedes`'s paired close. The add names nothing and lands;
 /// the close's guard holds on the target reminder, now on the far side, so the pair settles
-/// `AddedOnly`: the answer names the still-open target and the command that closes it.
+/// `AddedOnly`: the answer names the still-open target and the command that closes it, and
+/// (#34 r2) says the project link changed -- the closing command cannot resolve both ids
+/// until the link is back.
 #[test]
 fn add_supersedes_after_a_racing_alias_remove_lands_the_add_only() {
     let f = Fixture::new();
@@ -1191,10 +1262,104 @@ fn add_supersedes_after_a_racing_alias_remove_lands_the_add_only() {
     assert_eq!(out["superseded_close_failed"], true, "{out}");
     assert_eq!(f.rows(), before + 1, "the add landed, the close did not");
     assert_eq!(*inserts.lock().unwrap(), 1);
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("project link changed"), "{message}");
+    assert!(message.contains("cort memory alias add"), "{message}");
+    assert!(
+        message.contains("closing command works once it is back"),
+        "{message}"
+    );
     alias_from(&f, "old-repo").unwrap();
     let listed = f.list(ListFilter::Open);
     assert_eq!(listed["reminders"].as_array().unwrap().len(), 2, "{listed}");
     assert!(listed.get("orphan_events").is_none(), "{listed}");
+}
+
+/// #34 r2: the pair race with an unreadable close-id read-back. The zero count proves the
+/// close is not in the database, but the reason cannot be read, so the answer is
+/// `AddedOnlyCloseUnknown` -- the add landed, the close's landing could not be read -- never
+/// a plain `AddedOnly` claiming to know.
+#[test]
+fn add_supersedes_raced_close_with_unreadable_read_back_is_close_unknown() {
+    let f = Fixture::new();
+    let target = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let before = f.rows();
+    let racing = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(RacingLostFind {
+            inner: f.inner.clone(),
+            write: Arc::new(Mutex::new(remove_alias(&f.inner, f.root(), "old-repo"))),
+            inserts: Arc::new(Mutex::new(0)),
+            failed: Mutex::new(false),
+        }),
+    )
+    .unwrap();
+    let mut a = args("Rerun the flaky afk test after the fix", &on_in_days(5));
+    a.supersedes = Some(target.clone());
+    let out = remind_store::add_with(f.root(), a, &racing).unwrap();
+    assert_eq!(out["outcome"], "added", "{out}");
+    assert_eq!(out["superseded_close_failed"], true, "{out}");
+    assert_eq!(out["superseded_close_unknown"], true, "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("could not be read back"), "{message}");
+    assert_eq!(f.rows(), before + 1, "the add landed, the close did not");
+}
+
+/// #34 r2: a reference_moved refusal must not leave the local snapshot holding the fold from
+/// before the removal -- the prompt hook would keep surfacing a reminder that left this
+/// project. The snapshot is settled from a fresh read of the component instead.
+#[test]
+fn a_reference_moved_refusal_refreshes_the_local_snapshot() {
+    let f = Fixture::with_origin("snap-race-single");
+    let id = added_id(&f.add_on("NUC boot auto-recovery", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let (racing, _) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let err = message(
+        remind_store::close_with(
+            f.root(),
+            &id,
+            CloseReason::Moot,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &racing,
+            None,
+        )
+        .unwrap_err(),
+    );
+    assert!(err.starts_with("reference_moved"), "{err}");
+    let ids = snapshot_ids(&f);
+    assert!(
+        !ids.contains(&id),
+        "the snapshot still carries {id}: {ids:?}"
+    );
+}
+
+/// #34 r2: the raced `add --supersedes` settles its snapshot the same way -- the new add
+/// stays (it landed under this project), the far-side target does not.
+#[test]
+fn a_raced_add_supersedes_refreshes_the_local_snapshot() {
+    let f = Fixture::with_origin("snap-race-pair");
+    let target = added_id(&f.add_on("Rerun the flaky afk test", &on_in_days(3)));
+    move_events_to(&f, "old-repo");
+    alias_from(&f, "old-repo").unwrap();
+    let (racing, _) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), "old-repo"));
+    let mut a = args("Rerun the flaky afk test after the fix", &on_in_days(5));
+    a.supersedes = Some(target.clone());
+    let out = remind_store::add_with(f.root(), a, &racing).unwrap();
+    assert_eq!(out["superseded_close_failed"], true, "{out}");
+    let ids = snapshot_ids(&f);
+    assert!(
+        !ids.contains(&target),
+        "the snapshot still carries {target}: {ids:?}"
+    );
+    assert_eq!(ids, vec![added_id(&out)], "{out}");
 }
 
 #[test]
@@ -1969,38 +2134,42 @@ fn add_supersedes_failed_close_read_reports_added_only_with_unknown_close() {
     assert_eq!(f.rows(), 2);
 }
 
-/// Round 2 item 2: a close that landed without its add is an inconsistent write,
-/// reported plainly naming both ids -- never `NotRecorded`.
+/// Round 2 item 2, re-pinned by #34: a close forwarded without its add is refused by its own
+/// guard (the add it names in `by` is not there), so nothing lands and the lost answer
+/// settles `NotRecorded` -- the close can no longer land alone to make the write
+/// inconsistent.
 #[test]
-fn add_supersedes_close_without_add_is_an_inconsistent_write() {
+fn add_supersedes_close_without_add_writes_nothing_and_settles_not_recorded() {
     let f = Fixture::new();
     let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
     f.list(ListFilter::All);
+    let before = f.rows();
     // Post 2 forwards only the close statement, then loses the answer.
     f.arm(2, Action::ForwardSecondThenTimeout);
     let mut a = args("Reboot the NUC after the move", &on_in_days(4));
     a.supersedes = Some(old.clone());
     let err = f.add_args(a).unwrap_err();
-    let text = message(err);
-    assert!(text.contains("inconsistent"), "{text}");
-    // Both event ids are named: the landed close (readable in the table) and the
-    // missing add (a 16-hex token that is neither the old reminder nor the close).
-    assert_eq!(f.rows(), 2, "{text}");
-    let rows = f.query("SELECT id FROM project_reminders").unwrap();
-    let close_id = rows
-        .iter()
-        .map(|r| r[0]["value"].as_str().unwrap().to_string())
-        .find(|id| *id != old)
-        .unwrap();
-    assert!(text.contains(&close_id), "{text}");
-    let tokens: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_hexdigit())
-        .filter(|t| t.len() == 16)
-        .collect();
-    assert!(
-        tokens.iter().any(|t| *t != old && *t != close_id),
-        "the missing add id is named in {text}"
-    );
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.rows(), before, "the close did not land without its add");
+}
+
+/// #34 r2: the add statement fails while its close runs. The close's guard must refuse it --
+/// the add it names in `by` never landed -- so nothing is written and the busy pipeline
+/// settles `NotRecorded`; the old code let the close land and answered `inconsistent pair
+/// write`, leaving the old reminder closed by a replacement that does not exist.
+#[test]
+fn add_supersedes_close_without_its_add_is_refused_by_the_guard() {
+    let f = Fixture::new();
+    let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
+    f.list(ListFilter::All);
+    let before = f.rows();
+    // Post 2 runs the close statement alone and answers the add's slot SQLITE_BUSY.
+    f.arm(2, Action::ForwardSecondThenBusy);
+    let mut a = args("Reboot the NUC after the move", &on_in_days(4));
+    a.supersedes = Some(old.clone());
+    let err = f.add_args(a).unwrap_err();
+    assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
+    assert_eq!(f.rows(), before, "the close did not land without its add");
 }
 
 /// Round 2 item 7: an `INSERT OR IGNORE` that affects no row (id collision) in the
@@ -2333,21 +2502,25 @@ fn a_pair_write_whose_request_never_left_is_not_recorded_with_no_read_back() {
     assert_eq!(f.rows(), 1);
 }
 
-/// The review's low item: the add landed and the close collided, so the refusal says the first
-/// event was written rather than reading like a write that wrote nothing.
+/// The review's low item, re-pinned by #34: the close can no longer pre-land without its add
+/// (its guard refuses -- the add it names in `by` is not there), so the reduced post writes
+/// nothing and the full pair that follows lands both events instead of colliding.
 #[test]
-fn add_supersedes_second_statement_collision_says_the_add_was_written() {
+fn add_supersedes_close_cannot_pre_land_without_its_add() {
     let f = Fixture::new();
     let old = added_id(&f.add_on("Reboot the NUC", &on_in_days(3)));
     f.list(ListFilter::All);
     f.arm(2, Action::CollideSecond);
     let mut a = args("Reboot the NUC after the move", &on_in_days(4));
     a.supersedes = Some(old.clone());
-    let text = message(f.add_args(a).unwrap_err());
-    assert!(text.contains("already exists"), "{text}");
-    assert!(text.contains("was written"), "{text}");
-    // Old add, the colliding close's pre-landed row, and the add that landed.
-    assert_eq!(f.rows(), 3, "{text}");
+    let out = f.add_args(a).unwrap();
+    assert_eq!(out["outcome"], "added", "{out}");
+    assert!(
+        out.get("superseded_close_failed").is_none(),
+        "the pair completed: {out}"
+    );
+    // The old reminder's add, and the pair's add and close: nothing pre-landed.
+    assert_eq!(f.rows(), 3, "{out}");
 }
 
 /// #29 helpers: seed a memory entry straight through the fixture transport, as
