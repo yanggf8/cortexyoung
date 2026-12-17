@@ -351,13 +351,39 @@ lines, never a seed's unshown tail; the board name must start at a token boundar
 `board: <P> pending for <name> (<N> to you; <basis>)` over all messages, `+` for an incomplete read
 (a board's null receipt, `no_receipt`, its own or the root's `truncated: true`, a non-empty `failed`
 list, or exit 3 -- every exit 3 is incomplete; nothing found then reads `none found for <name>,
-older messages not checked`, never `0 pending`), `new` for messages after the stamp, a successful
-read ends with
-`accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show <board>
-<id>`, and a
+older messages not checked`, never `0 pending`), `new` for messages after the stamp, and a
 `board: unavailable (<reason>); pending unknown, check: aib pending --all-boards --to <names>
 --reader <first>` line when the call fails, returns bad JSON or times out
-(exit 3 still lists what it returned, in place of the total). Everywhere but a compact under the
+(exit 3 still lists what it returned, in place of the total). Since #32 part 2 (2026-12-18,
+ccr-config#12) the same section also shows the **dispatch state**: `aib dispatch list
+--all-boards --to <names,comma> --reader <first> --json` (read-only; cort never runs `mark`,
+`accept`, `done` or `cancel`, and never marks mail read) runs beside `pending`, at the same
+time under the same bound, the same names and one identity, and every end of the run (normal,
+watchdog, drop) kills both process groups; each call keeps its own outcome -- one failing
+leaves the other's lines intact. A row is *ours* when it is `accepted` and its assignee is one
+of our names (case-insensitive) or it is `open`; rows of one message for several of our names
+(`each`) are one line when their states agree; at most 5 lines, accepted by you first then
+open, oldest `accepted_at`/`marked_at` first --
+`claude-code #10527 accepted by cortred 12-18 00:20: <title>` /
+`claude-code #10530 open since 12-18 00:31 from ainews@nuc11i5: <title>`. A message listed
+as a dispatch is not also listed as unread mail (the mail total still counts it), and a row
+already named `<board> #<id>` in a displayed item keeps its line without the title, ending
+`(item above)` -- the state is the new fact. The total is
+`dispatches: 1 accepted by you, 2 open, 3 taken by others; read one: aib show <board> <id>`
+(zero: `dispatches: none open or accepted for <names> (only marked messages count)`),
+`truncated: true` gains `+` on every number (nothing found then reads `none found for
+<names>, more not checked`), a row missing a field its line needs (board, id, state) or an
+unknown state makes the answer incomplete (`+`), never a smaller total, and any failure is
+one `dispatches: unknown (<reason>), check: aib dispatch list --all-boards --to <names>
+--reader <first>` line with reason `timeout`, `aib missing`, `aib too old` (exit 2),
+`board server too old` (exit 4), `connection failed` (exit 3) or `bad answer` -- never zero,
+never "none". The degraded one-line form is ` · dispatches 1 accepted by you, 2 open` (or
+` · dispatches unknown (<reason>)`) after the board segment. `-f json` gains an additive
+`dispatches` object (`outcome`, `accepted_by_you`, `open`, `by_others`, `incomplete`, and
+`items` of the listed rows -- board, id, state, assignee, at, title -- counts null when
+unknown), and the usage row carries `dispatch_outcome`, `dispatch_open`,
+`dispatch_accepted` (the accepted-by-you count) for every source that made a call.
+Everywhere but a compact under the
 zonein gate the board is its own section after the seeded one. Without a stamp the seeded form stays,
 the brief says `during compact: unknown (no zoneout stamp)`, and the board still shows with no `new`
 marks. When the database cannot be read the brief still prints the local note alone, headed `(from the

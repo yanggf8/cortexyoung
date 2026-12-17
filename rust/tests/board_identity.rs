@@ -375,9 +375,11 @@ fn to_headers_parse_and_order_the_groups() {
     assert!(view.messages[0].to_you && !view.messages[0].broadcast);
     assert!(!view.messages[3].to_you && view.messages[3].broadcast);
     assert!(!view.messages[5].to_you && !view.messages[5].broadcast);
-    // The listed lines mark the to-you group; the total counts it.
+    // The listed lines mark the to-you group; the total counts it. No third line: a
+    // skipped dispatch call prints nothing (#32 part 2 replaced the fixed
+    // `accepted or unfinished dispatches` line).
     let lines = board_lines(&view, false);
-    assert!(lines.len() >= 7, "{lines:?}");
+    assert_eq!(lines.len(), 6, "{lines:?}");
     for (line, to_you) in lines[..5].iter().zip([true, true, true, false, false]) {
         assert_eq!(line.contains("[to you]"), to_you, "{line}");
     }
@@ -656,7 +658,9 @@ fn already_named_messages_are_not_listed_again() {
     mark_already_listed(&mut view, &texts);
     assert_eq!(view.already, 2, "{view:?}");
     let lines = board_lines(&view, false);
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    // Five listed lines max, then the total; no fixed dispatch-state line any more
+    // (#32 part 2 replaced it with the dispatch part, and this view made no call).
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
         lines
             .iter()
@@ -722,10 +726,9 @@ fn message_lines_carry_the_local_date_and_marks() {
         lines[1],
         "board: 1 pending for cortred (1 to you, 1 new; AIB_NAME)"
     );
-    assert!(
-        lines[2].starts_with("accepted or unfinished dispatches: unknown"),
-        "{lines:?}"
-    );
+    // No third line: the dispatch part replaced the fixed accept-state line, and this
+    // view made no call (#32 part 2 §3).
+    assert_eq!(lines.len(), 2, "{lines:?}");
 }
 
 /// BoardMessage defaults keep the pure seam constructible.
@@ -868,6 +871,155 @@ fn the_wake_json_gains_an_additive_board_object() {
     assert_eq!(cli.json["board"]["incomplete"], json!(true));
 }
 
+/// The `aib dispatch list --json` answer shape (#32 part 2 §1), with the given rows.
+fn dispatch_answer(dispatches: Value) -> String {
+    json!({"to": ["cortred"], "reader": "cortred", "truncated": false, "dispatches": dispatches})
+        .to_string()
+}
+
+/// One dispatch row as the live answer gives it (#32 part 2 §1): `at` sets both
+/// `accepted_at` and `marked_at` -- each line reads the one its state sorts by.
+fn dispatch_row(board: &str, id: i64, state: &str, assignee: Option<&str>, at: i64) -> Value {
+    json!({
+        "board": board, "id": id, "for": null, "mode": "one", "to": ["tools"],
+        "state": state, "author": "ainews@nuc11i5", "title": format!("title {id}"),
+        "created_at": 0, "read": true, "no_receipt": false, "marked_by": "ainews",
+        "marked_at": at, "assignee": assignee, "verified": false, "accepted_at": at,
+        "done_at": null, "evidence": null, "cancelled_by": null, "cancelled_at": null,
+        "updated_at": 0,
+    })
+}
+
+/// The brief's JSON gains an additive `dispatches` object (#32 part 2 §4): the second
+/// call's answer with its own outcome, counts null when the call did not answer,
+/// `incomplete` saying whether they are a lower bound, and the listed rows as `items`
+/// (board, id, state, assignee, at, title). The usage row's dispatch fields follow the
+/// board's gate: this `Provided` seam made no call, so it carries none.
+#[test]
+fn the_wake_json_gains_an_additive_dispatches_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&root).unwrap();
+    git_origin(&root, "dispatch-json");
+    let ledger = cort::memory_store::Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(cort::remote::SqliteTransport::new().unwrap()),
+    )
+    .unwrap();
+    cort::role_store::who_with(&root, &ledger).unwrap();
+    let seed_base = temp.path().join("seedbase");
+    // The mail part answered one message; the dispatch part holds one accepted row of
+    // ours, one open one, one taken by another name.
+    let mail = run_exit0(&pending(json!([{"board": "ops", "receipt": 1, "pending": [
+        wire(5, "To: cortred\nhello", 1),
+    ]}])));
+    let dispatch = run_exit0(&dispatch_answer(json!([
+        dispatch_row("claude-code", 10527, "accepted", Some("cortred"), 100),
+        dispatch_row("claude-code", 10530, "open", None, 200),
+        dispatch_row("claude-code", 10531, "accepted", Some("ccnuc"), 300),
+    ])));
+    let mut board = board_view(&mail, None, &["cortred".to_string()], BASIS_AIB_NAME);
+    board.dispatch = cort::zonein::dispatch_view(&dispatch, &["cortred".to_string()]);
+    let cli = cort::wake::run_cli_with_seed(
+        &ledger,
+        &root,
+        "s1",
+        None,
+        false,
+        cort::wake::Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        &seed_base,
+        cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
+    )
+    .unwrap();
+    let dispatches = &cli.json["dispatches"];
+    assert_eq!(dispatches["outcome"], json!("ok"), "{}", cli.json);
+    assert_eq!(dispatches["accepted_by_you"], json!(1), "{}", cli.json);
+    assert_eq!(dispatches["open"], json!(1), "{}", cli.json);
+    assert_eq!(dispatches["by_others"], json!(1), "{}", cli.json);
+    assert_eq!(dispatches["incomplete"], json!(false), "{}", cli.json);
+    assert_eq!(
+        dispatches["items"],
+        json!([
+            {"board": "claude-code", "id": "10527", "state": "accepted",
+             "assignee": "cortred", "at": 100, "title": "title 10527"},
+            {"board": "claude-code", "id": "10530", "state": "open",
+             "assignee": null, "at": 200, "title": "title 10530"},
+        ]),
+        "{}",
+        cli.json
+    );
+    // The seam made no call, so the usage row carries no dispatch fields (#32 part 2
+    // §4, the board's gate).
+    let row = cort::wake::row_fields(&cli.result);
+    assert!(row.get("dispatch_outcome").is_none(), "{row}");
+    assert!(row.get("dispatch_open").is_none(), "{row}");
+    assert!(row.get("dispatch_accepted").is_none(), "{row}");
+
+    // A failed call: the object stays with its own outcome and null counts (#32 part
+    // 2 §4), and no items.
+    let mut board = board_view(&mail, None, &["cortred".to_string()], BASIS_AIB_NAME);
+    board.dispatch = cort::zonein::dispatch_view(
+        &cort::zonein::BoardRun {
+            end: cort::zonein::BoardEnd::TimedOut,
+            stdout: Vec::new(),
+            overflowed: false,
+        },
+        &["cortred".to_string()],
+    );
+    let cli = cort::wake::run_cli_with_seed(
+        &ledger,
+        &root,
+        "s1",
+        None,
+        false,
+        cort::wake::Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        &seed_base,
+        cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
+    )
+    .unwrap();
+    let dispatches = &cli.json["dispatches"];
+    assert_eq!(dispatches["outcome"], json!("timeout"), "{}", cli.json);
+    assert_eq!(dispatches["accepted_by_you"], Value::Null, "{}", cli.json);
+    assert_eq!(dispatches["open"], Value::Null, "{}", cli.json);
+    assert_eq!(dispatches["by_others"], Value::Null, "{}", cli.json);
+    assert_eq!(dispatches["incomplete"], json!(true), "{}", cli.json);
+    assert_eq!(dispatches["items"], json!([]), "{}", cli.json);
+
+    // No call was made (a skipped dispatch): no object at all.
+    let cli = cort::wake::run_cli_with_seed(
+        &ledger,
+        &root,
+        "s1",
+        None,
+        false,
+        cort::wake::Source::Startup,
+        &cort::probe::Trust::empty(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        &seed_base,
+        cort::zonein::SideReads::Provided(
+            cort::zonein::ScanInput::default(),
+            board_view(&mail, None, &["cortred".to_string()], BASIS_AIB_NAME),
+        ),
+    )
+    .unwrap();
+    assert!(
+        cli.json.get("dispatches").is_none(),
+        "a skipped dispatch prints no object: {}",
+        cli.json
+    );
+}
+
 /// The dedup uses only the items the brief displays (#32 review item 6): a compact
 /// brief caps its own seed at `MAX_SEEDED_LINES` (8), so a message named only in a seed
 /// item beyond the cap is still listed, while one named inside the cap is not.
@@ -981,6 +1133,27 @@ fn fake_aib_calls(argfile: &Path) -> Vec<String> {
         .filter(|record| !record.trim().is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Both calls' records in a fixed order for comparison (#32 part 2 §2, §5): `pending`
+/// and `dispatch list` run at the same time, so their records land in either order.
+/// Both carry the same `--to` list and its first name as `--reader` (one identity).
+fn both_calls(to: &str) -> Vec<String> {
+    let reader = to.split(',').next().unwrap_or_default();
+    let mut calls = vec![
+        format!("pending\n--all-boards\n--to\n{to}\n--reader\n{reader}\n--json"),
+        format!("dispatch\nlist\n--all-boards\n--to\n{to}\n--reader\n{reader}\n--json"),
+    ];
+    calls.sort();
+    calls
+}
+
+/// [`both_calls`] for a set of recorded calls: sorted, so either spawn order compares
+/// equal.
+fn sorted_calls(calls: &[String]) -> Vec<String> {
+    let mut sorted = calls.to_vec();
+    sorted.sort();
+    sorted
 }
 
 /// One fleet-sessions row in the live cache's shapes (read 2026-12-17): host, session,
@@ -1228,18 +1401,29 @@ fn every_source_calls_with_the_resolved_to_and_reader() {
             "{source}: {brief}"
         );
         assert!(brief.contains("[to you] hello"), "{source}: {brief}");
+        // Both verbs are called, with the same names (#32 part 2 §2, §5).
         assert_eq!(
-            with_name.calls(),
-            vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()],
+            sorted_calls(&with_name.calls()),
+            both_calls("cortred"),
             "{source}"
         );
         // The usage row carries the board fields on every source that made a call
-        // (#32 §4), not only a compact.
+        // (#32 §4), not only a compact -- and the dispatch fields beside them (#32 part
+        // 2 §4), with the same gate: the stub answered an empty dispatch list.
         let row = with_name.last_row();
         assert_eq!(row["source"], json!(source), "{row}");
         assert_eq!(row["board_outcome"], json!("ok"), "{source}: {row}");
         assert_eq!(row["board_pending"], json!(1), "{source}: {row}");
         assert_eq!(row["board_new"], json!(0), "{source}: {row}");
+        assert_eq!(row["dispatch_outcome"], json!("ok"), "{source}: {row}");
+        assert_eq!(row["dispatch_open"], json!(0), "{source}: {row}");
+        assert_eq!(row["dispatch_accepted"], json!(0), "{source}: {row}");
+        assert!(
+            brief.contains(
+                "dispatches: none open or accepted for cortred (only marked messages count)"
+            ),
+            "{source}: {brief}"
+        );
     }
 }
 
@@ -1331,11 +1515,8 @@ fn degraded_zonein_resolves_the_project_locally() {
         ),
         "{payload}"
     );
-    assert_eq!(
-        bin.calls(),
-        vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()],
-        "exactly one call"
-    );
+    // Both verbs, exactly once each, with the same names (#32 part 2 §5).
+    assert_eq!(sorted_calls(&bin.calls()), both_calls("cortred"));
 }
 
 /// `cort zonein` honours headless (`CORT_WAKE_CLAIM=0` or an `sdk-*` entrypoint) on both
@@ -1402,7 +1583,11 @@ fn headless_zonein_reads_no_board_on_either_path() {
             .contains("board: 0 pending for cortred"),
         "{payload}"
     );
-    assert_eq!(bin.calls().len(), 1, "exactly one call");
+    assert_eq!(
+        bin.calls().len(),
+        2,
+        "exactly two calls: pending and dispatch list"
+    );
 }
 
 /// A claudecat registration of this project names the reader, tmux session unregistered
@@ -1429,11 +1614,8 @@ fn the_live_identity_follows_the_table() {
         "{brief}"
     );
     assert_eq!(
-        bin.calls(),
-        vec![
-            "pending\n--all-boards\n--to\ncortred,teamx,al1,al2\n--reader\ncortred\n--json"
-                .to_string()
-        ]
+        sorted_calls(&bin.calls()),
+        both_calls("cortred,teamx,al1,al2")
     );
 
     // The row's exported AIB_NAME (an env object with the key) replaces the session
@@ -1455,10 +1637,7 @@ fn the_live_identity_follows_the_table() {
         brief.contains("board: 0 pending for nuc (0 to you; claudecat registration)"),
         "{brief}"
     );
-    assert_eq!(
-        bin.calls(),
-        vec!["pending\n--all-boards\n--to\nnuc\n--reader\nnuc\n--json".to_string()]
-    );
+    assert_eq!(sorted_calls(&bin.calls()), both_calls("nuc"));
     cells[10] = typed("not json");
     bin.write_cache(vec![cells]);
     let brief = Bin::brief_of(&bin.hook("startup", "s1"));
@@ -1480,8 +1659,9 @@ fn the_live_identity_follows_the_table() {
         "{brief}"
     );
     assert_eq!(
-        bin.calls(),
-        vec!["pending\n--all-boards\n--to\ncortred\n--reader\ncortred\n--json".to_string()]
+        sorted_calls(&bin.calls()),
+        both_calls("cortred"),
+        "both verbs under the tmux name"
     );
 
     // Row 7: no cache and no tmux pane at all -- the host name (through
@@ -1508,25 +1688,28 @@ fn the_live_identity_follows_the_table() {
         )),
         "{brief}"
     );
-    assert_eq!(
-        bin.calls(),
-        vec![format!(
-            "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
-        )]
-    );
+    assert_eq!(sorted_calls(&bin.calls()), both_calls(host));
 }
 
 /// A stalled `aib` still ends inside the hook's limit with the unknown line (#32 §5; the
 /// evidence paragraph: IPv6 makes 15-25 s calls against a 4 s bound, and a timeout is a
-/// normal outcome that must read as unknown).
+/// normal outcome that must read as unknown). Both calls stall (#32 part 2 §2): each
+/// keeps its own outcome, and both groups are dead by the end of the run.
 #[test]
 fn a_stalled_aib_ends_inside_the_hook_limit_with_the_unknown_line() {
     let mut bin = Bin::new();
     bin.configure();
     bin.envs.push(("FAKE_AIB_HANG", "1".into()));
-    let pidfile = bin._temp.path().join("board.pid");
-    bin.envs
-        .push(("FAKE_AIB_PIDFILE", pidfile.display().to_string()));
+    let board_pidfile = bin._temp.path().join("board.pid");
+    let dispatch_pidfile = bin._temp.path().join("dispatch.pid");
+    bin.envs.push((
+        "FAKE_AIB_PENDING_PIDFILE",
+        board_pidfile.display().to_string(),
+    ));
+    bin.envs.push((
+        "FAKE_AIB_DISPATCH_PIDFILE",
+        dispatch_pidfile.display().to_string(),
+    ));
     bin.envs
         .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
     let started = std::time::Instant::now();
@@ -1543,24 +1726,30 @@ fn a_stalled_aib_ends_inside_the_hook_limit_with_the_unknown_line() {
         ),
         "{brief}"
     );
-    // The stalled child is gone.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while Command::new("kill")
-        .args([
-            "-0",
-            fs::read_to_string(&pidfile).unwrap_or_default().trim(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "board child outlived the call"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    // The dispatch part failed on its own, with its own unknown line (#32 part 2 §3).
+    assert!(
+        brief.contains(
+            "dispatches: unknown (timeout), check: aib dispatch list --all-boards --to cortred --reader cortred"
+        ),
+        "{brief}"
+    );
+    // Both stalled children are gone.
+    for pidfile in [&board_pidfile, &dispatch_pidfile] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Command::new("kill")
+            .args(["-0", fs::read_to_string(pidfile).unwrap_or_default().trim()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "board child outlived the call: {pidfile:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1600,7 +1789,8 @@ fn a_bare_directory_auto_read_resolves_through_typed_cells() {
         "{brief}"
     );
     assert_eq!(
-        bin.calls(),
-        vec!["pending\n--all-boards\n--to\nauto1\n--reader\nauto1\n--json".to_string()]
+        sorted_calls(&bin.calls()),
+        both_calls("auto1"),
+        "both verbs under the registered session's identity"
     );
 }

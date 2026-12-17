@@ -15,8 +15,8 @@ use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem};
 use cort::wake::{self, Source};
 use cort::zonein::{
-    run_board, BoardEnd, BoardMessage, BoardRun, BoardSlot, BoardView, ScanInput, SideReads,
-    BOARD_OUTPUT_CAP,
+    run_board, BoardEnd, BoardMessage, BoardRun, BoardSlot, BoardView, DispatchView, ScanInput,
+    SideReads, BOARD_OUTPUT_CAP,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -209,7 +209,8 @@ fn board_msg(board: &str, id: &str, is_new: bool) -> BoardMessage {
     }
 }
 
-/// A `BoardView` in the pre-#32 shape (no names, no basis), for the pure seam.
+/// A `BoardView` in the pre-#32 shape (no names, no basis, no dispatch call), for the
+/// pure seam.
 fn plain_view(
     outcome: &'static str,
     pending: usize,
@@ -229,6 +230,7 @@ fn plain_view(
         already: 0,
         messages,
         conflict: Vec::new(),
+        dispatch: DispatchView::skipped(),
     }
 }
 
@@ -691,15 +693,13 @@ fn board_degraded_and_full_shapes() {
         "board: unavailable (exit 3: connection or a board read failed)"
     );
     let ok_zero = cort::zonein::board_lines(&ok(0, 0, false), true);
-    assert_eq!(ok_zero.len(), 3, "{ok_zero:?}");
+    // No third line: the dispatch part replaced the fixed accept-state line, and this
+    // view made no call (#32 part 2 §3).
+    assert_eq!(ok_zero.len(), 2, "{ok_zero:?}");
     assert!(ok_zero[0].starts_with("ops #7 "), "{ok_zero:?}");
     assert_eq!(ok_zero[1], "board: 0 pending");
-    assert!(
-        ok_zero[2].starts_with("accepted or unfinished dispatches: unknown"),
-        "{ok_zero:?}"
-    );
     let ok_lines = cort::zonein::board_lines(&ok(2, 1, false), false);
-    assert_eq!(ok_lines.len(), 3, "{ok_lines:?}");
+    assert_eq!(ok_lines.len(), 2, "{ok_lines:?}");
     assert!(ok_lines[0].starts_with("ops #7 "), "{ok_lines:?}");
     assert_eq!(ok_lines[1], "board: 2 pending");
     let other = BoardView {
@@ -1062,9 +1062,11 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
     let host = READER;
     let total = format!("board: 0 pending for {host} (0 to you; AIB_NAME)");
     assert!(lines.contains(&total.as_str()), "{lines:?}");
+    // The dispatch state replaces the fixed accept-state line (#32 part 2 §3): the
+    // stub answered an empty, complete dispatch list.
     assert_eq!(
         lines.last(),
-        Some(&"accepted or unfinished dispatches: unknown (aib keeps no accept record); read one: aib show <board> <id>"),
+        Some(&"dispatches: none open or accepted for reader (only marked messages count)"),
         "{lines:?}"
     );
     let no_seed = lines.get(1).copied().unwrap_or_default();
@@ -1666,13 +1668,21 @@ fn zonein_lists_the_board_through_the_live_call() {
     assert_eq!(payload["counts"]["board_outcome"], json!("ok"));
     assert_eq!(payload["counts"]["board_pending"], json!(6));
     assert_eq!(payload["counts"]["board_new"], json!(2));
-    // The stub ran exactly once, with the resolved identity, never `--to-me` (#32 §3).
+    // Both verbs ran, exactly once each, with the same resolved identity (#32 part 2
+    // §2): their records land in either order, and the dispatch part read the stub's
+    // built-in empty answer, so the total above says none open or accepted.
     let calls = fake_calls(&argfile);
     assert_eq!(
-        calls,
-        vec![format!(
-            "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
-        )]
+        sorted_calls(&calls),
+        both_calls(host),
+        "never `--to-me`, and both calls under the same names"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l
+                == "dispatches: none open or accepted for reader (only marked messages count)"),
+        "{lines:?}"
     );
 }
 
@@ -1684,6 +1694,27 @@ fn fake_calls(argfile: &Path) -> Vec<String> {
         .filter(|record| !record.trim().is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Both calls' records in a fixed order for comparison (#32 part 2 §2, §5): `pending`
+/// and `dispatch list` run at the same time, so their records land in either order.
+/// Both carry the same `--to` list and its first name as `--reader` (one identity).
+fn both_calls(to: &str) -> Vec<String> {
+    let reader = to.split(',').next().unwrap_or_default();
+    let mut calls = vec![
+        format!("pending\n--all-boards\n--to\n{to}\n--reader\n{reader}\n--json"),
+        format!("dispatch\nlist\n--all-boards\n--to\n{to}\n--reader\n{reader}\n--json"),
+    ];
+    calls.sort();
+    calls
+}
+
+/// [`both_calls`] for a set of recorded calls: sorted, so either spawn order compares
+/// equal.
+fn sorted_calls(calls: &[String]) -> Vec<String> {
+    let mut sorted = calls.to_vec();
+    sorted.sort();
+    sorted
 }
 
 /// No `aib` on `PATH` (§4.2): one line, and the counts left out.
@@ -1895,12 +1926,11 @@ fn hook_wake_calls_the_board_for_every_source_and_harness_but_not_headless() {
         assert_eq!(out.status.code(), Some(0), "{harness} {source}");
         let printed = String::from_utf8_lossy(&out.stdout);
         assert!(printed.contains("board: 0 pending"), "{harness} {source}");
-        // Exactly one call, with the resolved identity (#32 review item 14).
+        // Both verbs, exactly once each, with the same resolved identity (#32 part 2
+        // §2, §5); no other verb.
         assert_eq!(
-            fake_calls(&argfile),
-            vec![format!(
-                "pending\n--all-boards\n--to\n{host}\n--reader\n{host}\n--json"
-            )],
+            sorted_calls(&fake_calls(&argfile)),
+            both_calls(host),
             "{harness} {source}"
         );
     }
@@ -2048,7 +2078,7 @@ fn board_json_is_deduplicated_sorted_by_time_and_marked_new() {
     let lines = full_board(&run, Some(stamp));
     // Each message line carries its local MM-DD HH:MM between id and author (#32 §4);
     // its board+id head and its tail are asserted, so the test stays zone-independent.
-    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
     for (line, (head, tail)) in lines[..4].iter().zip([
         ("b #3", "alice [new] newest"),
         ("a #3", "alice [new] just after"),
@@ -2059,7 +2089,8 @@ fn board_json_is_deduplicated_sorted_by_time_and_marked_new() {
         assert!(line.ends_with(tail), "{line} vs {tail}");
     }
     assert_eq!(lines[4], "board: 4 pending (2 new)");
-    assert!(lines[5].starts_with("accepted or unfinished dispatches: unknown"));
+    // The total is the last line: no fixed accept-state line follows it any more (#32
+    // part 2 replaced that with the dispatch part, and this view made no call).
     assert_eq!(
         cort::zonein::board_segment(&view, true),
         "board 4 pending (2 new)"
@@ -2132,7 +2163,7 @@ fn board_text_is_cleaned_and_only_five_lines_list() {
         &pending_json(json!([{"board": "o\nps", "receipt": 1, "pending": pending}])),
     );
     let lines = full_board(&run, None);
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 6, "{lines:?}");
     assert!(lines[0].starts_with("o ps #7 "), "{lines:?}");
     assert!(lines[0].ends_with(" ev il author ti tle "), "{lines:?}");
     assert_eq!(lines[5], "board: 7 pending");
@@ -2149,7 +2180,9 @@ fn a_null_receipt_marks_the_total_and_nothing_pending_reads_zero() {
         ])),
     );
     let lines = full_board(&run, stamp);
-    assert_eq!(lines[lines.len() - 2], "board: 1+ pending (1 new)");
+    // The total is the last line now: the fixed accept-state line it preceded is gone
+    // (#32 part 2 replaced it with the dispatch part, and this view made no call).
+    assert_eq!(lines[lines.len() - 1], "board: 1+ pending (1 new)");
     assert_eq!(
         cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
         "board 1+ pending (1 new)"
@@ -2163,7 +2196,7 @@ fn a_null_receipt_marks_the_total_and_nothing_pending_reads_zero() {
     // no name to name.
     let run = exited(0, &pending_json(json!([])));
     let lines = full_board(&run, stamp);
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0], "board: 0 pending");
     assert_eq!(
         cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
@@ -2174,7 +2207,7 @@ fn a_null_receipt_marks_the_total_and_nothing_pending_reads_zero() {
         &pending_json(json!([{"board": "b", "receipt": null, "pending": []}])),
     );
     let lines = full_board(&run, stamp);
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0], "board: none found, older messages not checked");
     assert_eq!(
         cort::zonein::board_segment(&cort::zonein::board_view(&run, stamp, &[], ""), true),
@@ -2286,6 +2319,465 @@ fn exit_3_lists_the_partial_messages_without_a_total() {
         assert_eq!(counts.board_new, Some(count), "{run:?}");
     }
     assert_eq!(full_board(&exited(3, ""), Some(0)), vec![line]);
+}
+
+// --- the pure reading of one `aib dispatch list` run (#32 part 2) --------------
+
+/// The `aib dispatch list --json` answer shape (§1) with the given rows.
+fn dispatch_json(dispatches: Value) -> String {
+    json!({
+        "to": ["cortred"], "reader": "cortred", "truncated": false,
+        "dispatches": dispatches,
+    })
+    .to_string()
+}
+
+/// One dispatch row as the live answer gives it (§1), with the fields a line needs.
+/// `at` sets both `accepted_at` and `marked_at`: each line reads the one its state
+/// sorts by.
+fn drow(board: &str, id: i64, state: &str, assignee: Option<&str>, at: i64) -> Value {
+    json!({
+        "board": board, "id": id, "for": null, "mode": "one", "to": ["tools"],
+        "state": state, "author": "ainews@nuc11i5", "title": format!("title {id}"),
+        "created_at": 0, "read": true, "no_receipt": false, "marked_by": "ainews",
+        "marked_at": at, "assignee": assignee, "verified": false, "accepted_at": at,
+        "done_at": null, "evidence": null, "cancelled_by": null,
+        "cancelled_at": null, "updated_at": 0,
+    })
+}
+
+/// The dispatch part of one answer, as the brief prints it (§3): through a board view
+/// whose mail part holds no messages, so the board's own total line is the only line
+/// before the dispatch lines. `names` are the mail view's names -- the same identity.
+fn dispatch_lines_of(dispatch: DispatchView, names: &[&str]) -> Vec<String> {
+    let board = BoardView {
+        outcome: "ok",
+        names: names.iter().map(|name| name.to_string()).collect(),
+        basis: cort::board_identity::BASIS_AIB_NAME,
+        dispatch,
+        ..plain_view("ok", 0, 0, false, Vec::new())
+    };
+    let lines = cort::zonein::board_lines(&board, false);
+    lines.into_iter().skip(1).collect()
+}
+
+/// One rendered line's local `MM-DD`, `HH:MM` and tail after `head`, so the tests stay
+/// zone-independent.
+fn line_time_tail(line: &str, head: &str) -> (String, String, String) {
+    let rest = line.strip_prefix(head).expect("the line's head");
+    let mut parts = rest.splitn(3, ' ');
+    let date = parts.next().expect("MM-DD").to_string();
+    let time = parts.next().expect("HH:MM").to_string();
+    let tail = parts.next().expect("the tail onward").to_string();
+    (date, time, tail)
+}
+
+/// A row is *yours* when it is `accepted` with our assignee (case-insensitive) or it
+/// is `open`; an accepted row of another name or no assignee is counted, never listed
+/// (§3). `done` is excluded without marking the answer incomplete.
+#[test]
+fn dispatch_rows_split_by_state_and_assignee_case_insensitively() {
+    let run = exited(
+        0,
+        &dispatch_json(json!([
+            drow("claude-code", 1, "open", None, 0),
+            drow("claude-code", 2, "accepted", Some("CORTRED"), 100),
+            drow("claude-code", 3, "accepted", Some("ccnuc"), 200),
+            drow("claude-code", 4, "accepted", None, 300),
+            drow("claude-code", 5, "done", Some("cortred"), 400),
+        ])),
+    );
+    let view = cort::zonein::dispatch_view(&run, &["cortred".to_string()]);
+    assert_eq!(view.outcome, "ok");
+    assert_eq!((view.accepted_by_you, view.open, view.by_others), (1, 1, 2));
+    assert!(!view.plus, "{view:?}");
+    // Accepted by you first, then open (§3), each line in its own shape: the acceptor
+    // before the line's local MM-DD HH:MM, the author after `open since`.
+    let lines = dispatch_lines_of(view, &["cortred"]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].starts_with("claude-code #2 accepted by CORTRED "),
+        "{lines:?}"
+    );
+    let (date, time, tail) = line_time_tail(&lines[0], "claude-code #2 accepted by CORTRED ");
+    assert_eq!(date.len(), 5, "{lines:?}");
+    // The time part carries the colon that joins it to the title (`08:00:`).
+    assert_eq!(time.len(), 6, "{lines:?}");
+    assert!(time.ends_with(':'), "{lines:?}");
+    assert!(date.ends_with(|c: char| c.is_ascii_digit()), "{lines:?}");
+    assert_eq!(tail, "title 2", "{lines:?}");
+    assert!(
+        lines[1].starts_with("claude-code #1 open since "),
+        "{lines:?}"
+    );
+    let (date, time, tail) = line_time_tail(&lines[1], "claude-code #1 open since ");
+    assert_eq!((date.len(), time.len()), (5, 5), "{lines:?}");
+    assert_eq!(tail, "from ainews@nuc11i5: title 1", "{lines:?}");
+    assert_eq!(
+        lines[2],
+        "dispatches: 1 accepted by you, 1 open, 2 taken by others; read one: aib show <board> <id>",
+        "{lines:?}"
+    );
+}
+
+/// At most 5 lines: accepted by you first, then open, oldest first in each (§3). The
+/// rows beyond the cap stay counted, never listed.
+#[test]
+fn dispatch_lines_order_accepted_first_oldest_first_and_cap_at_five() {
+    let run = exited(
+        0,
+        &dispatch_json(json!([
+            drow("claude-code", 11, "accepted", Some("cortred"), 300),
+            drow("claude-code", 12, "accepted", Some("cortred"), 100),
+            drow("claude-code", 13, "accepted", Some("cortred"), 200),
+            drow("claude-code", 14, "accepted", Some("cortred"), 400),
+            drow("claude-code", 21, "open", None, 150),
+            drow("claude-code", 22, "open", None, 50),
+            drow("claude-code", 23, "open", None, 20),
+        ])),
+    );
+    let view = cort::zonein::dispatch_view(&run, &["cortred".to_string()]);
+    assert_eq!((view.accepted_by_you, view.open), (4, 3));
+    let lines = dispatch_lines_of(view, &["cortred"]);
+    // The listed lines: the 4 accepted rows oldest first, then the oldest open one.
+    let ids: Vec<&str> = lines[..5]
+        .iter()
+        .map(|line| line.split(' ').nth(1).expect("#id"))
+        .collect();
+    assert_eq!(ids, ["#12", "#13", "#11", "#14", "#23"], "{lines:?}");
+    assert_eq!(lines.len(), 6, "{lines:?}"); // 5 lines + the total
+    assert_eq!(
+        lines[5],
+        "dispatches: 4 accepted by you, 3 open, 0 taken by others; read one: aib show <board> <id>",
+        "{lines:?}"
+    );
+}
+
+/// Rows of one message for several of our names (`each`) are one line when their
+/// states agree (§3): the merged line takes the oldest time, every acceptor and the
+/// first row's title; disagreeing rows keep their own lines.
+#[test]
+fn each_rows_of_one_message_merge_when_their_states_agree() {
+    let run = exited(
+        0,
+        &dispatch_json(json!([
+            drow("claude-code", 10527, "accepted", Some("cortred"), 900),
+            drow("claude-code", 10527, "accepted", Some("cort"), 800),
+            drow("claude-code", 10528, "open", None, 300),
+            drow("claude-code", 10528, "accepted", Some("cortred"), 900),
+            drow("claude-code", 10530, "open", None, 500),
+            drow("claude-code", 10530, "open", None, 300),
+        ])),
+    );
+    let view = cort::zonein::dispatch_view(&run, &["cortred", "cort"].map(String::from));
+    assert_eq!((view.accepted_by_you, view.open, view.by_others), (3, 3, 0));
+    let lines = dispatch_lines_of(view, &["cortred", "cort"]);
+    assert_eq!(lines.len(), 5, "{lines:?}"); // 4 lines + the total
+                                             // The merged accepted line: every acceptor, the oldest time, the first title.
+    assert!(
+        lines[0].starts_with("claude-code #10527 accepted by cortred,cort "),
+        "{lines:?}"
+    );
+    assert!(lines[0].ends_with(": title 10527"), "{lines:?}");
+    // Disagreeing rows of one message keep their own lines, accepted first.
+    assert!(
+        lines[1].starts_with("claude-code #10528 accepted by cortred "),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].starts_with("claude-code #10528 open since ")
+            && lines[2].contains(" from ainews@nuc11i5: "),
+        "{lines:?}"
+    );
+    // The merged open line: one line for two rows, at the oldest of their times.
+    assert!(
+        lines[3].starts_with("claude-code #10530 open since ")
+            && lines[3].ends_with(": title 10530"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines[4],
+        "dispatches: 3 accepted by you, 3 open, 0 taken by others; read one: aib show <board> <id>",
+        "{lines:?}"
+    );
+}
+
+/// Both dedup rules (§3): a message listed as a dispatch is not also listed as unread
+/// mail (the mail total still counts it), and a dispatch row already named in an item
+/// this brief displays keeps its line without the title, ending `(item above)`.
+#[test]
+fn dispatch_dedup_rules_drop_the_mail_line_and_keep_the_named_row() {
+    let dispatch = cort::zonein::dispatch_view(
+        &exited(
+            0,
+            &dispatch_json(json!([
+                drow("ops", 1, "open", None, 100),
+                drow("ops", 42, "accepted", Some("cortred"), 200),
+            ])),
+        ),
+        &["cortred".to_string()],
+    );
+    // Mail for the same message: listed by `pending`, suppressed here (§3).
+    let mail = plain_view(
+        "ok",
+        2,
+        0,
+        false,
+        vec![board_msg("ops", "1", false), board_msg("ops", "2", false)],
+    );
+    let mut board = BoardView {
+        names: vec!["cortred".to_string()],
+        basis: cort::board_identity::BASIS_AIB_NAME,
+        dispatch,
+        ..mail
+    };
+    cort::zonein::mark_already_listed(&mut board, &[]);
+    cort::zonein::mark_dispatch_listed(&mut board);
+    cort::zonein::mark_dispatch_named_in_items(
+        &mut board.dispatch,
+        &["dispatch ops #42 done by nuc".to_string()],
+    );
+    let lines = cort::zonein::board_lines(&board, false);
+    // The mail listing drops ops #1 (a listed dispatch row) but keeps ops #2; the
+    // total still counts both (#32 part 2 §3).
+    assert!(lines.iter().any(|l| l.starts_with("ops #2 ")), "{lines:?}");
+    // The mail line for ops #1 is gone (its shape names the author); the dispatch row's
+    // own line is what stays (`open since`, §3's shape).
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("ops #1 ") && l.contains(" alice title 1")),
+        "a message listed as a dispatch is not also listed as unread mail: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().find(|l| l.starts_with("board: ")).cloned(),
+        Some("board: 2 pending for cortred (0 to you; AIB_NAME)".to_string()),
+        "{lines:?}"
+    );
+    // The named dispatch row keeps its line without the title, ending `(item above)`.
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("ops #42 accepted by cortred ") && l.ends_with(" (item above)")),
+        "{lines:?}"
+    );
+    // The unnamed open row keeps its title.
+    assert!(
+        lines.iter().any(|l| l.starts_with("ops #1 open since ")),
+        "{lines:?}"
+    );
+}
+
+/// The zero and truncated totals (§3): zero says `none open or accepted`, names joined;
+/// `truncated: true` gains `+` on every number, and an incomplete read with nothing
+/// found says `none found ... more not checked`, never a zero.
+#[test]
+fn dispatch_zero_and_truncated_totals() {
+    // A complete read of nothing.
+    let empty = exited(0, &dispatch_json(json!([])));
+    let view = cort::zonein::dispatch_view(&empty, &["cortred", "cort"].map(String::from));
+    assert_eq!(view.outcome, "ok");
+    let lines = dispatch_lines_of(view, &["cortred", "cort"]);
+    assert_eq!(
+        lines,
+        vec![
+            "dispatches: none open or accepted for cortred,cort (only marked messages count)"
+                .to_string()
+        ],
+        "{lines:?}"
+    );
+    // Name-less: the names clause is dropped.
+    let view = cort::zonein::dispatch_view(&empty, &[]);
+    assert_eq!(
+        dispatch_lines_of(view, &[]),
+        vec!["dispatches: none open or accepted (only marked messages count)".to_string()]
+    );
+    // An incomplete read with nothing found never says `0`.
+    let truncated_empty = exited(0, r#"{"truncated":true,"dispatches":[]}"#);
+    let view = cort::zonein::dispatch_view(&truncated_empty, &["cortred".to_string()]);
+    assert!(view.plus, "{view:?}");
+    assert_eq!(
+        dispatch_lines_of(view, &["cortred"]),
+        vec!["dispatches: none found for cortred, more not checked".to_string()]
+    );
+    // Truncated with rows found: every number gains `+`.
+    let truncated = exited(
+        0,
+        r#"{"truncated":true,"dispatches":[
+            {"board":"claude-code","id":1,"state":"open","title":"a"},
+            {"board":"claude-code","id":2,"state":"accepted","assignee":"cortred","title":"b"},
+            {"board":"claude-code","id":3,"state":"accepted","assignee":"ccnuc","title":"c"}
+        ]}"#,
+    );
+    let view = cort::zonein::dispatch_view(&truncated, &["cortred".to_string()]);
+    assert_eq!((view.accepted_by_you, view.open, view.by_others), (1, 1, 1));
+    assert!(view.plus, "{view:?}");
+    let lines = dispatch_lines_of(view, &["cortred"]);
+    assert!(
+        lines.contains(
+            &"dispatches: 1+ accepted by you, 1+ open, 1+ taken by others; read one: aib show <board> <id>".to_string()
+        ),
+        "{lines:?}"
+    );
+    // The degraded one-line form rides after the board segment (§3).
+    let view = cort::zonein::dispatch_view(&truncated, &["cortred".to_string()]);
+    let board = BoardView {
+        names: vec!["cortred".to_string()],
+        basis: cort::board_identity::BASIS_AIB_NAME,
+        dispatch: view,
+        ..plain_view("ok", 3, 0, false, Vec::new())
+    };
+    assert_eq!(
+        cort::zonein::board_segment(&board, false),
+        "board 3 pending for cortred (0 to you; AIB_NAME) · dispatches 1+ accepted by you, 1+ open"
+    );
+}
+
+/// Each unknown reason (§3): one line, naming the manual command with validated names
+/// only -- never zero, never "none".
+#[test]
+fn dispatch_unknown_reasons_name_the_manual_command() {
+    let body = dispatch_json(json!([drow("claude-code", 1, "open", None, 1)]));
+    let run = |end: BoardEnd| BoardRun {
+        end,
+        stdout: body.as_bytes().to_vec(),
+        overflowed: false,
+    };
+    let cases = [
+        (
+            run(BoardEnd::TimedOut),
+            "dispatches: unknown (timeout), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            run(BoardEnd::NoAib),
+            "dispatches: unknown (aib missing), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            run(BoardEnd::Exited(2)),
+            "dispatches: unknown (aib too old), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            run(BoardEnd::Exited(4)),
+            "dispatches: unknown (board server too old), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            run(BoardEnd::Exited(3)),
+            "dispatches: unknown (connection failed), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            run(BoardEnd::Exited(7)),
+            "dispatches: unknown (bad answer), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+        (
+            BoardRun {
+                end: BoardEnd::Exited(0),
+                stdout: b"not json".to_vec(),
+                overflowed: false,
+            },
+            "dispatches: unknown (bad answer), check: aib dispatch list --all-boards --to cortred,teamx --reader cortred",
+        ),
+    ];
+    let names = ["cortred".to_string(), "teamx".to_string()];
+    for (run, wanted) in cases {
+        let view = cort::zonein::dispatch_view(&run, &names);
+        assert_ne!(view.outcome, "ok", "{run:?}");
+        assert_eq!(
+            dispatch_lines_of(view, &["cortred", "teamx"]),
+            vec![wanted.to_string()],
+            "{run:?}"
+        );
+    }
+    // No valid names: no manual command, only the reason.
+    let view = cort::zonein::dispatch_view(&run(BoardEnd::TimedOut), &["bad name!".to_string()]);
+    assert_eq!(
+        dispatch_lines_of(view, &["bad name!"]),
+        vec!["dispatches: unknown (timeout)".to_string()]
+    );
+}
+
+/// A row with a missing or unknown field its line needs (board, id, state) makes the
+/// answer incomplete (`+`), never a smaller total; unknown extra fields are ignored,
+/// and a missing author or title defaults (`(no title)`), not `bad answer` (§3).
+#[test]
+fn dispatch_rows_with_missing_fields_mark_the_answer_incomplete() {
+    let run = exited(
+        0,
+        &json!({"to": [], "reader": "cortred", "truncated": false, "dispatches": [
+            drow("claude-code", 1, "open", None, 0),
+            {"id": 2, "state": "open", "title": "no board"},
+            {"board": "claude-code", "state": "open", "title": "no id"},
+            {"board": "claude-code", "id": 4, "title": "no state"},
+            {"board": "claude-code", "id": "5", "state": "open", "title": "string id"},
+            {"board": "claude-code", "id": 6, "state": "paused", "title": "unknown state"},
+            drow("claude-code", 7, "cancelled", Some("cortred"), 0),
+            {"board": "claude-code", "id": 8, "state": "open",
+             "extra": "an unknown extra field"},
+        ]})
+        .to_string(),
+    );
+    let view = cort::zonein::dispatch_view(&run, &["cortred".to_string()]);
+    assert_eq!(view.outcome, "ok");
+    // Only the two whole rows count: board+id+state present and `open`/`cancelled` known
+    // (the cancelled one excluded, `done` likewise, without `+`).
+    assert_eq!((view.accepted_by_you, view.open, view.by_others), (0, 2, 0));
+    assert!(view.plus, "an unreadable row marks the answer incomplete");
+    let lines = dispatch_lines_of(view, &["cortred"]);
+    // The two open rows list; the missing author defaults to empty, the title to
+    // `(no title)`, and the unknown extra field is ignored.
+    assert!(
+        lines.iter().any(
+            |l| l.starts_with("claude-code #8 open since ") && l.ends_with("from : (no title)")
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("claude-code #1 open since ") && l.ends_with(": title 1")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last(),
+        Some(&"dispatches: 0+ accepted by you, 2+ open, 0+ taken by others; read one: aib show <board> <id>".to_string()),
+        "{lines:?}"
+    );
+}
+
+/// Hostile text is cleaned (§3): control characters and the two Unicode line
+/// separators in board, title, author and assignee become spaces. The *match* keeps
+/// its raw text (a hostile assignee is not ours); only what prints is cleaned.
+#[test]
+fn dispatch_text_is_cleaned() {
+    let run = exited(
+        0,
+        &json!({"truncated": false, "dispatches": [
+            {"board": "cla\u{1b}ude-code", "id": 9, "state": "accepted",
+             "assignee": "CORTRED", "accepted_at": 0, "title": "ti\u{2028}tle\u{7}"},
+            {"board": "claude-code", "id": 10, "state": "open", "marked_at": 0,
+             "author": "ai\u{7}news@nuc11i5", "title": "t"},
+        ]})
+        .to_string(),
+    );
+    let view = cort::zonein::dispatch_view(&run, &["cortred".to_string()]);
+    let lines = dispatch_lines_of(view, &["cortred"]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    // The accepted line: the board name and title cleaned; the acceptor keeps its
+    // case (only the match is case-insensitive).
+    let head = "cla ude-code #9 accepted by CORTRED ";
+    assert!(lines[0].starts_with(head), "{lines:?}");
+    let (date, time, tail) = line_time_tail(&lines[0], head);
+    assert_eq!(date.len(), 5, "{lines:?}");
+    assert_eq!(time.len(), 6, "{lines:?}");
+    assert!(time.ends_with(':'), "{lines:?}");
+    assert_eq!(tail, "ti tle ", "{lines:?}");
+    // The open line: the author cleaned between `from` and the colon.
+    assert!(
+        lines[1].starts_with("claude-code #10 open since "),
+        "{lines:?}"
+    );
+    let (date, time, tail) = line_time_tail(&lines[1], "claude-code #10 open since ");
+    assert_eq!((date.len(), time.len()), (5, 5), "{lines:?}");
+    assert_eq!(tail, "from ai news@nuc11i5: t", "{lines:?}");
 }
 
 // --- the child process: its own slot, never the process-wide one ----------------
@@ -2538,4 +3030,308 @@ fn a_board_child_left_behind_by_the_leader_is_swept() {
     );
     assert_eq!(run.end, BoardEnd::Exited(0), "{run:?}");
     assert_board_child_gone(&pidfile);
+}
+
+// --- the dispatch call, beside the pending one (#32 part 2 §5, process level) ----
+
+impl Bin {
+    /// The `hook-wake` brief a run printed.
+    fn brief_of(out: &Output) -> String {
+        let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        printed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Give the stub a dispatch answer (`FAKE_AIB_DISPATCH_JSON`): a complete list of
+    /// the given rows, so a test drives the dispatch part alone.
+    fn set_dispatch_json(&mut self, dispatches: Value) {
+        let path = self.root.parent().unwrap().join("dispatch.json");
+        fs::write(
+            &path,
+            json!({"truncated": false, "dispatches": dispatches}).to_string(),
+        )
+        .unwrap();
+        self.envs
+            .push(("FAKE_AIB_DISPATCH_JSON", path.display().to_string()));
+    }
+}
+
+/// One call failing leaves the other's lines (#32 part 2 §2, §5): the dispatch call
+/// exits 3 (a connection or server failure for it alone), the mail call answers.
+#[test]
+fn a_failing_dispatch_call_leaves_the_mail_lines() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    bin.envs.push(("FAKE_AIB_DISPATCH_EXIT", "3".into()));
+    bin.write_board(json!([{"board": "ops", "receipt": 1, "pending": [
+        wire(9, "To: reader\nhello", now_ms() - 1_000),
+    ]}]));
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "startup"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let brief = Bin::brief_of(&out);
+    assert!(
+        brief
+            .lines()
+            .any(|l| l.starts_with("ops #9 ") && l.ends_with(" alice [to you] hello")),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("board: 1 pending for reader (1 to you; AIB_NAME)"),
+        "{brief}"
+    );
+    // The dispatch part failed on its own, with its own unknown line (#32 part 2 §3).
+    assert!(
+        brief.contains(
+            "dispatches: unknown (connection failed), check: aib dispatch list --all-boards --to reader --reader reader"
+        ),
+        "{brief}"
+    );
+    let row = bin.rows("hook-wake").pop().unwrap();
+    assert_eq!(row["dispatch_outcome"], json!("exit_3"), "{row}");
+    assert!(row.get("dispatch_open").is_none(), "{row}");
+    assert!(row.get("dispatch_accepted").is_none(), "{row}");
+    assert_eq!(row["board_outcome"], json!("ok"), "{row}");
+    assert_eq!(row["board_pending"], json!(1), "{row}");
+}
+
+/// The other direction (#32 part 2 §2, §5): the mail call exits 3, the dispatch call
+/// answers -- the mail part's unavailable line stands in for its total, and the
+/// dispatch lines and total still print.
+#[test]
+fn a_failing_mail_call_leaves_the_dispatch_lines() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    bin.envs.push(("FAKE_AIB_PENDING_EXIT", "3".into()));
+    bin.set_dispatch_json(json!([drow(
+        "claude-code",
+        10527,
+        "accepted",
+        Some("reader"),
+        now_ms() - 1_000
+    ),]));
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "startup"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let brief = Bin::brief_of(&out);
+    assert!(
+        brief.contains(
+            "board: unavailable (exit 3: connection or a board read failed); pending unknown, check: aib pending --all-boards --to reader --reader reader"
+        ),
+        "{brief}"
+    );
+    assert!(
+        brief
+            .lines()
+            .any(|l| l.starts_with("claude-code #10527 accepted by reader ")),
+        "{brief}"
+    );
+    assert!(
+        brief.contains(
+            "dispatches: 1 accepted by you, 0 open, 0 taken by others; read one: aib show <board> <id>"
+        ),
+        "{brief}"
+    );
+    let row = bin.rows("hook-wake").pop().unwrap();
+    assert_eq!(row["board_outcome"], json!("exit_3"), "{row}");
+    assert_eq!(row["dispatch_outcome"], json!("ok"), "{row}");
+    assert_eq!(row["dispatch_open"], json!(0), "{row}");
+    assert_eq!(row["dispatch_accepted"], json!(1), "{row}");
+}
+
+/// A stalled dispatch child obeys the same bound and leaves no live group (#32 part 2
+/// §2, §5), while the mail call answers.
+#[test]
+fn a_stalled_dispatch_call_is_bounded_and_its_child_dies() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    let pidfile = bin.root.parent().unwrap().join("dispatch-board.pid");
+    bin.envs.push(("FAKE_AIB_DISPATCH_HANG", "1".into()));
+    bin.envs
+        .push(("FAKE_AIB_DISPATCH_PIDFILE", pidfile.display().to_string()));
+    bin.envs
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
+    let started = std::time::Instant::now();
+    let out = bin.run_stdin(
+        &["hook-wake", "--harness", "claude-code"],
+        &compact_payload(&bin, "startup"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let brief = Bin::brief_of(&out);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(6),
+        "{elapsed:?}"
+    );
+    // The mail call answered; the dispatch call's unknown line stands alone.
+    assert!(
+        brief.contains("board: 0 pending for reader (0 to you; AIB_NAME)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains(
+            "dispatches: unknown (timeout), check: aib dispatch list --all-boards --to reader --reader reader"
+        ),
+        "{brief}"
+    );
+    assert_board_child_gone(&pidfile);
+}
+
+/// The two calls run at the same time (#32 part 2 §2, §5): both answers take 900 ms
+/// against a 1700 ms bound, so both fit with room for a slow spawn, while a sequence
+/// would cross the absolute deadline and kill the second call at its own bound --
+/// printing `unknown (timeout)` instead of its rows.
+#[test]
+fn the_two_board_calls_run_at_the_same_time() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    bin.envs.push(("FAKE_AIB_DELAY_MS", "900".into()));
+    bin.envs
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "1700".into()));
+    bin.write_board(json!([{"board": "ops", "receipt": 1, "pending": [
+        wire(9, "To: reader\nhello", now_ms()),
+    ]}]));
+    bin.set_dispatch_json(json!([drow(
+        "claude-code",
+        10527,
+        "accepted",
+        Some("reader"),
+        now_ms()
+    ),]));
+    let started = std::time::Instant::now();
+    let payload = bin.zonein_json();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    let lines = lines_of(&payload);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("ops #9 ") && l.ends_with(" alice [to you] [new] hello")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("claude-code #10527 accepted by reader ")),
+        "a sequence would have crossed the bound and printed unknown (timeout): {lines:?}"
+    );
+    assert_eq!(
+        payload["counts"]["dispatch_outcome"],
+        json!("ok"),
+        "{payload}"
+    );
+    assert_eq!(payload["counts"]["dispatch_open"], json!(0), "{payload}");
+    assert_eq!(
+        payload["counts"]["dispatch_accepted"],
+        json!(1),
+        "{payload}"
+    );
+}
+
+/// The issue scenarios (#32 part 2 §5): a dispatch read but not accepted shows as
+/// open, one accepted still shows, and a finished one is gone.
+#[test]
+fn dispatch_issue_scenarios_show_open_and_accepted_and_drop_done() {
+    let mut bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    bin.write_local("s1", &bin.stamped_seed());
+    let now = now_ms();
+    bin.set_dispatch_json(json!([
+        drow("claude-code", 10530, "open", None, now - 60_000),
+        drow(
+            "claude-code",
+            10527,
+            "accepted",
+            Some("reader"),
+            now - 120_000
+        ),
+        drow("claude-code", 10528, "done", Some("reader"), now),
+    ]));
+    let payload = bin.zonein_json();
+    let lines = lines_of(&payload);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("claude-code #10527 accepted by reader ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("claude-code #10530 open since ")
+                && l.contains(" from ainews@nuc11i5: ")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("10528")),
+        "a done dispatch is gone: {lines:?}"
+    );
+    assert!(
+        lines.contains(
+            &"dispatches: 1 accepted by you, 1 open, 0 taken by others; read one: aib show <board> <id>".to_string()
+        ),
+        "{lines:?}"
+    );
+}
+
+/// The same names show the same rows on any machine (#32 part 2 §5): two runs under
+/// the same `AIB_NAME`, a different machine id each, read the same dispatch rows and
+/// call the same `--to`/`--reader`.
+#[test]
+fn the_same_board_names_show_the_same_dispatch_rows() {
+    let dispatch_rows = json!([
+        drow(
+            "claude-code",
+            10527,
+            "accepted",
+            Some("cortred"),
+            now_ms() - 1_000
+        ),
+        drow("claude-code", 10530, "open", None, now_ms() - 2_000),
+    ]);
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    for machine in ["machine-a", "machine-b"] {
+        let mut bin = Bin::new();
+        bin.configure();
+        bin.ledger();
+        bin.write_local("s1", &bin.stamped_seed());
+        bin.set_dispatch_json(dispatch_rows.clone());
+        // A later duplicate env wins in `Command`: this `AIB_NAME` and machine id
+        // replace the ones `Bin::run_stdin` sets.
+        bin.envs.push(("AIB_NAME", "cortred".into()));
+        bin.envs.push(("CORT_MACHINE_ID", machine.to_string()));
+        let argfile = bin
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("aib-args-{machine}"));
+        bin.envs
+            .push(("FAKE_AIB_ARGFILE", argfile.display().to_string()));
+        let payload = bin.zonein_json();
+        let lines = lines_of(&payload);
+        let pick: Vec<String> = lines
+            .into_iter()
+            .filter(|l| l.starts_with("claude-code #") || l.starts_with("dispatches: "))
+            .collect();
+        // Both verbs, with the same names (either order: they run at the same time).
+        let calls = sorted_calls(&fake_calls(&argfile));
+        assert_eq!(calls, both_calls("cortred"), "{machine}: {calls:?}");
+        runs.push(pick);
+    }
+    assert_eq!(runs[0], runs[1], "the same names, the same rows");
 }

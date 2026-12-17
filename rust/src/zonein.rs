@@ -3,9 +3,10 @@
 //! `cort zonein` verb (the same code as `cort wake --source compact` reduced to the note and
 //! seeded sections).
 //!
-//! The board part is an input to the pure renderer. Live paths run `aib pending` under a
-//! configurable bound; seams pass the result so every degraded/full shape is testable
-//! without spawning `aib`.
+//! The board part is an input to the pure renderer. Live paths run `aib pending` and
+//! `aib dispatch list` (#32 part 2: one identity, one section, both at the same time)
+//! under a configurable bound; seams pass the results so every degraded/full shape is
+//! testable without spawning `aib`.
 //! The transcript scan is likewise an input ([`ScanInput`]) except on the live paths, where
 //! [`spawn_scan`]/[`join_scan`] run it on a thread bounded at 1500 ms read / 2500 ms join (§6),
 //! started inside `wake()` before the main network read.
@@ -100,13 +101,93 @@ pub struct BoardMessage {
     pub broadcast: bool,
 }
 
+/// One listed dispatch line (#32 part 2, spec
+/// `2026-12-18-wake-dispatch-state-design.md` §3): one row, or several rows of one
+/// message whose states agree (`each`) merged into one line -- the merged line takes
+/// the oldest time and every acceptor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DispatchLine {
+    pub board: String,
+    pub id: String,
+    /// `accepted` (a row of ours) or `open`.
+    pub state: &'static str,
+    /// The acceptor(s), one per merged row, comma-joined in the line; empty for `open`.
+    pub assignees: Vec<String>,
+    /// `accepted_at` (an accepted row) or `marked_at` (an open one), the oldest of the
+    /// merged rows; `None` prints `unknown time`.
+    pub at_ms: Option<i64>,
+    /// The message's author, for the open line.
+    pub author: String,
+    pub title: String,
+    /// A row already named `<board> #<id>` in an item this brief displays keeps its line
+    /// without the title, ending `(item above)` (#32 part 2 §3): the state is the new
+    /// fact. Set by [`mark_dispatch_named_in_items`].
+    pub named_in_item: bool,
+}
+
+/// The dispatch part as an input to the pure renderer (#32 part 2 §3, §4): the outcome
+/// word (`ok`, `skipped`, `no_aib`, `exit_2`, `exit_3`, `exit_4`, `exit_other`,
+/// `timeout`, `bad_json`), the counts over **all** rows (accepted by you, open, taken
+/// by others -- an accepted row of another name or no assignee), whether the read was
+/// incomplete (`truncated: true`, or a row missing a field its line needs -- the `+`
+/// mark, never a smaller total), and the listed lines, at most 5, merged and ordered.
+/// The counts are lower bounds, never the whole picture, unless `plus` is false. The
+/// names are the same `pending` call's (one identity, §2): the lines' totals name them,
+/// so the view carries none of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchView {
+    pub outcome: &'static str,
+    pub accepted_by_you: usize,
+    pub open: usize,
+    pub by_others: usize,
+    pub plus: bool,
+    pub lines: Vec<DispatchLine>,
+}
+
+impl DispatchView {
+    /// No dispatch call was made (the board made none either: headless, an identity
+    /// conflict, no usable name, or a seam). Nothing prints.
+    pub fn skipped() -> DispatchView {
+        DispatchView {
+            outcome: "skipped",
+            accepted_by_you: 0,
+            open: 0,
+            by_others: 0,
+            plus: false,
+            lines: Vec::new(),
+        }
+    }
+
+    /// The phrase inside `unknown (<reason>)` (#32 part 2 §3): the closed reason
+    /// vocabulary. An exit code outside 0-4 and an unusable answer both read
+    /// `bad answer`.
+    fn reason_text(&self) -> &'static str {
+        match self.outcome {
+            "timeout" => "timeout",
+            "no_aib" => "aib missing",
+            "exit_2" => "aib too old",
+            "exit_4" => "board server too old",
+            "exit_3" => "connection failed",
+            _ => "bad answer",
+        }
+    }
+}
+
+impl Default for DispatchView {
+    fn default() -> DispatchView {
+        DispatchView::skipped()
+    }
+}
+
 /// The board part as an input to the pure renderer (§4.2, #32 §4): the outcome word
 /// (`ok`, `skipped`, `conflict`, `no_aib`, `exit_2`, `exit_3`, `timeout`, `exit_other`,
 /// `bad_json`), the reader's names and their basis, the messages it returned, the totals
 /// over *all* of them (never just the listed ones, §12.8), how many were suppressed as
 /// already named in the brief's items, whether the read was incomplete (any board's
 /// receipt null, or `truncated: true` -- the `+` mark), the unavailable reason phrase
-/// for the failure lines, and the conflict candidates when the identity conflicted.
+/// for the failure lines, the conflict candidates when the identity conflicted, and
+/// the dispatch part that rides inside the same section (#32 part 2): the second
+/// `aib dispatch list` call's view, `skipped` when no call was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardView {
     pub outcome: &'static str,
@@ -125,11 +206,14 @@ pub struct BoardView {
     pub already: usize,
     pub messages: Vec<BoardMessage>,
     pub conflict: Vec<crate::board_identity::BoardConflict>,
+    /// The dispatch state beside the mail (#32 part 2): skipped when no call was made.
+    pub dispatch: DispatchView,
 }
 
 impl BoardView {
     /// No board call was made. Its full line is
     /// `board: skipped` (the §4.2 failure-line shape) and its degraded segment `board skipped`.
+    /// No dispatch call was made either (#32 part 2: one identity, one gate).
     pub fn skipped() -> BoardView {
         BoardView {
             outcome: "skipped",
@@ -143,6 +227,7 @@ impl BoardView {
             already: 0,
             messages: Vec::new(),
             conflict: Vec::new(),
+            dispatch: DispatchView::skipped(),
         }
     }
 
@@ -412,9 +497,10 @@ fn classified_lines(item: &SeedItem, state: &ItemState) -> Vec<String> {
 }
 
 /// The board part's degraded segment (§4, §12.9, #32 §4): the one-line total, or the
-/// conflict / no-name / unavailable shape.
+/// conflict / no-name / unavailable shape, with the dispatch part's one-line form after
+/// it (#32 part 2 §3).
 pub fn board_segment(board: &BoardView, has_stamp: bool) -> String {
-    match board.outcome {
+    let segment = match board.outcome {
         "skipped" => "board skipped".to_string(),
         "conflict" => format!(
             "board not read, identity conflict: {}",
@@ -427,7 +513,46 @@ pub fn board_segment(board: &BoardView, has_stamp: bool) -> String {
             board.reason_text(),
             board.check_clause()
         ),
+    };
+    // ` · dispatches 1 accepted by you, 2 open` or ` · dispatches unknown (<reason>)`
+    // rides after the board segment (#32 part 2 §3); nothing when no call was made.
+    match dispatch_segment_text(board) {
+        Some(dispatch) => format!("{segment} · {dispatch}"),
+        None => segment,
     }
+}
+
+/// The dispatch part's degraded one-line form (#32 part 2 §3): `dispatches 1 accepted
+/// by you, 2 open` (each number with `+` when the read was incomplete), the zero and
+/// none-found shapes, or `dispatches unknown (<reason>)` -- never a zero for an
+/// unknown. `None` when no call was made.
+fn dispatch_segment_text(board: &BoardView) -> Option<String> {
+    let dispatch = &board.dispatch;
+    if dispatch.outcome == "skipped" {
+        return None;
+    }
+    if dispatch.outcome != "ok" {
+        return Some(format!("dispatches unknown ({})", dispatch.reason_text()));
+    }
+    let found = dispatch.accepted_by_you + dispatch.open + dispatch.by_others;
+    let mark = |count: usize| {
+        if dispatch.plus {
+            format!("{count}+")
+        } else {
+            count.to_string()
+        }
+    };
+    Some(if found == 0 && dispatch.plus {
+        "dispatches none found, more not checked".to_string()
+    } else if found == 0 {
+        "dispatches none open or accepted".to_string()
+    } else {
+        format!(
+            "dispatches {} accepted by you, {} open",
+            mark(dispatch.accepted_by_you),
+            mark(dispatch.open)
+        )
+    })
 }
 
 /// One message's local `MM-DD HH:MM` from its `created_at` milliseconds (#32 §4).
@@ -442,17 +567,21 @@ fn mmdd_hhmm(created_ms: i64) -> String {
 /// first, then broadcasts, newest first in each group -- each carrying its local
 /// `MM-DD HH:MM` and `[to you]` for the first group, then the total -- except on exit 3,
 /// where the unavailable line takes the total's place and the returned messages are
-/// still listed. A successful read ends with the accept-state line (part 2 of #32 waits
-/// for the accept contract, so this part never claims to know who took a dispatch).
-/// `new` marks and the `(M new)` count appear only with a stamp.
+/// still listed. The dispatch part follows with its own outcome (#32 part 2 §3): one
+/// call failing leaves the other's lines intact, and its lines and total replace the
+/// fixed `accepted or unfinished dispatches` line part 1 carried. `new` marks and the
+/// `(M new)` count appear only with a stamp (never on the dispatch part: it carries no
+/// new marks, only state).
 pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
-    match board.outcome {
-        "skipped" => vec!["board: skipped".to_string()],
-        "conflict" => vec![format!(
-            "board: not read, identity conflict: {}",
-            board.conflict_text()
-        )],
-        "no_name" => vec!["board: not read, no usable board name; set AIB_NAME".to_string()],
+    let mut lines = match board.outcome {
+        "skipped" => return vec!["board: skipped".to_string()],
+        "conflict" => {
+            return vec![format!(
+                "board: not read, identity conflict: {}",
+                board.conflict_text()
+            )]
+        }
+        "no_name" => return vec!["board: not read, no usable board name; set AIB_NAME".to_string()],
         "ok" | "exit_3" => {
             let mut lines: Vec<String> = board
                 .messages
@@ -477,11 +606,6 @@ pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
                 .collect();
             if board.outcome == "ok" {
                 lines.push(format!("board: {}", board.total_text(has_stamp)));
-                lines.push(
-                    "accepted or unfinished dispatches: unknown (aib keeps no accept record); \
-                     read one: aib show <board> <id>"
-                        .to_string(),
-                );
             } else {
                 lines.push(format!(
                     "board: unavailable ({}){}",
@@ -496,7 +620,138 @@ pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
             board.reason_text(),
             board.check_clause()
         )],
+    };
+    lines.extend(dispatch_lines(board));
+    lines
+}
+
+/// One dispatch row's time as the line prints it: its local `MM-DD HH:MM`, or
+/// `unknown time` when the field the line sorts by is missing (#32 part 2 §3).
+fn maybe_mmdd_hhmm(at_ms: Option<i64>) -> String {
+    at_ms.map_or_else(|| "unknown time".to_string(), mmdd_hhmm)
+}
+
+/// One dispatch line as the brief prints it (#32 part 2 §3):
+/// `claude-code #10527 accepted by cortred 12-18 00:20: <title>` or
+/// `claude-code #10530 open since 12-18 00:31 from ainews@nuc11i5: <title>`. A row
+/// already named in an item keeps its line without the title, ending `(item above)`.
+fn dispatch_line_text(line: &DispatchLine) -> String {
+    let head = format!(
+        "{} #{} ",
+        crate::wake::clean(&line.board),
+        crate::wake::clean(&line.id)
+    );
+    let title = crate::wake::clean(&line.title);
+    match line.state {
+        "accepted" => {
+            let assignees = crate::wake::clean(&line.assignees.join(","));
+            let head = format!(
+                "{head}accepted by {assignees} {}",
+                maybe_mmdd_hhmm(line.at_ms)
+            );
+            if line.named_in_item {
+                format!("{head} (item above)")
+            } else {
+                format!("{head}: {title}")
+            }
+        }
+        _ => {
+            let author = crate::wake::clean(&line.author);
+            let head = format!(
+                "{head}open since {} from {author}",
+                maybe_mmdd_hhmm(line.at_ms)
+            );
+            if line.named_in_item {
+                format!("{head} (item above)")
+            } else {
+                format!("{head}: {title}")
+            }
+        }
     }
+}
+
+/// The manual command a dispatch failure names (#32 part 2 §3): validated names only,
+/// the same rule as the mail failure's.
+fn dispatch_check_clause(board: &BoardView) -> String {
+    let names: Vec<&str> = board
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| crate::board_identity::valid_name(name))
+        .collect();
+    let Some(reader) = names.first() else {
+        return String::new();
+    };
+    format!(
+        ", check: aib dispatch list --all-boards --to {} --reader {}",
+        names.join(","),
+        reader
+    )
+}
+
+/// The dispatch total line (#32 part 2 §3): `dispatches: 1 accepted by you, 2 open,
+/// 3 taken by others; read one: aib show <board> <id>`. Zero:
+/// `dispatches: none open or accepted for cortred,cort (only marked messages count)`.
+/// `truncated: true` gains `+` on every number, and an incomplete read with nothing
+/// found says `dispatches: none found for <names>, more not checked`, never a zero.
+fn dispatch_total_text(dispatch: &DispatchView, names: &[String]) -> String {
+    let valid: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| crate::board_identity::valid_name(name))
+        .collect();
+    let joined = valid.join(",");
+    let found = dispatch.accepted_by_you + dispatch.open + dispatch.by_others;
+    let mark = |count: usize| {
+        if dispatch.plus {
+            format!("{count}+")
+        } else {
+            count.to_string()
+        }
+    };
+    if found == 0 {
+        if dispatch.plus {
+            return match valid.first() {
+                Some(_) => format!("dispatches: none found for {joined}, more not checked"),
+                None => "dispatches: none found, more not checked".to_string(),
+            };
+        }
+        return match valid.first() {
+            Some(_) => {
+                format!(
+                    "dispatches: none open or accepted for {joined} (only marked messages count)"
+                )
+            }
+            None => "dispatches: none open or accepted (only marked messages count)".to_string(),
+        };
+    }
+    format!(
+        "dispatches: {} accepted by you, {} open, {} taken by others; read one: aib show <board> <id>",
+        mark(dispatch.accepted_by_you),
+        mark(dispatch.open),
+        mark(dispatch.by_others)
+    )
+}
+
+/// The dispatch part's lines (#32 part 2 §3): after the mail lines and the mail total,
+/// at most 5 dispatch lines, then the total -- or one
+/// `dispatches: unknown (<reason>), check: …` line, never zero, never "none". Empty
+/// when no dispatch call was made (a skipped board made none either).
+fn dispatch_lines(board: &BoardView) -> Vec<String> {
+    let dispatch = &board.dispatch;
+    if dispatch.outcome == "skipped" {
+        return Vec::new();
+    }
+    if dispatch.outcome != "ok" {
+        return vec![format!(
+            "dispatches: unknown ({}){}",
+            dispatch.reason_text(),
+            dispatch_check_clause(board)
+        )];
+    }
+    let mut lines: Vec<String> = dispatch.lines.iter().map(dispatch_line_text).collect();
+    lines.push(dispatch_total_text(dispatch, &board.names));
+    lines
 }
 
 /// Drop messages the brief's items already name (#32 §4): a message named as
@@ -541,6 +796,40 @@ fn text_names_message(text: &str, board: &str, id: &str) -> bool {
         }
     }
     false
+}
+
+/// A message listed as a dispatch is not also listed as unread mail (#32 part 2 §3):
+/// the mail total still counts it. Only the **listed** dispatch lines (at most 5)
+/// suppress a mail message -- a row that is counted but not listed keeps its mail
+/// listing -- and the drop is display-only: `pending`, `to_you` and `already` do not
+/// move.
+pub fn mark_dispatch_listed(board: &mut BoardView) {
+    let listed: Vec<(String, String)> = board
+        .dispatch
+        .lines
+        .iter()
+        .map(|line| (line.board.clone(), line.id.clone()))
+        .collect();
+    if listed.is_empty() {
+        return;
+    }
+    board.messages.retain(|message| {
+        !listed
+            .iter()
+            .any(|(board, id)| *board == message.board && *id == message.id)
+    });
+}
+
+/// One dispatch line already named `<board> #<id>` in an item the brief displays keeps
+/// its line without the title, ending `(item above)` (#32 part 2 §3): the state is the
+/// new fact. The match is the same token-boundary rule as the mail dedup
+/// ([`text_names_message`]), and it only marks -- the mail-side rule is what drops.
+pub fn mark_dispatch_named_in_items(dispatch: &mut DispatchView, texts: &[String]) {
+    for line in &mut dispatch.lines {
+        line.named_in_item = texts
+            .iter()
+            .any(|text| text_names_message(text, &line.board, &line.id));
+    }
 }
 
 /// Whether a resolved note carries any text to print (§4): a note object with no texts is no
@@ -701,6 +990,14 @@ pub struct ZoneinCounts {
     pub board_pending: Option<usize>,
     pub board_new: Option<usize>,
     pub board_outcome: Option<&'static str>,
+    /// The dispatch call's outcome word (#32 part 2 §4), present as the board's is --
+    /// `skipped` when no call was made.
+    pub dispatch_outcome: Option<&'static str>,
+    /// Present only when `dispatch_outcome` is `ok` (the call answered): the open count,
+    /// and the accepted-**by-you** count (the reader's own in-progress work), as the
+    /// usage row's `dispatch_open` / `dispatch_accepted`.
+    pub dispatch_open: Option<usize>,
+    pub dispatch_accepted: Option<usize>,
     /// Left out when no scan was attempted: no stamp, no seed, or not a compact (§12.11).
     pub scan_outcome: Option<&'static str>,
 }
@@ -723,6 +1020,8 @@ impl ZoneinCounts {
             ("wakeups", self.wakeups),
             ("board_pending", self.board_pending),
             ("board_new", self.board_new),
+            ("dispatch_open", self.dispatch_open),
+            ("dispatch_accepted", self.dispatch_accepted),
         ] {
             if let Some(value) = value {
                 fields.insert(key.into(), json!(value));
@@ -730,6 +1029,9 @@ impl ZoneinCounts {
         }
         if let Some(outcome) = self.board_outcome {
             fields.insert("board_outcome".into(), json!(outcome));
+        }
+        if let Some(outcome) = self.dispatch_outcome {
+            fields.insert("dispatch_outcome".into(), json!(outcome));
         }
         if let Some(outcome) = self.scan_outcome {
             fields.insert("scan_outcome".into(), json!(outcome));
@@ -740,7 +1042,8 @@ impl ZoneinCounts {
 
 /// Build the counts for one compact zonein view from states the caller already classified
 /// for the renderer's lines (one stat per output file serves both): the item counts ride
-/// along only when `states` is present; the board pending/new counts follow §6's rule.
+/// along only when `states` is present; the board pending/new counts follow §6's rule, and
+/// the dispatch counts are the view's own (#32 part 2 §4: counts when the call answered).
 pub fn build_counts_with_states(
     note: Option<&Note>,
     states: Option<&[ItemState]>,
@@ -763,6 +1066,7 @@ pub fn build_counts_with_states(
         None => (None, None, None, None, None),
     };
     let board_counts = matches!(board.outcome, "ok" | "exit_3");
+    let dispatch_counts = board.dispatch.outcome == "ok";
     ZoneinCounts {
         note: Some(shown),
         note_age_s: shown.then(|| {
@@ -777,6 +1081,9 @@ pub fn build_counts_with_states(
         board_pending: board_counts.then_some(board.pending),
         board_new: board_counts.then_some(board.new),
         board_outcome: Some(board.outcome),
+        dispatch_open: dispatch_counts.then_some(board.dispatch.open),
+        dispatch_accepted: dispatch_counts.then_some(board.dispatch.accepted_by_you),
+        dispatch_outcome: Some(board.dispatch.outcome),
         scan_outcome,
     }
 }
@@ -861,21 +1168,24 @@ pub fn cancel_board(slot: &Mutex<BoardSlot>) {
 struct ActiveBoard {
     /// The watchdog fired: a call registered from now on starts cancelled.
     ended: bool,
-    slot: Option<Arc<Mutex<BoardSlot>>>,
+    pending: Option<Arc<Mutex<BoardSlot>>>,
+    dispatch: Option<Arc<Mutex<BoardSlot>>>,
 }
 
-/// The live board call's slot, for the `hook-wake` watchdog. Its own slot, never the
-/// probes': the two run together.
+/// The live board calls' slots, for the `hook-wake` watchdog: both children's, never
+/// the probes' -- the two run together, and every end of the run kills both groups
+/// (#32 part 2 §2).
 static ACTIVE_BOARD_PGID: Mutex<ActiveBoard> = Mutex::new(ActiveBoard {
     ended: false,
-    slot: None,
+    pending: None,
+    dispatch: None,
 });
 
-/// Called by the `hook-wake` watchdog before it exits the process.
+/// Called by the `hook-wake` watchdog before it exits the process: both calls' groups.
 pub fn kill_active_board_group() {
     let mut active = locked(&ACTIVE_BOARD_PGID);
     active.ended = true;
-    if let Some(slot) = &active.slot {
+    for slot in [&active.pending, &active.dispatch].into_iter().flatten() {
         cancel_board(slot);
     }
 }
@@ -932,6 +1242,27 @@ fn aib_command(names: &[String]) -> Command {
             command.args(["pending", "--all-boards", "--to-me", "--json"]);
         }
     }
+    command
+}
+
+/// The dispatch call (#32 part 2 §1): `aib dispatch list --all-boards --to <names,comma>
+/// --reader <first> --json` -- read-only; cort never runs `mark`, `accept`, `done` or
+/// `cancel`, and never marks mail read. It runs beside `pending`, under the same
+/// bound with the same names (§2), so it is built from the same resolved identity and
+/// never a verb that writes.
+fn aib_dispatch_command(names: &[String]) -> Command {
+    let reader = names.first().cloned().unwrap_or_default();
+    let mut command = Command::new("aib");
+    command.args([
+        "dispatch",
+        "list",
+        "--all-boards",
+        "--to",
+        &names.join(","),
+        "--reader",
+        &reader,
+        "--json",
+    ]);
     command
 }
 
@@ -1085,20 +1416,32 @@ enum BoardAnswer {
     Ran(BoardRun, Vec<String>, &'static str),
 }
 
-/// The live board call: started beside the transcript scan, joined before rendering. It is
-/// also the guard: dropping it, on any path, cancels the call and kills its group.
+/// What the dispatch thread sends back (#32 part 2 §2): the finished run with the names
+/// it ran under -- the same names as `pending`, one identity -- or no call at all (a
+/// conflict or no usable name; the board answer says which).
+enum DispatchAnswer {
+    None,
+    Ran(BoardRun, Vec<String>),
+}
+
+/// The live board calls: both `aib pending` and `aib dispatch list`, started beside the
+/// transcript scan, joined before rendering. It is also the guard: dropping it, on any
+/// path, cancels both calls and kills both groups (#32 part 2 §2).
 pub(crate) struct BoardCall {
-    slot: Arc<Mutex<BoardSlot>>,
+    slots: [Arc<Mutex<BoardSlot>>; 2],
     started: Instant,
     bound: Duration,
-    rx: mpsc::Receiver<BoardAnswer>,
+    rx_board: mpsc::Receiver<BoardAnswer>,
+    rx_dispatch: mpsc::Receiver<DispatchAnswer>,
 }
 
 impl BoardCall {
-    /// Resolve once at the call's start. `None` is a manual call with a fixed upper cap.
-    /// The identity is resolved inside the thread's budget (the tmux lookup costs up to
-    /// 500 ms); a conflict or a host name too broken to use sends its view without
-    /// spawning `aib` (#32 §2, §3).
+    /// Resolve once at the calls' start. `None` is a manual call with a fixed upper cap.
+    /// The identity is resolved once, inside the two calls' shared budget (the tmux
+    /// lookup costs up to 500 ms); a conflict or a host name too broken to use sends
+    /// its view without spawning `aib` (#32 §2, §3). With names resolved, both children
+    /// run at the same time under the same absolute deadline -- the dispatch call never
+    /// extends the brief's budget (#32 part 2 §2).
     pub(crate) fn start(wake_deadline: Option<Instant>, project_id: Option<String>) -> BoardCall {
         let started = Instant::now();
         let time_left = wake_deadline.map_or(BOARD_MANUAL_CAP + BOARD_FINISH_RESERVE, |deadline| {
@@ -1106,70 +1449,122 @@ impl BoardCall {
         });
         let configured = std::env::var("CORT_ZONEIN_BOARD_TIMEOUT_MS").ok();
         let bound = board_timeout(configured.as_deref(), time_left);
-        let slot = Arc::new(Mutex::new(BoardSlot::default()));
+        let slot_board = Arc::new(Mutex::new(BoardSlot::default()));
+        let slot_dispatch = Arc::new(Mutex::new(BoardSlot::default()));
         {
             let mut active = locked(&ACTIVE_BOARD_PGID);
-            locked(&slot).cancelled = active.ended;
-            active.slot = Some(Arc::clone(&slot));
+            let ended = active.ended;
+            locked(&slot_board).cancelled = ended;
+            locked(&slot_dispatch).cancelled = ended;
+            active.pending = Some(Arc::clone(&slot_board));
+            active.dispatch = Some(Arc::clone(&slot_dispatch));
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx_board, rx_board) = mpsc::channel();
+        let (tx_dispatch, rx_dispatch) = mpsc::channel();
         if let Some(bound) = bound {
-            let theirs = Arc::clone(&slot);
+            let theirs_board = Arc::clone(&slot_board);
+            let theirs_dispatch = Arc::clone(&slot_dispatch);
             std::thread::spawn(move || {
                 let inputs = crate::board_identity::live_inputs(project_id.as_deref());
-                let answer = match crate::board_identity::resolve(&inputs) {
+                match crate::board_identity::resolve(&inputs) {
                     crate::board_identity::Identity::Conflict(candidates) => {
-                        BoardAnswer::Settled(BoardView {
+                        let _ = tx_dispatch.send(DispatchAnswer::None);
+                        let _ = tx_board.send(BoardAnswer::Settled(BoardView {
                             outcome: "conflict",
                             conflict: candidates,
                             ..BoardView::skipped()
-                        })
+                        }));
                     }
-                    crate::board_identity::Identity::NoName => BoardAnswer::Settled(BoardView {
-                        outcome: "no_name",
-                        ..BoardView::skipped()
-                    }),
-                    crate::board_identity::Identity::Names { names, basis } => BoardAnswer::Ran(
-                        run_board_until(&mut aib_command(&names), &theirs, started + bound),
-                        names,
-                        basis,
-                    ),
-                };
-                let _ = tx.send(answer);
+                    crate::board_identity::Identity::NoName => {
+                        let _ = tx_dispatch.send(DispatchAnswer::None);
+                        let _ = tx_board.send(BoardAnswer::Settled(BoardView {
+                            outcome: "no_name",
+                            ..BoardView::skipped()
+                        }));
+                    }
+                    crate::board_identity::Identity::Names { names, basis } => {
+                        let deadline = started + bound;
+                        let board_names = names.clone();
+                        let tx_board_child = tx_board.clone();
+                        std::thread::spawn(move || {
+                            let run = run_board_until(
+                                &mut aib_command(&board_names),
+                                &theirs_board,
+                                deadline,
+                            );
+                            let _ = tx_board_child.send(BoardAnswer::Ran(run, board_names, basis));
+                        });
+                        let tx_dispatch_child = tx_dispatch.clone();
+                        std::thread::spawn(move || {
+                            let run = run_board_until(
+                                &mut aib_dispatch_command(&names),
+                                &theirs_dispatch,
+                                deadline,
+                            );
+                            let _ = tx_dispatch_child.send(DispatchAnswer::Ran(run, names));
+                        });
+                    }
+                }
             });
         } else {
-            let _ = tx.send(BoardAnswer::Ran(
+            let _ = tx_board.send(BoardAnswer::Ran(
                 BoardRun::without_output(BoardEnd::TimedOut),
                 Vec::new(),
                 "",
             ));
+            let _ = tx_dispatch.send(DispatchAnswer::Ran(
+                BoardRun::without_output(BoardEnd::TimedOut),
+                Vec::new(),
+            ));
         }
         BoardCall {
-            slot,
+            slots: [slot_board, slot_dispatch],
             started,
             bound: bound.unwrap_or_default(),
-            rx,
+            rx_board,
+            rx_dispatch,
         }
     }
 
-    /// The board's answer, `new` marks judged against `stamp_ns`.
+    /// The board's answer with the dispatch's riding inside it (#32 part 2: one
+    /// identity, one section), `new` marks judged against `stamp_ns`. Both receivers
+    /// wait the same absolute deadline, so the second wait never extends the first.
     pub(crate) fn join(&self, stamp_ns: Option<i64>) -> BoardView {
-        let wait = (self.started + self.bound + BOARD_JOIN_GRACE)
-            .saturating_duration_since(Instant::now());
-        let answer = self.rx.recv_timeout(wait).unwrap_or_else(|_| {
-            cancel_board(&self.slot);
-            BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
-        });
-        match answer {
+        let deadline = self.started + self.bound + BOARD_JOIN_GRACE;
+        let board = self
+            .rx_board
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| self.timed_out_answers());
+        let dispatch = self
+            .rx_dispatch
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                self.timed_out_answers();
+                DispatchAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new())
+            });
+        let mut board = match board {
             BoardAnswer::Settled(view) => view,
             BoardAnswer::Ran(run, names, basis) => board_view(&run, stamp_ns, &names, basis),
+        };
+        if let DispatchAnswer::Ran(run, names) = dispatch {
+            board.dispatch = dispatch_view(&run, &names);
         }
+        board
+    }
+
+    /// The join deadline passed: cancel both calls' groups so nothing outlives the run
+    /// (#32 part 2 §2), then the timeout answer the caller reports.
+    fn timed_out_answers(&self) -> BoardAnswer {
+        cancel_board(&self.slots[0]);
+        cancel_board(&self.slots[1]);
+        BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
     }
 }
 
 impl Drop for BoardCall {
     fn drop(&mut self) {
-        cancel_board(&self.slot);
+        cancel_board(&self.slots[0]);
+        cancel_board(&self.slots[1]);
     }
 }
 
@@ -1292,6 +1687,9 @@ pub fn board_view(
         messages,
         conflict: Vec::new(),
         already: 0,
+        // The pending call's view carries no dispatch part; the live caller ([`
+        // BoardCall::join`], #32 part 2 §2) assigns the dispatch call's beside it.
+        dispatch: DispatchView::skipped(),
     }
 }
 
@@ -1356,6 +1754,225 @@ fn read_pending(stdout: &[u8]) -> Option<(Vec<ReadMessage>, bool)> {
         }
     }
     Some((messages, plus))
+}
+
+/// At most this many dispatch lines (#32 part 2 §3).
+const MAX_DISPATCH_LINES: usize = 5;
+
+/// One dispatch row as `read_dispatches` parsed it (#32 part 2 §1): every field a line
+/// prints or counts by. A row missing a field its line needs (board, id, state) is
+/// unreadable and never reaches this struct -- it marks the answer incomplete instead
+/// -- and unknown extra fields are simply not read.
+struct ParsedRow {
+    board: String,
+    id: String,
+    state: String,
+    assignee: Option<String>,
+    accepted_at: Option<i64>,
+    marked_at: Option<i64>,
+    author: String,
+    title: String,
+}
+
+/// The live `aib dispatch list --all-boards --json` shape (read from ccr-config#12,
+/// #32 part 2 §1): `{"to":[..],"reader":"..","truncated":bool,"dispatches":[{board,id,
+/// for,mode,to,state,author,title,created_at,read,no_receipt,marked_by,marked_at,
+/// assignee,verified,accepted_at,done_at,evidence,cancelled_by,cancelled_at,
+/// updated_at}]}` as rows, and whether the root said `truncated: true`. A row with a
+/// missing or unknown field its line needs is dropped here and marks the answer
+/// incomplete (`plus`, #32 part 2 §3); `None` is not that shape at all.
+fn read_dispatches(stdout: &[u8]) -> Option<(Vec<ParsedRow>, bool)> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    let mut rows = Vec::new();
+    let mut unreadable = false;
+    for entry in value.get("dispatches")?.as_array()? {
+        // The fields a line needs: board, id, state (§3). Everything else the line
+        // prints has a default, and unknown extra fields are not read.
+        let (Some(board), Some(id), Some(state)) = (
+            entry.get("board").and_then(Value::as_str),
+            entry.get("id").and_then(Value::as_i64),
+            entry.get("state").and_then(Value::as_str),
+        ) else {
+            unreadable = true;
+            continue;
+        };
+        let field = |name: &str| entry.get(name);
+        rows.push(ParsedRow {
+            board: board.to_string(),
+            id: id.to_string(),
+            state: state.to_string(),
+            assignee: field("assignee")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            accepted_at: field("accepted_at").and_then(Value::as_i64),
+            marked_at: field("marked_at").and_then(Value::as_i64),
+            author: field("author")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: field("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(no title)")
+                .to_string(),
+        });
+    }
+    let plus = value.get("truncated") == Some(&Value::Bool(true)) || unreadable;
+    Some((rows, plus))
+}
+
+/// One `aib dispatch list` call's answer as the renderer's input (#32 part 2 §3): the
+/// counts over **all** rows (never just the listed ones), the listed lines (at most
+/// [`MAX_DISPATCH_LINES`]) -- a row is *yours* when it is `accepted` and its assignee
+/// is one of our names (case-insensitive) or it is `open`; rows of one message for
+/// several of our names (`each`) merge into one line when their states agree; accepted
+/// by you first, then open, oldest `accepted_at`/`marked_at` first. The `dispatches`
+/// call's outcome vocabulary is its own (`exit_4` is `board server too old`); only
+/// exit 0 reads its body -- exit 3 is a failed call (§1), not a partial read, unlike
+/// `pending`.
+pub fn dispatch_view(run: &BoardRun, names: &[String]) -> DispatchView {
+    let unavailable = |outcome: &'static str| DispatchView {
+        outcome,
+        ..DispatchView::skipped()
+    };
+    match run.end {
+        BoardEnd::Cancelled => return DispatchView::skipped(),
+        BoardEnd::NoAib => return unavailable("no_aib"),
+        BoardEnd::TimedOut => return unavailable("timeout"),
+        BoardEnd::Exited(0) => {}
+        BoardEnd::Exited(2) => return unavailable("exit_2"),
+        BoardEnd::Exited(3) => return unavailable("exit_3"),
+        BoardEnd::Exited(4) => return unavailable("exit_4"),
+        BoardEnd::Exited(_) => return unavailable("exit_other"),
+    }
+    if run.overflowed {
+        return unavailable("bad_json");
+    }
+    let Some((rows, plus)) = read_dispatches(&run.stdout) else {
+        return unavailable("bad_json");
+    };
+    // A row accepted by another name (or by no assignee) is counted, never listed.
+    let ours: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let mut accepted_by_you = 0;
+    let mut open = 0;
+    let mut by_others = 0;
+    let mut plus = plus;
+    // The listed candidates, in answer order, for merging and sorting below.
+    struct Candidate<'a> {
+        row: &'a ParsedRow,
+        state: &'static str,
+        assignee: Option<String>,
+        at_ms: Option<i64>,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for row in &rows {
+        match row.state.as_str() {
+            "open" => {
+                open += 1;
+                candidates.push(Candidate {
+                    row,
+                    state: "open",
+                    assignee: None,
+                    at_ms: row.marked_at,
+                });
+            }
+            "accepted"
+                if row
+                    .assignee
+                    .as_deref()
+                    .is_some_and(|assignee| ours.contains(&assignee.to_ascii_lowercase())) =>
+            {
+                accepted_by_you += 1;
+                candidates.push(Candidate {
+                    row,
+                    state: "accepted",
+                    assignee: row.assignee.clone(),
+                    at_ms: row.accepted_at,
+                });
+            }
+            "accepted" => by_others += 1,
+            // Known finished states are not in the default list (§1) and are excluded
+            // without marking the answer incomplete.
+            "done" | "cancelled" => {}
+            // An unknown state word is unreadable: incomplete, never a smaller total.
+            _ => plus = true,
+        }
+    }
+    let single_line = |candidate: &Candidate| DispatchLine {
+        board: candidate.row.board.clone(),
+        id: candidate.row.id.clone(),
+        state: candidate.state,
+        assignees: candidate.assignee.clone().into_iter().collect(),
+        at_ms: candidate.at_ms,
+        author: candidate.row.author.clone(),
+        title: candidate.row.title.clone(),
+        named_in_item: false,
+    };
+    // Rows of one message (same board and id) whose states agree are one line (§3): the
+    // `each` case for several of our names. The merged line takes the oldest time, every
+    // acceptor and the first row's author and title; disagreeing rows keep their own
+    // lines, and rows taken by others never join (they are counted, never listed).
+    let mut lines: Vec<DispatchLine> = Vec::new();
+    let mut taken = vec![false; candidates.len()];
+    for index in 0..candidates.len() {
+        if taken[index] {
+            continue;
+        }
+        taken[index] = true;
+        let mut members = vec![index];
+        for other in index + 1..candidates.len() {
+            if !taken[other]
+                && candidates[other].row.board == candidates[index].row.board
+                && candidates[other].row.id == candidates[index].row.id
+            {
+                members.push(other);
+            }
+        }
+        for &member in &members {
+            taken[member] = true;
+        }
+        let agree = members
+            .iter()
+            .all(|&member| candidates[member].state == candidates[index].state);
+        if !agree {
+            lines.extend(
+                members
+                    .iter()
+                    .map(|&member| single_line(&candidates[member])),
+            );
+            continue;
+        }
+        let at_ms = members
+            .iter()
+            .filter_map(|&member| candidates[member].at_ms)
+            .min();
+        let assignees = members
+            .iter()
+            .filter_map(|&member| candidates[member].assignee.clone())
+            .collect();
+        let first = &candidates[index];
+        lines.push(DispatchLine {
+            board: first.row.board.clone(),
+            id: first.row.id.clone(),
+            state: first.state,
+            assignees,
+            at_ms,
+            author: first.row.author.clone(),
+            title: first.row.title.clone(),
+            named_in_item: false,
+        });
+    }
+    // Accepted by you first, then open; oldest first in each (§3). Stable, so ties keep
+    // the answer's order; a missing time is not known to be the oldest, so it sorts last.
+    lines.sort_by_key(|line| (line.state != "accepted", line.at_ms.unwrap_or(i64::MAX)));
+    lines.truncate(MAX_DISPATCH_LINES);
+    DispatchView {
+        outcome: "ok",
+        accepted_by_you,
+        open,
+        by_others,
+        plus,
+        lines,
+    }
 }
 
 /// `aib read --titles`' rule: the first line that is neither blank nor a `To:` header, a
@@ -1605,6 +2222,13 @@ fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome
             // message the board must not repeat.
             let texts: Vec<String> = seed.items.iter().map(|item| item.text.clone()).collect();
             mark_already_listed(&mut board, &texts);
+            // The dispatch rules ride the same displayed texts (#32 part 2 §3): a
+            // message listed as a dispatch is not repeated as mail, and a row an item
+            // names keeps its line without the title.
+            if board.dispatch.outcome != "skipped" {
+                mark_dispatch_listed(&mut board);
+                mark_dispatch_named_in_items(&mut board.dispatch, &texts);
+            }
             let (note_full, _) = render_note_section(
                 seed.note.as_ref(),
                 &session,
@@ -1654,12 +2278,17 @@ mod tests {
 
     #[test]
     fn board_join_uses_the_calls_resolved_bound() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx_board) = mpsc::channel();
+        let (tx_dispatch, rx_dispatch) = mpsc::channel();
         let call = BoardCall {
-            slot: Arc::new(Mutex::new(BoardSlot::default())),
+            slots: [
+                Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
+            ],
             started: Instant::now() - Duration::from_secs(6),
             bound: Duration::from_secs(7),
-            rx,
+            rx_board,
+            rx_dispatch,
         };
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
@@ -1672,10 +2301,21 @@ mod tests {
                 vec!["reader".to_string()],
                 crate::board_identity::BASIS_AIB_NAME,
             ));
+            let _ = tx_dispatch.send(DispatchAnswer::Ran(
+                BoardRun {
+                    end: BoardEnd::Exited(0),
+                    stdout: br#"{"truncated":false,"dispatches":[]}"#.to_vec(),
+                    overflowed: false,
+                },
+                vec!["reader".to_string()],
+            ));
         });
         let view = call.join(None);
         assert_eq!(view.outcome, "ok");
         assert_eq!(view.names, vec!["reader".to_string()]);
+        // The dispatch answer rides inside the same view, with its own outcome (#32
+        // part 2).
+        assert_eq!(view.dispatch.outcome, "ok");
         sender.join().unwrap();
     }
 
