@@ -5620,33 +5620,50 @@ impl Ledger {
     }
 
     /// The conditional remove DELETE (#33): one statement that unlinks the pair only while
-    /// every table the snapshot reads holds, over the component, the raw row count the
-    /// snapshot saw, so a write that landed between the read and the statement leaves the edge
-    /// in place instead of splitting a live reference off the component. A count the snapshot
-    /// cannot explain, or a reply lost after the statement, still settles by the one fact that
-    /// decides the outcome: whether any row links the pair.
+    /// the component is exactly what the snapshot saw (see [`alias_remove_sql`]), so a write
+    /// that landed between the read and the statement leaves the edge in place instead of
+    /// splitting a live reference off the component. Whatever the statement or the network
+    /// could not say still settles by the one fact that decides the outcome: whether any row
+    /// links the pair.
     fn alias_remove_edge(
         &self,
         old: &str,
         current: &str,
+        edges: &[(String, String)],
         args: Vec<Cell>,
         expected_count: u64,
     ) -> Result<AliasEdge, LedgerError> {
-        match execute_provisioned(&self.db, &alias_remove_sql(), args) {
+        match execute_provisioned(&self.db, &alias_remove_sql(edges), args) {
             Ok(result) if result.affected_row_count == expected_count => Ok(AliasEdge::Gone),
-            // Nothing was deleted -- the guard refused, or the pair was already gone: the
-            // unlink is done exactly when no row is left in either direction.
+            // Zero rows deleted -- the guard refused, or the pair was already gone: nothing
+            // this statement did can be half-known, so a failed follow-up read stays
+            // `NotRecorded` and a present pair goes back to the bounded retry.
+            Ok(result) if result.affected_row_count == 0 => {
+                match self.db.execute(PAIR_SQL, pair_args(old, current)) {
+                    Ok(result) if result.rows.is_empty() => Ok(AliasEdge::Gone),
+                    Ok(_) => Ok(AliasEdge::StillLinked),
+                    Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                }
+            }
+            // A positive count that differs from the snapshot's: the statement deleted
+            // something, so a follow-up read that cannot say what is left is an unknown
+            // outcome, never "not recorded".
             Ok(_) => match self.db.execute(PAIR_SQL, pair_args(old, current)) {
                 Ok(result) if result.rows.is_empty() => Ok(AliasEdge::Gone),
                 Ok(_) => Ok(AliasEdge::StillLinked),
-                Err(error) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                Err(error) => Err(LedgerError::OutcomeUnknown {
+                    id: old.into(),
+                    key: None,
+                    kind: error.kind,
+                }),
             },
             // A lost reply after the DELETE may have committed: still success when the edge is
-            // gone, the ordinary unknown when it is not.
+            // gone; with the edge still linked the DELETE deleted nothing -- it only ever
+            // deletes pair rows -- so the bounded retry checks again.
             Err(error) if outcome_unknown(&error) => {
                 match self.db.execute(PAIR_SQL, pair_args(old, current)) {
                     Ok(result) if result.rows.is_empty() => Ok(AliasEdge::Gone),
-                    Ok(_) => Err(LedgerError::NotRecorded { kind: error.kind }),
+                    Ok(_) => Ok(AliasEdge::StillLinked),
                     Err(_) => Err(LedgerError::OutcomeUnknown {
                         id: old.into(),
                         key: None,
@@ -5694,14 +5711,35 @@ enum AliasEdge {
 
 /// The conditional remove DELETE (#33): one statement, over the same component CTE the
 /// snapshot read (`COMPONENT_CTE`, seeded with the current id), that unlinks the pair only
-/// while each table the snapshot reads holds, over that component, the raw row count the
-/// snapshot saw. The aliases count leaves the pair's own rows out, so the condition holds for
-/// both rows when the edge is stored in both directions and one pass removes the two; the
-/// lifecycle count is raw, including the rows the snapshot's decoding skips as undecodable.
-fn alias_remove_sql() -> String {
+/// while the component is exactly what the snapshot saw. The aliases guard is two conditions
+/// over the component's rows, the pair's own left out: they number the snapshot's rows, and
+/// none of them lies outside the snapshot's edge list (`edges`, bound as parameters -- never
+/// spliced; the empty list means no such row may exist at all). A count another machine kept
+/// equal by removing one edge and adding another cannot then hide the new edge behind it.
+/// With the edges pinned and the other seven tables insert-only -- no statement in this
+/// codebase deletes or updates their rows; this DELETE is the one deletion -- equal counts
+/// mean equal rows, so nothing that landed after the snapshot can ride the unlink across.
+/// The lifecycle count is raw, including the rows the snapshot's decoding skips as
+/// undecodable.
+fn alias_remove_sql(edges: &[(String, String)]) -> String {
     let mut sql = format!(
         "WITH RECURSIVE {COMPONENT_CTE} DELETE FROM project_aliases WHERE ((old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?)) AND (SELECT COUNT(*) FROM project_aliases WHERE old_project IN (SELECT p FROM proj) AND NOT ((old_project = ? AND new_project = ?) OR (old_project = ? AND new_project = ?))) = ?"
     );
+    // No component edge beyond the pair's own may lie outside the snapshot's edge list. The
+    // pair's rows are left out (this statement deletes them, in either direction); the empty
+    // list is `1=0`, so with no other edge in the snapshot none may exist here either.
+    let listed = if edges.is_empty() {
+        "1=0".to_string()
+    } else {
+        edges
+            .iter()
+            .map(|_| "(e.old_project = ? AND e.new_project = ?)")
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    sql.push_str(&format!(
+        " AND (SELECT COUNT(*) FROM project_aliases e WHERE e.old_project IN (SELECT p FROM proj) AND NOT ((e.old_project = ? AND e.new_project = ?) OR (e.old_project = ? AND e.new_project = ?)) AND NOT ({listed})) = 0"
+    ));
     for table in [
         "project_memory",
         "project_questions",
@@ -6106,15 +6144,29 @@ pub fn alias_remove_with(
                 crossing.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
-        // The unlink is conditional (#33): the statement deletes nothing unless every
-        // snapshot-read table still holds, over the component, the raw row count this
-        // snapshot saw, with the pair's own rows left out of the aliases count.
+        // The unlink is conditional (#33): the statement deletes nothing unless the component
+        // is exactly what this snapshot saw -- every snapshot-read table holding, over the
+        // component, the raw row count this snapshot saw, and no component alias edge beyond
+        // the pair's own lying outside this snapshot's edge list. Equal counts behind different
+        // edges could otherwise hide a write.
+        let edges: Vec<(String, String)> = snapshot
+            .aliases
+            .iter()
+            .filter(|edge| !alias_is_edge(edge, &old, &current))
+            .map(|edge| (edge.old_project.clone(), edge.new_project.clone()))
+            .collect();
         let mut args = vec![Cell::Text(current.clone())];
         args.extend(pair_args(&old, &current));
         args.extend(pair_args(&old, &current));
         args.push(Cell::Int(
             (snapshot.counts.aliases - edge_count as u64) as i64,
         ));
+        // The edge-list clause's own pair exclusion, then the snapshot's edges, each bound.
+        args.extend(pair_args(&old, &current));
+        for (edge_old, edge_new) in &edges {
+            args.push(Cell::Text(edge_old.clone()));
+            args.push(Cell::Text(edge_new.clone()));
+        }
         for count in [
             snapshot.counts.bodies,
             snapshot.counts.questions,
@@ -6126,7 +6178,7 @@ pub fn alias_remove_with(
         ] {
             args.push(Cell::Int(count as i64));
         }
-        match ledger.alias_remove_edge(&old, &current, args, edge_count as u64)? {
+        match ledger.alias_remove_edge(&old, &current, &edges, args, edge_count as u64)? {
             AliasEdge::Gone => {
                 return Ok(AliasOutcome {
                     outcome: "removed",

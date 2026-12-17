@@ -1589,7 +1589,7 @@ fn alias_remove_both_directions_and_timeout() {
 }
 
 #[test]
-fn alias_writes_report_unknown_and_uncommitted_remove() {
+fn alias_add_reports_unknown_and_remove_retries_a_lost_reply() {
     use memory_store::AliasFrom;
     let f = Fixture::new();
     let row = f.record("one", "A", None).unwrap();
@@ -1603,20 +1603,18 @@ fn alias_writes_report_unknown_and_uncommitted_remove() {
             ..
         })
     ));
+    // #33 r2: the DELETE's reply is lost and the pair read finds the edge still linked -- the
+    // add above committed it -- so the bounded retry deletes it instead of answering an
+    // unverifiable `NotRecorded`.
     f.arm(2, Action::Fail(504));
-    assert!(matches!(
-        memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &f.ledger),
-        Err(LedgerError::NotRecorded {
-            kind: cort::remote::ErrorKind::Timeout
-        })
-    ));
-    assert_eq!(
-        memory_store::alias_list_with(f.root(), &f.ledger)
-            .unwrap()
-            .aliases
-            .len(),
-        1
-    );
+    let removed =
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &f.ledger)
+            .unwrap();
+    assert_eq!(removed.outcome, "removed");
+    assert!(memory_store::alias_list_with(f.root(), &f.ledger)
+        .unwrap()
+        .aliases
+        .is_empty());
 }
 
 #[test]
@@ -1764,6 +1762,37 @@ fn racing_ledger(
     )
     .unwrap();
     (ledger, deletes)
+}
+
+/// Runs another machine's write, forwards the first alias-removal DELETE (so the statement
+/// really runs and, guard refused, matches nothing), then loses the reply as a timeout would
+/// (#33 r2, defect 2). Every later post is forwarded untouched.
+struct LostReply {
+    inner: Arc<SqliteTransport>,
+    write: RacingWrite,
+    hijacked: Mutex<bool>,
+}
+
+impl Transport for LostReply {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if String::from_utf8_lossy(body).contains("DELETE FROM project_aliases")
+            && !*self.hijacked.lock().unwrap()
+        {
+            *self.hijacked.lock().unwrap() = true;
+            (self.write.lock().unwrap())(1);
+            self.inner.post(url, body, headers)?;
+            let timeout = SqliteTransport::new().unwrap();
+            timeout.fail_next_status(504);
+            Err(timeout.post(url, body, headers).unwrap_err())
+        } else {
+            self.inner.post(url, body, headers)
+        }
+    }
 }
 
 /// #33: another machine's record between the remove's snapshot read and its DELETE. The old
@@ -2024,6 +2053,183 @@ fn alias_remove_notices_a_concurrent_row_in_every_snapshot_table() {
             "{table}"
         );
     }
+}
+
+/// #33 r2, defect 1: equal counts can hide a changed component. Chain B-A-C, B holds E1, C
+/// one unrelated entry; after the snapshot for removing B-A, another machine removes B-C,
+/// links A to the empty D and records E2 under A superseding E1. Every count still matches --
+/// C's entry left the component as E2 entered it, B-C left as A-D entered -- so the count
+/// guard alone unlinks and leaves E2 pointing at an id out of reach. The DELETE must also
+/// require that the component's other alias edges are exactly the snapshot's.
+#[test]
+fn alias_remove_changed_edges_behind_equal_counts_are_refused() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let current = f.project();
+    // A plain read provisions the schema; the rows below are seeded raw.
+    f.ledger.read(&current).unwrap();
+    f.insert("B", &old_entry("oldentry00", "choice"));
+    f.insert("C", &old_entry("unrelated1", "other"));
+    f.alias("B", &current);
+    f.alias("B", "C");
+    assert_eq!(f.ledger.read(&current).unwrap().entries.len(), 2);
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let linked = current.clone();
+    let (racing, deletes) = racing_ledger(
+        &f.inner,
+        Box::new(move |nth| {
+            if nth > 1 {
+                return;
+            }
+            raw(
+                &inner,
+                "DELETE FROM project_aliases WHERE old_project = 'B' AND new_project = 'C'",
+            );
+            raw(
+                &inner,
+                &format!("INSERT INTO project_aliases VALUES ('{linked}', 'D', 'now', 'test')"),
+            );
+            // E2 under the current project, superseding E1, through the real record path.
+            let second = Ledger::with_transport(
+                "https://example.test",
+                "test",
+                Box::new(Plain(inner.clone())),
+            )
+            .unwrap();
+            memory_store::record_with(
+                &root,
+                "choice",
+                "new",
+                Path::new("decision.md"),
+                1,
+                Some("oldentry00"),
+                &second,
+            )
+            .unwrap();
+        }),
+    );
+    let refused =
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project("B".into()), &racing);
+    // With the edge intact E2's supersession still resolves through it.
+    let read = f.ledger.read(&current).expect("the ledger must still read");
+    assert_eq!(read.entries.len(), 2);
+    let message = match refused {
+        Err(LedgerError::Message(message)) => message,
+        other => panic!("expected alias_in_use, got {other:?}"),
+    };
+    assert!(message.starts_with("alias_in_use"), "{message}");
+    assert!(message.contains("oldentry00"), "{message}");
+    assert_eq!(*deletes.lock().unwrap(), 1);
+}
+
+/// #33 r2, defect 2: a lost reply after a DELETE that matched nothing -- the follow-up read
+/// finds the pair still linked -- must let the bounded retry check again, not answer
+/// `NotRecorded` at once.
+#[test]
+fn alias_remove_lost_reply_with_edge_still_linked_retries() {
+    use memory_store::AliasFrom;
+    let f = Fixture::new();
+    let current = f.project();
+    f.record("one", "A", None).unwrap();
+    f.insert("old", &old_entry("oldentry00", "other"));
+    f.alias("old", &current);
+    // A fresh valid row under the current project trips the guard, so the forwarded DELETE
+    // matches nothing; its reply is then lost as a timeout would lose it.
+    let fresh: cort::memory::MemoryEntry = serde_json::from_value(
+        json!({"id":"fresh0000000002","key":"fresh","claim":"B","source":"decision.md","source_line":1,"source_sha256":"hash","recorded_at":"1"}),
+    )
+    .unwrap();
+    let race = format!(
+        "INSERT INTO project_memory VALUES ('{current}', 'fresh0000000002', '{}')",
+        serde_json::to_string(&fresh).unwrap().replace('\'', "''")
+    );
+    let inner = f.inner.clone();
+    let lost = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(LostReply {
+            inner: inner.clone(),
+            write: Arc::new(Mutex::new(Box::new(move |_| raw(&inner, &race)))),
+            hijacked: Mutex::new(false),
+        }),
+    )
+    .unwrap();
+    let removed =
+        memory_store::alias_remove_with(f.root(), AliasFrom::Project("old".into()), &lost).unwrap();
+    assert_eq!(removed.outcome, "removed");
+    assert!(memory_store::alias_list_with(f.root(), &f.ledger)
+        .unwrap()
+        .aliases
+        .is_empty());
+    let entries = f.ledger.read(&current).unwrap().entries;
+    assert_eq!(entries.len(), 2);
+}
+
+/// #33 r2, defect 3: a positive count that differs from the snapshot's means the statement
+/// deleted something, so a follow-up read that fails leaves the outcome unknown; only a zero
+/// count with a failed follow-up read stays `NotRecorded`.
+#[test]
+fn alias_remove_positive_mismatch_with_failed_pair_read_is_unknown() {
+    use memory_store::AliasFrom;
+    // One direction of the two the snapshot saw is removed concurrently, so the DELETE
+    // deletes the other and reports 1 of 2; the pair read then fails.
+    let f = Fixture::new();
+    let current = f.project();
+    f.record("one", "A", None).unwrap();
+    f.insert("old", &old_entry("oldentry00", "other"));
+    f.alias("old", &current);
+    f.alias(&current, "old");
+    f.arm(
+        2,
+        Action::Sql(format!(
+            "DELETE FROM project_aliases WHERE old_project = '{current}' AND new_project = 'old'"
+        )),
+    );
+    f.arm(3, Action::Fail(503));
+    let refused = match memory_store::alias_remove_with(
+        f.root(),
+        AliasFrom::Project("old".into()),
+        &f.ledger,
+    ) {
+        Err(error) => error,
+        Ok(outcome) => panic!("expected OutcomeUnknown, got Ok({outcome:?})"),
+    };
+    assert!(
+        matches!(refused, LedgerError::OutcomeUnknown { .. }),
+        "a positive mismatch with a failed pair read is an unknown outcome, got {refused:?}"
+    );
+    // Zero deleted -- the guard refused a concurrent write -- with the pair read failing:
+    // nothing this statement did can be half-known, so this stays NotRecorded.
+    let g = Fixture::new();
+    let current = g.project();
+    g.record("one", "A", None).unwrap();
+    g.insert("old", &old_entry("oldentry01", "other"));
+    g.alias("old", &current);
+    let fresh: cort::memory::MemoryEntry = serde_json::from_value(
+        json!({"id":"fresh0000000003","key":"fresh","claim":"B","source":"decision.md","source_line":1,"source_sha256":"hash","recorded_at":"1"}),
+    )
+    .unwrap();
+    g.arm(
+        2,
+        Action::Sql(format!(
+            "INSERT INTO project_memory VALUES ('{current}', 'fresh0000000003', '{}')",
+            serde_json::to_string(&fresh).unwrap().replace('\'', "''")
+        )),
+    );
+    g.arm(3, Action::Fail(503));
+    let refused = match memory_store::alias_remove_with(
+        g.root(),
+        AliasFrom::Project("old".into()),
+        &g.ledger,
+    ) {
+        Err(error) => error,
+        Ok(outcome) => panic!("expected NotRecorded, got Ok({outcome:?})"),
+    };
+    assert!(
+        matches!(refused, LedgerError::NotRecorded { .. }),
+        "a zero count with a failed pair read stays not recorded, got {refused:?}"
+    );
 }
 
 #[test]
@@ -3110,7 +3316,7 @@ fn an_alias_write_that_never_left_is_not_recorded_with_no_read_back() {
     let f = Fixture::new();
     let row = f.record("one", "A", None).unwrap();
     f.insert("old", &row);
-    // Same offset as `alias_writes_report_unknown_and_uncommitted_remove`: post 2 is the write.
+    // Same offset as `alias_add_reports_unknown_and_remove_retries_a_lost_reply`: post 2 is the write.
     f.arm(2, Action::NeverSent);
     let before = f.control.lock().unwrap().posts;
     assert!(matches!(
