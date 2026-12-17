@@ -1103,6 +1103,36 @@ before this document's §13 closed that gap — after which §14 found the deplo
 because `wired` had been answering a question one step short of the one that matters. See
 `docs/2026-09-02-hook-wiring-correction.md`.
 
+## CI triage
+
+A red `ci` run does not wait for a person to notice it: `.github/workflows/ci-triage.yml` runs
+after every completed `ci` run (and on demand, `workflow_dispatch`, dry by default) and hands
+the run to `cort-evals ci-triage` (`evals/src/ci_triage.rs`). That subcommand decides **from
+the run's jobs, never from the run-level conclusion** — a measured run whose macOS jobs were
+never picked up by a runner reads `failure` at the run level while those jobs are `cancelled`
+with 0 steps and the others `success`. Three outcomes:
+
+- **Rerun** (`gh run rerun --failed`): every cancelled job's check-run annotations say it was
+  never acquired by a runner (no model asked), or a job failed and `ilogpipe` answered
+  `RETRYABLE`. A rerun on attempt 3 or later is never issued.
+- **Report**: one AI-Board post (`To:` line, `cort CI red: <branch> <sha8>, <verdict or cause>`,
+  the failed/cancelled job names, up to five failing lines, the run url). This is the answer for
+  every non-`RETRYABLE` verdict — including `OK` — and for every ilogpipe failure mode (absent,
+  timeout, unreadable, non-zero exit) and a failed-log fetch.
+- **Ignore**: cancelled by a person or concurrency, nothing failed.
+
+`ci.yml` stays unchanged and its result is never altered — triage can rerun a run or report it,
+never turn red into green. The failed-job log (ANSI and the `job\tstep\timestamp\t` prefix
+stripped, failure lines and panic windows and tail kept, capped at 8192 bytes) is sent to an
+**external model endpoint** through `ilogpipe` (m4m from the private `yanggf8/ccr-config`
+checkout, `M4M_TABLE` pointing at its `m4m.toml`); nothing else leaves the job. Three secrets
+scope it: `CCR_CONFIG_DEPLOY_KEY` (read-only deploy key for the ccr-config checkout),
+`OPENROUTER_API_KEY` (the model endpoint) and `AI_BOARD_KEY` (the board client reads it from
+`$HOME/.secrets`). A missing secret, a failed checkout or a failed build degrades the run —
+the deterministic rerun still works, the step summary says what was unavailable, and the job
+ends red rather than looking like a pass. The triaged code itself never runs where the secrets
+are: the job checks out the default branch, never the triggering commit.
+
 ## Upstream credits
 
 - [`ast-grep`](https://github.com/ast-grep/ast-grep) v0.45.3 — MIT, installed from GitHub Releases `app-<target>.zip` (repo-maintained SHA-256) or `cargo install ast-grep --version 0.45.3 --locked`.

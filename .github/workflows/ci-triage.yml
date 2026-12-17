@@ -1,0 +1,180 @@
+# CI triage — a red `ci` run gets noticed, and transient failures rerun by themselves.
+#
+# ci.yml is untouched and its result is never altered: this workflow only reruns a run
+# (`gh run rerun --failed`, GitHub decides the conclusions again) or reports it (one AI-Board
+# post). It can never turn red into green. Every decision lives in the `cort-evals ci-triage`
+# subcommand (evals/src/ci_triage.rs); this file only wires it, per AGENTS.md: bash is not a
+# place for logic.
+#
+# Trigger: every completed `ci` run. The job gate keeps only runs whose conclusion is neither
+# `success` nor `skipped`, whose event is `push` (a fork PR's run has event `pull_request` and a
+# foreign head repository, so it never passes either check), and whose head repository is this
+# repository. `workflow_dispatch` triages one run by id, dry by default.
+#
+# The triaged code never runs here: this job checks out the *default branch*, never the
+# triggering commit — the secrets below must not be reachable from a pushed tree. The only
+# inputs that leave the job are the failed-job log (stripped and capped by `ci-triage` before
+# it reaches the model endpoint) and the board post body.
+#
+# Three secrets, each scoped to the step that needs it:
+#   CCR_CONFIG_DEPLOY_KEY — read-only deploy key for the private yanggf8/ccr-config checkout
+#     (m4m = ilogpipe, ccclaude's cc_claude = llm4cc, the board client).
+#   OPENROUTER_API_KEY — the model endpoint ilogpipe grades the failed log against.
+#   AI_BOARD_KEY — written to $HOME/.secrets (mode 600) for the board client.
+#
+# A missing secret, a failed ccr-config checkout or a failed m4m/ccclaude build never stops the
+# triage step: the deterministic parts (runner-unavailable reruns) still work, the summary says
+# what was unavailable, and the guard steps at the end turn the job red so a silently degraded
+# triage never looks like a success.
+
+name: ci-triage
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'The ci run id to triage'
+        required: true
+      dry_run:
+        description: 'Decide and print only; rerun and post nothing'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  triage:
+    # Conclusions other than success and skipped; events push (or the dispatch); head
+    # repository is this repository. Decided per job inside ci-triage, never from the run
+    # conclusion: a run whose macOS jobs were never picked up reads `failure` at the run level
+    # while those jobs are `cancelled` with 0 steps.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion != 'success' &&
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # The default branch, never the triggering commit (see the header).
+      - name: check out the default branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: check out ccr-config
+        id: ccr_checkout
+        uses: actions/checkout@v5
+        continue-on-error: true
+        with:
+          repository: yanggf8/ccr-config
+          ssh-key: ${{ secrets.CCR_CONFIG_DEPLOY_KEY }}
+          persist-credentials: false
+          path: .ccr-config
+
+      - name: cache cargo builds
+        # Cache only; a cache miss or a missing .ccr-config workspace must never block triage.
+        continue-on-error: true
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            evals -> target
+            .ccr-config -> .ccr-config/target
+
+      - name: build cort-evals
+        run: cargo build --release --locked --manifest-path evals/Cargo.toml
+
+      - name: build ilogpipe and the board client
+        id: ccr_build
+        if: steps.ccr_checkout.outcome == 'success'
+        continue-on-error: true
+        run: cargo build --release --locked -p m4m -p ccclaude
+        working-directory: .ccr-config
+
+      # ilogpipe is m4m and llm4cc is cc_claude, each through a symlink of its public name.
+      - name: link ilogpipe and llm4cc onto PATH
+        if: steps.ccr_build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-triage-bin"
+          ln -s "$GITHUB_WORKSPACE/.ccr-config/target/release/m4m" "$RUNNER_TEMP/ci-triage-bin/ilogpipe"
+          ln -s "$GITHUB_WORKSPACE/.ccr-config/target/release/cc_claude" "$RUNNER_TEMP/ci-triage-bin/llm4cc"
+          echo "$RUNNER_TEMP/ci-triage-bin" >> "$GITHUB_PATH"
+
+      - name: check OPENROUTER_API_KEY
+        id: openrouter_key
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error title=ci-triage::OPENROUTER_API_KEY is not configured"
+            exit 1
+          fi
+
+      - name: write the board key file
+        id: board_key
+        continue-on-error: true
+        env:
+          AI_BOARD_KEY: ${{ secrets.AI_BOARD_KEY }}
+        run: |
+          if [ -z "$AI_BOARD_KEY" ]; then
+            echo "::error title=ci-triage::AI_BOARD_KEY is not configured"
+            exit 1
+          fi
+          umask 077
+          printf 'AI_BOARD_KEY=%s\n' "$AI_BOARD_KEY" > "$HOME/.secrets"
+
+      # Free text (run id, repo) reaches the script only through env, never inline.
+      - name: triage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          M4M_TABLE: ${{ github.workspace }}/.ccr-config/m4m.toml
+          CI_TRIAGE_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.run_id || github.event.workflow_run.id }}
+          CI_TRIAGE_REPO: ${{ github.repository }}
+          CI_TRIAGE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          set -eu
+          set -- ci-triage --run-id "$CI_TRIAGE_RUN_ID" --repo "$CI_TRIAGE_REPO"
+          if [ "$CI_TRIAGE_DRY_RUN" != "false" ]; then
+            set -- "$@" --dry-run
+          fi
+          exec ./evals/target/release/cort-evals "$@"
+
+      # The guards: each dependency that was unavailable turns the job red and says so in the
+      # summary, because a triage that silently ran without its model or board is not a pass.
+      - name: ccr-config checkout was unavailable
+        if: ${{ always() && steps.ccr_checkout.outcome == 'failure' }}
+        run: |
+          echo 'ccr-config checkout failed: ilogpipe and the board client were unavailable.' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=ci-triage::ccr-config checkout failed (deploy key missing or refused)"
+          exit 1
+
+      - name: m4m and ccclaude build was unavailable
+        if: ${{ always() && steps.ccr_build.outcome == 'failure' }}
+        run: |
+          echo 'building m4m/ccclaude failed: ilogpipe and the board client were unavailable.' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=ci-triage::building m4m and ccclaude failed"
+          exit 1
+
+      - name: OPENROUTER_API_KEY was unavailable
+        if: ${{ always() && steps.openrouter_key.outcome == 'failure' }}
+        run: |
+          echo 'OPENROUTER_API_KEY is not configured: the failed-log grading could not reach its model endpoint.' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=ci-triage::OPENROUTER_API_KEY is not configured"
+          exit 1
+
+      - name: AI_BOARD_KEY was unavailable
+        if: ${{ always() && steps.board_key.outcome == 'failure' }}
+        run: |
+          echo 'AI_BOARD_KEY is not configured: the board post could not be signed.' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=ci-triage::AI_BOARD_KEY is not configured"
+          exit 1

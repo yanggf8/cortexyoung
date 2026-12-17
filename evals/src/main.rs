@@ -21,6 +21,10 @@
 //!   cort-evals strength-replay --db SNAPSHOT [--source real|simulated] [--now YYYY-MM-DD]
 //!                            (2c §10: use-row distribution + exposure audit + freeze-gate verdict
 //!                            over a throwaway snapshot copy, read-only; never freezes a constant)
+//!   cort-evals ci-triage      --run-id ID --repo OWNER/NAME [--dry-run] [--ilogpipe PATH]
+//!                            [--board-client PATH] [--board NAME] [--to NAME[,NAME]]
+//!                            (rerun the transient red `ci` runs, report the rest to the board;
+//!                            decides from the jobs, never the run conclusion; never alters a result)
 
 use cort_evals::arms::{self, build_args, build_env, build_row, make_jail, AGENT_ARMS};
 use cort_evals::grade::{load_tasks, Task};
@@ -136,7 +140,7 @@ const RECALL_HITS_FLAGS: &[&str] = &["--dir", "--project", "--days", "--ledger"]
 const USAGE_RECALL_HITS: &str = "usage: cort-evals recall-hits [--dir DIR] [--project NAME] [--days N] [--ledger FILE]  (hit-count distribution of real `cort memory recall` results in Claude Code transcripts; read-only. --ledger FILE, the JSON of `cort memory list`, replays each recall's query against that ledger snapshot; the ledger belongs to one project, so --ledger without --project mixes projects. A command holding a `--keys` call is left out and its `--keys` calls are counted in `skipped_keys`)";
 
 const USAGE_TOP: &str =
-    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|strength-replay|gate> [options]";
+    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|strength-replay|ci-triage|gate> [options]";
 const USAGE_RUN_AGENTS: &str = "usage: cort-evals run-agents --venue DIR [--tasks FILE] [--only ID[,ID...]] [--arms a,b] [--max-turns N] [--config-dir DIR] [--cache-dir DIR] [--jail-dir DIR] [--jail] [--out DIR] [--concurrency N] [--delay-secs N]";
 const USAGE_VERIFY_IMPACT: &str =
     "usage: cort-evals verify-impact --repo DIR --symbols A,B [--depth N]";
@@ -1326,6 +1330,10 @@ fn main() {
         Some("gate-audit") => gate_audit_main(&argv[1..]),
         Some("strength-replay") => strength_replay_main(&argv[1..]),
         Some("gate") => std::process::exit(gate::run(&argv[1..])),
+        Some("ci-triage") => std::process::exit(cort_evals::ci_triage::run(
+            &argv[1..],
+            &cort_evals::ci_triage::ProcessRunner,
+        )),
         Some("cost-audit") => cost_audit_main(&argv[1..]),
         Some("cost-collect") => cost_collect_main(&argv[1..]),
         Some("cost-trial") => cost_trial_main(&argv[1..]),
@@ -1346,6 +1354,7 @@ fn main() {
                 println!("  {USAGE_RECALL_EXP}");
                 println!("  {USAGE_GATE_AUDIT}");
                 println!("  {USAGE_STRENGTH_REPLAY}");
+                println!("  {}", cort_evals::ci_triage::USAGE);
                 println!("  {}", gate::USAGE);
                 println!("  {USAGE_COST_AUDIT}");
                 println!("  {USAGE_COST_COLLECT}");
