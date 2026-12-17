@@ -1529,19 +1529,31 @@ impl BoardCall {
     /// The board's answer with the dispatch's riding inside it (#32 part 2: one
     /// identity, one section), `new` marks judged against `stamp_ns`. Both receivers
     /// wait the same absolute deadline, so the second wait never extends the first.
+    /// A receiver that times out cancels both calls' groups (#32 part 2 §2: nothing
+    /// outlives the run) but never discards the answer the other side already
+    /// delivered -- only the timed-out side reads as its own `timeout` view.
     pub(crate) fn join(&self, stamp_ns: Option<i64>) -> BoardView {
         let deadline = self.started + self.bound + BOARD_JOIN_GRACE;
-        let board = self
+        let board = match self
             .rx_board
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| self.timed_out_answers());
-        let dispatch = self
+        {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.cancel_both();
+                BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
+            }
+        };
+        let dispatch = match self
             .rx_dispatch
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| {
-                self.timed_out_answers();
+        {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.cancel_both();
                 DispatchAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new())
-            });
+            }
+        };
         let mut board = match board {
             BoardAnswer::Settled(view) => view,
             BoardAnswer::Ran(run, names, basis) => board_view(&run, stamp_ns, &names, basis),
@@ -1552,12 +1564,11 @@ impl BoardCall {
         board
     }
 
-    /// The join deadline passed: cancel both calls' groups so nothing outlives the run
-    /// (#32 part 2 §2), then the timeout answer the caller reports.
-    fn timed_out_answers(&self) -> BoardAnswer {
+    /// Stop both board calls: no spawn from now on, and the running groups, if any,
+    /// are killed -- what the join's timeout path and the guard's drop both do.
+    fn cancel_both(&self) {
         cancel_board(&self.slots[0]);
         cancel_board(&self.slots[1]);
-        BoardAnswer::Ran(BoardRun::without_output(BoardEnd::TimedOut), Vec::new(), "")
     }
 }
 
@@ -1627,7 +1638,11 @@ pub fn board_view(
         ..BoardView::skipped()
     };
     let code = match run.end {
-        BoardEnd::Cancelled => return BoardView::skipped(),
+        // A cancelled call started and its answer was cut off (the join deadline
+        // passed and cancelled the slot, #32 part 2 §2): it is a started call without
+        // an answer, its own unavailable line -- never `skipped`, which reads as no
+        // call. No-call cases travel as `BoardAnswer::Settled`, never as runs.
+        BoardEnd::Cancelled => return unavailable("timeout", None),
         BoardEnd::NoAib => return unavailable("no_aib", None),
         BoardEnd::TimedOut => return unavailable("timeout", None),
         BoardEnd::Exited(2) => return unavailable("exit_2", None),
@@ -1835,7 +1850,11 @@ pub fn dispatch_view(run: &BoardRun, names: &[String]) -> DispatchView {
         ..DispatchView::skipped()
     };
     match run.end {
-        BoardEnd::Cancelled => return DispatchView::skipped(),
+        // A cancelled call started and its answer was cut off at the join deadline
+        // (#32 part 2 §2): its own `unknown (timeout)` line, never `skipped` -- a call
+        // that ran must not look like no dispatches. No-call cases travel as
+        // `DispatchAnswer::None`, never as runs.
+        BoardEnd::Cancelled => return unavailable("timeout"),
         BoardEnd::NoAib => return unavailable("no_aib"),
         BoardEnd::TimedOut => return unavailable("timeout"),
         BoardEnd::Exited(0) => {}
@@ -2317,6 +2336,81 @@ mod tests {
         // part 2).
         assert_eq!(view.dispatch.outcome, "ok");
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn a_delivered_answer_survives_the_other_receiver_timing_out() {
+        // #32 part 2 §2: one receiver timing out cancels both calls' groups, but an
+        // answer the other already delivered stays -- only the missing side reads as
+        // its own `timeout` view, and the received answer is never discarded.
+        let (tx_board, rx_board) = mpsc::channel();
+        let (tx_dispatch, rx_dispatch) = mpsc::channel();
+        let call = BoardCall {
+            slots: [
+                Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
+            ],
+            started: Instant::now(),
+            bound: Duration::from_millis(30),
+            rx_board,
+            rx_dispatch,
+        };
+        tx_board
+            .send(BoardAnswer::Ran(
+                BoardRun {
+                    end: BoardEnd::Exited(0),
+                    stdout: br#"{"boards":[]}"#.to_vec(),
+                    overflowed: false,
+                },
+                vec!["reader".to_string()],
+                crate::board_identity::BASIS_AIB_NAME,
+            ))
+            .unwrap();
+        // The dispatch sender answers nothing (a disconnect is also an Err): its
+        // receiver times out against the call's own short deadline.
+        drop(tx_dispatch);
+        let view = call.join(None);
+        assert_eq!(view.outcome, "ok", "the delivered board answer survives");
+        assert_eq!(view.names, vec!["reader".to_string()]);
+        assert_eq!(
+            view.dispatch.outcome, "timeout",
+            "the missing side reads as its own timeout"
+        );
+
+        // The mirror: the board receiver times out, the delivered dispatch answer
+        // survives.
+        let (tx_board, rx_board) = mpsc::channel();
+        let (tx_dispatch, rx_dispatch) = mpsc::channel();
+        let call = BoardCall {
+            slots: [
+                Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
+            ],
+            started: Instant::now(),
+            bound: Duration::from_millis(30),
+            rx_board,
+            rx_dispatch,
+        };
+        tx_dispatch
+            .send(DispatchAnswer::Ran(
+                BoardRun {
+                    end: BoardEnd::Cancelled,
+                    stdout: br#"{"truncated":false,"dispatches":[]}"#.to_vec(),
+                    overflowed: false,
+                },
+                vec!["reader".to_string()],
+            ))
+            .unwrap();
+        drop(tx_board);
+        let view = call.join(None);
+        assert_eq!(
+            view.outcome, "timeout",
+            "the missing board side reads as its own timeout"
+        );
+        assert_eq!(
+            view.dispatch.outcome, "timeout",
+            "a cancelled dispatch run is a started call cut off, never a skipped part"
+        );
     }
 
     #[test]

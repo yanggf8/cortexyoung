@@ -19,7 +19,13 @@
 //! answer to test configurable timeouts, `HANG=1` starts a copy of itself
 //! (`FAKE_AIB_CHILD=1`, which only sleeps), writes that child's pid to the `PIDFILE`,
 //! then sleeps. `FAKE_AIB_LEAVE_CHILD=1` starts the same child but exits normally,
-//! testing wrapper cleanup.
+//! testing wrapper cleanup. One knob spans both calls rather than one of them:
+//! `FAKE_AIB_RENDEZVOUS=<dir>` makes each call answer only once **both** concurrent
+//! calls have started -- it drops a marker file in the directory and waits for the
+//! partner's, bounded by `FAKE_AIB_RENDEZVOUS_WAIT_MS` (default 4000 ms; unset,
+//! invalid or zero uses the default) so a missing partner answers late, never hangs --
+//! proving the two calls overlap, which a delay knob cannot: a sequential
+//! implementation meets any per-call deadline too.
 
 use std::io::Write;
 use std::process::Command;
@@ -80,6 +86,33 @@ fn main() {
     };
     if let Some(ms) = knob("DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+    // A rendezvous (#32 part 2 §5): answer only once both concurrent calls have
+    // started -- each call drops a marker in the directory and waits for the
+    // partner's, bounded so a missing partner answers late, never hangs. A delay
+    // knob cannot prove the calls overlap: a sequential implementation meets any
+    // per-call deadline too, while here it waits for a partner that never starts.
+    if let Some(dir) = std::env::var_os("FAKE_AIB_RENDEZVOUS") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            std::path::Path::new(&dir).join(format!("{}.started", std::process::id())),
+            b"",
+        );
+        let wait = std::env::var("FAKE_AIB_RENDEZVOUS_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .unwrap_or(4000);
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait);
+        while std::time::Instant::now() < deadline {
+            let started = std::fs::read_dir(&dir)
+                .map(|entries| entries.filter_map(|entry| entry.ok()).count())
+                .unwrap_or(0);
+            if started >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let hang = knob("HANG").is_some();
     let leave_child = knob("LEAVE_CHILD").is_some();

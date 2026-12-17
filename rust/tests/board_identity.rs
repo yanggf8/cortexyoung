@@ -1156,6 +1156,26 @@ fn sorted_calls(calls: &[String]) -> Vec<String> {
     sorted
 }
 
+/// The fake's recorded child pid: waits for the file to exist with a number in it, so a
+/// missing pid file is a failure -- `kill -0 ""` fails, which a poll reading the file
+/// as an empty string would treat as the child already being dead.
+fn waited_pid(pidfile: &Path) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pid = fs::read_to_string(pidfile)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no pid recorded in {pidfile:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// One fleet-sessions row in the live cache's shapes (read 2026-12-17): host, session,
 /// window, dir, name, start, ..., env (10, a JSON object of strings), group (16, plain
 /// text), aliases (17, a JSON array of strings).
@@ -1733,11 +1753,14 @@ fn a_stalled_aib_ends_inside_the_hook_limit_with_the_unknown_line() {
         ),
         "{brief}"
     );
-    // Both stalled children are gone.
+    // Both stalled children are gone. Each pid file is waited for first: a missing file
+    // must not read as dead (`kill -0 ""` fails, which the old poll loop treated as the
+    // child already being gone).
     for pidfile in [&board_pidfile, &dispatch_pidfile] {
+        let pid = waited_pid(pidfile);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while Command::new("kill")
-            .args(["-0", fs::read_to_string(pidfile).unwrap_or_default().trim()])
+            .args(["-0", &pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -1746,7 +1769,7 @@ fn a_stalled_aib_ends_inside_the_hook_limit_with_the_unknown_line() {
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "board child outlived the call: {pidfile:?}"
+                "board child outlived the call: {pid}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }

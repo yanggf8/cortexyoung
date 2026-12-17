@@ -1584,13 +1584,19 @@ impl Bin {
         .unwrap();
     }
 
-    /// Make the fake hang with a child of its own; returns the child's pid file.
-    fn hang_board(&mut self) -> PathBuf {
-        let pidfile = self.root.parent().unwrap().join("board.pid");
+    /// Make both calls hang, each with a child of its own; returns each child's pid
+    /// file. One shared `FAKE_AIB_PIDFILE` would have both children write the same file
+    /// and the second writer overwrite the first, leaving one child unverifiable, so
+    /// the calls take a pid file each.
+    fn hang_board(&mut self) -> (PathBuf, PathBuf) {
+        let pending = self.root.parent().unwrap().join("board.pid");
+        let dispatch = self.root.parent().unwrap().join("dispatch-board.pid");
         self.envs.push(("FAKE_AIB_HANG", "1".into()));
         self.envs
-            .push(("FAKE_AIB_PIDFILE", pidfile.display().to_string()));
-        pidfile
+            .push(("FAKE_AIB_PENDING_PIDFILE", pending.display().to_string()));
+        self.envs
+            .push(("FAKE_AIB_DISPATCH_PIDFILE", dispatch.display().to_string()));
+        (pending, dispatch)
     }
 
     fn zonein_json(&self) -> Value {
@@ -1830,7 +1836,7 @@ fn live_board_exit_and_json_failures_have_the_spec_lines_and_counts() {
 fn zonein_kills_a_hanging_board_at_its_bound() {
     let mut bin = Bin::new();
     bin.write_local("s1", &bin.stamped_seed());
-    let pidfile = bin.hang_board();
+    let (board_pidfile, dispatch_pidfile) = bin.hang_board();
     bin.envs
         .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
     let started = std::time::Instant::now();
@@ -1847,7 +1853,9 @@ fn zonein_kills_a_hanging_board_at_its_bound() {
     assert!(lines_of(&payload).contains(&line), "{payload}");
     assert_eq!(payload["counts"]["board_outcome"], json!("timeout"));
     assert!(payload["counts"].get("board_new").is_none(), "{payload}");
-    assert_board_child_gone(&pidfile);
+    // Both stalled children are gone, each verified by its own pid file.
+    assert_board_child_gone(&board_pidfile);
+    assert_board_child_gone(&dispatch_pidfile);
 }
 
 fn compact_payload(bin: &Bin, source: &str) -> String {
@@ -1985,7 +1993,7 @@ fn hook_wake_watchdog_kills_the_board_group() {
     bin.configure();
     bin.ledger();
     bin.write_local("s1", &bin.stamped_seed());
-    let pidfile = bin.hang_board();
+    let (board_pidfile, dispatch_pidfile) = bin.hang_board();
     bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "2600".into()));
     bin.envs
         .push(("CORT_TEST_WAKE_POST_DELAY_MS", "6000".into()));
@@ -1998,7 +2006,9 @@ fn hook_wake_watchdog_kills_the_board_group() {
     assert!(out.stdout.is_empty(), "the watchdog prints nothing");
     let row = bin.rows("hook-wake").pop().unwrap();
     assert_eq!(row["hook"], json!("watchdog"), "{row}");
-    assert_board_child_gone(&pidfile);
+    // Both calls' children are gone, each verified by its own pid file.
+    assert_board_child_gone(&board_pidfile);
+    assert_board_child_gone(&dispatch_pidfile);
 }
 
 /// A hook that returns early -- the main read fails after the board call started -- still
@@ -2014,7 +2024,7 @@ fn hook_wake_early_error_kills_the_board_group() {
         .execute_batch("CREATE TABLE project_roles (wrong TEXT)")
         .unwrap();
     bin.write_local("s1", &bin.stamped_seed());
-    let pidfile = bin.hang_board();
+    let (board_pidfile, dispatch_pidfile) = bin.hang_board();
     // Hold the read long enough for the fake to start and record its child.
     bin.envs
         .push(("CORT_TEST_WAKE_POST_DELAY_MS", "700".into()));
@@ -2032,7 +2042,9 @@ fn hook_wake_early_error_kills_the_board_group() {
         "{:?}",
         started.elapsed()
     );
-    assert_board_child_gone(&pidfile);
+    // Both calls' children are gone on the way out, each verified by its own pid file.
+    assert_board_child_gone(&board_pidfile);
+    assert_board_child_gone(&dispatch_pidfile);
 }
 
 // --- the pure reading of one `aib pending` run ---------------------------------
@@ -2695,6 +2707,44 @@ fn dispatch_unknown_reasons_name_the_manual_command() {
     );
 }
 
+/// A cancelled run is a call that started and whose answer was cut off at the join
+/// deadline (#32 part 2 §2): it reads as its own `unknown (timeout)`, never as a
+/// skipped part -- a call that ran must not look like no dispatches. No-call cases
+/// travel as `DispatchAnswer::None` / `Settled`, never as runs. The mail view's
+/// identical arm reads the same: a started call cut off is an unavailable line, not
+/// `board: skipped`.
+#[test]
+fn a_cancelled_call_reads_as_timeout_never_as_no_call() {
+    let cancelled = BoardRun {
+        end: BoardEnd::Cancelled,
+        stdout: Vec::new(),
+        overflowed: false,
+    };
+    let view = cort::zonein::dispatch_view(&cancelled, &["cortred".to_string()]);
+    assert_eq!(view.outcome, "timeout", "{view:?}");
+    assert_eq!(
+        dispatch_lines_of(view, &["cortred"]),
+        vec![
+            "dispatches: unknown (timeout), check: aib dispatch list --all-boards --to cortred --reader cortred"
+                .to_string()
+        ]
+    );
+    let view = cort::zonein::board_view(
+        &cancelled,
+        None,
+        &["cortred".to_string()],
+        cort::board_identity::BASIS_AIB_NAME,
+    );
+    assert_eq!(view.outcome, "timeout", "{view:?}");
+    assert_eq!(
+        cort::zonein::board_lines(&view, false),
+        vec![
+            "board: unavailable (timeout); pending unknown, check: aib pending --all-boards --to cortred --reader cortred"
+                .to_string()
+        ]
+    );
+}
+
 /// A row with a missing or unknown field its line needs (board, id, state) makes the
 /// answer incomplete (`+`), never a smaller total; unknown extra fields are ignored,
 /// and a missing author or title defaults (`(no title)`), not `bad answer` (§3).
@@ -2842,7 +2892,7 @@ fn hook_wake_spent_board_budget_starts_no_call() {
     bin.configure();
     bin.ledger();
     bin.write_local("s1", &bin.stamped_seed());
-    let pidfile = bin.hang_board();
+    let (board_pidfile, dispatch_pidfile) = bin.hang_board();
     // At 2.1 s the watchdog has less than cleanup + brief reserve left.
     bin.envs.push(("CORT_TEST_WAKE_WATCHDOG_MS", "2100".into()));
     let out = bin.run_stdin(
@@ -2855,7 +2905,7 @@ fn hook_wake_spent_board_budget_starts_no_call() {
         "{printed}"
     );
     assert!(
-        !pidfile.exists(),
+        !board_pidfile.exists() && !dispatch_pidfile.exists(),
         "a nearly spent budget must not start aib"
     );
 }
@@ -3189,19 +3239,26 @@ fn a_stalled_dispatch_call_is_bounded_and_its_child_dies() {
     assert_board_child_gone(&pidfile);
 }
 
-/// The two calls run at the same time (#32 part 2 §2, §5): both answers take 900 ms
-/// against a 1700 ms bound, so both fit with room for a slow spawn, while a sequence
-/// would cross the absolute deadline and kill the second call at its own bound --
-/// printing `unknown (timeout)` instead of its rows.
+/// The two calls run at the same time (#32 part 2 §2, §5): the fake answers each call
+/// only once **both** have started (its rendezvous), so a sequential implementation --
+/// one child completing before the other spawns -- would wait for a partner that never
+/// starts, be killed at the board bound, and print `unknown (timeout)` instead of the
+/// rows below. The rendezvous wait (the fake's own bound) is longer than the board bound
+/// but answers late rather than hanging, so a broken run still ends in the unknown
+/// lines, never a hang. A delay knob could not prove this: two sequential 900 ms calls
+/// meet the elapsed check too.
 #[test]
 fn the_two_board_calls_run_at_the_same_time() {
     let mut bin = Bin::new();
     bin.configure();
     bin.ledger();
     bin.write_local("s1", &bin.stamped_seed());
-    bin.envs.push(("FAKE_AIB_DELAY_MS", "900".into()));
+    let rendezvous = bin.root.parent().unwrap().join("rendezvous");
+    fs::create_dir(&rendezvous).unwrap();
     bin.envs
-        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "1700".into()));
+        .push(("FAKE_AIB_RENDEZVOUS", rendezvous.display().to_string()));
+    bin.envs
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "2500".into()));
     bin.write_board(json!([{"board": "ops", "receipt": 1, "pending": [
         wire(9, "To: reader\nhello", now_ms()),
     ]}]));
@@ -3216,6 +3273,9 @@ fn the_two_board_calls_run_at_the_same_time() {
     let payload = bin.zonein_json();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    // Both children started and each saw the other's marker: two markers exist.
+    let markers = fs::read_dir(&rendezvous).unwrap().count();
+    assert_eq!(markers, 2, "both calls started and rendezvoused");
     let lines = lines_of(&payload);
     assert!(
         lines
@@ -3227,7 +3287,7 @@ fn the_two_board_calls_run_at_the_same_time() {
         lines
             .iter()
             .any(|l| l.starts_with("claude-code #10527 accepted by reader ")),
-        "a sequence would have crossed the bound and printed unknown (timeout): {lines:?}"
+        "a sequence would have been killed at the bound waiting for a partner: {lines:?}"
     );
     assert_eq!(
         payload["counts"]["dispatch_outcome"],
