@@ -1133,8 +1133,9 @@ at the run level while those jobs are `cancelled` with 0 steps and the others `s
   (`run state undetermined`: no jobs, a job without id/name/conclusion, an unknown conclusion)
   and an attempt that is unreadable or past its limit. A run `gh` cannot read posts that and
   exits 1.
-- **Ignore**: every cancelled job has an annotation naming a person's cancel or a higher
-  priority / newer run of the same concurrency group, and nothing failed.
+- **Ignore**: every cancelled job has an annotation that is the concurrency wording ("Canceling
+  since a higher priority waiting request") or "canceled by @<login>" with a real login, and
+  nothing failed. Any other wording, "canceled by the runner" included, is reported.
 
 `ci.yml` stays unchanged and its result is never altered — triage can rerun a run or report it,
 never turn red into green. The failed-job log (ANSI and `gh`'s `job\tstep\ttimestamp message`

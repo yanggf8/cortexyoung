@@ -103,15 +103,11 @@ const CANCELLED: &str = "cancelled";
 /// Runner of type hosted even after multiple attempts".
 const RUNNER_UNAVAILABLE_ALL_OF: [&str; 2] = ["not acquired by", "runner"];
 /// Annotation wordings that name a deliberate cancel, matched as case-insensitive substrings:
-/// a higher priority waiting request is what a newer run of the same concurrency group causes,
-/// "canceled by" is a person. These are GitHub's documented phrasings, not measured here (the
-/// ten runs were all runner-unavailable): an unlisted wording is reported, never ignored.
-const DELIBERATE_CANCEL_MARKERS: &[&str] = &[
-    "higher priority waiting request",
-    "canceling since a higher priority",
-    "canceled by",
-    "cancelled by",
-];
+/// a higher priority waiting request is what a newer run of the same concurrency group causes.
+/// A person's cancel is recognised separately (`canceled by @<login>`, see
+/// [`says_deliberate_cancel`]). No real sample of either exists here (the ten runs were all
+/// runner-unavailable): anything else, "canceled by the runner" included, is reported.
+const DELIBERATE_CANCEL_MARKERS: &[&str] = &["canceling since a higher priority waiting request"];
 const ILOGPIPE_VERDICTS: [&str; 4] = ["OK", "RETRYABLE", "ATTENTION", "BLOCK"];
 
 // --- log trimming constants --------------------------------------------------------------------
@@ -333,7 +329,15 @@ fn says_runner_unavailable(message: &str) -> bool {
 
 fn says_deliberate_cancel(message: &str) -> bool {
     let lower = message.to_lowercase();
-    DELIBERATE_CANCEL_MARKERS.iter().any(|m| lower.contains(m))
+    if DELIBERATE_CANCEL_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // "The run was canceled by @<login>": the `@` must be followed by an actual login.
+    ["canceled by @", "cancelled by @"].iter().any(|m| {
+        lower
+            .match_indices(m)
+            .any(|(at, _)| lower[at + m.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,7 +657,7 @@ fn cap_bytes(text: &str, cap: usize) -> String {
 
 /// The failed-job log as ilogpipe receives it: ANSI and `gh`'s prefix stripped; the lines that
 /// show the failure first — failing test names, then panics with a [`PANIC_WINDOW`]-line
-/// window, then generic errors — within the head budget; then the tail, which has its own
+/// window, then generic errors — selected over the whole log within the head budget; then the tail, which has its own
 /// budget (at least [`TAIL_BUDGET`] bytes) so early matches cannot push the end out; all
 /// capped at [`LOG_CAP`] bytes on a char boundary.
 pub fn trim_log(raw: &str) -> String {
@@ -663,7 +667,7 @@ pub fn trim_log(raw: &str) -> String {
     let mut order: Vec<usize> = Vec::new();
     let mut seen = vec![false; lines.len()];
     let mut take = |i: usize, order: &mut Vec<usize>| {
-        if i < tail_start && !seen[i] {
+        if !seen[i] {
             seen[i] = true;
             order.push(i);
         }
@@ -683,6 +687,7 @@ pub fn trim_log(raw: &str) -> String {
 
     let head_budget = LOG_CAP - TAIL_BUDGET - 1;
     let mut head: Vec<String> = Vec::new();
+    let mut in_head = vec![false; lines.len()];
     let mut used = 0usize;
     for i in order {
         let line = &lines[i];
@@ -696,6 +701,7 @@ pub fn trim_log(raw: &str) -> String {
         }
         used += cost;
         head.push(line.clone());
+        in_head[i] = true;
     }
     let head_text = head.join("\n");
 
@@ -703,7 +709,13 @@ pub fn trim_log(raw: &str) -> String {
     let tail_budget = LOG_CAP - head_text.len() - usize::from(!head_text.is_empty());
     let mut tail: Vec<&str> = Vec::new();
     let mut tail_used = 0usize;
-    for line in lines[tail_start..].iter().rev() {
+    // Priority selection ran over the whole log, so a tail line may already be in the head:
+    // the overlap is dropped here rather than shown twice.
+    for line in (tail_start..lines.len())
+        .rev()
+        .filter(|&i| !in_head[i])
+        .map(|i| lines[i].as_str())
+    {
         let cost = line.len() + usize::from(!tail.is_empty());
         if tail_used + cost > tail_budget {
             if tail.is_empty() {
@@ -1546,7 +1558,7 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
                 )
                 .map(|raw| parse_attempt(&raw));
                 match again {
-                    Ok(now) if now.is_some() && now == view.attempt => {
+                    Ok(Some(now)) if Some(now) == view.attempt => {
                         match describe(
                             runner.run(gh_rerun_cmd(opts.run_id, &opts.repo, env)),
                             "gh run rerun --failed",
@@ -1579,19 +1591,36 @@ fn triage(opts: &Opts, env: &Env, runner: &dyn CmdRunner) -> Outcome {
                             }
                         }
                     }
-                    Ok(now) => {
+                    Ok(Some(now)) => {
+                        // Two valid, different numbers: the only "moved".
                         attempt_moved = true;
                         errors.push(format!(
                             "attempt moved from {} to {}: someone else reran the run, not rerunning",
                             view.attempt.map_or("?".to_string(), |a| a.to_string()),
-                            now.map_or("?".to_string(), |a| a.to_string()),
+                            now,
                         ));
                         post_body = None;
                     }
-                    Err(e) => {
-                        errors.push(e);
+                    unreadable => {
+                        // A failed read, or one that carries no valid attempt: not "moved".
+                        // No rerun; report it so the red run is still seen, and exit 1.
+                        errors.push(match unreadable {
+                            Err(e) => e,
+                            _ => "gh run view attempt: no valid attempt in the answer".to_string(),
+                        });
                         action_failed = true;
-                        post_body = None;
+                        let body = post_for(
+                            PostKind::Red,
+                            &format!(
+                                "attempt could not be re-read, not rerunning: {}",
+                                decision.cause
+                            ),
+                        );
+                        match post_to_board(opts, env, &body, runner) {
+                            Ok(()) => posted = true,
+                            Err(e) => errors.push(e),
+                        }
+                        post_body = Some(body);
                     }
                 }
             }
@@ -2909,7 +2938,7 @@ mod tests {
 
     #[test]
     fn a_moved_attempt_means_someone_else_reran_and_nothing_is_done() {
-        for reread in [ok(r#"{"attempt":2}"#), ok(r#"{"attempt":"x"}"#)] {
+        for reread in [ok(r#"{"attempt":2}"#), ok(r#"{"attempt":3}"#)] {
             let fake = FakeRunner::new(vec![
                 ok(&meta_ok()),
                 ok(&failed_run(1)),
@@ -2930,17 +2959,107 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_attempt_reread_exits_one_without_rerunning() {
-        let fake = FakeRunner::new(vec![
-            ok(&meta_ok()),
-            ok(&failed_run(1)),
-            ok(&real_log()),
-            ok(r#"{"verdict":"RETRYABLE","confidence":0.8,"reason":""}"#),
+    fn an_unreadable_attempt_reread_posts_the_report_and_exits_one_without_rerunning() {
+        // A failed read, and reads that succeed but carry no valid attempt: all unreadable,
+        // none is "moved".
+        for reread in [
             CmdResult::Timeout,
-        ]);
-        let out = go(&base_args(), &fake);
-        assert_eq!(out.exit, 1);
-        assert_eq!(out.report["reran"], false);
+            ok("{}"),
+            ok(r#"{"attempt":0}"#),
+            ok(r#"{"attempt":"x"}"#),
+            ok("not json"),
+        ] {
+            let fake = FakeRunner::new(vec![
+                ok(&meta_ok()),
+                ok(&failed_run(1)),
+                ok(&real_log()),
+                ok(r#"{"verdict":"RETRYABLE","confidence":0.8,"reason":""}"#),
+                reread,
+                ok("posted"),
+            ]);
+            let out = go(&base_args(), &fake);
+            assert_eq!(out.exit, 1);
+            assert_eq!(out.report["reran"], false);
+            assert_eq!(out.report["attempt_moved"], false);
+            assert_eq!(out.report["posted"], true);
+            let body = &fake.posts()[0].body;
+            assert!(body.contains("cort CI red:"), "{body}");
+            assert!(body.contains("attempt could not be re-read"), "{body}");
+            assert!(
+                !fake
+                    .args_of("gh")
+                    .iter()
+                    .any(|a| a.get(1).map(String::as_str) == Some("rerun")),
+                "no rerun call"
+            );
+        }
+    }
+
+    #[test]
+    fn a_runner_cancel_by_the_runner_or_a_bare_by_is_not_a_deliberate_cancel() {
+        for wording in [
+            "The job was canceled by the runner due to an internal error",
+            "The run was canceled by the system.",
+            "The run was canceled by @",
+            "Canceled by someone",
+        ] {
+            let jobs = vec![job(1, "cort (macos-latest)", "cancelled")];
+            let map = map_of(vec![(1, anns(&[wording]))]);
+            assert_eq!(
+                read_jobs(&jobs, 0, &map),
+                JobsReading::CancelledUnknown,
+                "wording {wording}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failing_test_in_the_last_thirty_lines_keeps_its_place_before_generic_errors() {
+        // Short log: everything is within 30 lines. The generic error comes first in the log
+        // but the failing test must come first in the model input.
+        let short = [
+            "error: could not compile `x`",
+            "something",
+            "test a::first ... FAILED",
+            "test result: FAILED. 0 passed; 1 failed",
+        ]
+        .join("\n");
+        let trimmed = trim_log(&short);
+        assert!(
+            trimmed.find("test a::first ... FAILED").unwrap()
+                < trimmed.find("error: could not compile").unwrap(),
+            "{trimmed}"
+        );
+        assert_eq!(
+            trimmed.matches("test a::first ... FAILED").count(),
+            1,
+            "{trimmed}"
+        );
+        assert_eq!(
+            trimmed.matches("error: could not compile").count(),
+            1,
+            "{trimmed}"
+        );
+    }
+
+    #[test]
+    fn a_failing_test_followed_by_long_trailing_output_is_not_lost() {
+        // Enough generic errors to fill the head budget, so the tail keeps only its own
+        // reserved share.
+        let mut lines: Vec<String> = (0..80)
+            .map(|i| format!("error: filler {i:02} {}", "y".repeat(90)))
+            .collect();
+        lines.push("test a::flaky_one ... FAILED".to_string());
+        // 29 trailing lines of ~150 bytes: more than the tail budget holds.
+        lines.extend((0..29).map(|i| format!("trailing output {i:02} {}", "x".repeat(130))));
+        let trimmed = trim_log(&lines.join("\n"));
+        assert!(
+            trimmed.contains("test a::flaky_one ... FAILED"),
+            "{trimmed}"
+        );
+        assert!(trimmed.contains("trailing output 28"), "{trimmed}");
+        assert!(trimmed.len() <= LOG_CAP, "{}", trimmed.len());
+        assert_eq!(trimmed.matches("test a::flaky_one ... FAILED").count(), 1);
     }
 
     #[test]
