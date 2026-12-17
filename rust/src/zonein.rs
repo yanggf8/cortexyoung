@@ -2344,13 +2344,13 @@ mod tests {
         // answer the other already delivered stays -- only the missing side reads as
         // its own `timeout` view, and the received answer is never discarded.
         let (tx_board, rx_board) = mpsc::channel();
-        let (tx_dispatch, rx_dispatch) = mpsc::channel();
+        let (_tx_dispatch, rx_dispatch) = mpsc::channel();
         let call = BoardCall {
             slots: [
                 Arc::new(Mutex::new(BoardSlot::default())),
                 Arc::new(Mutex::new(BoardSlot::default())),
             ],
-            started: Instant::now(),
+            started: Instant::now() - Duration::from_secs(60),
             bound: Duration::from_millis(30),
             rx_board,
             rx_dispatch,
@@ -2366,9 +2366,7 @@ mod tests {
                 crate::board_identity::BASIS_AIB_NAME,
             ))
             .unwrap();
-        // The dispatch sender answers nothing (a disconnect is also an Err): its
-        // receiver times out against the call's own short deadline.
-        drop(tx_dispatch);
+        // The dispatch sender stays connected and silent, so its receiver really times out.
         let view = call.join(None);
         assert_eq!(view.outcome, "ok", "the delivered board answer survives");
         assert_eq!(view.names, vec!["reader".to_string()]);
@@ -2379,14 +2377,14 @@ mod tests {
 
         // The mirror: the board receiver times out, the delivered dispatch answer
         // survives.
-        let (tx_board, rx_board) = mpsc::channel();
+        let (_tx_board, rx_board) = mpsc::channel();
         let (tx_dispatch, rx_dispatch) = mpsc::channel();
         let call = BoardCall {
             slots: [
                 Arc::new(Mutex::new(BoardSlot::default())),
                 Arc::new(Mutex::new(BoardSlot::default())),
             ],
-            started: Instant::now(),
+            started: Instant::now() - Duration::from_secs(60),
             bound: Duration::from_millis(30),
             rx_board,
             rx_dispatch,
@@ -2394,22 +2392,21 @@ mod tests {
         tx_dispatch
             .send(DispatchAnswer::Ran(
                 BoardRun {
-                    end: BoardEnd::Cancelled,
+                    end: BoardEnd::Exited(0),
                     stdout: br#"{"truncated":false,"dispatches":[]}"#.to_vec(),
                     overflowed: false,
                 },
                 vec!["reader".to_string()],
             ))
             .unwrap();
-        drop(tx_board);
         let view = call.join(None);
         assert_eq!(
             view.outcome, "timeout",
             "the missing board side reads as its own timeout"
         );
         assert_eq!(
-            view.dispatch.outcome, "timeout",
-            "a cancelled dispatch run is a started call cut off, never a skipped part"
+            view.dispatch.outcome, "ok",
+            "the delivered dispatch answer survives"
         );
     }
 

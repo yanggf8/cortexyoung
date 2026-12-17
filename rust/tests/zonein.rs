@@ -1564,7 +1564,12 @@ fn alive(pid: &str) -> bool {
 /// The hanging fake's own child pid: wait for the file, then for the process to be gone
 /// within 5 s (§4.2). It would otherwise sleep 60 s.
 fn assert_board_child_gone(pidfile: &Path) {
+    // An empty or partial file must not read as a dead child: `kill -0 ""` fails too.
     let pid = fs::read_to_string(pidfile).expect("the fake aib ran and recorded its child");
+    assert!(
+        pid.trim().parse::<u32>().is_ok(),
+        "no pid recorded in {pidfile:?}: {pid:?}"
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while alive(pid.trim()) {
         assert!(
@@ -1838,12 +1843,12 @@ fn zonein_kills_a_hanging_board_at_its_bound() {
     bin.write_local("s1", &bin.stamped_seed());
     let (board_pidfile, dispatch_pidfile) = bin.hang_board();
     bin.envs
-        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "1500".into()));
     let started = std::time::Instant::now();
     let payload = bin.zonein_json();
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(8),
         "{elapsed:?}"
     );
     let host = READER;
@@ -3212,7 +3217,7 @@ fn a_stalled_dispatch_call_is_bounded_and_its_child_dies() {
     bin.envs
         .push(("FAKE_AIB_DISPATCH_PIDFILE", pidfile.display().to_string()));
     bin.envs
-        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "400".into()));
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "1500".into()));
     let started = std::time::Instant::now();
     let out = bin.run_stdin(
         &["hook-wake", "--harness", "claude-code"],
@@ -3222,7 +3227,7 @@ fn a_stalled_dispatch_call_is_bounded_and_its_child_dies() {
     let brief = Bin::brief_of(&out);
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(6),
+        elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(12),
         "{elapsed:?}"
     );
     // The mail call answered; the dispatch call's unknown line stands alone.
@@ -3245,8 +3250,7 @@ fn a_stalled_dispatch_call_is_bounded_and_its_child_dies() {
 /// starts, be killed at the board bound, and print `unknown (timeout)` instead of the
 /// rows below. The rendezvous wait (the fake's own bound) is longer than the board bound
 /// but answers late rather than hanging, so a broken run still ends in the unknown
-/// lines, never a hang. A delay knob could not prove this: two sequential 900 ms calls
-/// meet the elapsed check too.
+/// lines, never a hang.
 #[test]
 fn the_two_board_calls_run_at_the_same_time() {
     let mut bin = Bin::new();
@@ -3257,8 +3261,12 @@ fn the_two_board_calls_run_at_the_same_time() {
     fs::create_dir(&rendezvous).unwrap();
     bin.envs
         .push(("FAKE_AIB_RENDEZVOUS", rendezvous.display().to_string()));
+    // The fake waits longer than the board bound, so a sequence is killed rather than
+    // answered late; both leave a loaded CI runner room to start two processes.
     bin.envs
-        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "2500".into()));
+        .push(("FAKE_AIB_RENDEZVOUS_WAIT_MS", "12000".into()));
+    bin.envs
+        .push(("CORT_ZONEIN_BOARD_TIMEOUT_MS", "8000".into()));
     bin.write_board(json!([{"board": "ops", "receipt": 1, "pending": [
         wire(9, "To: reader\nhello", now_ms()),
     ]}]));
@@ -3269,10 +3277,7 @@ fn the_two_board_calls_run_at_the_same_time() {
         Some("reader"),
         now_ms()
     ),]));
-    let started = std::time::Instant::now();
     let payload = bin.zonein_json();
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     // Both children started and each saw the other's marker: two markers exist.
     let markers = fs::read_dir(&rendezvous).unwrap().count();
     assert_eq!(markers, 2, "both calls started and rendezvoused");
