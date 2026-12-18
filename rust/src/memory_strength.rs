@@ -348,15 +348,50 @@ pub fn is_forgetting_candidate(
     is_candidate(state.state, last, score, theta, now_ns)
 }
 
+/// Visibility degrade (2026-12-16), window-parameterized since #37 (2026-12-18): an
+/// expired short-term entry whose `last_activity` is at least `window_ns` ago is
+/// *quiet-expired*. It is the same quiet term candidacy's veto below uses, with the window
+/// as a parameter — vetoed iff `now - last < window_ns`, a missing `last_activity` vetoes,
+/// so exactly `window_ns` quiet counts — on the same `short_term_expired` state #31
+/// admitted. Nothing here changes the fold state, the score, or candidacy; callers only
+/// degrade where such an entry shows. SessionStart degrades on `SHORT_TERM_NS` (7 days,
+/// #37); every 60-day surface keeps [`is_long_quiet_expired`].
+pub fn is_quiet_expired(
+    state: State,
+    last_activity_ns: Option<i128>,
+    now_ns: i128,
+    window_ns: i128,
+) -> bool {
+    let vetoed = match last_activity_ns {
+        Some(last) => now_ns.saturating_sub(last) < window_ns,
+        None => true,
+    };
+    state == State::ShortTermExpired && !vetoed
+}
+
 /// Visibility degrade (2026-12-16): an expired short-term entry quiet for the whole shipped
 /// window `W` (`FORGETTING_NS`, reused — never re-invented) is *long-quiet expired*. It is
 /// the same quiet term candidacy's veto below uses, on the same `short_term_expired` state
 /// #31 admitted: `activity_vetoed` is the exact boundary (vetoed iff `now - last < W`, and a
 /// missing `last_activity` vetoes), so exactly `W` quiet counts. Nothing here changes the
 /// fold state, the score, or candidacy — callers only degrade where such an entry shows
-/// (SessionStart stops pushing it; explicit recall demotes and marks it; wake marks it).
+/// (explicit recall demotes and marks it; wake marks it; SessionStart excludes on the
+/// shorter #37 window instead).
 pub fn is_long_quiet_expired(state: State, last_activity_ns: Option<i128>, now_ns: i128) -> bool {
-    state == State::ShortTermExpired && !activity_vetoed(last_activity_ns, now_ns)
+    is_quiet_expired(state, last_activity_ns, now_ns, FORGETTING_NS)
+}
+
+/// [`is_quiet_expired`] over a full entry, with `last_activity` and the trail read from
+/// the same decoded rows, so every surface computes quiet over one trail and cannot disagree.
+pub fn is_quiet_expired_entry(
+    entry: &MemoryEntry,
+    state: &EntryState,
+    trail: &[DecodedUse],
+    now_ns: i128,
+    window_ns: i128,
+) -> bool {
+    let last = last_activity(entry, state, trail, now_ns);
+    is_quiet_expired(state.state, last, now_ns, window_ns)
 }
 
 /// [`is_long_quiet_expired`] over a full entry, with `last_activity` and the trail read from
@@ -367,8 +402,7 @@ pub fn is_long_quiet_expired_entry(
     trail: &[DecodedUse],
     now_ns: i128,
 ) -> bool {
-    let last = last_activity(entry, state, trail, now_ns);
-    is_long_quiet_expired(state.state, last, now_ns)
+    is_quiet_expired_entry(entry, state, trail, now_ns, FORGETTING_NS)
 }
 
 #[cfg(test)]
@@ -863,6 +897,73 @@ mod tests {
         assert!(!is_long_quiet_expired_entry(&e8, &expired, &[], t0()));
         let trail = vec![decoded("x", t0() - DAY, UseKind::Hit)];
         assert!(!is_long_quiet_expired_entry(&e, &expired, &trail, t0()));
+    }
+
+    #[test]
+    fn quiet_expired_takes_the_window_as_a_parameter() {
+        // #37: the same predicate at two windows. At the 7-day window an expired entry
+        // quiet 8 days already counts; exactly 7 days counts (the veto lifts at the
+        // boundary); 3 days vetoes. The 60-day wrapper keeps its own boundary, and a
+        // missing `last_activity` vetoes at either window.
+        let seven = crate::memory_tiers::SHORT_TERM_NS;
+        assert!(is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - 8 * DAY),
+            t0(),
+            seven
+        ));
+        assert!(is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - seven),
+            t0(),
+            seven
+        ));
+        assert!(!is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - seven + 1),
+            t0(),
+            seven
+        ));
+        assert!(!is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - 3 * DAY),
+            t0(),
+            seven
+        ));
+        assert!(!is_quiet_expired(
+            State::ShortTermExpired,
+            None,
+            t0(),
+            seven
+        ));
+        // The same instants under the shipped 60-day window: 8 days is fresh there.
+        assert!(!is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - 8 * DAY),
+            t0(),
+            FORGETTING_NS
+        ));
+        assert!(is_quiet_expired(
+            State::ShortTermExpired,
+            Some(t0() - FORGETTING_NS),
+            t0(),
+            FORGETTING_NS
+        ));
+        // Only the expired state degrades, whatever the window.
+        assert!(!is_quiet_expired(
+            State::LongTerm,
+            Some(t0() - 8 * DAY),
+            t0(),
+            seven
+        ));
+        // Over a full entry the wrapper is the 60-day window, behaviour unchanged (2026-12-16).
+        let mut expired = state_with(vec![]);
+        expired.state = State::ShortTermExpired;
+        let e8 = entry(t0() - 8 * DAY);
+        assert!(!is_long_quiet_expired_entry(&e8, &expired, &[], t0()));
+        assert!(is_quiet_expired_entry(&e8, &expired, &[], t0(), seven));
+        let trail = vec![decoded("x", t0() - 3 * DAY, UseKind::Use)];
+        assert!(!is_quiet_expired_entry(&e8, &expired, &trail, t0(), seven));
     }
 
     #[test]

@@ -3320,9 +3320,12 @@ fn hidden_removed_before_cut() {
 fn long_quiet_expired_entries_leave_the_shown_set_trail_decides() {
     // Visibility degrade (2026-12-16): with the switch on 80d ago, an entry recorded 70d
     // ago is short-term-expired and quiet ≥60d — it leaves the pushed set (without
-    // counting as omitted), exactly-60d-quiet too. A recently-expired entry (8d quiet)
-    // and a fresh one stay, and a 70d entry with a hit today stays too: the trail read,
-    // not fold activity alone, decides.
+    // counting as omitted), exactly-60d-quiet too. A 70d entry with a hit today stays
+    // too: the trail read, not fold activity alone, decides. Since #37 (2026-12-18) the
+    // SessionStart window is 7 days, so the recently-expired entry (recorded 8d ago)
+    // stays only through its use 2d ago — without in-window activity it would already
+    // leave the set (the `sessionstart_excludes_…_seven_days` test pins that side).
+    // A fresh one always stays.
     let (db, read_only, _) = database();
     seed_entries(
         &db,
@@ -3346,6 +3349,11 @@ fn long_quiet_expired_entries_leave_the_shown_set_trail_decides() {
     .unwrap();
     db.execute(
         "INSERT INTO project_memory_use VALUES ('ledger', 'hit-today', '2026-11-14', 'hit')",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES ('ledger', 'recent-expired', '2026-11-12', 'use')",
         vec![],
     )
     .unwrap();
@@ -3530,6 +3538,142 @@ fn a_non_text_trail_cell_fails_open_to_no_exclusion() {
         .collect();
     assert!(ids.contains(&"quiet-expired"), "fail-open: {ids:?}");
     assert!(ids.contains(&"fresh-one"), "{ids:?}");
+}
+
+#[test]
+fn sessionstart_excludes_expired_entries_quiet_seven_days_trail_decides() {
+    // #37 (2026-12-18): SessionStart's exclusion window is the short-term 7 days, not the
+    // 60-day long-quiet one wake and explicit recall keep. An entry recorded 8 days ago
+    // expired a day ago and is quiet 8 days (its record is the last activity, no trail) —
+    // it already leaves the pushed set, without counting as omitted. An equally expired
+    // entry with a hit or a use 3 days ago stays, and unexpired short and long entries
+    // stay as before (the long one is past its forgetting due, shown last — never excluded:
+    // the exclusion is `short_term_expired` only).
+    let (db, read_only, _) = database();
+    seed_entries(
+        &db,
+        &[
+            ("eight-quiet", "old", SAT_NOON - 8 * NS_PER_DAY),
+            ("hit-3d", "hit", SAT_NOON - 8 * NS_PER_DAY),
+            ("use-3d", "use", SAT_NOON - 8 * NS_PER_DAY),
+            ("live-short", "short", SAT_NOON - 3 * NS_PER_DAY),
+            ("live-long", "long", SAT_NOON - 100 * NS_PER_DAY),
+        ],
+    );
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
+    );
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    // SAT_NOON is 2026-11-14 12:00 UTC, so 3 days before pins to 2026-11-11 midnight.
+    for (id, kind) in [("hit-3d", "hit"), ("use-3d", "use")] {
+        db.execute(
+            "INSERT INTO project_memory_use VALUES ('ledger', ?, '2026-11-11', ?)",
+            vec![
+                cort::remote::Cell::Text(id.into()),
+                cort::remote::Cell::Text(kind.into()),
+            ],
+        )
+        .unwrap();
+    }
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let ids: Vec<&str> = session
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"eight-quiet"), "{ids:?}");
+    assert!(ids.contains(&"hit-3d"), "a hit 3d ago vetoes: {ids:?}");
+    assert!(ids.contains(&"use-3d"), "a use 3d ago vetoes: {ids:?}");
+    assert!(ids.contains(&"live-short"), "{ids:?}");
+    assert!(ids.contains(&"live-long"), "{ids:?}");
+    assert_eq!(
+        session.omitted, 0,
+        "excluded entries never count as omitted"
+    );
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert_eq!(rendered.entries, 4);
+    assert!(
+        !rendered.text.contains("[eight-quiet]"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.text.contains("[hit-3d]"), "{}", rendered.text);
+    assert!(rendered.text.contains("[use-3d]"), "{}", rendered.text);
+}
+
+#[test]
+fn sessionstart_globals_exclude_on_the_same_seven_day_window() {
+    // #37: the global scope's exclusion uses the same 7-day window — a global expired and
+    // quiet 8 days leaves the pushed globals, while an equally old global with a use 3 days
+    // ago (its trail row under the global namespace) stays.
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("fresh-one", "fresh", SAT_NOON - HOUR_NS)]);
+    seed_empty_optionals(&db, true);
+    let global = cort::memory_store::global_project();
+    for (id, recorded) in [
+        ("geight", SAT_NOON - 8 * NS_PER_DAY),
+        ("guse", SAT_NOON - 8 * NS_PER_DAY),
+        ("gfresh", SAT_NOON - NS_PER_DAY),
+    ] {
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(global.to_string()),
+                cort::remote::Cell::Text(id.into()),
+                cort::remote::Cell::Text(lc_entry(id, "gclaim", recorded)),
+            ],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "CREATE TABLE project_memory_lifecycle (project TEXT, id TEXT, body TEXT)",
+        vec![],
+    )
+    .unwrap();
+    let on = json!({"id":"gon1","kind":"on","entry":null,
+        "recorded_at":(SAT_NOON - 80 * NS_PER_DAY).to_string()});
+    db.execute(
+        "INSERT INTO project_memory_lifecycle VALUES (?, ?, ?)",
+        vec![
+            cort::remote::Cell::Text(global.to_string()),
+            cort::remote::Cell::Text("gon1".into()),
+            cort::remote::Cell::Text(on.to_string()),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES (?, 'guse', '2026-11-11', 'use')",
+        vec![cort::remote::Cell::Text(global.to_string())],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let globals = session.globals.as_ref().expect("globals read");
+    let ids: Vec<&str> = globals
+        .recall
+        .hits
+        .iter()
+        .map(|h| h.entry.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"geight"), "{ids:?}");
+    assert!(ids.contains(&"guse"), "a use 3d ago vetoes: {ids:?}");
+    assert!(ids.contains(&"gfresh"), "{ids:?}");
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
+    assert!(!rendered.text.contains("[geight]"), "{}", rendered.text);
+    assert!(rendered.text.contains("[guse]"), "{}", rendered.text);
 }
 
 #[test]
