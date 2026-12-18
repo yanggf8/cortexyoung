@@ -1711,9 +1711,9 @@ pub fn session_recall_with(
             .collect();
         raw.map(|raw| trails_by_entry(&raw))
     };
-    // #37 (2026-12-18): SessionStart excludes on the short-term 7-day window — quiet a
-    // week after expiring is enough here — while wake and explicit recall keep the 60-day
-    // long-quiet window below.
+    // #37 (2026-12-18): SessionStart excludes a short_term_expired entry whose last activity
+    // (recorded_at, promote/restore, hit/use trail) is 7 days old or more — usually the
+    // moment it expires — while wake and explicit recall keep the 60-day window below.
     let stale_ids = decode_trails(use_step).and_then(|trails| {
         lifecycle.as_ref().map(|view| {
             long_quiet_expired_ids(

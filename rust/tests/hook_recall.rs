@@ -3318,6 +3318,9 @@ fn hidden_removed_before_cut() {
 
 #[test]
 fn long_quiet_expired_entries_leave_the_shown_set_trail_decides() {
+    // Written for the 60-day window (2026-12-16); since #37 SessionStart uses 7 days, so this
+    // now pins the trail veto (hit and use) and the 60-day-quiet case; the 7-day boundary
+    // itself is in sessionstart_excludes_expired_entries_quiet_seven_days_trail_decides.
     // Visibility degrade (2026-12-16): with the switch on 80d ago, an entry recorded 70d
     // ago is short-term-expired and quiet ≥60d — it leaves the pushed set (without
     // counting as omitted), exactly-60d-quiet too. A 70d entry with a hit today stays
