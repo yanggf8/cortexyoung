@@ -779,3 +779,28 @@ fn explicit_recall_demotes_and_marks_a_long_quiet_expired_hit() {
     assert!(hits[0].get("stale").is_none(), "{}", hits[0]);
     assert_eq!(hits[1]["stale"], json!(true), "{}", hits[1]);
 }
+
+/// #37 (2026-12-18): SessionStart's 7-day exclusion window changes nothing here — the same
+/// expired entry quiet 8 days (no trail; the case SessionStart now leaves out) is still
+/// returned by explicit recall, unmarked: demotion and `stale: true` keep the 60-day
+/// long-quiet window.
+#[test]
+fn explicit_recall_returns_an_eight_day_quiet_expired_hit_unmarked() {
+    let f = Fixture::new();
+    let now = now_ns();
+    f.lifecycle("on1", "on", None, now - 20 * DAY);
+    f.entry("fresh001", "aaa-fresh", "storematch words here", now - DAY);
+    f.entry(
+        "eight001",
+        "zzz-eight",
+        "storematch words here",
+        now - 8 * DAY,
+    );
+    let recall = f.recall("storematch", false);
+    assert_eq!(ids(&recall), ["fresh001", "eight001"], "{recall}");
+    let hits = recall["hits"].as_array().unwrap();
+    assert!(
+        hits.iter().all(|hit| hit.get("stale").is_none()),
+        "{recall}"
+    );
+}

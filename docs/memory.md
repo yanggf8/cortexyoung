@@ -100,8 +100,11 @@ layer-2 hits are demoted below fresh hits within their tier (tier selection unch
 caps unchanged, still returned when room remains) and carry `stale: true` in JSON — absent
 otherwise, the `waiting_until` convention (JSON only: `--keys --lean` has no stale suffix
 and stays five fields, and layer-1 rows are neither demoted nor marked).
-SessionStart stops pushing such entries (below) and wake related-memory lines append
-` [stale]` without excluding or demoting them. This is visibility only: the entry stays
+Wake related-memory lines append ` [stale]` without excluding or demoting them. Since
+2026-12-18 (#37) SessionStart excludes on a shorter window: an expired entry with no
+activity for 7 days — the short-term window — already leaves the pushed set (below),
+while the 60-day long-quiet terms above still decide explicit recall's demotion, wake's
+marking and candidacy. This is visibility only: the entry stays
 in the ledger, candidacy and review are unchanged, and nothing is archived automatically.
 
 `cort memory --help` lists every memory verb with all of its options, rendered from the parser;
@@ -324,12 +327,15 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   SessionStart writes no use rows for either: shown is not use. Since 2026-12-16 the
   pipeline also reads the hit/use trails (one more optional statement per scope, project
   component and global namespace, last in the pipeline, inside the same deadline) and
-  leaves long-quiet-expired entries out of the pushed shown set before the cut: they do
+  leaves quiet-expired entries out of the pushed shown set before the cut: a
+  `short_term_expired` entry with no activity for 7 days — the short-term window since
+  2026-12-18, #37; until then the 60-day long-quiet window, which wake's ` [stale]` and
+  explicit recall's demotion still use — already goes. They do
   not count as omitted, the freed quota shows the entries behind them, and the caps and
   ordering are unchanged. A trail statement dropped on an SQL error, or rows that do not
   decode, drops only that scope's exclusion — the undegraded set is pushed, fail-open —
   and the exclusion itself is neither a use nor a hit. Fresh-expired entries (quiet under
-  60 days) are shown exactly as before.
+  7 days) are shown exactly as before.
 - **Source checking degrades, never fails.** In the origin checkout a global hit's cited line
   is checked exactly like a project hit's (edit it there and the label moves). In any other
   checkout the cited file is usually absent, so the hit still shows, labelled
@@ -556,8 +562,9 @@ from the events, the ledger and the clock on every read.
   from invented constants", never as a measurement. Hidden entries keep their trail but it is
   inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
   resumes, aged normally. The fold's `forgetting_candidate` is *time-due* only (SessionStart
-  labels from it alone; since 2026-12-16 it reads use rows only for the long-quiet
-  exclusion above, never for labels or ordering); review's `forgetting_candidate` flag is the
+  labels from it alone; since 2026-12-16 it reads use rows only for the quiet-expired
+  exclusion above — the 7-day window since #37 — never for labels or ordering); review's
+  `forgetting_candidate` flag is the
   stricter *candidate* — (long-term time-due, or a `short_term_expired` entry whose last
   activity — record, promote, restore or any use row — is ≥60 days ago, #31) plus no activity
   within the same 60 days — so a yesterday-used entry still reads due at SessionStart yet is
@@ -643,8 +650,8 @@ from the events, the ledger and the clock on every read.
   namespace is off or due-free). The line deliberately stays caller + global even though
   `cort memory review` enumerates the whole system, so its count can be smaller than the
   review queue on a fleet with dues elsewhere; SessionStart's due labels are the fold's
-  time-due ones (its trail read since 2026-12-16 decides only the long-quiet exclusion,
-  Strength above). The usage row
+  time-due ones (its trail read since 2026-12-16 decides only the quiet-expired exclusion,
+  7 days since #37, Strength above). The usage row
   records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}`, plus
   `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
   due entry cut short by the byte budget keeps its suffix after the ` ...`.

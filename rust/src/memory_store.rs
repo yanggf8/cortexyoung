@@ -1474,14 +1474,15 @@ pub fn session_recall_with(
             at
         });
         // Last, so every earlier step keeps its position (the lifecycle/globals precedent).
-        // The hit/use trails the visibility degrade reads to name its long-quiet-expired
-        // set: scoped like the ledger they belong to. The project trail is not sent under
+        // The hit/use trails the visibility degrade reads to name its quiet-expired set:
+        // scoped like the ledger they belong to. The project trail is not sent under
         // the unaliased scope (its answer would be ignored, like lifecycle's); the global
         // trail binds `GLOBAL_PROJECT` as a literal and is sent in every attempt. No
         // CREATE: a missing table fails this read alone, and the exclusion fails open.
-        // Validity-only reads: the day bound keeps rows that cannot change any
-        // ≥60d-quiet verdict out of the pipeline (`trail_bound_day`); scores never
-        // truncate, but SessionStart computes no scores from these rows.
+        // Validity-only reads: the day bound keeps rows that cannot change any quiet
+        // verdict out of the pipeline (`trail_bound_day`, cut at the 60d window — every
+        // row that could veto the 7d SessionStart window, #37, is younger still); scores
+        // never truncate, but SessionStart computes no scores from these rows.
         let trail_bound = trail_bound_day(now_ns);
         let use_step = (with_use && !retried_alias).then(|| {
             let at = statements.len();
@@ -1710,10 +1711,19 @@ pub fn session_recall_with(
             .collect();
         raw.map(|raw| trails_by_entry(&raw))
     };
+    // #37 (2026-12-18): SessionStart excludes a short_term_expired entry whose last activity
+    // (recorded_at, promote/restore, hit/use trail) is 7 days old or more — usually the
+    // moment it expires — while wake and explicit recall keep the 60-day window below.
     let stale_ids = decode_trails(use_step).and_then(|trails| {
-        lifecycle
-            .as_ref()
-            .map(|view| long_quiet_expired_ids(&ledger.entries, view, &trails, now_ns))
+        lifecycle.as_ref().map(|view| {
+            long_quiet_expired_ids(
+                &ledger.entries,
+                view,
+                &trails,
+                now_ns,
+                crate::memory_tiers::SHORT_TERM_NS,
+            )
+        })
     });
     let global_trails = decode_trails(global_use_step);
     let (recall, omitted) =
@@ -1807,9 +1817,15 @@ pub fn session_recall_with(
                     )
                 });
             let global_stale = global_trails.as_ref().and_then(|trails| {
-                lifecycle
-                    .as_ref()
-                    .map(|view| long_quiet_expired_ids(&ledger.entries, view, trails, now_ns))
+                lifecycle.as_ref().map(|view| {
+                    long_quiet_expired_ids(
+                        &ledger.entries,
+                        view,
+                        trails,
+                        now_ns,
+                        crate::memory_tiers::SHORT_TERM_NS,
+                    )
+                })
             });
             let (recall, omitted) = memory::recall_ledger_for_hook_stale(
                 &top,
@@ -2797,27 +2813,32 @@ fn trails_by_entry(
     trails
 }
 
-/// The long-quiet-expired ids among `entries` (visibility degrade, 2026-12-16): entries
-/// whose fold state is `short_term_expired` and whose `last_activity` — recorded_at,
-/// promote/restore fold activity and the hit/use trail, the one `memory_strength`
-/// definition — is the whole shipped window old. A disabled view carries no states, hence
-/// no ids. Pure over its inputs; the trail read's failure posture is the caller's.
+/// The quiet-expired ids among `entries` (visibility degrade, 2026-12-16; window a
+/// parameter since #37, 2026-12-18): entries whose fold state is `short_term_expired` and
+/// whose `last_activity` — recorded_at, promote/restore fold activity and the hit/use
+/// trail, the one `memory_strength` definition — is `window_ns` old. SessionStart passes
+/// `SHORT_TERM_NS` (7 days, #37); wake, explicit recall and the evals replay keep
+/// `FORGETTING_NS` (60 days, the long-quiet behaviour unchanged). A disabled view carries
+/// no states, hence no ids. Pure over its inputs; the trail read's failure posture is the
+/// caller's.
 fn long_quiet_expired_ids(
     entries: &[memory::MemoryEntry],
     view: &crate::memory_lifecycle::LifecycleView,
     trails: &HashMap<String, Vec<crate::memory_strength::DecodedUse>>,
     now_ns: i128,
+    window_ns: i128,
 ) -> std::collections::HashSet<String> {
     let empty: &[crate::memory_strength::DecodedUse] = &[];
     entries
         .iter()
         .filter(|entry| {
             view.entries.get(&entry.id).is_some_and(|state| {
-                crate::memory_strength::is_long_quiet_expired_entry(
+                crate::memory_strength::is_quiet_expired_entry(
                     entry,
                     state,
                     trails.get(&entry.id).map_or(empty, Vec::as_slice),
                     now_ns,
+                    window_ns,
                 )
             })
         })
@@ -2851,7 +2872,13 @@ fn wake_stale_ids(
     view: &crate::memory_lifecycle::LifecycleView,
     now_ns: i128,
 ) -> std::collections::HashSet<String> {
-    let screened = long_quiet_expired_ids(entries, view, &HashMap::new(), now_ns);
+    let screened = long_quiet_expired_ids(
+        entries,
+        view,
+        &HashMap::new(),
+        now_ns,
+        crate::memory_tiers::FORGETTING_NS,
+    );
     if screened.is_empty() {
         return screened;
     }
@@ -2860,7 +2887,13 @@ fn wake_stale_ids(
         return std::collections::HashSet::new();
     };
     let trails = trails_by_entry(&raw);
-    long_quiet_expired_ids(entries, view, &trails, now_ns)
+    long_quiet_expired_ids(
+        entries,
+        view,
+        &trails,
+        now_ns,
+        crate::memory_tiers::FORGETTING_NS,
+    )
 }
 
 /// Scores and the long-quiet-expired id set over `entries` from ONE bounded trail read
@@ -2888,7 +2921,13 @@ fn strength_and_stale(
             )
         })
         .collect();
-    let stale = long_quiet_expired_ids(entries, view, &trails, now_ns);
+    let stale = long_quiet_expired_ids(
+        entries,
+        view,
+        &trails,
+        now_ns,
+        crate::memory_tiers::FORGETTING_NS,
+    );
     (scores, stale)
 }
 
@@ -2925,7 +2964,13 @@ pub fn project_strength_and_stale(
             )
         })
         .collect();
-    let stale = long_quiet_expired_ids(&entries.entries, &view, &trails, now_ns);
+    let stale = long_quiet_expired_ids(
+        &entries.entries,
+        &view,
+        &trails,
+        now_ns,
+        crate::memory_tiers::FORGETTING_NS,
+    );
     (scores, stale)
 }
 
