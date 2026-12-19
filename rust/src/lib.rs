@@ -19,6 +19,7 @@ pub mod heal;
 pub mod health;
 pub mod hook;
 pub mod hook_recall;
+pub mod hook_trace;
 pub mod impact;
 pub mod incremental;
 pub mod indexer;

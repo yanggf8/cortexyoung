@@ -686,7 +686,7 @@ pub fn nudge(base_dir: &Path, session: &str, transcript_path: Option<&str>) -> O
         crate::seed_store::private_dir(&dir).ok()?;
         crate::seed_store::sweep(&dir);
         let body = serde_json::to_vec(&marker).ok()?;
-        crate::seed_store::replace_file(&dir, &path, &body).ok()?;
+        crate::seed_store::replace_file_unsynced(&dir, &path, &body).ok()?;
     }
     stale.then(|| nudge_text(&session, note_key, marker.base_bytes, size))
 }

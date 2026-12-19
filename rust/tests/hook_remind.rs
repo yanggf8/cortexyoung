@@ -1562,3 +1562,89 @@ fn renew_background_kick_records_and_clears_the_held_coordinator() {
     run_seam(root.path(), &renew, "");
     assert!(!afk_local::holds_coordinator(&data, &project, "s1"));
 }
+
+fn traces(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root.join("data/hook-inflight"))
+        .map(|dir| dir.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+/// Wait for the running hook's trace to say it reached `phase`.
+fn trace_at(root: &Path, phase: &str) -> PathBuf {
+    let line = format!("\n{phase}\t");
+    for _ in 0..1_000 {
+        if let [path] = traces(root).as_slice() {
+            if fs::read_to_string(path).is_ok_and(|text| text.contains(&line)) {
+                return path.clone();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the hook never reached {phase}");
+}
+
+/// What the harness does at its limit. The killed run cannot write its row, so a later one does.
+#[test]
+fn a_killed_run_is_recorded_by_a_later_one_with_the_phase_it_was_in() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let mut child = command(root.path(), "claude-code").spawn().unwrap();
+    let trace = trace_at(root.path(), "stdin");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // Too young to be called dead: it could be another session's live run.
+    assert!(run(root.path(), &payload(&repo, "s1")).status.success());
+    assert_eq!(outcomes(root.path()).len(), 1);
+    assert_eq!(traces(root.path()), vec![trace.clone()]);
+
+    let started = (now_ns() / 1_000_000) as i64 - 60_000;
+    fs::rename(&trace, trace.with_file_name(format!("{started}-1.trace"))).unwrap();
+    let out = run(root.path(), &payload(&repo, "s1"));
+    assert!(out.status.success() && out.stdout.is_empty());
+    let rows = outcomes(root.path());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2]["hook"], "unfinished");
+    assert_eq!(rows[2]["phase"], "stdin");
+    assert_eq!(rows[2]["harness"], "claude-code");
+    let db = rusqlite::Connection::open(root.path().join("cache/usage.db")).unwrap();
+    let ts: i64 = db
+        .query_row(
+            "SELECT ts FROM command_log WHERE args_summary LIKE '%unfinished%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ts, started, "the row belongs to when the run started");
+    assert!(traces(root.path()).is_empty());
+}
+
+#[test]
+fn a_slow_run_names_its_slowest_phase() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let mut child = command(root.path(), "claude-code").spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    trace_at(root.path(), "stdin");
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    pipe.write_all(payload(&repo, "s1").as_bytes()).unwrap();
+    drop(pipe);
+    assert!(child.wait().unwrap().success());
+    let rows = outcomes(root.path());
+    assert_eq!(rows[0]["slow_phase"], "stdin", "{rows:?}");
+    assert!(rows[0]["slow_phase_ms"].as_u64().unwrap() >= 1_000);
+    assert!(rows[0]["elapsed_ms"].as_u64() >= rows[0]["slow_phase_ms"].as_u64());
+    assert!(traces(root.path()).is_empty());
+}
+
+/// The trace is optional: a directory that cannot hold it changes nothing else.
+#[test]
+fn an_unwritable_trace_directory_costs_only_the_trace() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    fs::create_dir(root.path().join("data")).unwrap();
+    fs::write(root.path().join("data/hook-inflight"), "a file").unwrap();
+    let out = run(root.path(), &payload(&repo, "s1"));
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(outcomes(root.path())[0]["hook"], "no_snapshot");
+}

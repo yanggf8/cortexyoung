@@ -1799,7 +1799,7 @@ fn the_usage_report_carries_the_hook_census_and_the_lean_says_what_cannot_close(
     assert_eq!(report["hook_census"]["hook-remind"]["_total"], 0);
     assert_eq!(
         cort::hook::REMIND_OUTCOMES.len(),
-        7,
+        8,
         "the new rows are attributed, not unknown/"
     );
 

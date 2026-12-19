@@ -564,6 +564,25 @@ fn finish_record(ev: &UsageEvent, status: &str, error_code: Option<&str>, bytes_
     usage::record_command(&rec);
 }
 
+/// Record the `hook-remind` runs that were killed before they could record themselves, each at the
+/// time it started.
+fn record_unfinished_reminds() {
+    for run in cort::hook_trace::harvest(&cort::hook_trace::dir()) {
+        let mut row = hook_row("unfinished", &run.harness, None, None);
+        row["phase"] = json!(run.phase);
+        row["phase_at_ms"] = json!(run.phase_at_ms);
+        row["before_main_ms"] = json!(run.before_main_ms);
+        row["io_full_avg10"] = json!(run.io_full_avg10);
+        usage::record_command(&CommandRecord {
+            now_ms: run.started_ms,
+            command: "hook-remind".to_string(),
+            args_summary: row.to_string(),
+            status: "ok".to_string(),
+            ..CommandRecord::default()
+        });
+    }
+}
+
 fn render_emit(emit: &Emit) -> String {
     if emit.render_command == Some("usage") && emit.format == Format::Lean {
         usage::render_usage_lean(&emit.payload)
@@ -2435,7 +2454,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("hook-suggest") => cmd_hook_suggest(&args[1..], usage),
         Some("hook-refresh") => cmd_hook_refresh(&args[1..], usage),
         Some("hook-recall") => cmd_hook_recall(&args[1..], usage, started),
-        Some("hook-remind") => cmd_hook_remind(&args[1..], usage),
+        Some("hook-remind") => cmd_hook_remind(&args[1..], usage, started),
         Some("hook-wake") => cmd_hook_wake(&args[1..], usage, started),
         Some("hook-snap") => cmd_hook_snap(&args[1..], usage, started),
         Some("hook-sleep") => cmd_hook_sleep(&args[1..], usage, started),
@@ -3250,6 +3269,7 @@ impl PromptPick {
 fn pick_prompt_reminders(root: &Path, session_id: &str, now_ns: i128) -> PromptPick {
     use cort::remind_snapshot as snap;
     let dir = cort::data_dir::data_dir();
+    cort::hook_trace::phase("git");
     let project = match cort::memory_store::session_project_ids(root) {
         Ok(ids) => ids.0,
         Err(cort::memory_store::SessionProjectError::NoProject) => {
@@ -3259,6 +3279,7 @@ fn pick_prompt_reminders(root: &Path, session_id: &str, now_ns: i128) -> PromptP
             return PromptPick::silent("failed")
         }
     };
+    cort::hook_trace::phase("reminders");
     let Some(snapshot) = snap::read_snapshot(&dir, &project) else {
         return PromptPick::silent("no_snapshot");
     };
@@ -3301,12 +3322,18 @@ fn later_prompt_reminders(
 /// `UserPromptSubmit` for Claude Code and Codex: reminders from the local snapshot that entered their
 /// window since they were last shown in this session. Reads no memory config and makes no
 /// network call; every failure is empty stdout with exit 0, because a non-zero exit would block
-/// the user's prompt.
-fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+/// the user's prompt. Each step that can stall is a `hook_trace` phase.
+fn cmd_hook_remind(
+    args: &[String],
+    usage: &mut UsageEvent,
+    started: Instant,
+) -> Result<Emit, CortError> {
     let declared = HookSuggestArgs::try_parse_from(args.iter())
         .ok()
         .and_then(|a| a.harness)
         .unwrap_or_else(|| "unspecified".to_string());
+    cort::hook_trace::begin(&declared, started);
+    cort::hook_trace::phase("stdin");
     let mut input = String::new();
     let parsed = std::io::stdin()
         .read_to_string(&mut input)
@@ -3342,6 +3369,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
     };
     // The zoneout nudge is decided apart from the reminders (#21 §3.2): none of the pick's
     // early returns suppresses it.
+    cort::hook_trace::phase("nudge");
     let nudge = session_id
         .as_deref()
         .filter(|_| harness == "claude-code")
@@ -3353,6 +3381,7 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
             cort::zoneout::nudge(&cort::data_dir::data_dir(), id, transcript)
         });
     // Coming back (afk §4): local files only, apart from the reminders' early returns too.
+    cort::hook_trace::phase("afk");
     let prompt = parsed
         .as_ref()
         .and_then(|v| v.get("prompt"))
@@ -3387,6 +3416,8 @@ fn cmd_hook_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cort
     row["afk_maybe_back_spawned"] = json!(u8::from(back.spawned));
     row["afk_explicit_return"] = json!(u8::from(back.explicit_return));
     row["zoneout_nudged"] = json!(u8::from(nudge.is_some()));
+    cort::hook_trace::annotate_slow(&mut row);
+    cort::hook_trace::phase("output");
     usage.args_summary = row.to_string();
     if let (Some(id), false) = (session_id, pick.keys.is_empty()) {
         let data = cort::data_dir::data_dir();
@@ -7846,15 +7877,21 @@ fn main() {
                     }
                 }
             }
+            cort::hook_trace::phase("usage");
             finish_record(
                 &usage_ev,
                 "ok",
                 None,
                 if background_quiet { 0 } else { rendered.len() },
             );
+            cort::hook_trace::phase("after");
             // Only here: never after an error, and never when the watchdog won the claim
             // (that case parked above).
             run_after_output();
+            if usage_ev.command == "hook-remind" {
+                record_unfinished_reminds();
+                cort::hook_trace::finish();
+            }
         }
         Err(err) => {
             // `cmd_hook_recall` answers every outcome with Ok today, but an error here must still
