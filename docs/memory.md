@@ -1458,6 +1458,20 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   from the reminders (none of the reminder pick's early returns suppresses it) and printed after
   them, separated by one empty line. No network, no config read. Codex runs `hook-remind` too but
   gets no nudge; Kimi's later prompts share the reminder pick and get none either.
+  The marker is written without an fsync: on 2026-12-20 (NUC11i5) the prompt that took a transcript
+  past 2 MiB had to write it on a busy disk and was killed at the 5 s limit.
+- **A `hook-remind` that stalls leaves a trace.** A killed run cannot write its usage row, so each
+  run appends the phases it enters (`stdin`, `git`, `reminders`, `nudge`, `afk`, `output`, `usage`,
+  `after`) to its own file in `$XDG_RUNTIME_DIR/cortexyoung/hook-inflight/` (memory-backed; the
+  memory data directory when `CORT_MEMORY_DIR` is set or there is no runtime directory) and removes
+  it at the end. The next `hook-remind` at least 30 s later records a leftover as one `unfinished`
+  row at the time that run started: `phase` and `phase_at_ms` (the last phase entered, and when),
+  `before_main_ms` (process creation to `main`, the shim included; Linux only) and `io_full_avg10`
+  (`/proc/pressure/io` at its start). A run of 1 s or more that did finish adds `elapsed_ms`,
+  `slow_phase` and `slow_phase_ms` to its own row; that row is built before output, so a stall in
+  `output`, `usage` or `after` shows only when the run is killed. A timeout notice with no
+  `unfinished` row after a later prompt means the run never reached `main`, or a reboot cleared the
+  directory.
 
 - **Supervisor AFK.** One fleet-wide record (`supervisor_presence` in the shared database, not
   per project): `cort afk on --quote "<the supervisor's words>" [--until <time>] [--note <text>]`,

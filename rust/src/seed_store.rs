@@ -143,6 +143,16 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
 /// Replace `path` (inside `dir`) with `body` through a 0600 temp file and a rename, refusing a
 /// symlink or a non-regular file at the target.
 pub(crate) fn replace_file(dir: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+    replace_file_with(dir, path, body, true)
+}
+
+/// [`replace_file`] without the fsync, for a prompt hook's throwaway state. On a busy disk one
+/// fsync outlasts the hook's 5 s limit, and a file lost to a power cut only restarts a count.
+pub(crate) fn replace_file_unsynced(dir: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+    replace_file_with(dir, path, body, false)
+}
+
+fn replace_file_with(dir: &Path, path: &Path, body: &[u8], sync: bool) -> Result<(), String> {
     refuse_non_regular(path)?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -159,7 +169,9 @@ pub(crate) fn replace_file(dir: &Path, path: &Path, body: &[u8]) -> Result<(), S
         }
         let mut file = options.open(&tmp)?;
         file.write_all(body)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&tmp, path)
     })();

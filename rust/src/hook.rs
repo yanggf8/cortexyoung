@@ -119,8 +119,9 @@ pub const RECALL_OUTCOMES: [&str; 13] = [
 /// nothing new to show. `no_snapshot`: this project has no local snapshot yet. `stale_snapshot`:
 /// the snapshot is older than three days and the one-line notice was printed. `missing_session_id`
 /// and `no_project`: the payload lacks the session id, or its cwd has no origin. `failed`: stdin
-/// was not JSON, or git failed.
-pub const REMIND_OUTCOMES: [&str; 7] = [
+/// was not JSON, or git failed. `unfinished`: an earlier run ended before it could record itself
+/// (the harness killed it at its limit); a later run wrote this row from its trace (`hook_trace`).
+pub const REMIND_OUTCOMES: [&str; 8] = [
     "shown",
     "none",
     "no_snapshot",
@@ -128,5 +129,6 @@ pub const REMIND_OUTCOMES: [&str; 7] = [
     "missing_session_id",
     "no_project",
     "failed",
+    "unfinished",
 ];
 pub const LEGACY_RECALL_OUTCOMES: [&str; 3] = ["no_replica", "unsynced_replica", "busy"];

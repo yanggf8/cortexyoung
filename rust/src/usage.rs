@@ -360,7 +360,7 @@ fn platform_uuid_from_ioreg(text: &str) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommandRecord {
     pub now_ms: i64,
     pub project_id: Option<String>,
