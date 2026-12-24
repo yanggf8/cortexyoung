@@ -130,6 +130,17 @@ fn slowest(phases: &[(&'static str, u64)], end: u64) -> Option<(&'static str, u6
         .max_by_key(|(_, ms)| *ms)
 }
 
+/// How long this run has taken so far, counted from the process's creation when that is known
+/// (the shim and loading the binary included), else from `started`.
+pub fn spent(started: Instant) -> Duration {
+    let before_main = TRACE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|trace| trace.before_main_ms))
+        .unwrap_or(0);
+    started.elapsed() + Duration::from_millis(before_main)
+}
+
 /// The run is over: nothing is left to explain.
 pub fn finish() {
     let trace = TRACE.lock().ok().and_then(|mut slot| slot.take());

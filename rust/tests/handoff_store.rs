@@ -455,7 +455,7 @@ fn lean_renders_no_empty_field_and_never_the_probe() {
     let f = Fixture::new();
     let mut probed = item("watch the fleet");
     probed.probe = Some("cort status --root .".into());
-    probed.until = Some("2026-12-20".into());
+    probed.until = Some("2099-12-20".into());
     let snap = f.snap_items("integrator", "s1", vec![probed, item("plain")]);
     let event = snap["event"].as_str().unwrap();
     let lean = handoff_store::render_lean("snap", &snap);
@@ -485,7 +485,7 @@ fn lean_renders_no_empty_field_and_never_the_probe() {
     // An open sleep item shows its status word; the probe never appears.
     assert_eq!(fields[1], "handed_over");
     assert!(!lean.contains("cort status"));
-    assert!(!lean.contains("2026-12-20"));
+    assert!(!lean.contains("2099-12-20"));
     let adopted = handoff_store::adopt_with(
         f.root(),
         &format!("{}:0", &sleep_event[..8]),
