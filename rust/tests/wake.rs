@@ -4497,3 +4497,79 @@ fn the_ask_line_is_not_printed_while_present() {
     let result = wake_at(&f, base.path(), "c");
     assert!(!text(&result).contains(ASK_LINE), "{}", text(&result));
 }
+
+/// #39: a release the session wrote itself, on purpose, outlasts its next wake.
+fn release(f: &Fixture, role: &str, session: &str, why: Option<&str>) {
+    let mut event = json!({
+        "id": format!("r{:015x}", NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        "kind": "release", "role": role, "session": session,
+        "recorded_at": now_ns().to_string(),
+    });
+    if let Some(why) = why {
+        event["why"] = json!(why);
+    }
+    f.insert(event);
+}
+
+#[test]
+fn a_role_this_session_released_on_purpose_is_not_reclaimed_on_its_next_wake() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    assert_eq!(
+        f.wake("session-1", Source::Startup, None).lease,
+        Some("claimed")
+    );
+    release(&f, "dev", "session-1", Some("hand over to the NUC session"));
+    let before = f.events().len();
+    for source in [
+        Source::Startup,
+        Source::Clear,
+        Source::Resume,
+        Source::Compact,
+    ] {
+        let result = f.wake("session-1", source, None);
+        assert_eq!(result.lease, Some("none"), "{source:?}: {result:?}");
+        let t = text(&result);
+        let line = t
+            .lines()
+            .find(|l| l.starts_with("lease: dev released"))
+            .expect(t);
+        assert!(
+            line.starts_with("lease: dev released by this session at 20")
+                && line.contains(" (hand over to the NUC session); not reclaimed; ")
+                && line.ends_with(
+                    "claim it again with cort wake --role dev --claim --session session-1"
+                ),
+            "{line}"
+        );
+    }
+    assert_eq!(f.events().len(), before, "nothing is written");
+    // The releasing session still can, by asking for the role.
+    assert_eq!(
+        f.wake("session-1", Source::Startup, Some("dev")).lease,
+        Some("claimed")
+    );
+}
+
+#[test]
+fn a_release_with_no_why_counts_as_on_purpose_but_sleep_and_other_sessions_do_not() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("session-1", Source::Startup, None);
+    release(&f, "dev", "session-1", None);
+    assert_eq!(
+        f.wake("session-1", Source::Startup, None).lease,
+        Some("none")
+    );
+    // A different session is not the one that let it go.
+    assert_eq!(
+        f.wake("session-2", Source::Startup, None).lease,
+        Some("claimed")
+    );
+    // A session end's sleep release is undone by the next start, as before.
+    release(&f, "dev", "session-2", Some("sleep"));
+    assert_eq!(
+        f.wake("session-2", Source::Startup, None).lease,
+        Some("claimed")
+    );
+}

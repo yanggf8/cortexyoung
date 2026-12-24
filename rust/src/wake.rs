@@ -2810,6 +2810,13 @@ enum LeaseStep {
     NotClaimed(&'static str),
     /// Read-only `cort wake` when this session already holds the resolved role.
     ReadOnlyHeld(LeaseState),
+    /// #39: this session released the role itself (not by `sleep`), so an automatic wake does not
+    /// take it back; an explicit `--role` still claims.
+    Released {
+        role: String,
+        at: String,
+        why: Option<String>,
+    },
     /// A stale holder is never taken automatically: the brief names it and writes nothing.
     Idle {
         role: String,
@@ -2831,7 +2838,8 @@ impl LeaseStep {
             LeaseStep::Nothing
             | LeaseStep::NotClaimed(_)
             | LeaseStep::ReadOnlyHeld(_)
-            | LeaseStep::Idle { .. } => "none",
+            | LeaseStep::Idle { .. }
+            | LeaseStep::Released { .. } => "none",
         }
     }
 
@@ -3234,6 +3242,11 @@ fn wake(
             }
             (Some(_), None) if no_claim.is_some() => LeaseStep::NotClaimed(no_claim.unwrap_or("")),
             (Some(role), None) => match cast.leases.get(role) {
+                Some(lease) if released_on_purpose(lease, session) => LeaseStep::Released {
+                    role: role.clone(),
+                    at: lease.ended_at.clone().unwrap_or_default(),
+                    why: lease.ended_why.clone(),
+                },
                 Some(lease) if lease.state == LeaseState::Stale && lease.session != session => {
                     LeaseStep::Idle {
                         role: role.clone(),
@@ -3990,6 +4003,16 @@ fn output_meta(path: &str) -> Option<(u64, String)> {
 /// claim a takeover in the brief (`role_store::claim_with` reports only the stale case). A refusal
 /// is a lease line, not a failure; a transport failure is one. `component` is #36 r2's expected
 /// ids from the cast read this brief decided on.
+/// #39: the role's last tenure was this session's and it ended by an explicit release -- not by a
+/// `sleep` at session end (which a restart should undo) and not by a takeover. Such a session meant
+/// to let the role go, so an automatic wake leaves it free.
+fn released_on_purpose(lease: &role::Lease, session: &str) -> bool {
+    lease.state == LeaseState::Released
+        && lease.session == session
+        && !lease.ended_with_sleep
+        && lease.ended_why.as_deref() != Some("taken_over")
+}
+
 fn claim_step(
     ledger: &Ledger,
     root: &Path,
@@ -5100,6 +5123,15 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             } else {
                 String::new()
             }
+        )),
+        LeaseStep::Released { role, at, why } => always.push(format!(
+            "lease: {} released by this session at {}{}; not reclaimed; claim it again with {}",
+            clean(role),
+            local_time(at),
+            why.as_deref()
+                .map(|w| format!(" ({})", clean(w)))
+                .unwrap_or_default(),
+            takeover_command(role, view.session)
         )),
         LeaseStep::Nothing if view.role.is_some() => {
             always.push("lease: none held by this session".to_string())

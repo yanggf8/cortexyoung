@@ -423,6 +423,13 @@ pub struct Lease {
     pub expires_at: Option<String>,
     pub state: LeaseState,
     pub ended_with_sleep: bool,
+    /// A released lease only: when the release (or takeover) that ended it was recorded, ns as a
+    /// decimal string, and its `why` as written (`taken_over` for a takeover). #39 reads them so a
+    /// session that let a role go on purpose does not take it back on its next wake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_why: Option<String>,
     /// `model` and `account` mismatches against the role's profile, for a live lease and only for
     /// the fields the profile names. Shown, never enforced.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -504,6 +511,8 @@ struct LastEnd<'a> {
     claim: &'a RoleEvent,
     last_seen: &'a RoleEvent,
     why: Option<&'a str>,
+    /// The event that ended the tenure: the release, or the claim that took it over.
+    ended_by: &'a RoleEvent,
 }
 
 /// Fold every role event of a project into its cast.
@@ -680,6 +689,7 @@ impl<'a> LeaseMachine<'a> {
                                 claim: h.claim,
                                 last_seen: h.last_seen,
                                 why: Some("taken_over"),
+                                ended_by: event,
                             });
                         }
                     }
@@ -703,6 +713,7 @@ impl<'a> LeaseMachine<'a> {
                             claim: h.claim,
                             last_seen: h.last_seen,
                             why: event.why.as_deref(),
+                            ended_by: event,
                         });
                     }
                 }
@@ -739,6 +750,8 @@ impl<'a> LeaseMachine<'a> {
                     LeaseState::Stale
                 },
                 ended_with_sleep: false,
+                ended_at: None,
+                ended_why: None,
                 drift: if is_live {
                     profile_drift(seen, definition)
                 } else {
@@ -759,6 +772,8 @@ impl<'a> LeaseMachine<'a> {
             expires_at: None,
             state: LeaseState::Released,
             ended_with_sleep: ended.why == Some("sleep"),
+            ended_at: Some(ns(ended.ended_by).to_string()),
+            ended_why: ended.why.map(str::to_string),
             drift: Vec::new(),
         })
     }
