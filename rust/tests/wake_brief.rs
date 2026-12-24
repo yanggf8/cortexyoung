@@ -1176,6 +1176,7 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
         conflict: Vec::new(),
         // The fit test drives the mail part alone: no dispatch call was made (#32 part 2).
         dispatch: cort::zonein::DispatchView::skipped(),
+        squad: cort::zonein::SquadView::skipped(),
     };
     let result = wake::run_with_seed(
         &f.ledger,

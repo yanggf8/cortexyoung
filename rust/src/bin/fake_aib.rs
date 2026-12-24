@@ -26,6 +26,11 @@
 //! invalid or zero uses the default) so a missing partner answers late, never hangs --
 //! proving the two calls overlap, which a delay knob cannot: a sequential
 //! implementation meets any per-call deadline too.
+//!
+//! Linked under the name `claudecat` it answers the one call #38 makes instead,
+//! `fleet whoami --as <host>/<session> --json`: it records its arguments (to `FAKE_CLAUDECAT_ARGFILE`, apart
+//! from the board calls' record), prints `FAKE_CLAUDECAT_JSON=<file>` (unset: `{"known":false}`) and exits with
+//! `FAKE_CLAUDECAT_EXIT` (default 0); any other call is a usage error, exit 2.
 
 use std::io::Write;
 use std::process::Command;
@@ -40,6 +45,14 @@ fn main() {
     if std::env::var_os("FAKE_AIB_CHILD").is_some() {
         std::thread::sleep(SLEEP);
         return;
+    }
+    let called_as = std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if called_as == "claudecat" {
+        return claudecat();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(path) = std::env::var_os("FAKE_AIB_ARGFILE") {
@@ -148,6 +161,38 @@ fn main() {
     }
     let code = knob("EXIT")
         .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    std::process::exit(code);
+}
+
+/// The `claudecat fleet whoami` stand-in (#38).
+fn claudecat() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(path) = std::env::var_os("FAKE_CLAUDECAT_ARGFILE") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(format!("{}\n\n", args.join("\n")).as_bytes());
+        }
+    }
+    let whoami = args.len() == 5
+        && args[0] == "fleet"
+        && args[1] == "whoami"
+        && args[2] == "--as"
+        && args[4] == "--json";
+    if !whoami {
+        std::process::exit(2);
+    }
+    let answer = std::env::var_os("FAKE_CLAUDECAT_JSON")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_else(|| r#"{"known":false}"#.to_string());
+    print!("{answer}");
+    let _ = std::io::stdout().flush();
+    let code = std::env::var("FAKE_CLAUDECAT_EXIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     std::process::exit(code);
 }

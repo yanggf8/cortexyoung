@@ -1236,6 +1236,9 @@ impl Bin {
         let aib_dir = temp.path().join("aib-bin");
         fs::create_dir(&aib_dir).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_aib"), aib_dir.join("aib")).unwrap();
+        // #38: the squad call never reaches the real claudecat either.
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_aib"), aib_dir.join("claudecat"))
+            .unwrap();
         let tmux_dir = temp.path().join("tmux-bin");
         fs::create_dir(&tmux_dir).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_tmux"), tmux_dir.join("tmux")).unwrap();
@@ -1816,4 +1819,72 @@ fn a_bare_directory_auto_read_resolves_through_typed_cells() {
         both_calls("auto1"),
         "both verbs under the registered session's identity"
     );
+}
+
+/// #38: the brief shows claudecat's answer for this tmux session as one line beside the
+/// board, read with the one read-only verb -- and any failure is one line, never a
+/// missing brief.
+#[test]
+fn the_squad_line_shows_claudecats_answer_and_survives_its_failure() {
+    let bin = Bin::new();
+    bin.configure();
+    let answer = bin._temp.path().join("whoami.json");
+    fs::write(
+        &answer,
+        json!({
+            "known": true, "squad": "tools", "is_captain": false,
+            "captain": {"label": "隊長（監督指定）", "host": "NUC11i5", "session": "persona",
+                        "state": null, "basis": null, "quote": null, "by": null},
+            "host_coordinator": null, "steward": null,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let squad_args = bin._temp.path().join("claudecat-args");
+    let run = |extra: &[(&str, &str)]| {
+        let mut env: Vec<(&str, &str)> = vec![
+            ("FAKE_CLAUDECAT_JSON", answer.to_str().unwrap()),
+            ("FAKE_CLAUDECAT_ARGFILE", squad_args.to_str().unwrap()),
+        ];
+        env.extend_from_slice(extra);
+        let payload = json!({
+            "hook_event_name": "SessionStart", "session_id": "s1", "source": "startup",
+            "model": "glm-5.3", "cwd": bin.root,
+        })
+        .to_string();
+        Bin::brief_of(&bin.run_stdin_with(
+            &["hook-wake", "--harness", "claude-code"],
+            &env,
+            &payload,
+            bin.root.clone(),
+        ))
+    };
+    let brief = run(&[]);
+    assert!(
+        brief.contains("\nsquad: tools · 隊長（監督指定） NUC11i5/persona\n"),
+        "{brief}"
+    );
+    let line = brief
+        .lines()
+        .position(|l| l.starts_with("squad: "))
+        .unwrap();
+    let board = brief
+        .lines()
+        .position(|l| l.starts_with("board: "))
+        .unwrap();
+    assert!(
+        line < board,
+        "the squad line leads the board section: {brief}"
+    );
+    let calls = fs::read_to_string(&squad_args).unwrap();
+    assert_eq!(calls, "fleet\nwhoami\n--as\n./cortred\n--json\n\n");
+    // A failing claudecat (no answer, exit 3) is one line, and the board still reads.
+    let broken = bin._temp.path().join("whoami-broken.json");
+    fs::write(&broken, "connection failed").unwrap();
+    let brief = run(&[
+        ("FAKE_CLAUDECAT_JSON", broken.to_str().unwrap()),
+        ("FAKE_CLAUDECAT_EXIT", "3"),
+    ]);
+    assert!(brief.contains("\nsquad: 讀不到 (exit 3)\n"), "{brief}");
+    assert!(brief.lines().any(|l| l.starts_with("board: ")), "{brief}");
 }
