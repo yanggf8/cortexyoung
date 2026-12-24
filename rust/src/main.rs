@@ -583,6 +583,80 @@ fn record_unfinished_reminds() {
     }
 }
 
+/// How long after its process was created `hook-remind` stops waiting for its own writes. The
+/// harness kills the hook at 5 s and discards an answer already written; on NUC11i5 on 2026-12-22
+/// a run was killed in its `usage.db` write with IO full avg10 at 52%, and two others spent 2.8 s
+/// and 1.7 s before `main`. The second left over is for the exit itself under that pressure.
+const REMIND_LEAVE_AFTER: Duration = Duration::from_millis(4_000);
+
+/// Run `hook-remind`'s writes after its answer is out (its usage row, the shown-reminder record,
+/// earlier runs' `unfinished` rows) in a forked child, and wait for the child only until
+/// [`REMIND_LEAVE_AFTER`]: a quick disk finishes inside the wait, so the next prompt sees what this
+/// one wrote, and a stalled disk keeps the child, not the hook. The child leads its own session and
+/// holds none of the harness's pipes. A process with other threads (a fork would copy their locks
+/// mid-use), a failed fork, or another system writes in place, as before.
+#[cfg(target_os = "linux")]
+fn write_after_remind(started: Instant, work: impl FnOnce()) {
+    let threads = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .and_then(|n| n.trim().parse::<u32>().ok())
+        });
+    if threads != Some(1) {
+        return work();
+    }
+    let stay = REMIND_LEAVE_AFTER.saturating_sub(cort::hook_trace::spent(started));
+    // SAFETY: the process has this one thread, so the child's copy holds no lock another thread
+    // took; it runs only this function's code and leaves by `_exit`, never back into `main`.
+    match unsafe { libc::fork() } {
+        -1 => work(),
+        0 => {
+            // SAFETY: plain syscalls on this process's own descriptors and session.
+            unsafe {
+                libc::setsid();
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                if null >= 0 {
+                    for fd in 0..3 {
+                        libc::dup2(null, fd);
+                    }
+                    if null > 2 {
+                        libc::close(null);
+                    }
+                }
+            }
+            #[cfg(debug_assertions)]
+            if let Some(ms) = std::env::var("CORT_TEST_REMIND_HOLD_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            work();
+            // SAFETY: ends the child without running the parent's exit path a second time.
+            unsafe { libc::_exit(0) }
+        }
+        child => {
+            let until = Instant::now() + stay;
+            loop {
+                let mut status = 0;
+                // SAFETY: waits on the child this process just forked, without blocking.
+                let done = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+                if done != 0 || Instant::now() >= until {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_after_remind(_started: Instant, work: impl FnOnce()) {
+    work();
+}
+
 fn render_emit(emit: &Emit) -> String {
     if emit.render_command == Some("usage") && emit.format == Format::Lean {
         usage::render_usage_lean(&emit.payload)
@@ -7609,6 +7683,14 @@ fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .and_then(|ms| started.checked_sub(Duration::from_millis(ms)))
         .unwrap_or(started);
+    // The same for `hook-remind`'s wait on its own writes (`REMIND_LEAVE_AFTER`).
+    #[cfg(debug_assertions)]
+    let started = std::env::var("CORT_TEST_REMIND_SPENT_MS")
+        .ok()
+        .filter(|_| args.first().is_some_and(|a| a == "hook-remind"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(|ms| started.checked_sub(Duration::from_millis(ms)))
+        .unwrap_or(started);
     let claim = Arc::new(AtomicBool::new(false));
     if recall_hook {
         // The process must never hold up a session start, even if stdin or storage stalls.
@@ -7877,20 +7959,23 @@ fn main() {
                     }
                 }
             }
-            cort::hook_trace::phase("usage");
-            finish_record(
-                &usage_ev,
-                "ok",
-                None,
-                if background_quiet { 0 } else { rendered.len() },
-            );
-            cort::hook_trace::phase("after");
-            // Only here: never after an error, and never when the watchdog won the claim
-            // (that case parked above).
-            run_after_output();
+            let bytes_out = if background_quiet { 0 } else { rendered.len() };
             if usage_ev.command == "hook-remind" {
-                record_unfinished_reminds();
-                cort::hook_trace::finish();
+                // Its answer is out; what is left only writes to disk, so it must not be what
+                // the harness waits for (see `write_after_remind`).
+                write_after_remind(started, || {
+                    cort::hook_trace::phase("usage");
+                    finish_record(&usage_ev, "ok", None, bytes_out);
+                    cort::hook_trace::phase("after");
+                    run_after_output();
+                    record_unfinished_reminds();
+                    cort::hook_trace::finish();
+                });
+            } else {
+                finish_record(&usage_ev, "ok", None, bytes_out);
+                // Only here: never after an error, and never when the watchdog won the claim
+                // (that case parked above).
+                run_after_output();
             }
         }
         Err(err) => {

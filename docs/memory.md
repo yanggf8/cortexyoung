@@ -1472,6 +1472,15 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `output`, `usage` or `after` shows only when the run is killed. A timeout notice with no
   `unfinished` row after a later prompt means the run never reached `main`, or a reboot cleared the
   directory.
+- **What `hook-remind` writes after its answer is not what the harness waits for** (Linux). On
+  NUC11i5 on 2026-12-22 a run was killed in `usage` with IO full avg10 at 52%, during another
+  repo's ~950 MB/min debug link, its answer already written and discarded with the run. The
+  `usage` and `after` phases (its row, the shown-reminder record, earlier runs' `unfinished` rows)
+  now run in a forked child that leads its own session with stdio on `/dev/null`; the hook waits
+  for it until 4 s after its process was created (`REMIND_LEAVE_AFTER`), then exits and leaves the
+  child to finish. A quick disk ends inside the wait, so the next prompt sees what this one wrote.
+  A process with other threads, a failed fork, or another system writes in place, as before. Time
+  spent loading the binary before `main` is not something the hook can move.
 
 - **Supervisor AFK.** One fleet-wide record (`supervisor_presence` in the shared database, not
   per project): `cort afk on --quote "<the supervisor's words>" [--until <time>] [--note <text>]`,

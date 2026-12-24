@@ -1648,3 +1648,76 @@ fn an_unwritable_trace_directory_costs_only_the_trace() {
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
     assert_eq!(outcomes(root.path())[0]["hook"], "no_snapshot");
 }
+
+/// A disk that stalls the writes after the answer stalls a child, not the hook: the run is past
+/// its wait (`CORT_TEST_REMIND_SPENT_MS`) and the child's writes are held, yet the answer arrives
+/// at once, the harness's pipes close with it, and the row lands once the child gets to it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_write_after_the_answer_does_not_hold_the_hook() {
+    let root = temp();
+    let repo = git_repo(root.path());
+    let data = root.path().join("data");
+    seed(
+        &data,
+        &repo,
+        now_ns(),
+        vec![overdue_add(now_ns() - 2 * DAY)],
+    );
+    let mut child = command(root.path(), "claude-code")
+        .env("CORT_TEST_REMIND_SPENT_MS", "4000")
+        .env("CORT_TEST_REMIND_HOLD_MS", "3000")
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(payload(&repo, "s1").as_bytes()).unwrap();
+    drop(pipe);
+    let t = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(2_000),
+        "the hook waited for its writes: {:?}",
+        t.elapsed()
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Reboot the NUC"));
+    assert_eq!(
+        rows_so_far(root.path()),
+        0,
+        "the row was written before the answer"
+    );
+    for _ in 0..1_000 {
+        if rows_so_far(root.path()) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(outcomes(root.path())[0]["hook"], "shown");
+    for _ in 0..200 {
+        if traces(root.path()).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        traces(root.path()).is_empty(),
+        "the child finishes the trace"
+    );
+}
+
+/// `hook-remind` rows readable now: none while the database or its table is still being made.
+fn rows_so_far(root: &Path) -> usize {
+    let path = root.join("cache/usage.db");
+    if !path.exists() {
+        return 0;
+    }
+    rusqlite::Connection::open(path)
+        .and_then(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM command_log WHERE command = 'hook-remind'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .map_or(0, |n| n as usize)
+}
