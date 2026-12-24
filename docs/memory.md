@@ -1544,7 +1544,15 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
   holder <session8> on <host> idle since <local time>; not held by this session; take over with cort wake --role <role> --claim --session <id> only on explicit human authorization` and writes
   nothing (a headless or `CORT_WAKE_CLAIM=0` brief omits the takeover clause), because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
-  --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A **headless**
+  --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A post **this session
+  released on purpose** is not taken back automatically either (#39: on NUC11i5 on 2026-12-24 a
+  session released `coordinator` at the supervisor's request and its restart claimed it again):
+  when the role's last tenure was this session's and ended by a release whose `why` is not
+  `sleep` (none counts as on purpose; a takeover does not), the brief says `lease: <role>
+  released by this session at <local time> (<why>); not reclaimed; claim it again with cort wake
+  --role <role> --claim --session <id>` and writes nothing. Any other session claims the free post
+  as before, and a `sleep` release at session end is still undone by the next start. `role who
+  -f json` carries the ended lease's `ended_at` and `ended_why`. A **headless**
   session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
   (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
   lease it already holds on resume and compact. **Dispatch wrappers should set
