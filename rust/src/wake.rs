@@ -4311,6 +4311,24 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
             })).collect::<Vec<_>>(),
         });
     }
+    // The additive `squad` object (#38): claudecat's answer for this session, shown and never
+    // judged. Absent when no call was made.
+    if view.board.squad.outcome != "skipped" {
+        let squad = &view.board.squad;
+        let holder = |h: &Option<crate::zonein::SquadHolder>| {
+            h.as_ref()
+                .map(|h| json!({"label": h.label, "host": h.host, "session": h.session}))
+        };
+        out["squad"] = json!({
+            "outcome": squad.outcome,
+            "reason": squad.reason,
+            "squad": squad.squad,
+            "is_captain": squad.is_captain,
+            "captain": holder(&squad.captain),
+            "host_coordinator": holder(&squad.host_coordinator),
+            "steward": holder(&squad.steward),
+        });
+    }
     if let Some(resolved) = view.resolved_project {
         out["resolved_project"] = json!({
             "root": resolved.root,

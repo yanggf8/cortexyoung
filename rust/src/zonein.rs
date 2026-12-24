@@ -208,6 +208,8 @@ pub struct BoardView {
     pub conflict: Vec<crate::board_identity::BoardConflict>,
     /// The dispatch state beside the mail (#32 part 2): skipped when no call was made.
     pub dispatch: DispatchView,
+    /// This session's squad from claudecat (#38): skipped when no call was made.
+    pub squad: SquadView,
 }
 
 impl BoardView {
@@ -228,6 +230,7 @@ impl BoardView {
             messages: Vec::new(),
             conflict: Vec::new(),
             dispatch: DispatchView::skipped(),
+            squad: SquadView::skipped(),
         }
     }
 
@@ -573,6 +576,12 @@ fn mmdd_hhmm(created_ms: i64) -> String {
 /// `(M new)` count appear only with a stamp (never on the dispatch part: it carries no
 /// new marks, only state).
 pub fn board_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
+    let mut lines: Vec<String> = squad_line(&board.squad).into_iter().collect();
+    lines.extend(mail_lines(board, has_stamp));
+    lines
+}
+
+fn mail_lines(board: &BoardView, has_stamp: bool) -> Vec<String> {
     let mut lines = match board.outcome {
         "skipped" => return vec!["board: skipped".to_string()],
         "conflict" => {
@@ -1170,6 +1179,8 @@ struct ActiveBoard {
     ended: bool,
     pending: Option<Arc<Mutex<BoardSlot>>>,
     dispatch: Option<Arc<Mutex<BoardSlot>>>,
+    /// The squad call (#38), beside the two board calls under the same deadline.
+    squad: Option<Arc<Mutex<BoardSlot>>>,
 }
 
 /// The live board calls' slots, for the `hook-wake` watchdog: both children's, never
@@ -1179,13 +1190,17 @@ static ACTIVE_BOARD_PGID: Mutex<ActiveBoard> = Mutex::new(ActiveBoard {
     ended: false,
     pending: None,
     dispatch: None,
+    squad: None,
 });
 
 /// Called by the `hook-wake` watchdog before it exits the process: both calls' groups.
 pub fn kill_active_board_group() {
     let mut active = locked(&ACTIVE_BOARD_PGID);
     active.ended = true;
-    for slot in [&active.pending, &active.dispatch].into_iter().flatten() {
+    for slot in [&active.pending, &active.dispatch, &active.squad]
+        .into_iter()
+        .flatten()
+    {
         cancel_board(slot);
     }
 }
@@ -1412,7 +1427,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// with the identity it ran under.
 enum BoardAnswer {
     /// A resolved view with no call behind it: an identity conflict, or no usable name.
-    Settled(BoardView),
+    Settled(Box<BoardView>),
     Ran(BoardRun, Vec<String>, &'static str),
 }
 
@@ -1428,11 +1443,12 @@ enum DispatchAnswer {
 /// transcript scan, joined before rendering. It is also the guard: dropping it, on any
 /// path, cancels both calls and kills both groups (#32 part 2 §2).
 pub(crate) struct BoardCall {
-    slots: [Arc<Mutex<BoardSlot>>; 2],
+    slots: [Arc<Mutex<BoardSlot>>; 3],
     started: Instant,
     bound: Duration,
     rx_board: mpsc::Receiver<BoardAnswer>,
     rx_dispatch: mpsc::Receiver<DispatchAnswer>,
+    rx_squad: mpsc::Receiver<SquadAnswer>,
 }
 
 impl BoardCall {
@@ -1451,36 +1467,65 @@ impl BoardCall {
         let bound = board_timeout(configured.as_deref(), time_left);
         let slot_board = Arc::new(Mutex::new(BoardSlot::default()));
         let slot_dispatch = Arc::new(Mutex::new(BoardSlot::default()));
+        let slot_squad = Arc::new(Mutex::new(BoardSlot::default()));
         {
             let mut active = locked(&ACTIVE_BOARD_PGID);
             let ended = active.ended;
             locked(&slot_board).cancelled = ended;
             locked(&slot_dispatch).cancelled = ended;
+            locked(&slot_squad).cancelled = ended;
             active.pending = Some(Arc::clone(&slot_board));
             active.dispatch = Some(Arc::clone(&slot_dispatch));
+            active.squad = Some(Arc::clone(&slot_squad));
         }
         let (tx_board, rx_board) = mpsc::channel();
         let (tx_dispatch, rx_dispatch) = mpsc::channel();
+        let (tx_squad, rx_squad) = mpsc::channel();
         if let Some(bound) = bound {
             let theirs_board = Arc::clone(&slot_board);
             let theirs_dispatch = Arc::clone(&slot_dispatch);
+            let theirs_squad = Arc::clone(&slot_squad);
             std::thread::spawn(move || {
                 let inputs = crate::board_identity::live_inputs(project_id.as_deref());
+                // #38: the squad call needs only the tmux session, so it starts before the
+                // board identity is settled and never waits on it.
+                let squad_session = inputs
+                    .tmux_target
+                    .as_deref()
+                    .and_then(|target| target.split(':').next())
+                    .filter(|session| !session.is_empty())
+                    .map(str::to_string);
+                match squad_session {
+                    Some(session) => {
+                        let deadline = started + bound;
+                        std::thread::spawn(move || {
+                            let run = run_board_until(
+                                &mut squad_command(&session),
+                                &theirs_squad,
+                                deadline,
+                            );
+                            let _ = tx_squad.send(SquadAnswer::Ran(run));
+                        });
+                    }
+                    None => {
+                        let _ = tx_squad.send(SquadAnswer::NoSession);
+                    }
+                }
                 match crate::board_identity::resolve(&inputs) {
                     crate::board_identity::Identity::Conflict(candidates) => {
                         let _ = tx_dispatch.send(DispatchAnswer::None);
-                        let _ = tx_board.send(BoardAnswer::Settled(BoardView {
+                        let _ = tx_board.send(BoardAnswer::Settled(Box::new(BoardView {
                             outcome: "conflict",
                             conflict: candidates,
                             ..BoardView::skipped()
-                        }));
+                        })));
                     }
                     crate::board_identity::Identity::NoName => {
                         let _ = tx_dispatch.send(DispatchAnswer::None);
-                        let _ = tx_board.send(BoardAnswer::Settled(BoardView {
+                        let _ = tx_board.send(BoardAnswer::Settled(Box::new(BoardView {
                             outcome: "no_name",
                             ..BoardView::skipped()
-                        }));
+                        })));
                     }
                     crate::board_identity::Identity::Names { names, basis } => {
                         let deadline = started + bound;
@@ -1516,13 +1561,17 @@ impl BoardCall {
                 BoardRun::without_output(BoardEnd::TimedOut),
                 Vec::new(),
             ));
+            let _ = tx_squad.send(SquadAnswer::Ran(BoardRun::without_output(
+                BoardEnd::TimedOut,
+            )));
         }
         BoardCall {
-            slots: [slot_board, slot_dispatch],
+            slots: [slot_board, slot_dispatch, slot_squad],
             started,
             bound: bound.unwrap_or_default(),
             rx_board,
             rx_dispatch,
+            rx_squad,
         }
     }
 
@@ -1555,12 +1604,25 @@ impl BoardCall {
             }
         };
         let mut board = match board {
-            BoardAnswer::Settled(view) => view,
+            BoardAnswer::Settled(view) => *view,
             BoardAnswer::Ran(run, names, basis) => board_view(&run, stamp_ns, &names, basis),
         };
         if let DispatchAnswer::Ran(run, names) = dispatch {
             board.dispatch = dispatch_view(&run, &names);
         }
+        // The squad answer waits the same deadline; a late one is its own `timeout`, never
+        // a reason to drop the board's lines (#38).
+        board.squad = match self
+            .rx_squad
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(SquadAnswer::Ran(run)) => squad_view(&run),
+            Ok(SquadAnswer::NoSession) => SquadView::unreadable("no tmux session"),
+            Err(_) => {
+                self.cancel_both();
+                SquadView::unreadable("timeout")
+            }
+        };
         board
     }
 
@@ -1569,6 +1631,7 @@ impl BoardCall {
     fn cancel_both(&self) {
         cancel_board(&self.slots[0]);
         cancel_board(&self.slots[1]);
+        cancel_board(&self.slots[2]);
     }
 }
 
@@ -1576,6 +1639,7 @@ impl Drop for BoardCall {
     fn drop(&mut self) {
         cancel_board(&self.slots[0]);
         cancel_board(&self.slots[1]);
+        cancel_board(&self.slots[2]);
     }
 }
 
@@ -1705,6 +1769,7 @@ pub fn board_view(
         // The pending call's view carries no dispatch part; the live caller ([`
         // BoardCall::join`], #32 part 2 §2) assigns the dispatch call's beside it.
         dispatch: DispatchView::skipped(),
+        squad: SquadView::skipped(),
     }
 }
 
@@ -2291,9 +2356,198 @@ fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome
     }
 }
 
+/// What the squad thread sends back (#38): the finished `claudecat fleet whoami` run, or no
+/// call at all because this run is in no tmux session and so has no name to ask about.
+enum SquadAnswer {
+    NoSession,
+    Ran(BoardRun),
+}
+
+/// The squad call (#38, claudecat #47): `claudecat fleet whoami --as ./<tmux session> --json`
+/// -- read-only. Squads, captains, a host's coordinator and the steward are claudecat's to
+/// decide; cort only shows what it answers and keeps no role meaning of its own.
+fn squad_command(session: &str) -> Command {
+    let mut command = Command::new("claudecat");
+    command.args(["fleet", "whoami", "--as", &format!("./{session}"), "--json"]);
+    command
+}
+
+/// One role holder as `fleet whoami` names it: a label (claudecat's words, such as
+/// `隊長（監督指定）`) and where it sits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SquadHolder {
+    pub label: Option<String>,
+    pub host: Option<String>,
+    pub session: Option<String>,
+}
+
+/// This session's squad as claudecat answered it (#38). `outcome`: `skipped` (no call),
+/// `ok`, `unknown` (claudecat has no row for this session) or `unreadable` (`reason` says why).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SquadView {
+    pub outcome: &'static str,
+    pub reason: Option<String>,
+    pub squad: Option<String>,
+    pub is_captain: bool,
+    pub captain: Option<SquadHolder>,
+    pub host_coordinator: Option<SquadHolder>,
+    pub steward: Option<SquadHolder>,
+}
+
+impl SquadView {
+    pub fn skipped() -> SquadView {
+        SquadView {
+            outcome: "skipped",
+            reason: None,
+            squad: None,
+            is_captain: false,
+            captain: None,
+            host_coordinator: None,
+            steward: None,
+        }
+    }
+
+    pub fn unreadable(reason: &str) -> SquadView {
+        SquadView {
+            outcome: "unreadable",
+            reason: Some(reason.to_string()),
+            ..SquadView::skipped()
+        }
+    }
+}
+
+fn holder(value: Option<&Value>) -> Option<SquadHolder> {
+    let text = |object: &Value, key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    match value? {
+        Value::Object(_) => {
+            let object = value?;
+            let holder = SquadHolder {
+                label: text(object, "label"),
+                host: text(object, "host"),
+                session: text(object, "session"),
+            };
+            (holder != SquadHolder::default()).then_some(holder)
+        }
+        Value::String(label) if !label.trim().is_empty() => Some(SquadHolder {
+            label: Some(label.clone()),
+            ..SquadHolder::default()
+        }),
+        _ => None,
+    }
+}
+
+/// Read one finished `fleet whoami` run. Every failure is one `unreadable` view: the squad
+/// line must never hold up or break the brief.
+pub fn squad_view(run: &BoardRun) -> SquadView {
+    let code = match run.end {
+        BoardEnd::Exited(code) => code,
+        BoardEnd::NoAib => return SquadView::unreadable("claudecat missing"),
+        BoardEnd::TimedOut | BoardEnd::Cancelled => return SquadView::unreadable("timeout"),
+    };
+    // claudecat answers a session it has no row for with its full JSON and exit 1 (read
+    // 2026-12-24 on i514400RTX4060Ti), so an answer that carries `known` is read whatever the
+    // exit code; only a run with no such answer falls back to the code.
+    let answer = (!run.overflowed)
+        .then(|| serde_json::from_slice::<Value>(&run.stdout).ok())
+        .flatten()
+        .filter(|v| v.get("known").is_some_and(Value::is_boolean));
+    let Some(answer) = answer else {
+        return SquadView::unreadable(&if code == 0 {
+            "bad answer".to_string()
+        } else {
+            format!("exit {code}")
+        });
+    };
+    if answer.get("known").and_then(Value::as_bool) != Some(true) {
+        return SquadView {
+            outcome: "unknown",
+            ..SquadView::skipped()
+        };
+    }
+    SquadView {
+        outcome: "ok",
+        reason: None,
+        squad: answer
+            .get("squad")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        is_captain: answer.get("is_captain").and_then(Value::as_bool) == Some(true),
+        captain: holder(answer.get("captain")),
+        host_coordinator: holder(answer.get("host_coordinator")),
+        steward: holder(answer.get("steward")),
+    }
+}
+
+fn holder_text(holder: &SquadHolder, default_label: &str) -> String {
+    let place = match (&holder.host, &holder.session) {
+        (Some(host), Some(session)) => format!(
+            " {}/{}",
+            crate::wake::clean(host),
+            crate::wake::clean(session)
+        ),
+        (Some(host), None) => format!(" {}", crate::wake::clean(host)),
+        (None, Some(session)) => format!(" {}", crate::wake::clean(session)),
+        (None, None) => String::new(),
+    };
+    format!(
+        "{}{place}",
+        crate::wake::clean(holder.label.as_deref().unwrap_or(default_label))
+    )
+}
+
+/// The squad line (#38): `squad: tools · 隊長（監督指定） NUC11i5/persona` (the captain's own
+/// session adds ` (this session)`), then the host's coordinator and the steward when claudecat
+/// names them. A session claudecat knows with no squad reads `squad: none`; one it has no row
+/// for `squad: none (not registered in claudecat)`; any failure `squad: 讀不到 (<reason>)`,
+/// never a missing line. No call, no line.
+pub fn squad_line(view: &SquadView) -> Option<String> {
+    match view.outcome {
+        "skipped" => None,
+        "unknown" => Some("squad: none (not registered in claudecat)".to_string()),
+        "ok" => {
+            let mut parts = vec![view
+                .squad
+                .as_deref()
+                .map_or_else(|| "none".to_string(), crate::wake::clean)];
+            if let Some(captain) = &view.captain {
+                let mut text = holder_text(captain, "隊長");
+                if view.is_captain {
+                    text.push_str(" (this session)");
+                }
+                parts.push(text);
+            }
+            if let Some(coordinator) = &view.host_coordinator {
+                parts.push(holder_text(coordinator, "同機協調員"));
+            }
+            if let Some(steward) = &view.steward {
+                parts.push(holder_text(steward, "總管"));
+            }
+            Some(format!("squad: {}", parts.join(" · ")))
+        }
+        _ => Some(format!(
+            "squad: 讀不到 ({})",
+            crate::wake::clean(view.reason.as_deref().unwrap_or("unknown"))
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A squad answer already in: these tests are about the two board calls.
+    fn no_squad() -> mpsc::Receiver<SquadAnswer> {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(SquadAnswer::NoSession);
+        rx
+    }
 
     #[test]
     fn board_join_uses_the_calls_resolved_bound() {
@@ -2303,11 +2557,13 @@ mod tests {
             slots: [
                 Arc::new(Mutex::new(BoardSlot::default())),
                 Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
             ],
             started: Instant::now() - Duration::from_secs(6),
             bound: Duration::from_secs(7),
             rx_board,
             rx_dispatch,
+            rx_squad: no_squad(),
         };
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
@@ -2349,11 +2605,13 @@ mod tests {
             slots: [
                 Arc::new(Mutex::new(BoardSlot::default())),
                 Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
             ],
             started: Instant::now() - Duration::from_secs(60),
             bound: Duration::from_millis(30),
             rx_board,
             rx_dispatch,
+            rx_squad: no_squad(),
         };
         tx_board
             .send(BoardAnswer::Ran(
@@ -2383,11 +2641,13 @@ mod tests {
             slots: [
                 Arc::new(Mutex::new(BoardSlot::default())),
                 Arc::new(Mutex::new(BoardSlot::default())),
+                Arc::new(Mutex::new(BoardSlot::default())),
             ],
             started: Instant::now() - Duration::from_secs(60),
             bound: Duration::from_millis(30),
             rx_board,
             rx_dispatch,
+            rx_squad: no_squad(),
         };
         tx_dispatch
             .send(DispatchAnswer::Ran(
@@ -2476,6 +2736,92 @@ mod tests {
         assert_eq!(
             scan_transcript_bound(Some("  "), Instant::now(), Duration::from_secs(5)),
             ScanInput::no_path()
+        );
+    }
+}
+
+#[cfg(test)]
+mod squad_tests {
+    use super::*;
+
+    fn ran(code: i32, out: &str) -> BoardRun {
+        BoardRun {
+            end: BoardEnd::Exited(code),
+            stdout: out.as_bytes().to_vec(),
+            overflowed: false,
+        }
+    }
+
+    fn line(run: &BoardRun) -> Option<String> {
+        squad_line(&squad_view(run))
+    }
+
+    #[test]
+    fn a_known_session_names_its_squad_and_each_holder_claudecat_gives() {
+        let answer = r#"{"known":true,"squad":"tools","is_captain":true,
+            "captain":{"label":"隊長（監督指定）","host":"NUC11i5","session":"persona"},
+            "host_coordinator":{"label":"同機協調員","host":"NUC11i5","session":"bsrnuc"},
+            "steward":"總管 cortred"}"#;
+        assert_eq!(
+            line(&ran(0, answer)).unwrap(),
+            "squad: tools · 隊長（監督指定） NUC11i5/persona (this session) · 同機協調員 NUC11i5/bsrnuc · 總管 cortred"
+        );
+        assert_eq!(
+            line(&ran(0, r#"{"known":true,"squad":null,"captain":null}"#)).unwrap(),
+            "squad: none"
+        );
+        // A holder claudecat leaves unlabelled gets the role's own word.
+        assert_eq!(
+            line(&ran(
+                0,
+                r#"{"known":true,"squad":"bsr","captain":{"host":"gpu","session":"bsrgpu"}}"#
+            ))
+            .unwrap(),
+            "squad: bsr · 隊長 gpu/bsrgpu"
+        );
+    }
+
+    #[test]
+    fn an_unknown_session_and_every_failure_are_one_line() {
+        // claudecat exits 1 for a session it does not know, with its JSON on stdout.
+        for code in [0, 1] {
+            assert_eq!(
+                line(&ran(code, r#"{"known":false,"squad":null}"#)).unwrap(),
+                "squad: none (not registered in claudecat)"
+            );
+        }
+        for (run, reason) in [
+            (ran(2, ""), "exit 2"),
+            (ran(0, "not json"), "bad answer"),
+            (ran(0, "[]"), "bad answer"),
+            (
+                BoardRun::without_output(BoardEnd::NoAib),
+                "claudecat missing",
+            ),
+            (BoardRun::without_output(BoardEnd::TimedOut), "timeout"),
+            (BoardRun::without_output(BoardEnd::Cancelled), "timeout"),
+        ] {
+            assert_eq!(line(&run).unwrap(), format!("squad: 讀不到 ({reason})"));
+        }
+        let mut overflowed = ran(0, r#"{"known":true}"#);
+        overflowed.overflowed = true;
+        assert_eq!(line(&overflowed).unwrap(), "squad: 讀不到 (bad answer)");
+        assert_eq!(squad_line(&SquadView::skipped()), None, "no call, no line");
+    }
+
+    #[test]
+    fn the_squad_line_leads_every_board_form() {
+        let mut board = BoardView {
+            outcome: "no_name",
+            ..BoardView::skipped()
+        };
+        board.squad = SquadView::unreadable("no tmux session");
+        assert_eq!(
+            board_lines(&board, false),
+            vec![
+                "squad: 讀不到 (no tmux session)".to_string(),
+                "board: not read, no usable board name; set AIB_NAME".to_string(),
+            ]
         );
     }
 }

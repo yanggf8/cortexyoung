@@ -231,6 +231,7 @@ fn plain_view(
         messages,
         conflict: Vec::new(),
         dispatch: DispatchView::skipped(),
+        squad: cort::zonein::SquadView::skipped(),
     }
 }
 
