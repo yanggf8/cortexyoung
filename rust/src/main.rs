@@ -587,6 +587,7 @@ fn record_unfinished_reminds() {
 /// harness kills the hook at 5 s and discards an answer already written; on NUC11i5 on 2026-12-22
 /// a run was killed in its `usage.db` write with IO full avg10 at 52%, and two others spent 2.8 s
 /// and 1.7 s before `main`. The second left over is for the exit itself under that pressure.
+#[cfg(target_os = "linux")]
 const REMIND_LEAVE_AFTER: Duration = Duration::from_millis(4_000);
 
 /// Run `hook-remind`'s writes after its answer is out (its usage row, the shown-reminder record,
