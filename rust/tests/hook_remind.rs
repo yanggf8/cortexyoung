@@ -1706,6 +1706,7 @@ fn a_stalled_write_after_the_answer_does_not_hold_the_hook() {
 }
 
 /// `hook-remind` rows readable now: none while the database or its table is still being made.
+#[cfg(target_os = "linux")]
 fn rows_so_far(root: &Path) -> usize {
     let path = root.join("cache/usage.db");
     if !path.exists() {
