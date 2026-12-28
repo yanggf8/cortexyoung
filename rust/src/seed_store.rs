@@ -240,19 +240,52 @@ pub fn read_ended_marker(base: &Path, session: &str) -> Option<crate::handoff::E
     serde_json::from_slice(&fs::read(&path).ok()?).ok()
 }
 
-/// Every ended marker under `base` (undecodable entries skipped), oldest ended first.
+/// The largest marker read: far above a full handover, so only a damaged file is refused.
+const MAX_MARKER_BYTES: u64 = 256 * 1024;
+
+/// Every usable ended marker under `base`, oldest ended first. Only a file named for the
+/// session it holds counts, so a temporary file, a copy or a damaged one is never re-sent.
 pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
+    if fs::symlink_metadata(ended_dir(base)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(ended_dir(base)) else {
         return Vec::new();
     };
     let mut markers: Vec<crate::handoff::EndedMarker> = entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|entry| fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|t| t.is_file())
+                && entry.metadata().is_ok_and(|m| m.len() <= MAX_MARKER_BYTES)
+        })
+        .filter_map(|entry| {
+            let marker: crate::handoff::EndedMarker =
+                serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+            (entry.path() == ended_path(base, &marker.session)).then_some(marker)
+        })
         .collect();
     markers.sort_by_key(|marker| marker.ended_at_ns);
     markers
+}
+
+/// Whether the session has a local seed file at all, readable or not.
+pub fn seed_file_exists(base: &Path, session: &str) -> bool {
+    fs::symlink_metadata(seed_path(base, session)).is_ok()
+}
+
+/// Rewrite the session's local seed only when its bytes are still `expected`.
+pub fn replace_seed_if_unchanged(base: &Path, session: &str, expected: &[u8], seed: &Seed) {
+    if read_seed(base, session).is_some_and(|(_, bytes)| bytes == expected) {
+        let _ = write_seed_capped(base, session, seed);
+    }
+}
+
+/// Remove the session's ended marker only while it still names `event_id`: a session that
+/// resumed and ended again meanwhile has a newer one.
+pub fn remove_ended_marker_of(base: &Path, session: &str, event_id: &str) -> bool {
+    read_ended_marker(base, session).is_some_and(|marker| marker.event_id == event_id)
+        && remove_ended_marker(base, session)
 }
 
 /// Remove the session's ended marker. Returns whether it removed.

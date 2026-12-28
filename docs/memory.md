@@ -1330,8 +1330,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   `hook-sleep` hands the note over at session end (§2.3 of the zoneout design, reshaped by #41 D):
   the `next`, `promised` and `waiting` texts (`doing` only when the note has nothing else), each
   with its field prefix, become `unhandled` sleep items carrying `origin: note`, after the snap
-  items and before the seed items (each carrying `origin: seed`), deduped by text under the same
-  20-item cap, in the session's ONE sleep whatever the role; a session that already slept hands
+  items and before the seed items (each carrying `origin: seed`), deduped by text under one 60-item cap, in the session's ONE sleep whatever the role; a session that already slept hands
   the note over whole again -- its own earlier sleep's `origin` items are superseded in the fold,
   and an `origin` item whose identical text of this session was dropped, or adopted by another
   session, is left out -- so the earlier texts never pile up open. A sleep is written whenever there are note
@@ -1626,7 +1625,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   older than 7 days (`handoff: N open items older than 7 days; run cort handoff list`). The un-slept sessions are read by place alone (#41 B: same seat AND same
   pane, both present; never by lease — liveness is not inferred from leases, and no heartbeat
   writes exist for it). A same-place un-slept session is read as ended: one line `handoff: <s8>
-  ended without a sleep (last wrote <local time>); run every probe:`, its still-open snap items
+  ended without a sleep (last wrote <local time>); run every probe:` (at most 3 sessions, then a count), its still-open snap items
   adoptable beneath it, and its note and seed as read-only lines (no ids, never adoptable, at
   most 8 with the same count line). Every other un-slept session with activity in the last
   7 days is one line — `not closed: <seat or host> <s8>, last wrote <time>: next: <text>` (the
@@ -1701,9 +1700,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   without a new note hands its still-open note texts over again; only `cort zoneout --clear` ends
   them. A re-end with nothing to hand over but still-open `origin` items writes an empty sleep so
   the fold supersedes them (#41 D:
-  only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
-  are). The sleep holds at most 20 items; the number left out goes into the sleep's `why`
-  (`<n> items left out: cap 20`) and into the usage row. The marker and the local seed file
+  only a `full` sleep supersedes every origin, a manual `cort sleep` closes no note, and only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
+  are). An earlier background item is handed over again until the transcript shows it ended. The sleep holds at most 60 items (`cort snap`/`cort sleep` still take 20); the number left out goes into the sleep's `why`
+  (`<n> items left out: cap 60`) and into the usage row. The marker and the local seed file
   are removed only when the sleep is confirmed stored, or when the successful read showed
   there was nothing to hand over; a failed, unknown or timed-out write keeps both, and the
   next non-headless `hook-wake` on that machine for the same project re-sends the sleep as
@@ -1711,11 +1710,16 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   file (the marker of the session that is starting is deleted instead, and its seed file
   stays live) — the statements go in front of the reads in the wake's own pipeline, so there
   is no extra round trip, a failing statement never breaks the brief, and the brief this
-  pipeline builds already shows the re-sent items. The re-sent event carries `resent: true`: it was
-  built without reading the database, so the fold keeps the session's snap items open beside it
-  (their own ids), hands over a note that only the database held, and lets it supersede only older
-  items of an origin it carries itself. With a marker but no seed file nothing is re-sent, and the
-  session shows as un-slept. A dispatched run writes no marker and no
+  pipeline builds already shows the re-sent items. Once the hook has read the database, the marker holds the finished sleep
+  (`handover: "full"`) and exactly that is sent again. A marker left before that point is rebuilt from
+  the seed file as `handover: "local"`: the fold keeps the session's snap items open beside it (their
+  own ids), hands over the note and background items that only the database held (ids of the seed
+  event; not a note cleared locally, `note_cleared`), and lets it supersede only an origin it carries.
+  With neither a finished sleep nor a seed file nothing is re-sent, and the session shows as un-slept.
+  A marker younger than 6 s is skipped, because its hook may still be running; one that would not read
+  back as a sound sleep is never sent; and a marker is removed only while it names the event that was
+  stored. An older cort reads a `local` sleep as an ordinary one, so it does not list that session's
+  snap items until it is updated. A dispatched run writes no marker and no
   handoff row, but still releases the leases it holds and removes the local seed file. The
   sleep and the release of every lease the session holds (`why: "sleep"`) go out in one
   checked pipeline (reporting `partial` when a sleep landed and a release did not). With no

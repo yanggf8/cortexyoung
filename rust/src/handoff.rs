@@ -11,6 +11,10 @@ use std::collections::HashMap;
 pub const MAX_ITEM_TEXT: usize = 300;
 /// Items per one snap or sleep.
 pub const MAX_ITEMS: usize = 20;
+/// Items the sleep `hook-sleep` writes by itself may carry: a full snap, a full note and the
+/// session's open background work. Wider than [`MAX_ITEMS`], which bounds what a person or an
+/// agent types, because what is cut here is lost (#41 A).
+pub const MAX_HANDOVER_ITEMS: usize = 60;
 /// The role a snap/sleep/seed event carries when the session holds no lease (#41): the
 /// event's `role` field is never omitted, because an older cort's `check_event` refuses a
 /// snap/sleep/seed without one and the whole project's handoff read then fails. The
@@ -22,6 +26,8 @@ pub const NO_ROLE: &str = "(none)";
 pub const BRIEF_ITEMS_MAX_AGE_NS: i128 = 7 * 24 * 60 * 60 * 1_000_000_000;
 /// How many adoption items a new session's brief lists; the rest is a count line (#41).
 pub const MAX_BRIEF_ITEMS: usize = 8;
+/// How many un-slept sessions of each kind (ended here, not closed elsewhere) a brief details.
+pub const MAX_SESSION_LINES: usize = 3;
 /// `--why` bound, bytes.
 pub const MAX_WHY: usize = 200;
 /// `--probe` bound, bytes: a probe is one shell command, stored only (the wake tickets run it).
@@ -163,11 +169,16 @@ pub struct HandoffEvent {
     /// The tmux pane the event was written in (`%` + digits, `$TMUX_PANE`, #41 B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<String>,
-    /// `true` only on a sleep a later `hook-wake` rebuilt from an ended marker (#41 A). It
-    /// was built without reading the database, so the fold never lets it close what only the
-    /// database holds: the session's un-slept snap items, and a note the local file lacked.
+    /// How an automatic sleep was built (#41): [`HANDOVER_FULL`] when `hook-sleep` had read the
+    /// database, so its items are the session's whole handover; [`HANDOVER_LOCAL`] when a later
+    /// `hook-wake` rebuilt it from an ended marker and the seed file alone. Absent on a manual
+    /// `cort sleep` and on every old row, which say nothing about the note or the seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resent: Option<bool>,
+    pub handover: Option<String>,
+    /// On a [`HANDOVER_LOCAL`] sleep: the note was explicitly cleared, so the database's copy
+    /// must not come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_cleared: Option<bool>,
 }
 
 /// A known kind carries the fields its fold needs. A row without them is an error like any
@@ -281,7 +292,8 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
         harness: text("harness"),
         seat: text("seat"),
         pane: text("pane"),
-        resent: None,
+        handover: None,
+        note_cleared: None,
     })
 }
 
@@ -355,12 +367,21 @@ pub struct EndedMarker {
     /// The sleep event's id: the re-send uses exactly this id, so an unknown write that did
     /// land is not duplicated.
     pub event_id: String,
+    /// The finished sleep, once `hook-sleep` had read the database and built it: a re-send
+    /// replays it as it is. Absent when the hook got no further than the read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<HandoffEvent>,
 }
 
 /// `HandoffItem::origin` of a text taken from the session's note.
 pub const ORIGIN_NOTE: &str = "note";
 /// `HandoffItem::origin` of an item taken from the session's seed.
 pub const ORIGIN_SEED: &str = "seed";
+
+/// `HandoffEvent::handover`: built with the database read.
+pub const HANDOVER_FULL: &str = "full";
+/// `HandoffEvent::handover`: rebuilt from local files alone.
+pub const HANDOVER_LOCAL: &str = "local";
 
 /// Whether an item is settled for its own session's next sleep: dropped, or adopted by
 /// another session. A session that took its own item back after a resume still has it to do.
@@ -369,6 +390,14 @@ pub fn closed_for_handover(item: &FoldedItem) -> bool {
         ItemState::Dropped => true,
         ItemState::Adopted => item.adopted_by.as_deref() != Some(item.session.as_str()),
         _ => false,
+    }
+}
+
+/// An item id in its event's own order: `x:2` before `x:10`.
+fn id_order(id: &str) -> (&str, usize) {
+    match id.rsplit_once(':') {
+        Some((event, index)) => (event, index.parse().unwrap_or(usize::MAX)),
+        None => (id, 0),
     }
 }
 
@@ -526,8 +555,8 @@ pub struct SessionState {
     /// The host of its newest event that names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The session's last known place (#41): the seat and pane of its newest event that
-    /// carries one, whatever kind it was. `None` outside tmux or on every old row.
+    /// The place of the session's newest event (#41), whatever kind it was: `None` when that
+    /// event was written outside tmux, and on every old row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -574,6 +603,19 @@ pub struct EndedSession {
     pub seed_items: Vec<SeedDbItem>,
 }
 
+impl EndedSession {
+    /// The note's lines, then the seed's: what a brief shows without ids.
+    pub fn read_only_texts(&self) -> Vec<String> {
+        let mut texts = self
+            .note
+            .as_ref()
+            .map(|note| note.texts())
+            .unwrap_or_default();
+        texts.extend(self.seed_items.iter().map(|item| item.text.clone()));
+        texts
+    }
+}
+
 /// An un-slept session somewhere else, read-only (#41 C): one line naming where it is and
 /// when it last wrote, and one text of what it is on. To take its work over a reader adopts
 /// explicitly -- its snap items are never offered as adoptable.
@@ -617,7 +659,7 @@ impl ProjectAdoption {
     /// rendering share this order.
     pub fn shown_items(&self) -> Vec<&FoldedItem> {
         let mut out: Vec<&FoldedItem> = self.items.iter().take(MAX_BRIEF_ITEMS).collect();
-        for ended in &self.ended {
+        for ended in self.ended.iter().take(MAX_SESSION_LINES) {
             out.extend(ended.items.iter());
         }
         out
@@ -629,10 +671,10 @@ impl ProjectAdoption {
 fn unslept_has_handover(state: &SessionState, handoffs: &Handoffs) -> bool {
     let open_snap = state.last_snap.as_ref().is_some_and(|snap| {
         snap.items.iter().any(|item| {
-            handoffs.items.iter().any(|folded| {
-                folded.id == item.id
-                    && !matches!(folded.state, ItemState::Adopted | ItemState::Dropped)
-            })
+            handoffs
+                .items
+                .iter()
+                .any(|folded| folded.id == item.id && folded.state == ItemState::Open)
         })
     });
     open_snap || state.seed.is_some()
@@ -674,7 +716,7 @@ pub fn project_adoption(
         same_seat(b)
             .cmp(&same_seat(a))
             .then_with(|| ns(&b.recorded_at).cmp(&ns(&a.recorded_at)))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| id_order(&a.id).cmp(&id_order(&b.id)))
     });
 
     let mut ended: Vec<EndedSession> = Vec::new();
@@ -684,7 +726,8 @@ pub fn project_adoption(
     let mut unslept: Vec<&SessionState> = handoffs
         .sessions
         .iter()
-        .filter(|s| s.session != current_session && !s.slept)
+        // A sleep clears the seed, so a seed beside `slept` is work written after a resume.
+        .filter(|s| s.session != current_session && (!s.slept || s.seed.is_some()))
         .filter(|s| now_ns.saturating_sub(ns(&s.last_activity)) <= BRIEF_ITEMS_MAX_AGE_NS)
         .filter(|s| unslept_has_handover(s, handoffs))
         .collect();
@@ -871,18 +914,13 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                     if ns(&event.recorded_at) > ns(&a.last_activity) {
                         a.last_activity = event.recorded_at.clone();
                     }
-                    // The newest place wins: the events are in `(recorded_at, id)` order, so
-                    // a later event's seat/pane replaces an earlier one's, kind
-                    // notwithstanding.
+                    // The newest event's place, whole: a seat from one event and a pane from
+                    // another would name a place the session never was in.
                     if event.host.is_some() {
                         a.host = event.host.clone();
                     }
-                    if event.seat.is_some() {
-                        a.seat = event.seat.clone();
-                    }
-                    if event.pane.is_some() {
-                        a.pane = event.pane.clone();
-                    }
+                    a.seat = event.seat.clone();
+                    a.pane = event.pane.clone();
                     a.events.push(event.clone());
                 } else {
                     // A snap or sleep without a session cannot be placed; parse_event refuses
@@ -904,8 +942,12 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         item: HandoffItem,
         from_sleep: bool,
         seat: Option<String>,
+        /// The event that made it an item, which its id does not always name.
+        producer: String,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
+    // Per local-only sleep: the origins of the items the fold hands over beside it.
+    let mut local_origins: HashMap<String, Vec<String>> = HashMap::new();
     let mut sessions: Vec<SessionState> = Vec::new();
     for (session, a) in &acc {
         let mut effective: Option<EffectiveSnap> = None;
@@ -943,15 +985,17 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                 snapped = true;
                 effective = Some(next_effective(effective.take(), event));
             } else {
-                if event.resent == Some(true) {
-                    // Rebuilt without the database (#41 A): the snap items stay open under
-                    // their own ids, and a database-only note is handed over as items of the
-                    // seed event that carried it.
-                    let own = event.items.as_deref().unwrap_or_default();
+                let own = event.items.as_deref().unwrap_or_default();
+                let mut kept: Vec<String> = Vec::new();
+                if event.handover.as_deref() == Some(HANDOVER_LOCAL) {
+                    // Rebuilt without the database (#41 A): what only the database holds is
+                    // handed over beside it. The snap items stay open under their own ids; the
+                    // note and the background items become items of the seed event.
                     if let Some(snap) = effective.as_ref() {
                         for source in &snap.items {
                             let mut item = source.item.clone();
                             item.status = None;
+                            kept.push(item.text.clone());
                             candidates.push(Candidate {
                                 id: item_id(&source.event, source.index),
                                 role: snap.event.role.clone().unwrap_or_default(),
@@ -961,33 +1005,51 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                                 item,
                                 from_sleep: true,
                                 seat: snap.event.seat.clone(),
+                                producer: source.event.clone(),
                             });
                         }
                     }
-                    if !own.iter().any(|i| i.origin.as_deref() == Some(ORIGIN_NOTE)) {
-                        if let Some((seed, note)) = current_seed
+                    if let Some(seed) = &current_seed {
+                        let has_note = event.note_cleared == Some(true)
+                            || own.iter().any(|i| i.origin.as_deref() == Some(ORIGIN_NOTE));
+                        let note = seed
+                            .note
                             .as_ref()
-                            .and_then(|seed| seed.note.as_ref().map(|note| (seed, note)))
-                        {
-                            for (index, text) in note.handover_texts().into_iter().enumerate() {
-                                candidates.push(Candidate {
-                                    id: item_id(&seed.event, index),
-                                    role: seed.role.clone(),
-                                    session: session.clone(),
-                                    host: event.host.clone(),
-                                    at: event.recorded_at.clone(),
-                                    item: HandoffItem {
-                                        text,
-                                        probe: None,
-                                        until: None,
-                                        status: None,
-                                        why: None,
-                                        origin: Some(ORIGIN_NOTE.to_string()),
-                                    },
-                                    from_sleep: true,
-                                    seat: event.seat.clone(),
-                                });
+                            .map(|note| note.handover_texts())
+                            .unwrap_or_default();
+                        let texts = note
+                            .into_iter()
+                            .map(|text| (text, ORIGIN_NOTE))
+                            .chain(seed.items.iter().map(|i| (i.text.clone(), ORIGIN_SEED)));
+                        for (index, (text, origin)) in texts.enumerate() {
+                            if (origin == ORIGIN_NOTE && has_note)
+                                || kept.contains(&text)
+                                || own.iter().any(|i| i.text == text)
+                            {
+                                continue;
                             }
+                            local_origins
+                                .entry(event.id.clone())
+                                .or_default()
+                                .push(origin.to_string());
+                            candidates.push(Candidate {
+                                id: item_id(&seed.event, index),
+                                role: seed.role.clone(),
+                                session: session.clone(),
+                                host: event.host.clone(),
+                                at: event.recorded_at.clone(),
+                                item: HandoffItem {
+                                    text,
+                                    probe: None,
+                                    until: None,
+                                    status: None,
+                                    why: None,
+                                    origin: Some(origin.to_string()),
+                                },
+                                from_sleep: true,
+                                seat: event.seat.clone(),
+                                producer: event.id.clone(),
+                            });
                         }
                     }
                 }
@@ -995,7 +1057,11 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                 current_seed = None;
                 effective = None;
                 // Every sleep's items count: the sleep is that epoch's final word.
-                for (index, item) in event.items.iter().flatten().enumerate() {
+                for (index, item) in own.iter().enumerate() {
+                    // A snap item kept above keeps its probe and `until`, as in a full sleep.
+                    if item.origin.is_some() && kept.contains(&item.text) {
+                        continue;
+                    }
                     candidates.push(Candidate {
                         id: item_id(&event.id, index),
                         role: event.role.clone().unwrap_or_default(),
@@ -1005,6 +1071,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                         item: item.clone(),
                         from_sleep: true,
                         seat: event.seat.clone(),
+                        producer: event.id.clone(),
                     });
                 }
             }
@@ -1024,6 +1091,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                     item,
                     from_sleep: false,
                     seat: snap.event.seat.clone(),
+                    producer: source.event.clone(),
                 });
             }
         }
@@ -1057,6 +1125,10 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         });
     }
 
+    let producers: HashMap<String, String> = candidates
+        .iter()
+        .map(|c| (c.id.clone(), c.producer.clone()))
+        .collect();
     let mut items: Vec<FoldedItem> = candidates
         .into_iter()
         .map(|c| {
@@ -1137,11 +1209,13 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
     // `origin` -- a snap item, a manual `cort sleep --item`, an old row -- is never
     // superseded, and an item already adopted or dropped keeps that state: only a
     // still-open `origin` item becomes `superseded`, never adoptable.
-    // A re-sent sleep knows only the local file, so it supersedes an older item only when it
-    // carries an item of the same origin itself.
+    //
+    // Which sleeps say so: one `hook-sleep` built with the database read is the session's whole
+    // handover and supersedes every origin. Any other sleep supersedes only an origin it
+    // carries itself -- a manual `cort sleep` says nothing about the note.
     //
     // An older copy of the same text that another session adopted, or anyone dropped, also
-    // closes a re-sent copy: `hook-sleep` leaves such a text out, a re-sent one could not.
+    // closes a local-only sleep's copy: `hook-sleep` leaves such a text out when it can read.
     let closed_texts: Vec<(String, String, i128)> = items
         .iter()
         .filter(|item| closed_for_handover(item))
@@ -1170,22 +1244,25 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         let Some(sleeps) = sleeps_of.get(item.session.as_str()) else {
             continue;
         };
-        let item_event = item.id.split(':').next().unwrap_or_default();
+        let producer = producers.get(&item.id).map_or("", String::as_str);
+        let origin = item.origin.as_deref().unwrap_or_default();
         let at = ns(&item.recorded_at);
         let superseded = sleeps.iter().any(|sleep| {
-            (ns(&sleep.recorded_at), sleep.id.as_str()) > (at, item_event)
-                // An item re-opened by a re-sent sleep carries that sleep's time, not its id.
-                && !(ns(&sleep.recorded_at) == at && sleep.resent == Some(true))
-                && (sleep.resent != Some(true)
+            (ns(&sleep.recorded_at), sleep.id.as_str()) > (at, producer)
+                && (sleep.handover.as_deref() == Some(HANDOVER_FULL)
+                    || (origin == ORIGIN_NOTE && sleep.note_cleared == Some(true))
                     || sleep
                         .items
                         .iter()
                         .flatten()
-                        .any(|own| own.origin == item.origin))
+                        .any(|own| own.origin == item.origin)
+                    || local_origins
+                        .get(&sleep.id)
+                        .is_some_and(|origins| origins.iter().any(|o| o == origin)))
         });
         let from_resent = sleeps
             .iter()
-            .any(|sleep| sleep.id == item_event && sleep.resent == Some(true));
+            .any(|sleep| sleep.id == producer && sleep.handover.as_deref() == Some(HANDOVER_LOCAL));
         let closed_before = from_resent
             && closed_texts.iter().any(|(session, text, when)| {
                 *session == item.session && *text == item.text && *when < at
@@ -1209,7 +1286,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
     items.sort_by(|a, b| {
         ns(&a.recorded_at)
             .cmp(&ns(&b.recorded_at))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| id_order(&a.id).cmp(&id_order(&b.id)))
     });
     sessions.sort_by(|a, b| {
         ns(&a.last_activity)

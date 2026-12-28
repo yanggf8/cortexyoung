@@ -129,7 +129,8 @@ pub(crate) fn new_event(
         harness,
         seat: None,
         pane: None,
-        resent: None,
+        handover: None,
+        note_cleared: None,
     })
 }
 
@@ -333,7 +334,8 @@ pub(crate) fn build_sleep_event_with(
         harness,
         seat: place.seat.clone(),
         pane: place.pane.clone(),
-        resent: None,
+        handover: None,
+        note_cleared: None,
     }
 }
 

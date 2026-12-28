@@ -1523,7 +1523,7 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
-        items: (0..25)
+        items: (0..65)
             .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: seeded {n}")))
             .collect(),
     };
@@ -1549,10 +1549,10 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         .collect();
     assert_eq!(sleeps.len(), 1);
     let items = sleeps[0].items.as_ref().unwrap();
-    assert_eq!(items.len(), handoff::MAX_ITEMS);
+    assert_eq!(items.len(), handoff::MAX_HANDOVER_ITEMS);
     assert_eq!(items[0].text, "snap one");
     assert_eq!(items[1].text, "snap two");
-    assert_eq!(sleeps[0].why.as_deref(), Some("7 items left out: cap 20"));
+    assert_eq!(sleeps[0].why.as_deref(), Some("7 items left out: cap 60"));
 }
 
 #[test]
@@ -2605,7 +2605,7 @@ fn with_seed_delay(session: &str, ms: u64, run: impl FnOnce()) {
 }
 
 #[test]
-fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
+fn hook_sleep_join_timeout_hands_over_the_stored_seed_and_releases() {
     let f = Fixture::new();
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap only work"]);
@@ -2621,8 +2621,10 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
     // the run must go on without the seed -- and must not wait for the thread.
     let (res, took) = {
         let mut out = None;
-        let started = Instant::now();
+        // Started once the shared delay lock is held: the other test's run is not this one's.
+        let mut started = Instant::now();
         with_seed_delay("s-timeout", 4_000, || {
+            started = Instant::now();
             out = Some(wake::run_sleep_with_seed(
                 &f.ledger,
                 f.root(),
@@ -2646,7 +2648,7 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
     assert!(counts.seed_join_timed_out);
     assert_eq!(counts.row_fields()["seed_join_timed_out"], 1);
     assert_eq!(counts.seeded, 0);
-    // The existing sleep (snap items only, no seed item) and the release both landed.
+    // The transcript was not read, so the stored seed stands in for it.
     let sleeps: Vec<_> = f
         .events()
         .into_iter()
@@ -2660,7 +2662,7 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
         .iter()
         .map(|i| i.text.as_str())
         .collect();
-    assert_eq!(texts, ["snap only work"]);
+    assert_eq!(texts, ["snap only work", "background t1: seeded"]);
     assert!(
         role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
             .as_array()
@@ -2688,8 +2690,10 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
     let (res, took) = {
         let mut out = None;
-        let started = Instant::now();
+        // Started once the shared delay lock is held: the other test's run is not this one's.
+        let mut started = Instant::now();
         with_seed_delay("s-timeout", 4_000, || {
+            started = Instant::now();
             out = Some(wake::run_snap_with_seed(
                 &f.ledger,
                 f.root(),
@@ -3086,10 +3090,10 @@ fn hook_sleep_writes_one_sleep_whatever_the_roles_and_a_roleless_session_hands_o
 }
 
 #[test]
-fn hook_sleep_cap_keeps_snap_then_note_and_drops_seed_items() {
+fn hook_sleep_hands_a_full_snap_the_note_and_the_seed_over_whole() {
     let f = Fixture::new();
     f.claim("dev", "s1");
-    let snaps: Vec<String> = (0..15).map(|n| format!("snap {n}")).collect();
+    let snaps: Vec<String> = (0..20).map(|n| format!("snap {n}")).collect();
     let snaps: Vec<&str> = snaps.iter().map(String::as_str).collect();
     f.snap("dev", "s1", &snaps);
     let seeded = (0..5)
@@ -3097,11 +3101,11 @@ fn hook_sleep_cap_keeps_snap_then_note_and_drops_seed_items() {
         .collect();
     write_local_seed(&f, "s1", Some(sample_note(5)), seeded);
     let res = sleep_now(&f, "s1");
-    assert_eq!(res.seed.unwrap().row_fields()["seed_left_out"], 3);
+    assert_eq!(res.seed.unwrap().row_fields()["seed_left_out"], 0);
     let texts = texts_of(&sleeps(&f)[0]);
-    assert_eq!(texts.len(), 20);
-    assert_eq!(texts[15..18], NOTE_TEXTS);
-    assert_eq!(texts[18], "background t0");
+    assert_eq!(texts.len(), 28);
+    assert_eq!(texts[20..23], NOTE_TEXTS);
+    assert_eq!(texts[23], "background t0");
 }
 
 #[test]
@@ -3580,6 +3584,12 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         seed_store::read_ended_marker(&f.seed_base, "s-worker").expect("the ended marker stays");
     assert!(f.local_seed("s-worker").is_some(), "the seed file stays");
 
+    // A marker this young may belong to a hook-sleep still running: left alone.
+    next_wake(&f, "s-early");
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+    assert!(f.events().iter().all(|e| e.kind != EventKind::Sleep));
+    age_marker(&f, "s-worker");
+
     // The next non-headless hook-wake on this machine for this project re-sends the sleep
     // from the marker plus the seed file, under the marker's own event id -- and this
     // brief already shows the items it landed.
@@ -3714,6 +3724,45 @@ fn a_resumed_sessions_own_marker_is_deleted_and_its_seed_kept() {
     );
 }
 
+/// Makes the marker old enough that no `hook-sleep` can still be running for it.
+fn age_marker(f: &Fixture, session: &str) {
+    let mut marker = seed_store::read_ended_marker(&f.seed_base, session).expect("a marker");
+    marker.ended_at_ns -= 10_000_000_000;
+    seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+}
+
+fn next_wake(f: &Fixture, session: &str) -> String {
+    text(&wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        session,
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    ))
+    .to_string()
+}
+
+fn end_with(f: &Fixture, ledger: &Ledger, session: &str, transcript: Option<&Path>) -> String {
+    match wake::run_sleep_with_seed(
+        ledger,
+        f.root(),
+        session,
+        None,
+        "claude-code",
+        &f.opts(transcript.map(Path::to_path_buf), None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    ) {
+        Ok(result) => result.outcome.to_string(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
 /// Ends `session` through the seed path against the working ledger.
 fn end_session(f: &Fixture, session: &str) -> wake::HookEndResult {
     wake::run_sleep_with_seed(
@@ -3762,6 +3811,7 @@ fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
         &cort::handoff::Place::default(),
     )
     .unwrap();
+    age_marker(&f, "s-worker");
     let result = wake::run_with_seed(
         &f.ledger,
         f.root(),
@@ -3786,11 +3836,11 @@ fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
     );
 }
 
-/// The re-sent sleep keeps the 20-item bound every written event has.
+/// The re-sent sleep keeps the bound every automatic handover has.
 #[test]
 fn a_re_sent_sleep_is_capped_like_every_other() {
     let f = Fixture::new();
-    let items = (0..25)
+    let items = (0..65)
         .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: work")))
         .collect();
     write_local_seed(&f, "s-worker", Some(sample_note(5)), items);
@@ -3806,6 +3856,7 @@ fn a_re_sent_sleep_is_capped_like_every_other() {
         &cort::handoff::Place::default(),
     )
     .unwrap();
+    age_marker(&f, "s-worker");
     wake::run_with_seed(
         &f.ledger,
         f.root(),
@@ -3821,9 +3872,9 @@ fn a_re_sent_sleep_is_capped_like_every_other() {
     let sleep = events.iter().find(|e| e.kind == EventKind::Sleep).unwrap();
     assert_eq!(
         sleep.items.as_ref().unwrap().len(),
-        cort::handoff::MAX_ITEMS
+        cort::handoff::MAX_HANDOVER_ITEMS
     );
-    assert_eq!(sleep.why.as_deref(), Some("8 items left out: cap 20"));
+    assert_eq!(sleep.why.as_deref(), Some("8 items left out: cap 60"));
 }
 
 /// Resuming a session, looking, and closing it again writes no new note: what it handed
@@ -3856,7 +3907,7 @@ fn resent_sleep(id: &str, session: &str, at: i128, items: Value) -> HandoffEvent
     handoff::parse_event(
         &json!({
             "id": id, "kind": "sleep", "role": "dev", "session": session,
-            "items": items, "recorded_at": at.to_string(), "resent": true,
+            "items": items, "recorded_at": at.to_string(), "handover": "local",
         })
         .to_string(),
     )
@@ -3978,4 +4029,395 @@ fn items_older_than_the_window_are_counted_when_nothing_else_is_shown() {
         t.contains("handoff: 1 open items older than 7 days; run cort handoff list"),
         "{t}"
     );
+}
+
+/// How [`Faulty`] treats a pipeline that writes a handoff.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The insert commits and its answer is lost; so is the read-back's.
+    LandsUnanswered,
+    /// Each write statement alone answers with an SQL error.
+    StatementFails,
+}
+
+struct Faulty {
+    inner: Arc<SqliteTransport>,
+    fault: Fault,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for Faulty {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        use std::sync::atomic::Ordering;
+        let text = String::from_utf8_lossy(body).into_owned();
+        let writes = text.contains("INSERT OR IGNORE");
+        match self.fault {
+            Fault::LandsUnanswered if writes || self.lost.load(Ordering::SeqCst) => {
+                if writes {
+                    self.inner.post(url, body, headers)?;
+                    self.lost.store(true, Ordering::SeqCst);
+                }
+                let gone = SqliteTransport::new().unwrap();
+                gone.fail_next_status(502);
+                gone.post(url, body, headers)
+            }
+            Fault::StatementFails if writes => {
+                let broken = text.replace("INSERT OR IGNORE", "INSERT OR NOTHING");
+                self.inner.post(url, broken.as_bytes(), headers)
+            }
+            _ => self.inner.post(url, body, headers),
+        }
+    }
+}
+
+fn faulty_ledger(f: &Fixture, fault: Fault) -> Ledger {
+    Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Faulty {
+            inner: f.inner.clone(),
+            fault,
+            lost: false.into(),
+        }),
+    )
+    .unwrap()
+}
+
+/// Whatever became of the write, the next wake leaves exactly one open copy of each text.
+#[test]
+fn an_unanswered_or_refused_sleep_is_recovered_exactly_once() {
+    for fault in [Fault::LandsUnanswered, Fault::StatementFails] {
+        let f = Fixture::new();
+        f.snap("dev", "s-worker", &["snapped work"]);
+        write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+        let outcome = end_with(&f, &faulty_ledger(&f, fault), "s-worker", None);
+        assert!(!outcome.contains("slept"), "{outcome}");
+        assert!(
+            seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some(),
+            "{outcome}"
+        );
+        assert!(f.local_seed("s-worker").is_some(), "{outcome}");
+        age_marker(&f, "s-worker");
+        next_wake(&f, "s-next");
+        assert_eq!(
+            open_texts(&f),
+            [
+                "next: run the gate",
+                "promised: report back by five",
+                "snapped work",
+                "waiting: the review"
+            ]
+        );
+        assert_eq!(sleeps(&f).len(), 1);
+        assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+        assert!(f.local_seed("s-worker").is_none());
+    }
+}
+
+/// The finished sleep is what is sent again, so work only the transcript showed survives
+/// a failed write although no local seed file ever held it.
+#[test]
+fn a_re_send_carries_what_only_the_finished_sleep_knew() {
+    let f = Fixture::new();
+    let project = memory_store::project(f.root()).unwrap();
+    f.insert_handoff(
+        "1111000000000001",
+        &json!({"id": "1111000000000001", "kind": "seed", "role": "dev", "session": "s-worker",
+                "items": [{"kind": "background", "id": "t1", "text": "background t1: only there"}],
+                "recorded_at": (now_ns() - 60_000_000_000).to_string()}),
+    );
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    assert!(f.local_seed("s-worker").is_none());
+    age_marker(&f, "s-worker");
+    next_wake(&f, "s-next");
+    assert_eq!(open_texts(&f), ["background t1: only there"]);
+    let _ = project;
+}
+
+/// A damaged marker never reaches the shared database, where one bad row would fail the
+/// project's whole read; a copy under another name is not a marker at all.
+#[test]
+fn a_damaged_marker_is_never_sent() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    age_marker(&f, "s-worker");
+    let good = seed_store::read_ended_marker(&f.seed_base, "s-worker").unwrap();
+    let path = seed_store::ended_path(&f.seed_base, "s-worker");
+    fs::copy(
+        &path,
+        seed_store::ended_dir(&f.seed_base).join(".tmp.1.1.tmp"),
+    )
+    .unwrap();
+    fs::copy(&path, seed_store::ended_dir(&f.seed_base).join("copy.json")).unwrap();
+    assert_eq!(seed_store::ended_markers(&f.seed_base).len(), 1);
+    let mut no_role = good.clone();
+    no_role.role = " ".into();
+    no_role.event = None;
+    let mut no_id = good.clone();
+    no_id.event_id = String::new();
+    let mut bad_event = good.clone();
+    bad_event.event.as_mut().unwrap().role = None;
+    for bad in [no_role, no_id, bad_event] {
+        seed_store::write_ended_marker(&f.seed_base, &bad).unwrap();
+        next_wake(&f, "s-next");
+        assert!(f.events().is_empty(), "{bad:?}");
+        assert!(f.local_seed("s-worker").is_some());
+    }
+}
+
+/// A wake that sent an older end must not remove the marker of a newer one.
+#[test]
+fn a_marker_is_removed_only_for_the_end_that_was_stored() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    assert!(!seed_store::remove_ended_marker_of(
+        &f.seed_base,
+        "s-worker",
+        "0000000000000000"
+    ));
+    let id = seed_store::read_ended_marker(&f.seed_base, "s-worker")
+        .unwrap()
+        .event_id;
+    assert!(seed_store::remove_ended_marker_of(
+        &f.seed_base,
+        "s-worker",
+        &id
+    ));
+}
+
+/// A manual `cort sleep` says nothing about the note, so it closes none of it; the session's
+/// own automatic end does.
+#[test]
+fn a_manual_sleep_does_not_close_the_earlier_note() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "s-worker".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "unrelated".into(),
+                probe: None,
+                until: None,
+                status: Some("done".into()),
+                why: None,
+                origin: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_texts(&f),
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review"
+        ]
+    );
+}
+
+/// A background task handed over once is handed over again by a later end that did not see
+/// it, and dropped by one whose transcript shows it finished.
+#[test]
+fn an_earlier_background_item_stays_until_the_transcript_shows_it_ended() {
+    let f = Fixture::new();
+    write_local_seed(
+        &f,
+        "s-worker",
+        None,
+        vec![bg_item("t1", "background t1: long build")],
+    );
+    end_session(&f, "s-worker");
+    end_session(&f, "s-worker");
+    assert_eq!(open_texts(&f), ["background t1: long build"]);
+    let transcript = f.seed_base.join("transcript.jsonl");
+    let line = json!({
+        "type": "user", "isMeta": false,
+        "message": {"role": "user", "content":
+            "<task-notification>\n<task-id>t1</task-id>\n<output-file>/tmp/o</output-file>\n<status>completed</status>\n<summary>Background task ended</summary>\n</task-notification>"},
+        "origin": {"kind": "task-notification", "producer": "session-task"},
+        "promptSource": "system", "turnOrigin": "task-notification",
+        "timestamp": "2026-12-28T00:00:00.000Z",
+    });
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    end_with(&f, &f.ledger, "s-worker", Some(&transcript));
+    assert!(open_texts(&f).is_empty(), "{:?}", open_texts(&f));
+}
+
+/// A note the session took back itself is still its own to hand over.
+#[test]
+fn a_note_adopted_by_its_own_session_is_handed_over_again() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    let id = format!("{}:0", sleeps(&f)[0].id);
+    let body = json!({"id": "3333000000000003", "kind": "adopt", "session": "s-worker",
+        "item": id, "recorded_at": now_ns().to_string()});
+    f.insert_handoff("3333000000000003", &body);
+    assert_eq!(open_texts(&f).len(), 2);
+    end_session(&f, "s-worker");
+    assert_eq!(
+        open_texts(&f),
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review"
+        ]
+    );
+}
+
+/// The local-only sleep honours a clear, repeats no text the snap holds, and closes the older
+/// copy of a note it takes from the database.
+#[test]
+fn a_local_only_sleep_neither_revives_a_cleared_note_nor_doubles_a_text() {
+    let note = sample_note(100);
+    let open = |events: Vec<HandoffEvent>| -> Vec<String> {
+        handoff::fold(events, 1_000)
+            .items
+            .into_iter()
+            .filter(|i| i.state == handoff::ItemState::Open)
+            .map(|i| i.text)
+            .collect()
+    };
+    let seed = seed_event_with_note("1111000000000001", "dev", "s1", 100, &[], Some(&note));
+    let mut cleared = resent_sleep("2222000000000002", "s1", 200, json!([]));
+    cleared.note_cleared = Some(true);
+    assert!(open(vec![seed.clone(), cleared]).is_empty());
+
+    let snap = snap_event("4444000000000004", "dev", "s1", 100, &["next: ship"]);
+    let same = resent_sleep(
+        "2222000000000002",
+        "s1",
+        200,
+        json!([{"text": "next: ship", "status": "unhandled", "origin": "note"}]),
+    );
+    assert_eq!(open(vec![snap, same]), ["next: ship"]);
+
+    let mut earlier = resent_sleep(
+        "5555000000000005",
+        "s1",
+        50,
+        json!([{"text": "next: run the gate", "status": "unhandled", "origin": "note"}]),
+    );
+    earlier.handover = Some(handoff::HANDOVER_FULL.into());
+    let bare = resent_sleep("2222000000000002", "s1", 200, json!([]));
+    let texts = open(vec![earlier, seed, bare]);
+    assert_eq!(
+        texts.iter().filter(|t| *t == "next: run the gate").count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+/// A session that slept, resumed, wrote a note and then died shows as not closed.
+#[test]
+fn a_note_written_after_a_resume_is_visible_when_the_session_dies() {
+    let folded = handoff::fold(
+        vec![
+            sleep_event("4444000000000004", "dev", "s1", 100),
+            seed_event_with_note(
+                "1111000000000001",
+                "dev",
+                "s1",
+                200,
+                &[],
+                Some(&sample_note(200)),
+            ),
+        ],
+        1_000,
+    );
+    let view = handoff::project_adoption(&folded, "s2", &handoff::Place::default(), 1_000);
+    assert_eq!(view.not_closed.len(), 1);
+    assert_eq!(view.not_closed[0].text.as_deref(), Some("run the gate"));
+}
+
+/// Many crashed sessions in one pane stay a bounded section.
+#[test]
+fn ended_sessions_are_capped_with_a_count() {
+    let f = Fixture::new();
+    for n in 0..30 {
+        let mut event = snap_event(
+            &format!("{n:016x}"),
+            "dev",
+            &format!("crash-{n:02}"),
+            now_ns() - 1_000_000_000 * (n + 1),
+            &["left behind"],
+        );
+        event.seat = Some("host/win".into());
+        event.pane = Some("%1".into());
+        f.insert_handoff(&event.id, &serde_json::to_value(&event).unwrap());
+    }
+    let result = wake::run_with_seed_place(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+        &handoff::Place {
+            seat: Some("host/win".into()),
+            pane: Some("%1".into()),
+        },
+    );
+    let t = text(&result);
+    assert_eq!(t.matches("left behind").count(), 3, "{t}");
+    assert!(
+        t.contains("handoff: 27 more sessions ended without a sleep"),
+        "{t}"
+    );
+}
+
+/// The environment reaches the core through the real binary: an interactive end that cannot
+/// reach the database leaves its marker and note, a dispatched one leaves neither.
+#[test]
+fn binary_hook_sleep_keeps_the_note_unless_the_run_was_dispatched() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    for (envs, kept) in [
+        (vec![], true),
+        (vec![("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")], false),
+        (vec![("CORT_WAKE_CLAIM", "0")], false),
+    ] {
+        let bin = Bin::new();
+        bin.configure(&format!("https://127.0.0.1:{closed}"));
+        let mut seed = Seed {
+            note: Some(sample_note(5)),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let payload = json!({
+            "hook_event_name": "SessionEnd", "session_id": "s-end", "cwd": bin.root,
+        })
+        .to_string();
+        let out = bin.run("hook-sleep", &payload, &envs);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            seed_store::read_ended_marker(&bin.data, "s-end").is_some(),
+            kept,
+            "{envs:?}"
+        );
+        assert_eq!(
+            seed_store::read_seed(&bin.data, "s-end").is_some(),
+            kept,
+            "{envs:?}"
+        );
+    }
 }

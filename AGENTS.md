@@ -318,8 +318,7 @@ else), then the seed's open items — each marked with `origin: note|seed`, so a
 the same session supersedes its own older sleeps' still-open `origin` items (`superseded`, not
 open), and an `origin` item whose identical text of this session was dropped, or adopted by another
 session, is left out; a re-end with no new note hands the still-open note texts over again (only
-`cort zoneout --clear` ends them), and one with nothing left to hand over writes an empty sleep so
-the older items are superseded — and releases the session's
+`cort zoneout --clear` ends them), and one with nothing left to hand over writes an empty sleep so the older items are superseded (an earlier background item counts as left until the transcript shows it ended) — and releases the session's
 leases in one pipeline (writing no empty sleep when a session has no snap items, note texts or seed
 items, and no open `origin` items); a non-headless run writes an `ended/<sha256(session)>.json`
 marker under the memory data directory before any network call, carrying the exact event id
@@ -328,10 +327,13 @@ a watchdog exit can never lose the end handover: the marker and the local seed f
 only when the sleep is confirmed stored (or the read showed there was nothing to hand over),
 and the next non-headless `hook-wake` on that machine for the same project re-sends the sleep
 as `INSERT OR IGNORE` with the marker's own id, its statements in front of the reads in the
-same pipeline (no extra round trip, a failure never breaking the brief). That event says
-`resent: true`, because it was built without reading the database: the fold keeps the session's
-snap items open beside it, hands over a note only the database held, and lets it supersede only
-older items of an origin it carries itself; the marker of the
+same pipeline (no extra round trip, a failure never breaking the brief). Once the hook has read the
+database the marker holds the finished sleep (`handover: "full"`) and that is what is sent again; a
+marker left before that is rebuilt from the seed file as `handover: "local"`, and the fold then keeps
+the session's snap items open beside it, hands over the note and background items only the database
+held, and lets it supersede only origins it carries. A marker younger than 6 s is left alone (its
+hook may still run), one that does not read as a sound sleep is never sent, and it is removed only
+while it names the event that was stored. A manual `cort sleep` closes no note; the marker of the
 session that is starting is deleted instead, and its seed file stays live; both run under a 4 s network deadline and 4.5 s watchdog (derived from the 5 s limit; to be
 measured on the fleet later), exit 0, and record a `v: 1` usage row. Their stdout differs:
 `hook-sleep` prints `{}`; `hook-snap` prints summary instructions for the compaction summary -- a fixed
