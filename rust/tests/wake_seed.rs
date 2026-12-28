@@ -747,8 +747,7 @@ impl Fixture {
             session,
             Source::Startup,
             Some("glm-5.3"),
-            None,
-            None,
+            Some(role),
         );
     }
 
@@ -2755,7 +2754,6 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
     );
     let mut resumed = Seed {
         note: None,
@@ -3166,7 +3164,6 @@ fn hook_sleep_of_a_resumed_session_hands_over_the_whole_note_again() {
         "s1",
         Source::Startup,
         Some("glm-5.3"),
-        None,
         None,
     );
     let mut note = sample_note(6);
@@ -3601,7 +3598,6 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3664,7 +3660,6 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3712,7 +3707,6 @@ fn a_resumed_sessions_own_marker_is_deleted_and_its_seed_kept() {
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3738,7 +3732,6 @@ fn next_wake(f: &Fixture, session: &str) -> String {
         f.root(),
         session,
         Source::Startup,
-        None,
         None,
         None,
         &f.seed_base,
@@ -3820,7 +3813,6 @@ fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
         Source::Startup,
         None,
         None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3863,7 +3855,6 @@ fn a_re_sent_sleep_is_capped_like_every_other() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
         None,
         None,
         &f.seed_base,
@@ -4019,7 +4010,6 @@ fn items_older_than_the_window_are_counted_when_nothing_else_is_shown() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
         None,
         None,
         &f.seed_base,
@@ -4448,7 +4438,6 @@ fn ended_sessions_are_capped_with_a_count() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
         None,
         None,
         &f.seed_base,

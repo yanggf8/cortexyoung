@@ -1077,7 +1077,6 @@ fn dedup_uses_only_displayed_seed_items() {
         cort::wake::Source::Resume,
         Some("glm-5.3"),
         None,
-        None,
         &seed_base,
         cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
     );

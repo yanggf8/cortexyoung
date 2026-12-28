@@ -159,12 +159,16 @@ impl Fixture {
 
     fn claim(&self, role: &str, session: &str) {
         self.assign_here(role);
-        let result = self.wake(
+        let result = wake::run_with_seed_harness(
+            &self.ledger,
+            self.root(),
             session,
             Source::Startup,
+            Some("glm-5.3"),
+            Some(role),
+            &self.seed_base,
             None,
-            ScanInput::default(),
-            BoardView::skipped(),
+            SideReads::Provided(ScanInput::default(), BoardView::skipped()),
         );
         assert_eq!(result.lease, Some("claimed"), "{result:?}");
     }
@@ -183,7 +187,6 @@ impl Fixture {
             session,
             source,
             Some("glm-5.3"),
-            None,
             None,
             &self.seed_base,
             harness,

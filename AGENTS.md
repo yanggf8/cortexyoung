@@ -291,13 +291,14 @@ the memory data directory only -- and leaves the marker alone when the payload n
 transcript file.
 
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
-(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it claims
-or renews this session's role lease and prints a brief of at most 60 lines and 6000 bytes under its
+(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it renews a
+role lease this session already holds, claims none, and prints a brief of at most 60 lines and 6000 bytes under its
 own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
-probe group before exit). It claims only a post nobody holds: a stale holder is reported, never taken
-(nor do its un-slept snap items become adoptable by that). A headless session or
-`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claims, and since #41 its two end hooks write
-no handoff row either: they still release a lease and maintain the seed file. First-prompt rule (#26):
+probe group before exit). Since 2026-12-28
+(board #11407) no session claims a role by itself and the brief proposes none (no `proposal:`, no
+`accept:`): only `cort wake --role R --claim` and `cort role claim` still do. A dispatched run (an
+`sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`, set it in dispatch wrappers) has, since #41, two end hooks
+that write no handoff row: they still release a lease and maintain the seed file. First-prompt rule (#26):
 on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the
 brief's actual facts — what loaded and what is not yet done (lease held by this session or
 not, handoffs awaiting check) — never claiming a load the hook did not deliver or that
@@ -444,17 +445,16 @@ already recorded never latches it out — the hook spawns a detached `cort afk b
 guarded `back` (quote `.`, the prompt's sha, session and harness) under a deterministic per-period id
 (`back_dot_id`), only while its away is still the newest state event, deduped across machines by that id,
 and reads back `afk=false` before reporting success (still AFK for the same period is an explicit
-`OutcomeUnknown`, never a success). The coordinator's "are you back?" ask is suppressed for an explicit
+`OutcomeUnknown`, never a success). The "are you back?" ask is suppressed for an explicit
 prompt. `CORT_AFK_DOT_RETURN=0` opts out: `.` then falls back to the ordinary `maybe_back`. Ordinary
 text still only ever earns a `maybe_back`, and `cort afk off --quote` still ends a period by hand. The
-session holding the project's `coordinator` lease is told once per period, by recall, `hook-wake` or
-`hook-remind`, to ask "are you back?", and that line counts as spent only after it was written out. A
+session that received such a prompt is told by `hook-remind`, once per session and period and whoever
+spawned the child, to ask "are you back?" if the message is the supervisor's own; that line counts as
+spent only after it was written out, and recall and the wake brief never ask. A
 dispatched run (entrypoint `sdk-*` or `CORT_WAKE_CLAIM=0`) is never a return — explicit included — and
 never gets the line. The hook stays network-free and writes nothing itself: the child does the one write.
-`Snap` also captures a local-first seed of the session's open background work (a `seed` event in the
-shared database only for a role held; display-only until `Sleep` hands it over for roles still held),
-and `Wake` proposes a default role with one `accept:` line instead of asking the human — an
-agent-proposal accept never takes over a lease (details in `docs/memory.md` "Session wake").
+`Snap` also captures a local-first seed of the session's open background work (and a `seed` event
+in the shared database; display-only until `Sleep` hands it over; details in `docs/memory.md` "Session wake").
 A session started in a bare directory (no origin, no `CORT_MEMORY_PROJECT`) resolves no project
 (#28): `hook-wake`/`hook-recall` record each payload session's resolved project in a local
 `session-projects/` registry, and at a bare directory `cort wake` lists candidate projects from
@@ -472,7 +472,7 @@ local root then auto-reads: a hand-run `cort wake` prints that project's brief r
 explicit `--role`/`--claim` typed at the bare directory is forced read-only, session identity
 and lease limits preserved — with a `project: <root> (via <basis>)` line and an additive
 `resolved_project` JSON field, while `hook-wake` proceeds down its normal flow for that root
-under its unchanged claim rules (it only ever claims a post nobody holds). `ambiguous`,
+(which claims nothing). `ambiguous`,
 `conflict`, `untrusted` and `none` keep today's behaviour verbatim: the CLI exits
 `project_unresolved` with read-only `cort wake --root <root>` suggestions and the hook stays
 silent.

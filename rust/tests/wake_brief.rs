@@ -154,7 +154,7 @@ impl Fixture {
     /// Claim `role` for `session` through a startup hook wake.
     fn claim(&self, role: &str, session: &str) {
         self.assign_here(role);
-        let result = self.wake_seed(session, Source::Startup, None);
+        let result = self.wake_seed(session, Source::Startup, Some(role));
         assert_eq!(result.lease, Some("claimed"), "{result:?}");
     }
 
@@ -162,7 +162,7 @@ impl Fixture {
         &self,
         session: &str,
         source: Source,
-        no_claim: Option<&'static str>,
+        explicit: Option<&str>,
     ) -> cort::wake::WakeResult {
         wake::run_with_seed(
             &self.ledger,
@@ -170,8 +170,7 @@ impl Fixture {
             session,
             source,
             Some("glm-5.3"),
-            None,
-            no_claim,
+            explicit,
             &self.seed_base,
             skipped_sides(),
         )
@@ -353,7 +352,7 @@ fn seeded_lines_stop_at_eight_then_a_count_and_handoff_list() {
 fn a_worker_after_compact_continues_with_no_role_then_its_seeded_items() {
     let f = Fixture::new();
     f.write_local_seed("worker1", vec![bg_item("bt", "background bt: worker job")]);
-    let result = f.wake_seed("worker1", Source::Compact, Some("headless"));
+    let result = f.wake_seed("worker1", Source::Compact, None);
     let t = text(&result);
     assert!(
         t.contains("continuing (no role)\n- background bt: worker job"),
@@ -420,7 +419,6 @@ fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
         Source::Startup,
         Some("glm-5.3"),
         Some("dev"),
-        None,
         &f.seed_base,
         skipped_sides(),
         &place,
@@ -461,7 +459,6 @@ fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
         Source::Startup,
         Some("glm-5.3"),
         Some("dev"),
-        None,
         &f.seed_base,
         skipped_sides(),
         &place,
@@ -830,7 +827,6 @@ fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
         Source::Compact,
         Some("glm-5.3"),
         None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -858,7 +854,6 @@ fn related_search_is_skipped_when_the_wake_budget_is_spent() {
         Source::Compact,
         Some("glm-5.3"),
         None,
-        None,
         &cort::probe::Trust::empty(),
         Duration::from_secs(2),
         Duration::from_secs(5),
@@ -881,26 +876,16 @@ fn related_search_is_skipped_when_the_wake_budget_is_spent() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn fork_and_other_sources_behave_as_startup_and_keep_their_row_word() {
+fn fork_and_other_sources_keep_their_row_word() {
     let f = Fixture::new();
     f.assign_here("dev");
     let forked = f.wake_seed("fork1", Source::Fork, None);
-    assert_eq!(
-        forked.lease,
-        Some("claimed"),
-        "a fork claims like a startup"
-    );
     assert_eq!(forked.source, Some("fork"));
     assert_eq!(wake::row_fields(&forked)["source"], "fork");
 
     let g = Fixture::new();
     g.assign_here("dev");
     let other = g.wake_seed("oth1", Source::Other, None);
-    assert_eq!(
-        other.lease,
-        Some("claimed"),
-        "an unknown source claims like a startup"
-    );
     assert_eq!(wake::row_fields(&other)["source"], "other");
 }
 
@@ -1197,7 +1182,6 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
         "s1",
         Source::Compact,
         Some("glm-5.3"),
-        None,
         None,
         &f.seed_base,
         cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),

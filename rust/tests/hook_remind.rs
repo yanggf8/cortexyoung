@@ -98,6 +98,11 @@ fn payload(repo: &Path, session: &str) -> String {
     json!({"hook_event_name":"UserPromptSubmit","session_id":session,"cwd":repo}).to_string()
 }
 
+fn typed(repo: &Path, session: &str) -> String {
+    json!({"hook_event_name":"UserPromptSubmit","session_id":session,"cwd":repo,"prompt":"abc"})
+        .to_string()
+}
+
 fn outcomes(root: &Path) -> Vec<Value> {
     let db = rusqlite::Connection::open(root.join("cache/usage.db")).unwrap();
     let mut stmt = db
@@ -809,7 +814,7 @@ fn unprefixed_prompt_while_afk_spawns_once_per_period() {
     // Neither a second prompt nor a second session spawns in the same period.
     let second = on_prompt(&data, "s1", "abc", &mut spawns);
     let other = on_prompt(&data, "s2", "still here", &mut spawns);
-    assert!(!second.spawned && second.lines.is_empty());
+    assert!(!second.spawned && second.lines == [ASK]);
     assert!(!other.spawned);
     assert_eq!(spawns.0.len(), 1);
     // A new away id is a new period.
@@ -889,40 +894,30 @@ fn dispatched_runs_never_spawn_and_cli_unset_or_other_entrypoints_do() {
         let mut spawns = Spawns::default();
         let seen = on_prompt_env(&data, "s1", "abc", entrypoint, wake_claim, &mut spawns);
         assert!(
-            !seen.headless && seen.spawned && spawns.0.len() == 1 && seen.lines.len() == 1,
+            !seen.headless && seen.spawned && spawns.0.len() == 1 && seen.lines.len() == 2,
             "{entrypoint:?} {wake_claim:?}"
         );
     }
 }
 
 #[test]
-fn a_headless_run_never_takes_the_coordinators_ask_line() {
+fn a_headless_run_never_takes_the_ask_line() {
     let root = temp();
     let data = root.path().join("data");
-    afk_local::record_coordinator(&data, "proj", "coord", true);
     afk_snapshot_at(&data, "away000000000001", true, 0);
     let mut spawns = Spawns::default();
-    // A prompt that would otherwise take the ask line (as in the coordinator test below).
-    let seen = on_prompt_env(
-        &data,
-        "coord",
-        "[NUC wake] x",
-        Some("sdk-cli"),
-        None,
-        &mut spawns,
-    );
+    // A prompt that would otherwise take the ask line .
+    let seen = on_prompt_env(&data, "coord", "abc", Some("sdk-cli"), None, &mut spawns);
     assert!(seen.headless && seen.lines.is_empty() && seen.ask.is_none());
-    // The ask was not spent: the coordinator's next real prompt still gets it, once (the
+    // The ask was not spent: the session's next real prompt still gets it, once (the
     // library peek spends nothing; committing it is the caller's after-output step, done
     // here the way `main` does it).
-    let seen = on_prompt(&data, "coord", "[NUC wake] x", &mut Spawns::default());
-    assert_eq!(seen.lines, [ASK]);
+    let seen = on_prompt(&data, "coord", "abc", &mut Spawns::default());
+    assert_eq!(seen.lines.last().unwrap(), ASK);
     seen.ask.unwrap().commit();
-    assert!(
-        on_prompt(&data, "coord", "[NUC wake] x", &mut Spawns::default())
-            .lines
-            .is_empty()
-    );
+    assert!(on_prompt(&data, "coord", "abc", &mut Spawns::default())
+        .lines
+        .is_empty());
 }
 
 #[test]
@@ -954,7 +949,7 @@ fn a_failed_spawn_leaves_the_period_open() {
     let data = root.path().join("data");
     afk_snapshot_at(&data, "away000000000001", false, 0);
     let seen = on_prompt(&data, "s1", "abc", &mut Failing);
-    assert!(!seen.spawned && seen.lines.is_empty());
+    assert!(!seen.spawned && seen.lines == [ASK]);
     assert!(on_prompt(&data, "s1", "abc", &mut Spawns::default()).spawned);
 }
 
@@ -962,7 +957,6 @@ fn a_failed_spawn_leaves_the_period_open() {
 fn a_lone_dot_spawns_back_dot_once_even_after_maybe_back_and_suppresses_the_ask() {
     let root = temp();
     let data = root.path().join("data");
-    afk_local::record_coordinator(&data, "proj", "coord", true);
     let mut spawns = Spawns::default();
     afk_snapshot_at(&data, "away000000000001", false, 0);
     // The weak signal first: an ordinary prompt claims this period's maybe-back.
@@ -1003,7 +997,6 @@ fn a_lone_dot_spawns_back_dot_once_even_after_maybe_back_and_suppresses_the_ask(
 fn a_lone_dot_from_a_headless_run_spawns_nothing_and_shows_no_ask() {
     let root = temp();
     let data = root.path().join("data");
-    afk_local::record_coordinator(&data, "proj", "coord", true);
     afk_snapshot_at(&data, "away000000000001", true, 0);
     let mut spawns = Spawns::default();
     for (entrypoint, wake_claim) in [(Some("sdk-cli"), None), (Some("cli"), Some("0"))] {
@@ -1068,54 +1061,44 @@ fn the_may_be_back_line_is_exact_with_known_and_unknown_counts() {
     afk_snapshot_at(&data, "away000000000001", false, 0);
     assert_eq!(
         on_prompt(&data, "s1", "abc", &mut spawns).lines,
-        ["the supervisor may be back (an unprefixed message arrived); open questions unknown: the coordinator confirms, see cort afk status"]
+        ["the supervisor may be back (an unprefixed message arrived); open questions unknown; see cort afk status", ASK]
     );
     afk_local::write_counts(&data, "proj", Some(2), Some(5), now_ns());
     afk_snapshot_at(&data, "away000000000002", false, 0);
     assert_eq!(
         on_prompt(&data, "s1", "abc", &mut spawns).lines,
-        ["the supervisor may be back (an unprefixed message arrived); 2 open questions here, 5 in all: the coordinator confirms, see cort afk status"]
+        ["the supervisor may be back (an unprefixed message arrived); 2 open questions here, 5 in all; see cort afk status", ASK]
     );
     // One unknown count is not filled in.
     fs::remove_dir_all(&data).unwrap();
     afk_local::write_counts(&data, "proj", Some(2), None, now_ns());
     afk_snapshot_at(&data, "away000000000003", false, 0);
     assert!(
-        on_prompt(&data, "s1", "abc", &mut spawns).lines[0].contains("; open questions unknown: ")
+        on_prompt(&data, "s1", "abc", &mut spawns).lines[0].contains("; open questions unknown; ")
     );
 }
 
-const ASK: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
+const ASK: &str = "supervisor may be back: if this message is their own (not relayed or sent by a machine), ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
 
+/// The session that received the message asks, whoever spawned the child: once per period, and
+/// never for a machine-sent prompt.
 #[test]
-fn only_the_coordinator_gets_the_ask_line_and_only_once_per_period() {
+fn each_session_that_receives_a_message_asks_once_per_period() {
     let root = temp();
     let data = root.path().join("data");
-    afk_local::record_coordinator(&data, "proj", "coord", true);
-    let ask = |session: &str| {
-        // A not-a-return prompt: the ask line does not depend on who typed. Committing the
-        // peeked ask stands in for the caller's after-output step (fix2 §3).
-        let seen = on_prompt(&data, session, "[NUC wake] x", &mut Spawns::default());
-        let lines = seen.lines;
-        if let Some(ask) = seen.ask {
-            ask.commit();
-        }
-        lines
+    let asked = |session: &str, prompt: &str| {
+        let seen = on_prompt(&data, session, prompt, &mut Spawns::default());
+        // Committing the peeked ask stands in for the caller's after-output step.
+        seen.ask.map(|ask| ask.commit()).is_some() && seen.lines.last().unwrap() == ASK
     };
     afk_snapshot_at(&data, "away000000000001", false, 0);
-    assert!(ask("coord").is_empty(), "no maybe_back_at yet");
+    assert!(!asked("one", "[NUC wake] x"));
+    assert!(asked("one", "abc"));
+    assert!(!asked("one", "abc"), "once");
     afk_snapshot_at(&data, "away000000000001", true, 0);
-    assert!(ask("worker").is_empty());
-    assert_eq!(ask("coord"), [ASK]);
-    assert!(ask("coord").is_empty(), "once");
+    assert!(asked("two", "abc"), "another session received one too");
     afk_snapshot_at(&data, "away000000000002", true, 0);
-    assert_eq!(ask("coord"), [ASK], "a new period asks again");
-    // Losing the lease ends it; another session's record is not removed by a non-holder.
-    afk_snapshot_at(&data, "away000000000003", true, 0);
-    afk_local::record_coordinator(&data, "proj", "worker", false);
-    assert!(afk_local::holds_coordinator(&data, "proj", "coord"));
-    afk_local::record_coordinator(&data, "proj", "coord", false);
-    assert!(ask("coord").is_empty());
+    assert!(asked("one", "abc"), "a new period asks again");
 }
 
 #[test]
@@ -1123,7 +1106,6 @@ fn the_project_is_never_resolved_on_a_non_spawning_prompt() {
     use std::cell::Cell;
     let root = temp();
     let data = root.path().join("data");
-    afk_local::record_coordinator(&data, "proj", "coord", true);
     afk_snapshot_at(&data, "away000000000001", true, 0);
     let calls = Cell::new(0usize);
     let run = |session: &str, prompt: &str, spawner: &mut dyn MaybeBackSpawner| {
@@ -1145,29 +1127,32 @@ fn the_project_is_never_resolved_on_a_non_spawning_prompt() {
             spawner,
         )
     };
-    // A worker with a maybe_back pending: no resolution, no ask.
+    // This period's child already ran, for another session.
+    assert!(run("first", "abc", &mut Spawns::default()).spawned);
+    calls.set(0);
+    // A machine-sent prompt: no resolution, no ask.
     let seen = run("worker", "[NUC wake] x", &mut Spawns::default());
     assert!(seen.lines.is_empty() && seen.ask.is_none());
     assert_eq!(calls.get(), 0, "a worker resolved the project");
-    // The coordinator being asked: the line shows, still no resolution.
-    let seen = run("coord", "[NUC wake] x", &mut Spawns::default());
+    // A session being asked: the line shows, still no resolution.
+    let seen = run("coord", "abc", &mut Spawns::default());
     assert_eq!(seen.lines, [ASK]);
     assert_eq!(calls.get(), 0, "the ask resolved the project");
     let ask = seen.ask.expect("the shown line carries its pending ask");
     // Peeking spent nothing: a second peek still finds the ask.
     assert!(
-        afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_some(),
+        afk_local::peek_ask(&data, "coord", "away000000000001").is_some(),
         "the peek spent the ask"
     );
     ask.commit();
     assert!(
-        afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_none(),
+        afk_local::peek_ask(&data, "coord", "away000000000001").is_none(),
         "the commit did not spend the ask"
     );
-    // The coordinator already asked (marker spent): again no resolution.
-    let seen = run("coord", "[NUC wake] x", &mut Spawns::default());
+    // That session already asked (marker spent): again no resolution.
+    let seen = run("coord", "abc", &mut Spawns::default());
     assert!(seen.lines.is_empty() && seen.ask.is_none());
-    assert_eq!(calls.get(), 0, "an asked coordinator resolved the project");
+    assert_eq!(calls.get(), 0, "an asked session resolved the project");
     // A spawning prompt resolves exactly once (the counts line), in a fresh period whose
     // snapshot carries no maybe_back yet.
     afk_snapshot_at(&data, "away000000000002", false, 0);
@@ -1188,9 +1173,9 @@ fn a_prompt_records_shown_reminder_keys_and_spends_the_ask_in_one_run() {
         vec![overdue_add(now_ns() - 2 * DAY)],
     );
     afk_snapshot_at(&data, "away000000000001", true, 0);
-    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
-    afk_local::record_coordinator(&data, &project, "coord", true);
-    let first = run(root.path(), &payload(&repo, "coord"));
+    // This period's child already ran, for another session.
+    assert!(on_prompt(&data, "first", "abc", &mut Spawns::default()).spawned);
+    let first = run(root.path(), &typed(&repo, "coord"));
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     let text = context(&first).expect("the reminder and the ask");
     assert!(text.contains("Reboot the NUC"), "{text}");
@@ -1198,8 +1183,8 @@ fn a_prompt_records_shown_reminder_keys_and_spends_the_ask_in_one_run() {
     // Both after-output writes landed: the shown key and the spent ask.
     let shown = cort::remind_snapshot::read_shown(&data, "coord");
     assert_eq!(shown.len(), 1, "the shown key was lost: {shown:?}");
-    assert!(afk_local::peek_ask_local(&data, "coord", Some(1), Some("away000000000001")).is_none());
-    let second = run(root.path(), &payload(&repo, "coord"));
+    assert!(afk_local::peek_ask(&data, "coord", "away000000000001").is_none());
+    let second = run(root.path(), &typed(&repo, "coord"));
     assert!(second.stdout.is_empty(), "{second:?}");
 }
 
@@ -1210,8 +1195,8 @@ fn an_output_that_could_not_be_written_leaves_the_ask_unspent() {
     let repo = git_repo(root.path());
     let data = root.path().join("data");
     afk_snapshot_at(&data, "away000000000001", true, 0);
-    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
-    afk_local::record_coordinator(&data, &project, "coord", true);
+    // This period's child already ran, for another session.
+    assert!(on_prompt(&data, "first", "abc", &mut Spawns::default()).spawned);
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
     drop(reader);
     let mut child = command(root.path(), "claude-code")
@@ -1219,10 +1204,10 @@ fn an_output_that_could_not_be_written_leaves_the_ask_unspent() {
         .spawn()
         .unwrap();
     let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(payload(&repo, "coord").as_bytes()).unwrap();
+    pipe.write_all(typed(&repo, "coord").as_bytes()).unwrap();
     drop(pipe);
     assert_eq!(child.wait().unwrap().code(), Some(0));
-    let next = run(root.path(), &payload(&repo, "coord"));
+    let next = run(root.path(), &typed(&repo, "coord"));
     assert!(
         context(&next).is_some_and(|text| text.contains(ASK)),
         "{next:?}"

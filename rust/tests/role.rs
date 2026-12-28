@@ -2,7 +2,7 @@
 //! leases, drift) and role resolution. No network, no disk; every instant is a chosen ns.
 
 use cort::role::{
-    self, fold, resolve_account, resolve_role, Cast, LeaseState, Proposal, Resolution, RoleEvent,
+    self, fold, resolve_account, resolve_role, Cast, LeaseState, Resolution, RoleEvent,
     RoleEventKind,
 };
 
@@ -904,7 +904,7 @@ fn define_undefine_define_folds_to_the_second_card_with_a_fresh_first_defined_at
     assert!(none.definitions.is_empty());
 }
 
-// #19 t1: the proposal (pure, §2/§13.5) and the fold guards (§13.1/§13.2). `ap` marks an
+// #19 t1: the fold guards (§13.1/§13.2). `ap` marks an
 // event as written by an agent-run accept line.
 
 fn ap(mut event: RoleEvent) -> RoleEvent {
@@ -912,98 +912,10 @@ fn ap(mut event: RoleEvent) -> RoleEvent {
     event
 }
 
-fn prio_define(id: &str, at: i128, name: &str, priority: u32) -> RoleEvent {
-    let mut event = define(id, at, name);
-    event.priority = Some(priority);
-    event
-}
-
 fn assign_by(id: &str, at: i128, name: &str, host: &str, session: &str) -> RoleEvent {
     let mut event = assign(id, at, name, host);
     event.session = Some(session.to_string());
     event
-}
-
-#[test]
-fn proposal_with_nothing_defined_is_the_coordinator_unless_it_is_blocked() {
-    // §2's first row: no card stands, so the proposal is `coordinator`.
-    assert_eq!(
-        role::propose(&fold(vec![], NOW), "nuc"),
-        Proposal::Coordinator
-    );
-    // Blocked by a placement on another host (§13.5 names the blocker in the brief).
-    let placed = fold(
-        vec![assign("a000000000000001", 1, "coordinator", "think")],
-        NOW,
-    );
-    assert_eq!(role::propose(&placed, "nuc"), Proposal::Blocked);
-    // Blocked by an unreleased lease, live or stale: a stale holder is never taken over.
-    for age in [MIN, 60 * MIN] {
-        let held = fold(
-            vec![claim("a000000000000001", NOW - age, "coordinator", "other")],
-            NOW,
-        );
-        assert_eq!(role::propose(&held, "nuc"), Proposal::Blocked, "age {age}");
-    }
-    // A released lease blocks nothing.
-    let released = fold(
-        vec![
-            claim("a000000000000001", NOW - 60 * MIN, "coordinator", "other"),
-            release("a000000000000002", NOW - 40 * MIN, "coordinator", "other"),
-        ],
-        NOW,
-    );
-    assert_eq!(role::propose(&released, "nuc"), Proposal::Coordinator);
-}
-
-#[test]
-fn proposal_picks_the_unblocked_role_by_priority_then_first_define_then_name() {
-    let base = vec![
-        prio_define("a000000000000001", NOW - 90 * MIN, "dev", 50),
-        prio_define("a000000000000002", NOW - 80 * MIN, "ops", 10),
-        prio_define("a000000000000003", NOW - 70 * MIN, "web", 10),
-        prio_define("a000000000000004", NOW - 70 * MIN, "aaa", 10),
-    ];
-    // Lowest priority first; the prio-10 tie breaks by first-define time (`ops` before the
-    // `web`/`aaa` pair), then by name (`aaa` before `web` at the same instant).
-    assert_eq!(
-        role::propose(&fold(base.clone(), NOW), "nuc"),
-        Proposal::Role("ops".into())
-    );
-    let mut events = base.clone();
-    events.push(claim("b000000000000001", NOW - MIN, "ops", "other"));
-    assert_eq!(
-        role::propose(&fold(events.clone(), NOW), "nuc"),
-        Proposal::Role("aaa".into()),
-        "a live lease blocks `ops`"
-    );
-    events.push(assign("b000000000000002", NOW - MIN, "aaa", "think"));
-    assert_eq!(
-        role::propose(&fold(events.clone(), NOW), "nuc"),
-        Proposal::Role("web".into()),
-        "a placement on another host blocks `aaa`"
-    );
-    events.push(claim("b000000000000003", NOW - 60 * MIN, "web", "other"));
-    events.push(assign("b000000000000004", NOW - MIN, "dev", "think"));
-    assert_eq!(
-        role::propose(&fold(events, NOW), "nuc"),
-        Proposal::Blocked,
-        "a stale lease blocks `web` and the foreign placement blocks `dev`: nothing is proposed"
-    );
-}
-
-#[test]
-fn proposal_is_held_when_a_role_here_is_held_by_another_session() {
-    // §2's fourth row: a placement on this host with a live holder elsewhere.
-    let cast = fold(
-        vec![
-            define("a000000000000001", NOW - 90 * MIN, "dev"),
-            assign("a000000000000002", NOW - 80 * MIN, "dev", "nuc"),
-            claim("a000000000000003", NOW - MIN, "dev", "other"),
-        ],
-        NOW,
-    );
-    assert_eq!(role::propose(&cast, "nuc"), Proposal::Held);
 }
 
 #[test]

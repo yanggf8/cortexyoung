@@ -93,7 +93,7 @@ fn usage_value() -> Value {
             "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown, the stale-note nudge, and, while the supervisor is AFK, that they may be back; no network; not a verb to type)",
-            "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
+            "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: renews a role lease this session already holds, claims none, and prints the bounded wake brief from the shared database; not a verb to type)",
             "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally and in the shared database (one seed event, held role or (none)), writes one zero-item snap when snap items are due, and prints the summary instructions (or nothing when there is no note and no open work); a dispatched run writes no database event; not a verb to type)",
             "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap, note and seed items, releases held leases, and outputs {}; a dispatched run writes no handoff event; not a verb to type)",
             "hook-continue": "cort hook-continue --harness <h>  (PostCompact hook, manual only: when this session's local note names a next step, prints a notice on stderr and exits 2, which wakes the idle session; otherwise silent, exit 0; not a verb to type)",
@@ -3108,16 +3108,14 @@ fn cmd_hook_wake(
         let _ = WAKE_WATCHDOG_PROJECT.set(project.clone());
     }
     // The environment is read once here, at the edge: a dispatched run (sdk- entrypoint or
-    // CORT_WAKE_CLAIM=0) neither shows nor spends the coordinator ask line.
+    // CORT_WAKE_CLAIM=0) reads no board.
     let headless = cort::afk_local::is_headless(
         std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
         std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
     );
-    let mut result = if parsed.is_none() {
+    let result = if parsed.is_none() {
         cort::wake::unavailable("failed")
     } else {
-        // #19 §13.5: `wake::run` needs the harness, because the accept line is printed only for
-        // claude-code (Codex has no SessionEnd hook, so a role it took could never be released).
         cort::wake::run(
             &root,
             session_id.as_deref(),
@@ -3129,8 +3127,6 @@ fn cmd_hook_wake(
             headless,
         )
     };
-    // Spent by `main` once stdout took the brief: a watchdog win parks this path before it.
-    set_shown_ask(result.ask.take());
     let mut row = hook_row(result.outcome, &harness, differs.as_deref(), model);
     row["v"] = json!(1);
     if let Some(fields) = cort::wake::row_fields(&result).as_object() {
@@ -3413,7 +3409,7 @@ fn set_after_output(action: AfterOutput) {
     }
 }
 
-/// The coordinator ask this run prints (afk §4). Apart from `AFTER_OUTPUT`: it is spent only when
+/// The ask this run prints (afk §4). Apart from `AFTER_OUTPUT`: it is spent only when
 /// the output was really written, and at once, before any slower write can outlast the watchdog.
 static SHOWN_ASK: std::sync::Mutex<Option<cort::afk_local::Ask>> = std::sync::Mutex::new(None);
 
@@ -3668,12 +3664,6 @@ fn cmd_hook_recall(
         .and_then(|v| v.get("hook_event_name"))
         .and_then(Value::as_str)
         == Some("UserPromptSubmit");
-    // The environment is read once here, at the edge: a dispatched run (sdk- entrypoint or
-    // CORT_WAKE_CLAIM=0) neither shows nor spends the coordinator ask line.
-    let headless = cort::afk_local::is_headless(
-        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
-        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
-    );
     // Read on every path: the shown-set files are keyed by it, SessionStart included.
     let session_id: Option<String> = parsed
         .as_ref()
@@ -3720,7 +3710,6 @@ fn cmd_hook_recall(
         .map_or(0, |d| d.as_nanos() as i128);
     // Written to disk only after stdout and the usage row, by `main` (see `AFTER_OUTPUT`).
     let mut recalled: Option<(cort::memory_store::SessionRecall, String)> = None;
-    let mut pending_ask: Option<cort::afk_local::Ask> = None;
     let mut printed_keys: Vec<cort::remind_snapshot::ShownKey> = Vec::new();
     let mut later_keys: Vec<cort::remind_snapshot::ShownKey> = Vec::new();
     let mut later_shown: Option<usize> = None;
@@ -3808,31 +3797,8 @@ fn cmd_hook_recall(
                 if let Some(rendered) = &rendered {
                     printed_keys = rendered.reminder_keys.clone();
                 }
-                // The coordinator's ask (afk §4), under the presence line that heads the block.
-                // Peeked while rendering, spent only after the output is written (below):
-                // a watchdog win or an unrendered block spends nothing.
-                let ask = match (&session.afk, session_id.as_deref()) {
-                    (cort::afk::PresenceRead::Known(status), Some(id)) if !headless => {
-                        cort::afk_local::peek_ask_for(
-                            &cort::data_dir::data_dir(),
-                            &project,
-                            id,
-                            status,
-                        )
-                    }
-                    _ => None,
-                };
                 recalled = Some((session, project));
-                match rendered.map(|mut rendered| {
-                    if ask.is_some() {
-                        let at = rendered.text.find('\n').unwrap_or(rendered.text.len());
-                        rendered
-                            .text
-                            .insert_str(at, &format!("\n{}", cort::afk_local::ASK_LINE));
-                        pending_ask = ask;
-                    }
-                    rendered
-                }) {
+                match rendered {
                     Some(rendered) => (
                         "injected",
                         Some(rendered.text),
@@ -3897,7 +3863,6 @@ fn cmd_hook_recall(
         }));
     }
     // Only an ask whose line was rendered into the block.
-    set_shown_ask(pending_ask);
     let payload = content
         .map(|text| {
             if prompt {
@@ -6257,8 +6222,8 @@ fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
                 .and_then(|identity| {
                     let ledger = cort::afk_store::open_ledger()?;
                     let renewed = role_store::renew_with(&root, &identity, harness, &ledger)?;
-                    // The renew names every role this session still holds: the local record the
-                    // prompt hook reads for the coordinator's ask (afk §4).
+                    // The renew names every role this session still holds: the local record is
+                    // evidence of its project (#28).
                     if let Ok(project) = cort::memory_store::project(&root) {
                         let coordinates = renewed["roles"].as_array().is_some_and(|roles| {
                             roles.iter().any(|r| r == cort::role::COORDINATOR)
@@ -6705,7 +6670,7 @@ fn cmd_wake_with_ledger(
                 cort::role::validate_session(session).map_err(memory_error)?;
             }
             let source = cort::wake::Source::parse(a.source.as_deref());
-            let mut cli_wake = match ledger {
+            let cli_wake = match ledger {
                 Some(ledger) => {
                     let identity = cort::role_store::Identity::new(session.as_deref(), None, None)
                         .map_err(memory_read_error)?;
@@ -6732,7 +6697,6 @@ fn cmd_wake_with_ledger(
                 ),
             }
             .map_err(role_error)?;
-            set_shown_ask(cli_wake.result.ask.take());
             if let Some(fields) = cort::wake::row_fields(&cli_wake.result).as_object() {
                 for (key, value) in fields {
                     row[key] = value.clone();

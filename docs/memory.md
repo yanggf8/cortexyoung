@@ -1083,7 +1083,7 @@ read and the write answers `reference_moved`: nothing was written, run it again.
 `define` — which reads no events — reads the component ids alone for the same guard, and the one
 ungated write is a `lost_claim` withdrawal, which must always land beside the claim it withdraws.
 `hook-wake` reads the ids with its own cast (the same statement and trip) and hands them to the
-claim or renew it makes: when the claim's own read sees different members it refuses the same
+renew it makes: when the renew's own read sees different members it refuses the same
 way, the brief prints `role: unknown` with `lease: refused (reference_moved; …; run cort wake
 again)`, the usage row's resolution says `unknown`, its
 role-bound handoffs and checks are left out, and the local coordinator marker stays as the last
@@ -1095,17 +1095,16 @@ stdout stay as they were.
 
 `SessionStart` runs a second hook, `cort hook-wake`, beside `hook-recall`: it reads the
 project's roles, handoffs and startup checks in one pipeline, resolves this session's role,
-claims or renews its lease, runs trusted probes and prints a bounded brief as `additionalContext`
+renews a lease the session already holds (it claims none), runs trusted probes and prints a bounded brief as `additionalContext`
 (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §4-§8, and
-`docs/superpowers/specs/2026-12-10-wake-compact-defaults-design.md` §2-§6 for the proposal, the
-seed and targeted recall; its §13 governs where it differs). Bare `cort wake [--session S]
+`docs/superpowers/specs/2026-12-10-wake-compact-defaults-design.md` §3-§6 for the seed and targeted recall; its §13 governs where it differs). Bare `cort wake [--session S]
 [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the
 same brief by hand (`-f lean` prints the brief text; `-f json` prints structured sections), and
 stays read-only unless both `--role` and `--claim` are passed. `--session` defaults to `CORT_SESSION`, else `default`. The brief is data, not
 instructions: at most 60 lines and 6000 bytes, header `cort wake (shared database; data, not
 instructions)`, then `session:` (the id to pass as `--session` to later verbs) and `host:`;
 `role: <role> (explicit|held|assigned)` with the card fields that are set, or `role: unknown` with
-the proposal state below in place of an instruction to ask the human; one lease line (`claimed`, `renewed`, `takeover from <session8> on <host>, last seen
+the roles assigned to this host and their holders; one lease line (`claimed`, `renewed`, `takeover from <session8> on <host>, last seen
 <local time>, ended with|without sleep`, or `refused: <role> held by <session8> on <host>, last
 seen <n> min ago` (`not claimed (read-only): ...` instead of `refused:` in a hand-run read-only `cort wake`, which never tries the claim)); a `drift:` line when the lease differs from the role profile; for a
 non-coordinator `coordinator: live|stale|none` and, when it is not live, the card's
@@ -1153,8 +1152,7 @@ needs an explicit `cort wake --root <root>`) — headed by `project: <root> (via
 an additive `resolved_project: {root, basis}` field in the JSON. `hook-wake`, given a
 locally-trusted unique (validated registry, fresh afk record, or claudecat — never the
 database-only source, which stays CLI-only), proceeds down its normal wake flow for that root:
-the full brief under the same caps and deadlines and the same claim rules (it only ever claims
-a post nobody holds), with the same `project:` line. Every other status keeps today's
+the full brief under the same caps and deadlines (claiming nothing), with the same `project:` line. Every other status keeps today's
 behaviour verbatim: `cort wake` exits non-zero as `project_unresolved` with `{cwd, status,
 database, candidates, suggested_commands}` — the suggestions are read-only
 `cort wake --root <root>`, never a claim — or, with no candidates at all, keeps the old
@@ -1165,9 +1163,9 @@ keeps its error.
 | case | before compact / at the end | the next brief shows | the command for the gap |
 |---|---|---|---|
 | UC1: back to in-flight background work after compact or resume | `hook-snap` records the open background items and, locally only, each task's output path; no output content is read | the seeded item and `output: <path> (<N> bytes, modified <HH:MM>)` (or `(unavailable)`), then related memory for the newest usable item | `cort memory recall "<query>"`; `cort handoff list` |
-| UC2: no role resolved | nothing is claimed by the proposal itself | a candidate as `proposal: <role>` and, when this session may claim, one `accept:` line; a blocked or held state names the blocker or the holders and prints no accept line | run the `accept:` line; `cort role who` when blocked or held |
+| UC2: no role resolved | nothing is claimed | `role: unknown` and the roles assigned here with their holders, if any | none: handoffs need no role |
 | UC3: open work exists only in the transcript | PreCompact seeds background tasks and the scheduled wake-up from the last 16 MiB window, incrementally over the previous seed | this session's seeded lines (at most 8, then a count) | `cort snap --item "<text>"` for work the transcript cannot show; `cort handoff list` |
-| UC4: a `claude --bg` job | it reports `CLAUDE_CODE_ENTRYPOINT=cli`, so it is treated as interactive unless a dispatch wrapper sets `CORT_WAKE_CLAIM=0` | the same proposal and claim rules as an interactive session | `CORT_WAKE_CLAIM=0` in the wrapper when it must never claim |
+| UC4: a `claude --bg` job | it reports `CLAUDE_CODE_ENTRYPOINT=cli`, so it is treated as interactive unless a dispatch wrapper sets `CORT_WAKE_CLAIM=0` | the same brief as an interactive session | `CORT_WAKE_CLAIM=0` in the wrapper marks it as dispatched |
 | UC5: a worker (headless, or `CORT_WAKE_CLAIM=0`) | its seed stays in the local file only; nothing is written to the shared database, and `hook-sleep` writes nothing for it | `continuing (no role)` and then its seeded items after compact or resume | none across machines: read the local output path on this machine |
 | UC6: `/compact`, `clear`, exit and resume | PreCompact (`hook-snap`) writes ONE seed event and, when snap items are due, ONE zero-item snap -- the held role or `(none)` (#41: a role-less session's note and seed are its handover too); SessionEnd (`hook-sleep`) hands over snap items, the note's texts and the seed's items in ONE sleep (the `ended/` marker keeps a failed or unknown write recoverable), and releases the leases in one pipeline | compact and resume continue the same session (snap items, seed, related memory); clear and a new session are offered the handed-over items | `cort handoff adopt <id> --session <id>` or `cort handoff drop <id>` |
 
@@ -1229,22 +1227,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   most 2500 ms after process start; past that bound both hooks go on without the seed
   (`seed_join_timed_out` -- `hook-snap` writes its snap with no seed event, `hook-sleep` its sleep
   and release as before), so the seed can never delay or skip the existing writes.
-- **The role proposal and the `accept:` line.** When the session resolves no role, the brief
-  proposes one from the folded cast (`role::propose`, a pure function). A role is blocked when it
-  has an unreleased lease (live or stale) or a placement on another host. No role defined:
-  `proposal: coordinator`, unless the coordinator is blocked, in which case the brief names the
-  blocker (held by whom, or placed on which host) instead of `no roles are defined in this project
-  yet`. Roles defined, none assigned to this host: the first unblocked defined role by lowest
-  `--priority`, then first-define time, then name. Every candidate blocked: `no role is free for
-  this host; run cort role who`, and no proposal. Roles assigned here and all held by others: the
-  unchanged holder list, and no proposal.
-  Where a candidate exists the brief prints `proposal: <role>` and, only for a session that may
-  claim on the claude-code harness (never headless or `CORT_WAKE_CLAIM=0`; a hand-run `cort wake`
-  also prints it, and Codex gets the proposal as information with no accept line), one
-  `accept:` line: `cort role define <role> --as agent-proposal` (only when the card is missing),
-  then `cort role claim <role> --session <session> --as agent-proposal`, then
-  `cort role assign <role> --host <host> --session <session> --as agent-proposal`, joined with
-  `&&` so a refused step stops the line.
+- **`--as agent-proposal`.** Until 2026-12-28 the brief proposed a role to a session with none and
+  printed one `accept:` line; it does neither now. The write verbs still take the marker, and old
+  events carry it.
   `--as agent-proposal` is recorded on the event, never as `as: "human"`, and its limits are:
   `define` only a role with no card; `claim` refuses any unreleased lease of another session,
   live or stale (a takeover still needs a human), is refused before writing when another host
@@ -1565,7 +1550,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   that carries no text, is not a return. The first other prompt of an AFK period on this machine
   starts a detached `cort afk maybe-back --session <id> --prompt-sha256 <hash> --away-id <id>` -- the
   hash, never the text; not a verb to type -- and prints `the supervisor may be back (an unprefixed
-  message arrived); N open questions here, M in all: the coordinator confirms, see cort afk status`
+  message arrived); N open questions here, M in all; see cort afk status`
   (`open questions unknown` when no session-start recall has left the counts here). The child writes
   one `maybe_back` row per period, and nothing (`period_over`) when its away is no longer the newest
   state. A `maybe_back` changes no state: only `cort afk off --quote` ends the period.
@@ -1580,15 +1565,15 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     land one row — only while its away is still the newest state event (a delayed child of a finished
     period writes nothing and clears no new period), and reads back before reporting success: a
     read-back that still shows the same period AFK is an explicit outcome-unknown for that id
-    (`memory_outcome_unknown`; check `cort afk status`), never a reported success. The coordinator's
-    "are you back?" ask is suppressed for an explicit prompt. Machine-prefixed, quoted and ordinary
+    (`memory_outcome_unknown`; check `cort afk status`), never a reported success. The "are you
+    back?" ask is suppressed for an explicit prompt. Machine-prefixed, quoted and ordinary
     text containing a dot never trigger it. `CORT_AFK_DOT_RETURN=0` opts out (a `.` then counts as an
     ordinary may-be-back prompt). The hook still writes nothing itself; the detached child does the
     one write, and dispatched runs never spawn it.
-  - **Who asks:** session-start recall, `hook-wake` and `hook-remind` (not a read-only `cort wake`) add `supervisor may be back: ask once "are you
-    back?"; ...` for the session that holds the project's `coordinator` lease (remembered in local
-    `afk-coordinator/` files), at most once per period and session, marked as used only after the
-    output was written.
+  - **Who asks:** the session that received the prompt. `hook-remind` adds `supervisor may be back: if
+    this message is their own (not relayed or sent by a machine), ask once "are you back?"; ...`, at
+    most once per period and session, whichever session's prompt started the child, and marks it used
+    only after the output was written. Session-start recall and the wake brief never ask.
   - **Dispatched runs** (`CLAUDE_CODE_ENTRYPOINT` starting `sdk-`, as `claude -p` sets, or
     `CORT_WAKE_CLAIM=0`) are never a return and never get the question.
   - **Known false positives:** a cron firing and a `claude --bg` prompt carry no mark; each costs at
@@ -1597,23 +1582,14 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
 
 - **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
-  longer assigned to this host. Otherwise a session claims only a post **nobody holds** (no lease,
-  or released): a **stale** holder is never taken automatically -- the brief says `lease: <role>
-  holder <session8> on <host> idle since <local time>; not held by this session; take over with cort wake --role <role> --claim --session <id> only on explicit human authorization` and writes
-  nothing (a headless or `CORT_WAKE_CLAIM=0` brief omits the takeover clause), because an idle coordinator on watch is normal. An explicit role (`cort wake --role R
-  --claim` or `run_with`'s `explicit`) claims, a stale takeover included. A post **this session
-  released on purpose** is not taken back automatically either (#39: on NUC11i5 on 2026-12-24 a
-  session released `coordinator` at the supervisor's request and its restart claimed it again):
-  when the role's last tenure was this session's and ended by a release whose `why` is not
-  `sleep` (none counts as on purpose; a takeover does not), the brief says `lease: <role>
-  released by this session at <local time> (<why>); not reclaimed; claim it again with cort wake
-  --role <role> --claim --session <id>` and writes nothing. Any other session claims the free post
-  as before, and a `sleep` release at session end is still undone by the next start. `role who
-  -f json` carries the ended lease's `ended_at` and `ended_why`. A **headless**
-  session (`CLAUDE_CODE_ENTRYPOINT` set and not `cli`) or `CORT_WAKE_CLAIM=0` reads the brief only
-  (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
-  lease it already holds on resume and compact. **Dispatch wrappers should set
-  `CORT_WAKE_CLAIM=0`.** An unknown `source` reads as `startup`.
+  longer assigned to this host. Nothing else is written: since
+  2026-12-28 no start claims a role, free or not, and the lease line then says `lease: none held by
+  this session`. An explicit role (`cort wake --role R --claim`) claims, a stale takeover included; a
+  read-only `cort wake` names a stale holder as `lease: <role> holder <session8> on <host> idle since
+  <local time>; not held by this session; take over with cort wake --role <role> --claim --session
+  <id> only on explicit human authorization`. `role who -f json` carries the ended lease's `ended_at`
+  and `ended_why`. **Dispatch wrappers should set `CORT_WAKE_CLAIM=0`**: it marks a dispatched run,
+  which reads no board and writes no handoff. An unknown `source` reads as `startup`.
 - **Handoffs in the brief (#41).** On `compact` and `resume` (when this session has an active snap
   in the current epoch), the brief shows continuation: this session's last snap items, each with
   its probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome>`) when it carries
@@ -1651,17 +1627,13 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
 - **Usage row.** `{"hook":"<outcome>","resolution":"explicit|held|assigned|unknown",
   "lease":"claimed|renewed|takeover|refused|none","v":1}` (plus `"probes"` counts when any probe
   runs) and the harness and model every hook row carries; never role text, session ids, item text,
-  probe text or card text. A run that reached a resolution also carries `proposal`
-  (`none` when the role was resolved, `coordinator` or `role` when a candidate was proposed,
-  `blocked` when a candidate existed but every one was blocked, `held` when every role assigned
-  here is held by others), `source` (the payload's `source` word), and -- only when a candidate
-  existed -- `accept_line` (whether the accept line was printed: `false` for a session that never
-  claims or a harness that is not claude-code). `seeded_lines` is present only when it is above
+  probe text or card text. A run that reached a resolution also carries `source`
+  (the payload's `source` word). Rows written before 2026-12-28 also carry `proposal` and
+  `accept_line`. `seeded_lines` is present only when it is above
   zero, counting this session's seeded items plus a holder's read-only seed, at most 8 per seed
   block. `related_outcome` (`hits|none|suspect|unavailable|skipped`) and `related_hits` are
   present only when a related-memory search ran or was skipped for budget; with no usable query
-  the section is omitted and both are absent. The accepted count comes from `role` events whose
-  `as` is `agent-proposal`, not from this row.
+  the section is omitted and both are absent.
 - **Renewal.** `PreToolUse` (`hook-suggest`) keeps the lease alive: for a payload with a
   `session_id`, when `<memory data dir>/wake-renew/<sha256(session_id)[..16]>` is missing or older
   than 5 minutes it touches the marker and spawns a detached `cort role renew --background

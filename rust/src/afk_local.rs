@@ -6,13 +6,13 @@
 //! and leaves the hook quiet. The hook writes nothing itself: a detached child does the one
 //! write — a `maybe_back` for ordinary text, a guarded `back` only for the explicit `.`.
 
-use crate::afk::{PromptKind, Status};
+use crate::afk::PromptKind;
 use crate::afk_snapshot::{self, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The line the coordinator gets while AFK with a `maybe_back` (§4).
-pub const ASK_LINE: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
+/// The line the session that received a possible return gets while AFK (§4).
+pub const ASK_LINE: &str = "supervisor may be back: if this message is their own (not relayed or sent by a machine), ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
 
 /// The line an explicit `.` return gets (#27). It claims no success: the detached `back-dot`
 /// child is asynchronous, so the line sends the reader to `cort afk status`.
@@ -95,7 +95,9 @@ fn may_be_back_line(here: Option<usize>, all: Option<usize>) -> String {
         (Some(here), Some(all)) => format!("{here} open questions here, {all} in all"),
         _ => "open questions unknown".to_string(),
     };
-    format!("the supervisor may be back (an unprefixed message arrived); {counts}: the coordinator confirms, see cort afk status")
+    format!(
+        "the supervisor may be back (an unprefixed message arrived); {counts}; see cort afk status"
+    )
 }
 
 // ---- the coordinator ----
@@ -124,19 +126,7 @@ fn asked_path(dir: &Path, away_id: &str, session: &str) -> PathBuf {
         .join(key(&format!("{away_id}\0{session}")))
 }
 
-/// Whether any `afk-coordinator/` record names `session`: the prompt hook's coordinator test,
-/// from local files alone — a directory read, never a project resolution (which costs a git
-/// subprocess on every non-spawning prompt).
-pub fn holds_coordinator_anywhere(dir: &Path, session: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir.join("afk-coordinator")) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|s| s == session))
-}
-
-/// A coordinator ask seen while rendering but not yet spent. The line is spent only by
+/// An ask seen while rendering but not yet spent. The line is spent only by
 /// [`Ask::commit`], which the caller runs as soon as stdout took its output: a lost output — a
 /// failed write, the watchdog won, a wake errored after the peek, the brief's caps dropped the
 /// line — spends nothing, and a later run asks again. Two simultaneous outputs
@@ -161,49 +151,12 @@ impl Ask {
     }
 }
 
-/// The [`Ask`] when eligible, without spending it. Only an AFK state carries an away id and
-/// a `maybe_back_at`; `eligible` is the caller's coordinator test (the project's record for a
-/// database read, any record for the prompt hook).
-fn peek_ask(
-    dir: &Path,
-    session: &str,
-    maybe_back_at: Option<i128>,
-    away_id: Option<&str>,
-    eligible: impl FnOnce() -> bool,
-) -> Option<Ask> {
-    let away_id = away_id?;
-    if maybe_back_at.is_none() || asked_path(dir, away_id, session).exists() || !eligible() {
-        return None;
-    }
-    Some(Ask {
+/// This session's unspent [`Ask`] for one AFK period, `None` once spent. Local files only.
+pub fn peek_ask(dir: &Path, session: &str, away_id: &str) -> Option<Ask> {
+    (!asked_path(dir, away_id, session).exists()).then(|| Ask {
         dir: dir.to_path_buf(),
         session: session.to_string(),
         away_id: away_id.to_string(),
-    })
-}
-
-/// [`peek_ask`] for a state read from the database (wake, recall): the session must hold this
-/// project's coordinator lease.
-pub fn peek_ask_for(dir: &Path, project: &str, session: &str, status: &Status) -> Option<Ask> {
-    peek_ask(
-        dir,
-        session,
-        status.maybe_back_at,
-        status.away_id.as_deref(),
-        || holds_coordinator(dir, project, session),
-    )
-}
-
-/// [`peek_ask`] from local files alone (the prompt hook): the asked marker first, then
-/// whether any `afk-coordinator/` record names this session. No project is resolved.
-pub fn peek_ask_local(
-    dir: &Path,
-    session: &str,
-    maybe_back_at: Option<i128>,
-    away_id: Option<&str>,
-) -> Option<Ask> {
-    peek_ask(dir, session, maybe_back_at, away_id, || {
-        holds_coordinator_anywhere(dir, session)
     })
 }
 
@@ -284,7 +237,7 @@ impl MaybeBackSpawner for DetachedMaybeBack {
 
 /// Whether this run is a dispatched/headless one, never the supervisor (§11, intercepted
 /// 2026-12-11): the entrypoint starts `sdk-` (an `sdk-cli` dispatch), or `CORT_WAKE_CLAIM=0`
-/// (trimmed, as [`crate::wake::no_claim_reason`] reads it; what dispatch wrappers set). Not
+/// (trimmed; what dispatch wrappers set). Not
 /// every non-`cli` entrypoint: a desktop or IDE session can be the supervisor typing.
 pub fn is_headless(entrypoint: Option<&str>, wake_claim: Option<&str>) -> bool {
     entrypoint.is_some_and(|e| e.starts_with("sdk-")) || wake_claim.map(str::trim) == Some("0")
@@ -317,7 +270,7 @@ pub struct PromptAfk {
     /// The prompt matched the not-a-return list.
     pub prefixed: bool,
     /// A dispatched run (`sdk-` entrypoint or `CORT_WAKE_CLAIM=0`): never a return, never
-    /// spawns, never takes the coordinator's ask line.
+    /// spawns, never takes the ask line.
     pub headless: bool,
     /// This prompt started the period's `maybe-back`.
     pub spawned: bool,
@@ -326,14 +279,14 @@ pub struct PromptAfk {
     pub explicit_return: bool,
     /// Context lines to add, possibly none.
     pub lines: Vec<String>,
-    /// The coordinator ask this prompt shows, unspent: the caller commits it only after its
+    /// The ask this prompt shows, unspent: the caller commits it only after its
     /// output was written (see [`Ask`]).
     pub ask: Option<Ask>,
 }
 
 /// One `UserPromptSubmit`, from local files only. `project` is resolved only for a prompt that
 /// spawned (once per AFK period and machine), because resolving it costs a git subprocess: the
-/// coordinator ask is decided from local files alone ([`peek_ask_local`]). The hook writes
+/// ask is decided from local files alone ([`peek_ask`]). The hook writes
 /// nothing itself; the detached child does the one write — a guarded `back` only on the
 /// explicit `.` (#27), never for ordinary text.
 pub fn on_prompt(
@@ -410,12 +363,12 @@ pub fn on_prompt(
         };
         out.lines.push(may_be_back_line(here, all));
     }
-    // The ask needs no project: the asked marker, then any coordinator record naming this
-    // session. Peeking spends nothing; the caller commits after its output is written. An
-    // explicit `.` replaces the question — the guarded `back-dot` child already carries the
-    // answer, and a failed child leaves the status AFK for the coordinator to act on.
-    if kind != PromptKind::ExplicitReturn {
-        if let Some(ask) = peek_ask_local(dir, session, snapshot.maybe_back_at, Some(away_id)) {
+    // The session that received the message asks, once per period: each session's own marker,
+    // whoever spawned the child. Peeking spends nothing; the caller commits after its output is
+    // written. An explicit `.` replaces the question — the guarded `back-dot` child already
+    // carries the answer — and a machine-sent prompt is nobody coming back.
+    if kind == PromptKind::Return {
+        if let Some(ask) = peek_ask(dir, session, away_id) {
             out.lines.push(ASK_LINE.to_string());
             out.ask = Some(ask);
         }

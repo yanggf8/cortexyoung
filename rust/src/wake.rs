@@ -25,7 +25,7 @@ use crate::memory_store::{
 };
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
-use crate::role::{self, Cast, Definition, Lease, LeaseState, Proposal, Resolution, RoleEvent};
+use crate::role::{self, Cast, Definition, Lease, LeaseState, Resolution, RoleEvent};
 use crate::role_store::{self, Identity, COORDINATOR};
 use crate::wake_check::{self, Check};
 use crate::wake_check_store;
@@ -220,19 +220,6 @@ fn post_within_deadline(
     UreqTransport { timeout }.post_within(url, body, headers, Some(connect))
 }
 
-/// Why a session only reads the brief and never claims: a headless entrypoint (`CLAUDE_CODE_ENTRYPOINT`
-/// set and not `cli`: dispatched agents, SDK runs) or `CORT_WAKE_CLAIM=0` (what dispatch wrappers
-/// set). NUC's decision, aib claude-code #8019. The values are passed in so this stays pure.
-pub fn no_claim_reason(entrypoint: Option<&str>, claim_env: Option<&str>) -> Option<&'static str> {
-    if entrypoint.is_some_and(|e| !e.is_empty() && e != "cli") {
-        return Some("headless");
-    }
-    if claim_env.map(str::trim) == Some("0") {
-        return Some("CORT_WAKE_CLAIM=0");
-    }
-    None
-}
-
 /// Where the hook was called from, as the payload's `source` says. `fork` and any value this
 /// build does not know read as a fresh start for behaviour -- claiming is what a new session
 /// does, renewing is what a continued one does, and an unknown source is more likely the
@@ -318,13 +305,6 @@ pub struct WakeResult {
     pub lease: Option<&'static str>,
     /// Non-empty probe counts across checks and handoff probes.
     pub probes: Option<ProbeCounts>,
-    /// #19 §13.5's `proposal` vocabulary: `none` (the role was resolved), `coordinator` or `role`
-    /// (a candidate was proposed), `blocked` (a candidate existed but every one was blocked) or
-    /// `held` (every role assigned here is held). Absent when no resolution was reached.
-    pub proposal: Option<&'static str>,
-    /// Present only when a candidate existed: whether the accept line was printed (`false` for a
-    /// session that never claims, or a harness that is not claude-code).
-    pub accept_line: Option<bool>,
     /// The payload's `source` word (`startup|resume|compact|clear|fork|other`), for the usage
     /// row. Absent only when no run was reached (an unparseable payload).
     pub source: Option<&'static str>,
@@ -351,11 +331,6 @@ pub struct WakeResult {
     /// no call ran (a seam, a headless run, a conflict) or no name resolved. Never board
     /// text.
     pub dispatch: Option<DispatchRow>,
-    /// The coordinator ask this brief shows, unspent: the caller (the hook in `main`) commits
-    /// it as soon as stdout took the output, so a watchdog win, an
-    /// error after the peek, or the brief's caps dropping the line spends nothing. `None`
-    /// when no line was shown. Never in the usage row or the JSON.
-    pub ask: Option<crate::afk_local::Ask>,
 }
 
 /// The usage row's board fields (#32 §4): a closed outcome word and, when the call
@@ -962,12 +937,6 @@ pub fn row_fields(result: &WakeResult) -> Value {
     if let Some(afk_line) = result.afk_line {
         fields.insert("afk_line".into(), Value::from(afk_line));
     }
-    if let Some(proposal) = result.proposal {
-        fields.insert("proposal".into(), Value::from(proposal));
-    }
-    if let Some(accept_line) = result.accept_line {
-        fields.insert("accept_line".into(), Value::from(accept_line));
-    }
     if let Some(source) = result.source {
         fields.insert("source".into(), Value::from(source));
     }
@@ -1030,8 +999,6 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         resolution: None,
         lease: None,
         probes: None,
-        proposal: None,
-        accept_line: None,
         source: None,
         seeded_lines: 0,
         related_hits: 0,
@@ -1040,7 +1007,6 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
         afk_line: Some("unknown"),
         board: None,
         dispatch: None,
-        ask: None,
     }
 }
 
@@ -1257,8 +1223,6 @@ pub fn run(
                         resolution: None,
                         lease: None,
                         probes: None,
-                        proposal: None,
-                        accept_line: None,
                         source: Some(source.as_str()),
                         seeded_lines: 0,
                         related_hits: 0,
@@ -1267,7 +1231,6 @@ pub fn run(
                         afk_line: Some("unknown"),
                         board: None,
                         dispatch: None,
-                        ask: None,
                     };
                 }
             }
@@ -1320,10 +1283,6 @@ pub fn run(
         Ok(ledger) => ledger,
         Err(error) => return unreadable(failure_outcome(&error), None),
     };
-    let reason = no_claim_reason(
-        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
-        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
-    );
     let (trust, trust_invalid) = load_trust();
     let mut seen = None;
     // #41 B: this session's place, read at the same edge that read the headless env --
@@ -1336,7 +1295,6 @@ pub fn run(
         source,
         model,
         None,
-        reason,
         Some(harness),
         false,
         &trust,
@@ -1370,7 +1328,6 @@ pub fn run_with(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
 ) -> WakeResult {
     let trust = Trust::empty();
     run_with_trust(
@@ -1380,7 +1337,6 @@ pub fn run_with(
         source,
         model,
         explicit,
-        no_claim,
         &trust,
         probe::PER_PROBE,
         probe::TOTAL,
@@ -1404,7 +1360,6 @@ pub fn run_with_trust(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1416,7 +1371,6 @@ pub fn run_with_trust(
         source,
         model,
         explicit,
-        no_claim,
         None,
         trust,
         per_probe,
@@ -1442,7 +1396,6 @@ pub fn run_with_seed(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     seed_base: &Path,
     sides: crate::zonein::SideReads,
 ) -> WakeResult {
@@ -1453,7 +1406,6 @@ pub fn run_with_seed(
         source,
         model,
         explicit,
-        no_claim,
         None,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1477,7 +1429,6 @@ pub fn run_with_seed_harness(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     seed_base: &Path,
     harness: Option<&str>,
     sides: crate::zonein::SideReads,
@@ -1489,7 +1440,6 @@ pub fn run_with_seed_harness(
         source,
         model,
         explicit,
-        no_claim,
         harness,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1513,7 +1463,6 @@ pub fn run_with_seed_place(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     seed_base: &Path,
     sides: crate::zonein::SideReads,
     place: &handoff::Place,
@@ -1525,7 +1474,6 @@ pub fn run_with_seed_place(
         source,
         model,
         explicit,
-        no_claim,
         None,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1548,7 +1496,6 @@ pub fn run_with_trust_place(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1561,7 +1508,6 @@ pub fn run_with_trust_place(
         source,
         model,
         explicit,
-        no_claim,
         None,
         trust,
         per_probe,
@@ -1573,8 +1519,8 @@ pub fn run_with_trust_place(
     )
 }
 
-/// [`run_with`] naming the harness the hook declared (test seam): the accept line is printed only
-/// for claude-code (#19 §13.5), so this is how a test proves another harness gets none.
+/// [`run_with`] naming the harness the hook declared (test seam): the zonein view
+/// and the note section depend on it.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn run_with_harness(
@@ -1583,7 +1529,6 @@ pub fn run_with_harness(
     session: &str,
     source: Source,
     model: Option<&str>,
-    no_claim: Option<&'static str>,
     harness: Option<&str>,
 ) -> WakeResult {
     run_with_options(
@@ -1593,7 +1538,6 @@ pub fn run_with_harness(
         source,
         model,
         None,
-        no_claim,
         harness,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1615,7 +1559,6 @@ fn run_with_options(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     harness: Option<&str>,
     trust: &Trust,
     per_probe: Duration,
@@ -1633,7 +1576,6 @@ fn run_with_options(
         source,
         model,
         explicit,
-        no_claim,
         harness,
         false,
         trust,
@@ -1670,7 +1612,6 @@ pub fn run_with_watchdog(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1684,7 +1625,6 @@ pub fn run_with_watchdog(
         source,
         model,
         explicit,
-        no_claim,
         None,
         false,
         trust,
@@ -2075,8 +2015,6 @@ fn run_cli_inner_resolved(
     // `--role`/`--claim` typed at the bare directory must not claim or take
     // over through the resolved root; claiming needs an explicit `--root` run.
     let read_only = zonein_only || resolved_project.is_some() || !(role.is_some() && claim);
-    // A hand-run `cort wake` has no harness filter: its reader is a human or the agent the brief
-    // is for, so the accept line prints for it too (#19 §13.5).
     wake(
         ledger,
         root,
@@ -2084,7 +2022,6 @@ fn run_cli_inner_resolved(
         source,
         None,
         role,
-        read_only.then_some("read-only"),
         None,
         read_only,
         trust,
@@ -3162,18 +3099,11 @@ enum LeaseStep {
     },
     /// Any other refusal (`role_not_permitted`), by code.
     Refused(String),
-    /// Headless or `CORT_WAKE_CLAIM=0`: the brief only.
+    /// Read-only `cort wake` on a role nobody holds.
     NotClaimed(&'static str),
     /// Read-only `cort wake` when this session already holds the resolved role.
     ReadOnlyHeld(LeaseState),
-    /// #39: this session released the role itself (not by `sleep`), so an automatic wake does not
-    /// take it back; an explicit `--role` still claims.
-    Released {
-        role: String,
-        at: String,
-        why: Option<String>,
-    },
-    /// A stale holder is never taken automatically: the brief names it and writes nothing.
+    /// Read-only `cort wake`: a stale holder is named, and nothing is written.
     Idle {
         role: String,
         holder: String,
@@ -3194,8 +3124,7 @@ impl LeaseStep {
             LeaseStep::Nothing
             | LeaseStep::NotClaimed(_)
             | LeaseStep::ReadOnlyHeld(_)
-            | LeaseStep::Idle { .. }
-            | LeaseStep::Released { .. } => "none",
+            | LeaseStep::Idle { .. } => "none",
         }
     }
 
@@ -3421,7 +3350,6 @@ fn wake(
     source: Source,
     model: Option<&str>,
     explicit: Option<&str>,
-    no_claim: Option<&'static str>,
     harness: Option<&str>,
     read_only: bool,
     trust: &Trust,
@@ -3434,8 +3362,7 @@ fn wake(
     sides: crate::zonein::SideReads,
     transcript_path: Option<&str>,
     zonein_only: bool,
-    // A dispatched/headless run (read once at the edge): it neither shows nor spends the
-    // coordinator ask line.
+    // A dispatched/headless run (read once at the edge): it never reads the board.
     headless: bool,
     // #41 B: this reader's place -- `None` when the caller has none (the test seams), which
     // sorts no seat first and reads every un-slept session as `not closed`.
@@ -3624,31 +3551,9 @@ fn wake(
         (None, _) => (None, "unknown"),
     };
 
-    // #19 §2: with no role of its own, the brief proposes one — a pure function over the folded
-    // cast. The accept line is printed only for a session that may claim (never headless or
-    // CORT_WAKE_CLAIM=0) on the claude-code harness; a hand-run `cort wake` has no harness
-    // filter, so it prints (§13.5).
-    let proposal = role.is_none().then(|| role::propose(&cast, &identity.host));
-    let candidate = matches!(
-        proposal,
-        Some(Proposal::Coordinator) | Some(Proposal::Role(_))
-    );
-    let accept_allowed = (no_claim.is_none() || no_claim == Some("read-only"))
-        && harness.is_none_or(|h| h == "claude-code");
-    let proposal_value = match (&proposal, role.is_some()) {
-        (_, true) => "none",
-        (Some(Proposal::Coordinator), _) => "coordinator",
-        (Some(Proposal::Role(name)), _) if name == COORDINATOR => "coordinator",
-        (Some(Proposal::Role(_)), _) => "role",
-        (Some(Proposal::Blocked), _) => "blocked",
-        (Some(Proposal::Held), _) | (None, _) => "held",
-    };
-
-    // startup/clear claim the resolved role; resume/compact renew what the session holds and
-    // claim again only when it holds nothing and the resolution is a placement. A claim is only
-    // automatic where it takes a free post: a stale holder is reported, never taken (an idle
-    // coordinator on watch is normal), and a headless session or CORT_WAKE_CLAIM=0 never claims.
-    // A hand-run `cort wake` (`read_only`) never writes a claim or renew.
+    // Only a lease this session already holds is renewed. Nothing is claimed by itself: an
+    // explicit role (`cort wake --role R --claim`) is the one claim here. A hand-run `cort wake`
+    // (`read_only`) writes neither.
     let step = if read_only {
         read_only_step(&cast, role.as_deref(), session)
     } else {
@@ -3671,23 +3576,7 @@ fn wake(
             (Some(role), None) if how == "explicit" => {
                 claim_step(ledger, root, &identity, role, &cast, &role_ids)?
             }
-            (Some(_), None) if no_claim.is_some() => LeaseStep::NotClaimed(no_claim.unwrap_or("")),
-            (Some(role), None) => match cast.leases.get(role) {
-                Some(lease) if released_on_purpose(lease, session) => LeaseStep::Released {
-                    role: role.clone(),
-                    at: lease.ended_at.clone().unwrap_or_default(),
-                    why: lease.ended_why.clone(),
-                },
-                Some(lease) if lease.state == LeaseState::Stale && lease.session != session => {
-                    LeaseStep::Idle {
-                        role: role.clone(),
-                        holder: lease.session.clone(),
-                        host: lease.host.clone(),
-                        last_seen: lease.last_seen.clone(),
-                    }
-                }
-                _ => claim_step(ledger, root, &identity, role, &cast, &role_ids)?,
-            },
+            (Some(_), None) => LeaseStep::Nothing,
         }
     };
 
@@ -3710,8 +3599,8 @@ fn wake(
     let how = if link_moved { "unknown" } else { how };
     let role = if link_moved { None } else { role };
 
-    // The coordinator lease as this hook just saw it, left locally for the prompt hook and
-    // recall, which read no roles (afk §4). A hand-run read-only wake writes nothing, and a
+    // The coordinator lease as this hook just saw it, left locally as evidence of
+    // this session's project (#28). A hand-run read-only wake writes nothing, and a
     // moved component says nothing about the lease, so the marker stays as the last wake left it.
     let coordinates = cast
         .leases
@@ -3719,8 +3608,7 @@ fn wake(
         .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
         || (role.as_deref() == Some(COORDINATOR)
             && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }));
-    let ask_base = seed_base.as_ref().filter(|_| !read_only);
-    if let Some(base) = ask_base.filter(|_| !link_moved) {
+    if let Some(base) = seed_base.as_ref().filter(|_| !read_only && !link_moved) {
         crate::afk_local::record_coordinator(base, &project, session, coordinates);
     }
 
@@ -3980,12 +3868,6 @@ fn wake(
             crate::zonein::mark_dispatch_named_in_items(&mut board.dispatch, &board_texts);
         }
     }
-    let ask = match (ask_base, &afk) {
-        (Some(base), crate::afk::PresenceRead::Known(status)) if !headless => {
-            crate::afk_local::peek_ask_for(base, &project, session, status)
-        }
-        _ => None,
-    };
     let view = View {
         session,
         host: &identity.host,
@@ -4000,9 +3882,6 @@ fn wake(
         check_results: &check_results,
         trust_invalid,
         read_only,
-        offer_takeover: no_claim.is_none() || no_claim == Some("read-only"),
-        proposal: proposal.as_ref(),
-        accept_allowed,
         source,
         own_seed: own_seed.as_ref(),
         related: related.as_ref(),
@@ -4014,14 +3893,9 @@ fn wake(
         headless,
         seed_base: seed_base.as_deref(),
         afk_line: afk.line(),
-        // Peeked last, after the probes, and spent only by the caller once stdout took the
-        // brief: nothing here writes the marker.
-        ask_line: ask.as_ref().map(|_| crate::afk_local::ASK_LINE),
         resolved_project,
     };
     let brief = render(&view);
-    // The brief's caps may have dropped the line: an unshown ask is unspent.
-    let ask_commit = ask.filter(|_| brief.contains(crate::afk_local::ASK_LINE));
     let json = build_json(&view, source, read_only, &brief);
     // The §7 zonein fields (§12.11): on compact under the gate only. The item state counts
     // and `scan_outcome` ride along only with a stamped seed -- no stamp, no seed, or a
@@ -4075,8 +3949,6 @@ fn wake(
         resolution: Some(how),
         lease: Some(step.tag()),
         probes,
-        proposal: Some(proposal_value),
-        accept_line: candidate.then_some(accept_allowed),
         source: Some(source.as_str()),
         seeded_lines,
         related_hits: related.as_ref().map_or(0, |r| r.hits),
@@ -4085,7 +3957,6 @@ fn wake(
         afk_line: Some(afk.tag()),
         board: board_row,
         dispatch: dispatch_row,
-        ask: ask_commit,
     };
     Ok(CliWake { json, result })
 }
@@ -4411,20 +4282,6 @@ fn output_meta(path: &str) -> Option<(u64, String)> {
     Some((meta.len(), hhmm))
 }
 
-/// Claim `role` and classify the answer. A previous holder that is stale, or that slept, makes the
-/// claim a takeover in the brief (`role_store::claim_with` reports only the stale case). A refusal
-/// is a lease line, not a failure; a transport failure is one. `component` is #36 r2's expected
-/// ids from the cast read this brief decided on.
-/// #39: the role's last tenure was this session's and it ended by an explicit release -- not by a
-/// `sleep` at session end (which a restart should undo) and not by a takeover. Such a session meant
-/// to let the role go, so an automatic wake leaves it free.
-fn released_on_purpose(lease: &role::Lease, session: &str) -> bool {
-    lease.state == LeaseState::Released
-        && lease.session == session
-        && !lease.ended_with_sleep
-        && lease.ended_why.as_deref() != Some("taken_over")
-}
-
 fn claim_step(
     ledger: &Ledger,
     root: &Path,
@@ -4487,14 +4344,6 @@ struct View<'a> {
     trust_invalid: Option<&'a str>,
     /// A hand-run `cort wake` (not a hook): the lease was not tried, only read.
     read_only: bool,
-    /// Whether the brief may print the takeover command: not for a headless session or
-    /// `CORT_WAKE_CLAIM=0`, which never claim.
-    offer_takeover: bool,
-    /// #19 §2's proposal, present only when the session resolved no role.
-    proposal: Option<&'a Proposal>,
-    /// Whether the accept line may print (#19 §13.5): a session that may claim, on the
-    /// claude-code harness (a hand-run CLI brief has no harness filter).
-    accept_allowed: bool,
     /// Where the hook was called from: the seeded and related sections only exist on the
     /// paths each source allows.
     source: Source,
@@ -4522,8 +4371,6 @@ struct View<'a> {
     seed_base: Option<&'a Path>,
     /// The supervisor-presence line (§3), first in the brief when it prints.
     afk_line: Option<String>,
-    /// The coordinator's "are you back?" line (afk §4), right under it.
-    ask_line: Option<&'static str>,
     /// #30: the auto-read bare-directory project, when this brief was read for a
     /// project the cwd did not name. `None` on every normal brief.
     resolved_project: Option<&'a crate::project_candidates::ResolvedProject>,
@@ -4772,32 +4619,6 @@ fn takeover_command(role: &str, session: &str) -> String {
     )
 }
 
-/// #19 §2's accept line: define (only when the card is missing), then claim, then place — claim
-/// before place, so a session that loses the race never leaves a placement behind. Every step
-/// takes `--as agent-proposal`; the claim and assign carry the session. Quoted with the same
-/// helpers the takeover lines use.
-fn accept_command(role: &str, session: &str, host: &str, card_missing: bool) -> String {
-    let mut parts = Vec::with_capacity(3);
-    if card_missing {
-        parts.push(format!(
-            "cort role define {} --as agent-proposal",
-            shell_arg(role)
-        ));
-    }
-    parts.push(format!(
-        "cort role claim {} {} --as agent-proposal",
-        shell_arg(role),
-        flag_arg("--session", session, "<this session's id>")
-    ));
-    parts.push(format!(
-        "cort role assign {} {} {} --as agent-proposal",
-        shell_arg(role),
-        flag_arg("--host", host, "<host>"),
-        flag_arg("--session", session, "<this session's id>")
-    ));
-    parts.join(" && ")
-}
-
 /// `--flag value` for display. A value `clean` would alter (a control or line-separator character)
 /// cannot be printed as itself, so the placeholder stands in; a value starting with `-` is joined
 /// as `--flag=value` so clap does not read it as an option.
@@ -4926,7 +4747,6 @@ fn render(view: &View) -> String {
     if let Some(line) = &view.afk_line {
         head.push(line.clone());
     }
-    head.extend(view.ask_line.map(str::to_string));
     head.push(HEADER.to_string());
     head.push(format!("session: {}", clean(view.session)));
     head.push(format!("host: {}", clean(view.host)));
@@ -5424,11 +5244,8 @@ fn role_section(view: &View, definition: Option<&Definition>) -> Section {
             Section { full, degraded }
         }
         (None, Resolution::Unknown { assigned, holders }) => {
-            // #19 §2's rows replace "ask the human": the brief says which state it is in and,
-            // where a candidate exists, proposes the role — and prints the one accept line when
-            // this session may claim on this harness (§13.5).
+            // The roles assigned here and their holders. The brief proposes none.
             let mut full = vec!["role: unknown".to_string()];
-            let degraded;
             let holder_line = |name: &str| match holders.iter().find(|l| l.role == name) {
                 Some(lease) => format!(
                     "- {}: held by {} on {}, last seen {}, {}",
@@ -5440,93 +5257,23 @@ fn role_section(view: &View, definition: Option<&Definition>) -> Section {
                 ),
                 None => format!("- {}: free", clean(name)),
             };
-            match view.proposal {
-                Some(Proposal::Coordinator) => {
-                    // §2's first row: nothing is defined, so `coordinator` is the proposal and
-                    // its card is missing.
-                    full.push("no roles are defined in this project yet".to_string());
-                    full.push("proposal: coordinator".to_string());
-                    if view.accept_allowed {
-                        full.push(format!(
-                            "accept: {}",
-                            accept_command(COORDINATOR, view.session, view.host, true)
-                        ));
-                    }
-                    degraded = vec![
-                        "role: unknown".to_string(),
-                        "no roles are defined in this project yet".to_string(),
-                        "proposal: coordinator".to_string(),
-                    ];
+            let degraded = if assigned.is_empty() {
+                full.push("no role is assigned to this host".to_string());
+                full.clone()
+            } else {
+                full.push("roles assigned to this host:".to_string());
+                for name in assigned {
+                    full.push(holder_line(name));
                 }
-                Some(Proposal::Role(name)) => {
-                    // §2's second row: defined roles, none assigned here. The card exists, so
-                    // the accept line has no define step.
-                    let state = format!("no role is assigned to this host ({})", clean(view.host));
-                    let proposal_line = format!("proposal: {}", clean(name));
-                    full.push(state.clone());
-                    full.push(proposal_line.clone());
-                    if view.accept_allowed {
-                        full.push(format!(
-                            "accept: {}",
-                            accept_command(name, view.session, view.host, false)
-                        ));
-                    }
-                    degraded = vec!["role: unknown".to_string(), state, proposal_line];
-                }
-                Some(Proposal::Blocked) => {
-                    // §2's third row, or §13.5's: nothing defined but a blocked coordinator —
-                    // name the blocker instead of "no roles are defined". No accept line.
-                    if view.cast.definitions.is_empty() {
-                        if let Some(lease) = view
-                            .cast
-                            .leases
-                            .get(COORDINATOR)
-                            .filter(|l| l.state != LeaseState::Released)
-                        {
-                            full.push(format!(
-                                "- coordinator: held by {} on {}, last seen {}, {}",
-                                session8(&lease.session),
-                                clean(lease.host.as_deref().unwrap_or("-")),
-                                local_time(&lease.last_seen),
-                                lease.state.as_str()
-                            ));
-                        } else if let Some(placement) = view
-                            .cast
-                            .placements
-                            .iter()
-                            .find(|p| p.role == COORDINATOR && p.host != view.host)
-                        {
-                            full.push(format!(
-                                "- coordinator: placed on {}",
-                                clean(&placement.host)
-                            ));
-                        }
-                    } else {
-                        full.push("no role is free for this host; run cort role who".to_string());
-                    }
-                    degraded = full.clone();
-                }
-                Some(Proposal::Held) | None => {
-                    // §2's fourth row: the roles assigned here and their holders, unchanged.
-                    if assigned.is_empty() {
-                        full.push("no role is assigned to this host".to_string());
-                        degraded = full.clone();
-                    } else {
-                        full.push("roles assigned to this host:".to_string());
-                        for name in assigned {
-                            full.push(holder_line(name));
-                        }
-                        degraded = vec![
-                            "role: unknown".to_string(),
-                            format!(
-                                "{} roles assigned to this host ({} held); run cort role who",
-                                assigned.len(),
-                                holders.len()
-                            ),
-                        ];
-                    }
-                }
-            }
+                vec![
+                    "role: unknown".to_string(),
+                    format!(
+                        "{} roles assigned to this host ({} held); run cort role who",
+                        assigned.len(),
+                        holders.len()
+                    ),
+                ]
+            };
             Section { full, degraded }
         }
         (None, _) => Section::fixed(vec!["role: unknown".to_string()]),
@@ -5596,23 +5343,10 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             session8(holder),
             clean(host.as_deref().unwrap_or("-")),
             local_time(last_seen),
-            if view.offer_takeover {
-                format!(
-                    "; take over with {} only on explicit human authorization",
-                    takeover_command(role, view.session)
-                )
-            } else {
-                String::new()
-            }
-        )),
-        LeaseStep::Released { role, at, why } => always.push(format!(
-            "lease: {} released by this session at {}{}; not reclaimed; claim it again with {}",
-            clean(role),
-            local_time(at),
-            why.as_deref()
-                .map(|w| format!(" ({})", clean(w)))
-                .unwrap_or_default(),
-            takeover_command(role, view.session)
+            format_args!(
+                "; take over with {} only on explicit human authorization",
+                takeover_command(role, view.session)
+            )
         )),
         LeaseStep::Nothing if view.role.is_some() => {
             always.push("lease: none held by this session".to_string())
@@ -5804,25 +5538,6 @@ mod tests {
         let out = assemble(vec![HEADER.into()], sections, vec![POINTER.into()]);
         assert_eq!(out.lines().count(), 4);
         assert!(out.contains("count") && out.contains("kept"));
-    }
-
-    #[test]
-    fn a_brief_that_does_not_fit_keeps_the_ask_line_under_the_presence_line() {
-        let head = [
-            "supervisor AFK",
-            crate::afk_local::ASK_LINE,
-            HEADER,
-            "session: s",
-        ]
-        .map(String::from)
-        .to_vec();
-        let huge = vec![Section::fixed(vec!["x".repeat(MAX_BYTES)])];
-        let out = assemble(head, huge, vec![POINTER.into()]);
-        let lines: Vec<&str> = out.lines().take(3).collect();
-        assert_eq!(
-            lines,
-            ["supervisor AFK", crate::afk_local::ASK_LINE, HEADER]
-        );
     }
 
     #[test]
@@ -6052,9 +5767,6 @@ mod tests {
             check_results: &[],
             trust_invalid: None,
             read_only: false,
-            offer_takeover: false,
-            proposal: None,
-            accept_allowed: false,
             source: Source::Compact,
             own_seed: None,
             related: Some(&related),
@@ -6066,7 +5778,6 @@ mod tests {
             headless: false,
             seed_base: None,
             afk_line: None,
-            ask_line: None,
             resolved_project: None,
         };
         let section = related_section(&view);

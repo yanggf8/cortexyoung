@@ -169,20 +169,25 @@ impl Fixture {
             source,
             Some("glm-5.3"),
             explicit,
-            None,
         )
     }
 
-    fn wake_no_claim(&self, session: &str, source: Source, why: &'static str) -> WakeResult {
-        wake::run_with(
+    /// A hand-run `cort wake`: read-only.
+    fn read_only(&self, session: &str) -> String {
+        let cli = wake::run_cli_with(
             &self.ledger,
             self.root(),
             session,
-            source,
-            Some("glm-5.3"),
             None,
-            Some(why),
+            false,
+            Source::Startup,
+            &cort::probe::Trust::empty(),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
         )
+        .unwrap();
+        text(&cli.result).to_string()
     }
 
     fn wake_with_trust(
@@ -201,7 +206,6 @@ impl Fixture {
             source,
             Some("glm-5.3"),
             explicit,
-            None,
             trust,
             per_probe,
             total,
@@ -295,7 +299,7 @@ fn assert_within_caps(text: &str) {
 }
 
 #[test]
-fn startup_claims_the_assigned_role_and_prints_the_card() {
+fn an_explicit_role_is_claimed_and_its_card_printed() {
     let f = Fixture::new();
     f.define("dev", |a| {
         a.duties = Some("build the thing".into());
@@ -303,9 +307,9 @@ fn startup_claims_the_assigned_role_and_prints_the_card() {
         a.must_not = Some("push to master".into());
     });
     f.assign_here("dev");
-    let result = f.wake("session-1", Source::Startup, None);
+    let result = f.wake("session-1", Source::Startup, Some("dev"));
     assert_eq!(result.outcome, "injected");
-    assert_eq!(result.resolution, Some("assigned"));
+    assert_eq!(result.resolution, Some("explicit"));
     assert_eq!(result.lease, Some("claimed"));
     let t = text(&result);
     let lines: Vec<&str> = t.lines().collect();
@@ -315,7 +319,7 @@ fn startup_claims_the_assigned_role_and_prints_the_card() {
     );
     assert_eq!(lines[1], "session: session-1");
     assert_eq!(lines[2], format!("host: {}", f.host));
-    assert!(t.contains("\nrole: dev (assigned)\n"), "{t}");
+    assert!(t.contains("\nrole: dev (explicit)\n"), "{t}");
     assert!(t.contains("\nduties: build the thing\n"), "{t}");
     assert!(t.contains("\nkeeps: the test suite green\n"), "{t}");
     assert!(t.contains("\nmust not: push to master\n"), "{t}");
@@ -337,25 +341,20 @@ fn startup_claims_the_assigned_role_and_prints_the_card() {
 }
 
 #[test]
-fn clear_claims_like_a_startup_and_an_unknown_source_reads_as_startup() {
+fn an_unknown_source_reads_as_startup() {
     assert_eq!(Source::parse(Some("clear")), Source::Clear);
     // An unknown source word behaves as startup but keeps its own row word (`other`), and a
     // fork reads as startup with the row word `fork` (#19 §6, t4).
     assert_eq!(Source::parse(Some("something-new")), Source::Other);
     assert_eq!(Source::parse(Some("fork")), Source::Fork);
     assert_eq!(Source::parse(None), Source::Startup);
-    let f = Fixture::new();
-    f.assign_here("dev");
-    let result = f.wake("s-clear", Source::Clear, None);
-    assert_eq!(result.lease, Some("claimed"));
-    assert_eq!(f.count("claim"), 1);
 }
 
 #[test]
 fn resume_and_compact_renew_instead_of_claiming_again() {
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("session-1", Source::Startup, None);
+    f.wake("session-1", Source::Startup, Some("dev"));
     assert_eq!((f.count("claim"), f.count("renew")), (1, 0));
     for source in [Source::Resume, Source::Compact] {
         let result = f.wake("session-1", source, None);
@@ -381,45 +380,6 @@ fn a_resumed_session_with_a_stale_lease_of_its_own_renews_it_and_does_not_reclai
     assert_eq!(result.lease, Some("renewed"), "{result:?}");
     assert!(text(&result).contains("role: dev (held)"));
     assert_eq!((f.count("claim"), f.count("renew")), (1, 1));
-}
-
-#[test]
-fn a_stale_holder_is_reported_and_never_taken_automatically() {
-    let f = Fixture::new();
-    f.assign_here("dev");
-    f.foreign_claim("dev", "idle-session-1", "old-host", 45);
-    let before = f.events().len();
-    let result = f.wake("session-6", Source::Startup, None);
-    assert_eq!(
-        (result.resolution, result.lease),
-        (Some("assigned"), Some("none"))
-    );
-    let t = text(&result);
-    let line = t
-        .lines()
-        .find(|l| l.starts_with("lease: dev holder"))
-        .expect(t);
-    assert!(
-        line.starts_with("lease: dev holder idle-ses on old-host idle since 20")
-            && line.contains("; not held by this session; take over with cort wake --role dev --claim --session session-6")
-            && line.ends_with("only on explicit human authorization"),
-        "{line}"
-    );
-    assert!(
-        t.contains("\nrole: dev (assigned)\n"),
-        "the card is still shown: {t}"
-    );
-    assert_eq!(f.events().len(), before, "nothing is written");
-    // `clear` is a start too; a resume with no lease of its own is not a claim either.
-    for source in [Source::Clear, Source::Resume, Source::Compact] {
-        assert_eq!(f.wake("session-6", source, None).lease, Some("none"));
-    }
-    assert_eq!(f.events().len(), before);
-    // The explicit role takes it over.
-    assert_eq!(
-        f.wake("session-6", Source::Startup, Some("dev")).lease,
-        Some("takeover")
-    );
 }
 
 /// #36: another machine removed the project alias between the claim's read and its INSERT
@@ -495,8 +455,7 @@ fn hook_wake_under_a_racing_alias_remove_shows_the_refusal_and_keeps_the_brief()
         "session-1",
         Source::Startup,
         None,
-        None,
-        None,
+        Some("dev"),
     );
     assert_eq!(result.outcome, "injected", "{result:?}");
     // #36 r2: the stale cast no longer names the role — unknown, never assigned.
@@ -631,8 +590,7 @@ fn a_wake_claim_whose_own_read_sees_another_component_refuses_reference_moved() 
         "session-1",
         Source::Startup,
         None,
-        None,
-        None,
+        Some("dev"),
     );
     assert_eq!(result.lease, Some("refused"), "{result:?}");
     assert!(
@@ -664,19 +622,11 @@ fn a_wake_renew_whose_own_read_sees_another_component_refuses_reference_moved() 
         a.duties = Some("build the thing".into());
     });
     f.assign_here("dev");
-    let first = f.wake("session-1", Source::Startup, None);
+    let first = f.wake("session-1", Source::Startup, Some("dev"));
     assert_eq!(first.lease, Some("claimed"), "{first:?}");
     far_ops_card(&f);
     let racing = add_before_second_read(&f);
-    let result = wake::run_with(
-        &racing,
-        f.root(),
-        "session-1",
-        Source::Resume,
-        None,
-        None,
-        None,
-    );
+    let result = wake::run_with(&racing, f.root(), "session-1", Source::Resume, None, None);
     assert_eq!(result.lease, Some("refused"), "{result:?}");
     assert_eq!(f.count("renew"), 0, "no renew landed: {:?}", f.events());
     assert_eq!(f.count("claim"), 1);
@@ -699,21 +649,22 @@ fn a_reference_moved_refusal_leaves_the_role_unknown_and_the_coordinator_marker_
     });
     f.assign_here("coordinator");
     let base = tempfile::tempdir().unwrap();
-    // Startup claims the coordinator lease and writes the local marker.
+    // An explicit claim takes the coordinator lease and writes the local marker.
     let first = wake::run_with_seed(
         &f.ledger,
         f.root(),
         "session-1",
         Source::Startup,
         Some("glm-5.3"),
-        None,
-        None,
+        Some("coordinator"),
         base.path(),
         skipped_sides(),
     );
     assert_eq!(first.lease, Some("claimed"), "{first:?}");
-    assert!(cort::afk_local::holds_coordinator_anywhere(
+    let project = memory_store::project(f.root()).unwrap();
+    assert!(cort::afk_local::holds_coordinator(
         base.path(),
+        &project,
         "session-1"
     ));
     far_ops_card(&f);
@@ -724,7 +675,6 @@ fn a_reference_moved_refusal_leaves_the_role_unknown_and_the_coordinator_marker_
         "session-1",
         Source::Resume,
         Some("glm-5.3"),
-        None,
         None,
         base.path(),
         skipped_sides(),
@@ -737,7 +687,7 @@ fn a_reference_moved_refusal_leaves_the_role_unknown_and_the_coordinator_marker_
     assert!(t.contains("lease: refused (reference_moved"), "{t}");
     assert!(t.contains("run `cort wake` again"), "{t}");
     assert!(
-        cort::afk_local::holds_coordinator_anywhere(base.path(), "session-1"),
+        cort::afk_local::holds_coordinator(base.path(), &project, "session-1"),
         "nothing was written, so the marker the last good wake left stays"
     );
     assert_eq!(f.count("renew"), 0, "no renew landed: {:?}", f.events());
@@ -773,7 +723,7 @@ fn a_sleep_release_after_a_racing_alias_remove_is_not_released() {
     )
     .unwrap();
     f.assign_here("dev");
-    let claimed = f.wake("session-1", Source::Startup, None);
+    let claimed = f.wake("session-1", Source::Startup, Some("dev"));
     assert_eq!(claimed.lease, Some("claimed"), "{claimed:?}");
     struct RemoveFar {
         inner: Arc<SqliteTransport>,
@@ -835,52 +785,6 @@ fn a_sleep_release_after_a_racing_alias_remove_is_not_released() {
 }
 
 #[test]
-fn a_headless_session_or_claim_off_reads_the_brief_and_never_claims() {
-    assert_eq!(
-        wake::no_claim_reason(Some("sdk-cli"), None),
-        Some("headless")
-    );
-    assert_eq!(wake::no_claim_reason(Some("cli"), None), None);
-    assert_eq!(wake::no_claim_reason(None, None), None);
-    assert_eq!(wake::no_claim_reason(Some(""), None), None);
-    assert_eq!(
-        wake::no_claim_reason(Some("cli"), Some("0")),
-        Some("CORT_WAKE_CLAIM=0")
-    );
-    assert_eq!(wake::no_claim_reason(None, Some("1")), None);
-    for why in ["headless", "CORT_WAKE_CLAIM=0"] {
-        let f = Fixture::new();
-        f.assign_here("dev");
-        let result = f.wake_no_claim("session-h", Source::Startup, why);
-        assert_eq!(result.lease, Some("none"));
-        assert!(
-            text(&result).contains(&format!("\nlease: not claimed ({why})\n")),
-            "{}",
-            text(&result)
-        );
-        assert!(text(&result).contains("\nrole: dev (assigned)\n"));
-        assert_eq!(f.count("claim"), 0, "{why}");
-        // A lease this session already holds is still renewed on resume and compact.
-        f.foreign_claim("dev", "session-h", &f.host, 2);
-        let renewed = f.wake_no_claim("session-h", Source::Resume, why);
-        assert_eq!(renewed.lease, Some("renewed"), "{why}");
-        assert_eq!(f.count("renew"), 1);
-        // An explicit role is a deliberate act and still claims.
-        let f2 = Fixture::new();
-        let explicit = wake::run_with(
-            &f2.ledger,
-            f2.root(),
-            "session-x",
-            Source::Startup,
-            None,
-            Some("ops"),
-            Some(why),
-        );
-        assert_eq!(explicit.lease, Some("claimed"), "{why}");
-    }
-}
-
-#[test]
 fn a_continuing_session_renews_the_role_it_holds_even_when_the_resolution_is_unknown() {
     // Role never assigned to this host.
     let f = Fixture::new();
@@ -913,17 +817,61 @@ fn a_continuing_session_renews_the_role_it_holds_even_when_the_resolution_is_unk
     );
 }
 
+/// No start claims anything by itself, whatever the post's state; an explicit role still does.
 #[test]
-fn resume_with_no_lease_claims_only_an_assigned_role() {
+fn an_automatic_wake_never_claims_and_offers_nothing() {
+    for age in [None, Some(1), Some(45)] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        if let Some(age) = age {
+            f.foreign_claim("dev", "holder-session", "holder-host", age);
+        }
+        let before = f.events().len();
+        for source in [
+            Source::Startup,
+            Source::Clear,
+            Source::Resume,
+            Source::Compact,
+        ] {
+            let result = f.wake("session-n", source, None);
+            assert_eq!(result.lease, Some("none"), "{age:?} {source:?}");
+            let t = text(&result);
+            for word in ["\naccept:", "\nproposal:", "take over with"] {
+                assert!(!t.contains(word), "{age:?} {source:?} {word}: {t}");
+            }
+        }
+        assert_eq!(
+            f.events().len(),
+            before,
+            "{age:?}: a wake wrote a role event"
+        );
+    }
     let f = Fixture::new();
-    // Nothing assigned and nothing held: nothing to claim.
-    let none = f.wake("session-9", Source::Resume, None);
-    assert_eq!(none.resolution, Some("unknown"));
-    assert_eq!(f.count("claim") + f.count("renew"), 0);
     f.assign_here("dev");
-    let result = f.wake("session-9", Source::Resume, None);
-    assert_eq!(result.lease, Some("claimed"));
-    assert_eq!(f.count("claim"), 1);
+    let explicit = f.wake("session-n", Source::Startup, Some("dev"));
+    assert_eq!(explicit.lease, Some("claimed"));
+}
+
+/// With no role defined or placed, the brief says so and asks for nothing.
+#[test]
+fn a_project_without_roles_gets_no_proposal() {
+    for defined in [false, true] {
+        let f = Fixture::new();
+        if defined {
+            f.define("dev", |_| {});
+        }
+        let result = f.wake("session-5", Source::Startup, None);
+        let t = text(&result);
+        assert!(
+            t.contains("\nrole: unknown\nno role is assigned to this host\n"),
+            "{t}"
+        );
+        for word in ["\naccept:", "\nproposal:", "ask the human"] {
+            assert!(!t.contains(word), "{word}: {t}");
+        }
+        let fields = wake::row_fields(&result);
+        assert!(fields.get("proposal").is_none() && fields.get("accept_line").is_none());
+    }
 }
 
 #[test]
@@ -994,39 +942,12 @@ fn unknown_role_lists_the_assigned_roles_with_their_holders_and_offers_no_propos
     assert!(!t.contains("ask the human"), "{t}");
     assert!(!t.contains("\nproposal:"), "{t}");
     assert!(!t.contains("\naccept:"), "{t}");
-    assert_eq!(result.proposal, Some("held"));
-    assert_eq!(result.accept_line, None);
     assert!(!t.contains("\nlease:"), "no lease line without a role: {t}");
     assert_eq!(
         f.count("claim"),
         3,
         "no claim was written for the unknown session"
     );
-}
-
-#[test]
-fn unknown_role_with_nothing_defined_proposes_the_coordinator() {
-    let f = Fixture::new();
-    let result = f.wake("session-5", Source::Startup, None);
-    let t = text(&result);
-    // #19 §2's first row replaces "ask the human": no card stands, so the proposal is the
-    // coordinator and the accept line defines it first.
-    assert!(
-        t.contains(
-            "\nrole: unknown\nno roles are defined in this project yet\nproposal: coordinator\n"
-        ),
-        "{t}"
-    );
-    assert!(
-        t.contains(&format!(
-            "\naccept: cort role define coordinator --as agent-proposal && cort role claim coordinator --session session-5 --as agent-proposal && cort role assign coordinator --host {} --session session-5 --as agent-proposal\n",
-            f.host
-        )),
-        "{t}"
-    );
-    assert!(!t.contains("ask the human"), "{t}");
-    assert_eq!(result.proposal, Some("coordinator"));
-    assert_eq!(result.accept_line, Some(true));
 }
 
 #[test]
@@ -1060,11 +981,11 @@ fn takeover_names_the_previous_holder_and_whether_it_slept() {
         "session": "slept-session-1", "why": "sleep",
         "recorded_at": (now_ns() - 5 * MINUTE).to_string(),
     }));
-    let result = f.wake("session-7", Source::Startup, None);
+    let result = f.wake("session-7", Source::Startup, Some("dev"));
     assert_eq!(
         result.lease,
         Some("takeover"),
-        "a released post has no holder, so it is claimed automatically"
+        "a released post has no holder, and an explicit claim takes it"
     );
     let line = text(&result)
         .lines()
@@ -1086,7 +1007,7 @@ fn drift_is_shown_when_the_lease_differs_from_the_profile_and_only_then() {
     let f = Fixture::new();
     f.define("dev", |a| a.model = Some("claude-opus".into()));
     f.assign_here("dev");
-    let result = f.wake("session-8", Source::Startup, None);
+    let result = f.wake("session-8", Source::Startup, Some("dev"));
     assert!(
         text(&result).contains("\ndrift: model differs from the role profile; run cort role who\n"),
         "{}",
@@ -1096,7 +1017,7 @@ fn drift_is_shown_when_the_lease_differs_from_the_profile_and_only_then() {
     let f = Fixture::new();
     f.define("dev", |a| a.model = Some("glm-5.3".into()));
     f.assign_here("dev");
-    let result = f.wake("session-8", Source::Startup, None);
+    let result = f.wake("session-8", Source::Startup, Some("dev"));
     assert!(!text(&result).contains("drift:"), "{}", text(&result));
 }
 
@@ -1240,11 +1161,15 @@ fn the_usage_row_fields_carry_no_role_text_session_or_card() {
         a.duties = Some("secret duties text".into())
     });
     f.assign_here("secret-role-name");
-    let result = f.wake("session-secret-id", Source::Startup, None);
+    let result = f.wake(
+        "session-secret-id",
+        Source::Startup,
+        Some("secret-role-name"),
+    );
     let fields = wake::row_fields(&result);
     assert_eq!(
         fields,
-        json!({"resolution": "assigned", "lease": "claimed", "proposal": "none", "source": "startup", "afk_line": "present"})
+        json!({"resolution": "explicit", "lease": "claimed", "source": "startup", "afk_line": "present"})
     );
     let serialized = fields.to_string();
     for private in ["secret", "session-secret-id", "duties"] {
@@ -1273,7 +1198,7 @@ fn a_failed_read_is_one_unavailable_line_never_an_error() {
     let temp = tempfile::tempdir().unwrap();
     git_origin(temp.path(), "wake-down");
     let ledger = Ledger::with_transport("https://example.test", "t", Box::new(Down)).unwrap();
-    let result = wake::run_with(&ledger, temp.path(), "s", Source::Startup, None, None, None);
+    let result = wake::run_with(&ledger, temp.path(), "s", Source::Startup, None, None);
     assert_eq!(result.outcome, "remote_timeout");
     assert_eq!(
         result.text.as_deref(),
@@ -2092,7 +2017,6 @@ fn brief_adoption_is_project_wide_and_unslept_sessions_read_by_place() {
         Source::Startup,
         Some("glm-5.3"),
         Some("dev"),
-        None,
         &trust,
         Duration::from_secs(2),
         Duration::from_secs(5),
@@ -2363,7 +2287,7 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
 fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep() {
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s1", Source::Startup, None);
+    f.wake("s1", Source::Startup, Some("dev"));
     // Seed a snap directly so it can carry an `--until` date that has since expired.
     let project = memory_store::project(f.root()).unwrap();
     let snap_ev = json!({
@@ -2414,13 +2338,13 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
         .collect();
     assert_eq!(statuses, [Some("unhandled"), Some("unhandled")]);
     // Next holder sees `ended with sleep` on takeover.
-    let next = f.wake("s2", Source::Startup, None);
+    let next = f.wake("s2", Source::Startup, Some("dev"));
     assert!(text(&next).contains("ended with sleep"), "{}", text(&next));
 
     // Already-slept session that still holds a lease -> only releases, does NOT write a second sleep.
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s-already", Source::Startup, None);
+    f.wake("s-already", Source::Startup, Some("dev"));
     // Write a sleep directly without releasing (simulating an older client or manual event).
     f.insert_sleep_only("dev", "s-already");
     let before_handoffs =
@@ -2474,7 +2398,7 @@ fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline()
     //    sleep in `project_handoffs`, and makes only 2 network round trips (1 read + 1 write).
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s-nosnap", Source::Startup, None);
+    f.wake("s-nosnap", Source::Startup, Some("dev"));
     let posts = Arc::new(AtomicU64::new(0));
     let counted = Ledger::with_transport(
         "https://example.test",
@@ -2516,7 +2440,7 @@ fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline()
     //    (total 2 network round trips: 1 read + 1 write).
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s-snapped", Source::Startup, None);
+    f.wake("s-snapped", Source::Startup, Some("dev"));
     f.snap(
         "dev",
         "s-snapped",
@@ -2660,7 +2584,7 @@ fn hook_sleep_reports_partial_completion_and_settles_lost_answers() {
     ] {
         let f = Fixture::new();
         f.assign_here("dev");
-        f.wake("s-p", Source::Startup, None);
+        f.wake("s-p", Source::Startup, Some("dev"));
         f.snap("dev", "s-p", vec![handoff_item("partial work", None, None)]);
         let ledger = Ledger::with_transport(
             "https://example.test",
@@ -2964,7 +2888,7 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
     //    without spawning, and the brief still prints.
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s1", Source::Startup, None);
+    f.wake("s1", Source::Startup, Some("dev"));
     let check_sentinel = f.root().join("slow-net-check.sentinel");
     let item_sentinel = f.root().join("slow-net-item.sentinel");
     let slow_check = format!("touch '{}' && sleep 5", check_sentinel.display());
@@ -2997,7 +2921,6 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
         "s1",
         Source::Compact,
         Some("glm-5.3"),
-        None,
         None,
         &trust,
         Duration::from_secs(2),
@@ -3044,7 +2967,6 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
         "s2",
         Source::Compact,
         Some("glm-5.3"),
-        None,
         None,
         &trust2,
         Duration::from_secs(2),
@@ -3112,10 +3034,7 @@ fn unslept_holders_items_are_never_offered_and_takeover_keeps_working() {
         Duration::from_secs(5),
     );
     let t = text(&res);
-    assert!(
-        t.contains("lease: dev holder stale-h1 on watch-host idle since "),
-        "{t}"
-    );
+    assert!(t.contains("\nlease: none held by this session\n"), "{t}");
     assert!(!t.contains("stay with holder"), "{t}");
     assert!(
         t.lines().any(|l| l.starts_with("not closed: ")
@@ -3397,9 +3316,8 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
     .unwrap();
 
     // The window, with E = time since process start when the probes are budgeted:
-    // - skipped needs E >= watchdog - reserve = 4000 - 3500 = 500 ms. 5 round trips (initial read
-    //   + claim read/write/re-read + post-claim re-read) * 200 ms = 1000 ms of sleep alone, and a
-    //   slower machine only adds to E.
+    // - skipped needs E >= watchdog - reserve = 4000 - 3500 = 500 ms. The one round trip (the
+    //   initial read; nothing is claimed) sleeps 1000 ms alone, and a slower machine only adds to E.
     // - a printed brief needs the whole run inside the 4000 ms watchdog: about 3000 ms is left for
     //   process startup and the work after the network.
     // The reserve is raised (debug override) because with the default 700 ms the window is 700 ms
@@ -3410,7 +3328,7 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
         &bin.payload("s-bin-slow"),
         &[
             ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap()),
-            ("CORT_TEST_WAKE_POST_DELAY_MS", "200"),
+            ("CORT_TEST_WAKE_POST_DELAY_MS", "1000"),
             ("CORT_TEST_WAKE_WATCHDOG_MS", "4000"),
             ("CORT_TEST_WAKE_PROBE_RESERVE_MS", "3500"),
         ],
@@ -3477,27 +3395,15 @@ fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
     );
     let t = text(&f.wake("observer-1", Source::Startup, None)).to_string();
     assert!(
-        t.contains("take over with cort wake --role dev --claim --session observer-1"),
-        "{t}"
-    );
-    assert!(
         t.lines().any(|l| l.starts_with("not closed: ")
             && l.contains(" stale-on, last wrote ")
             && l.ends_with(": next: only in-flight")),
         "{t}"
     );
-    // Headless and CORT_WAKE_CLAIM=0 never claim, so the lease line offers no takeover.
-    for why in ["headless", "CORT_WAKE_CLAIM=0"] {
-        let res = f.wake_no_claim("observer-2", Source::Startup, why);
-        let t = text(&res);
-        assert!(
-            t.lines()
-                .any(|l| l.starts_with("not closed: ") && l.contains(" stale-on, ")),
-            "{why}: {t}"
-        );
-        assert!(!t.contains("take over with cort wake"), "{why}: {t}");
-        assert!(!t.contains("--claim"), "{why}: {t}");
-    }
+    assert!(
+        !t.contains("--claim"),
+        "a hook brief offers no takeover: {t}"
+    );
     // A hand-run read-only brief (`cort wake`) is typed by a person: it offers the command.
     let trust = cort::probe::Trust::empty();
     let cli = wake::run_cli_with(
@@ -3557,7 +3463,7 @@ fn lease_line_states_whether_this_session_holds_it() {
     // 1. This session holds it: claimed, then renewed -- holding wording, no "not held".
     let f = Fixture::new();
     f.assign_here("dev");
-    let claimed = f.wake("session-1", Source::Startup, None);
+    let claimed = f.wake("session-1", Source::Startup, Some("dev"));
     let t = text(&claimed);
     assert!(
         t.contains("\nlease: claimed (held by this session)\n"),
@@ -3610,12 +3516,11 @@ fn lease_line_states_whether_this_session_holds_it() {
     let h = Fixture::new();
     h.assign_here("dev");
     h.foreign_claim("dev", "idle-session-1", "old-host", 45);
-    let idle = h.wake("session-6", Source::Startup, None);
-    let t = text(&idle);
+    let t = h.read_only("session-6");
     let line = t
         .lines()
         .find(|l| l.starts_with("lease: dev holder"))
-        .expect(t);
+        .expect(&t);
     assert!(
         line.contains("; not held by this session; take over with cort wake --role dev --claim --session session-6 only on explicit human authorization"),
         "{line}"
@@ -3813,7 +3718,7 @@ fn takeover_command_quotes_session_ids_with_shell_metacharacters() {
             "stale-only",
             vec![handoff_item("in flight", None, None)],
         );
-        let t = text(&f.wake(session, Source::Startup, None)).to_string();
+        let t = f.read_only(session);
         assert!(
             t.contains(&format!("cort wake --role dev --claim --session {quoted} ")),
             "{session}: {t}"
@@ -3825,7 +3730,7 @@ fn takeover_command_quotes_session_ids_with_shell_metacharacters() {
 fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s1", Source::Startup, None);
+    f.wake("s1", Source::Startup, Some("dev"));
     f.foreign_claim("rev", "s-other", "other-host", 1);
     let res = wake::run_sleep_with(
         &f.ledger,
@@ -3867,7 +3772,7 @@ fn takeover_command_joins_a_dash_id_and_never_prints_an_altered_one() {
             "stale-only",
             vec![handoff_item("in flight", None, None)],
         );
-        let t = text(&f.wake(session, Source::Startup, None)).to_string();
+        let t = f.read_only(session);
         assert!(t.contains(expected), "{session:?}: {t}");
     }
 }
@@ -3965,193 +3870,6 @@ impl RefuseNthHandle {
 }
 
 #[test]
-fn nothing_defined_but_a_blocked_coordinator_names_the_blocker_and_offers_nothing() {
-    // Placed on another host (§13.5): the blocker line stands in place of "no roles are
-    // defined", and there is no accept line to run.
-    let f = Fixture::new();
-    let human = Identity::new(Some("human"), None, Some("a")).unwrap();
-    role_store::assign_with(
-        f.root(),
-        "coordinator",
-        "other-host",
-        &human,
-        Some("human"),
-        None,
-        &f.ledger,
-    )
-    .unwrap();
-    let result = f.wake("session-b1", Source::Startup, None);
-    let t = text(&result);
-    assert!(
-        t.contains("\nrole: unknown\n- coordinator: placed on other-host\n"),
-        "{t}"
-    );
-    assert!(!t.contains("no roles are defined"), "{t}");
-    assert!(!t.contains("\naccept:"), "{t}");
-    assert_eq!(result.proposal, Some("blocked"));
-    assert_eq!(result.accept_line, None);
-    // Held by a lease, live or stale: the holder is named (session, host, last seen, state)
-    // and a stale lease is still not a proposal's to take.
-    for (age, state) in [(1, "live"), (45, "stale")] {
-        let f = Fixture::new();
-        f.foreign_claim("coordinator", "coord-session", "coord-host", age);
-        let result = f.wake("session-b2", Source::Startup, None);
-        let t = text(&result);
-        let line = t
-            .lines()
-            .find(|l| l.starts_with("- coordinator: held by "))
-            .unwrap_or_else(|| panic!("no blocker line in {t}"));
-        assert!(
-            line.starts_with("- coordinator: held by coord-se on coord-host, last seen ")
-                && line.ends_with(&format!(", {state}")),
-            "{line}"
-        );
-        assert!(!t.contains("\naccept:"), "{t}");
-        assert_eq!(result.proposal, Some("blocked"));
-        assert_eq!(result.accept_line, None);
-    }
-}
-
-#[test]
-fn a_defined_unblocked_role_is_proposed_without_a_define_step() {
-    let f = Fixture::new();
-    f.define("dev", |_| {});
-    let result = f.wake("session-9", Source::Startup, None);
-    let t = text(&result);
-    assert!(
-        t.contains(&format!(
-            "\nno role is assigned to this host ({})\nproposal: dev\naccept: cort role claim dev --session session-9 --as agent-proposal && cort role assign dev --host {} --session session-9 --as agent-proposal\n",
-            f.host, f.host
-        )),
-        "{t}"
-    );
-    assert!(!t.contains("role define dev"), "{t}");
-    assert_eq!(result.resolution, Some("unknown"));
-    assert_eq!(result.proposal, Some("role"));
-    assert_eq!(result.accept_line, Some(true));
-    // A defined coordinator is proposed as `coordinator` in the usage row, still with no
-    // define step (its card already stands).
-    let g = Fixture::new();
-    g.define("coordinator", |_| {});
-    let result = g.wake("session-10", Source::Startup, None);
-    let t = text(&result);
-    assert!(t.contains("\nproposal: coordinator\n"), "{t}");
-    assert!(!t.contains("role define coordinator"), "{t}");
-    assert_eq!(result.proposal, Some("coordinator"));
-    assert_eq!(result.accept_line, Some(true));
-}
-
-#[test]
-fn when_every_defined_role_is_blocked_the_brief_says_so_and_offers_nothing() {
-    let f = Fixture::new();
-    f.define("dev", |_| {});
-    let human = Identity::new(Some("human"), None, Some("a")).unwrap();
-    role_store::assign_with(
-        f.root(),
-        "dev",
-        "other-host",
-        &human,
-        Some("human"),
-        None,
-        &f.ledger,
-    )
-    .unwrap();
-    let result = f.wake("session-11", Source::Startup, None);
-    let t = text(&result);
-    assert!(
-        t.contains("\nno role is free for this host; run cort role who\n"),
-        "{t}"
-    );
-    assert!(!t.contains("\naccept:"), "{t}");
-    assert!(!t.contains("\nproposal:"), "{t}");
-    assert_eq!(result.proposal, Some("blocked"));
-    assert_eq!(result.accept_line, None);
-}
-
-#[test]
-fn a_session_that_never_claims_sees_the_proposal_without_an_accept_line() {
-    let f = Fixture::new();
-    let result = f.wake_no_claim("session-w", Source::Startup, "headless");
-    let t = text(&result);
-    assert!(t.contains("\nproposal: coordinator\n"), "{t}");
-    assert!(!t.contains("\naccept:"), "{t}");
-    assert_eq!(result.proposal, Some("coordinator"));
-    assert_eq!(result.accept_line, Some(false));
-    let fields = wake::row_fields(&result);
-    assert_eq!(fields["proposal"], "coordinator", "{fields}");
-    assert_eq!(fields["accept_line"], false, "{fields}");
-}
-
-#[test]
-fn only_the_claude_code_harness_gets_the_accept_line() {
-    // Codex has no SessionEnd hook, so a role it took could never be released (§2/§13.5):
-    // the proposal is information only there, and on Kimi as well.
-    let f = Fixture::new();
-    for harness in ["codex", "kimi"] {
-        let result = wake::run_with_harness(
-            &f.ledger,
-            f.root(),
-            "session-h",
-            Source::Startup,
-            Some("glm-5.3"),
-            None,
-            Some(harness),
-        );
-        let t = text(&result);
-        assert!(t.contains("\nproposal: coordinator\n"), "{harness}: {t}");
-        assert!(!t.contains("\naccept:"), "{harness}: {t}");
-        assert_eq!(result.proposal, Some("coordinator"), "{harness}");
-        assert_eq!(result.accept_line, Some(false), "{harness}");
-    }
-    let result = wake::run_with_harness(
-        &f.ledger,
-        f.root(),
-        "session-h",
-        Source::Startup,
-        Some("glm-5.3"),
-        None,
-        Some("claude-code"),
-    );
-    assert!(
-        text(&result).contains("\naccept: cort role define"),
-        "{}",
-        text(&result)
-    );
-    assert_eq!(result.accept_line, Some(true));
-}
-
-#[test]
-fn the_cli_brief_prints_the_accept_line_too() {
-    // §13.5: a hand-run `cort wake` has no harness filter — its reader is the human or the
-    // agent the brief is for.
-    let f = Fixture::new();
-    let trust = cort::probe::Trust::empty();
-    let cli = wake::run_cli_with(
-        &f.ledger,
-        f.root(),
-        "cli-s9",
-        None,
-        false,
-        Source::Startup,
-        &trust,
-        None,
-        Duration::from_secs(2),
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let t = text(&cli.result);
-    assert!(
-        t.contains(&format!(
-            "\naccept: cort role define coordinator --as agent-proposal && cort role claim coordinator --session cli-s9 --as agent-proposal && cort role assign coordinator --host {} --session cli-s9 --as agent-proposal\n",
-            f.host
-        )),
-        "{t}"
-    );
-    assert_eq!(cli.result.proposal, Some("coordinator"));
-    assert_eq!(cli.result.accept_line, Some(true));
-}
-
-#[test]
 fn a_held_role_with_no_placement_here_says_so_on_its_own_line() {
     // The accept race of §13.2, read back: this session holds `dev` (its claim stands) but
     // nothing places `dev` here, so the brief adds the placement line without touching the
@@ -4165,7 +3883,6 @@ fn a_held_role_with_no_placement_here_says_so_on_its_own_line() {
         t.contains("\nrole: dev (held)\nplacement: not placed here\n"),
         "{t}"
     );
-    assert_eq!(result.proposal, Some("none"));
     // Placed here, the line is gone and the role line is exactly as it was.
     let g = Fixture::new();
     g.define("dev", |_| {});
@@ -4327,7 +4044,6 @@ fn wake_writes_the_snapshot_only_from_a_successful_presence_read() {
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         base.path(),
         sides(),
     );
@@ -4350,7 +4066,6 @@ fn wake_writes_the_snapshot_only_from_a_successful_presence_read() {
         "s",
         Source::Startup,
         Some("glm-5.3"),
-        None,
         None,
         base.path(),
         sides(),
@@ -4410,7 +4125,6 @@ fn a_wake_read_in_flight_never_replaces_the_snapshot_an_afk_on_wrote_meanwhile()
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         base.path(),
         cort::zonein::SideReads::Provided(
             cort::zonein::ScanInput::default(),
@@ -4425,8 +4139,6 @@ fn a_wake_read_in_flight_never_replaces_the_snapshot_an_afk_on_wrote_meanwhile()
 }
 
 // ---- a3: the presence line survives a later failure; the coordinator ask line ----
-
-const ASK_LINE: &str = "supervisor may be back: ask once \"are you back?\"; on yes, cort afk off --quote \"<their words>\", then ask the open questions one at a time, most important first, after closing stale ones";
 
 fn seed_maybe_back(f: &Fixture) {
     let at = now_ns() - 30_000_000_000;
@@ -4452,7 +4164,7 @@ fn a_failure_after_the_presence_read_keeps_the_afk_line_and_tag() {
         let f = Fixture::new();
         coordinator_here(&f);
         if held {
-            f.wake("s", Source::Startup, None);
+            f.wake("s", Source::Startup, Some("coordinator"));
         }
         seed_presence_away(&f, now_ns() - 60_000_000_000, None);
         refuse_role_writes(&f);
@@ -4461,7 +4173,7 @@ fn a_failure_after_the_presence_read_keeps_the_afk_line_and_tag() {
         } else {
             Source::Startup
         };
-        let result = f.wake("s", source, None);
+        let result = f.wake("s", source, (!held).then_some("coordinator"));
         assert_ne!(result.outcome, "injected", "held={held}: {result:?}");
         let t = text(&result);
         assert!(t.starts_with("supervisor AFK since "), "held={held}: {t}");
@@ -4471,7 +4183,7 @@ fn a_failure_after_the_presence_read_keeps_the_afk_line_and_tag() {
 }
 
 #[test]
-fn hook_wake_binary_keeps_the_afk_line_when_the_claim_fails() {
+fn hook_wake_binary_keeps_the_afk_line_when_the_renew_fails() {
     let bin = Bin::new();
     bin.configure("https://example.test");
     let db = bin.root.parent().unwrap().join("seam.db");
@@ -4504,6 +4216,8 @@ fn hook_wake_binary_keeps_the_afk_line_when_the_claim_fails() {
         &ledger,
     )
     .unwrap();
+    let holder = Identity::new(Some("s"), None, None).unwrap();
+    role_store::claim_with(&bin.root, "coordinator", &holder, None, None, &ledger).unwrap();
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch("CREATE TRIGGER no_role_write BEFORE INSERT ON project_roles BEGIN SELECT RAISE(ABORT, 'refused'); END")
@@ -4533,85 +4247,12 @@ fn wake_at(f: &Fixture, base: &Path, session: &str) -> WakeResult {
         Source::Startup,
         Some("glm-5.3"),
         None,
-        None,
         base,
         cort::zonein::SideReads::Provided(
             cort::zonein::ScanInput::default(),
             cort::zonein::BoardView::skipped(),
         ),
     )
-}
-
-#[test]
-fn only_the_coordinator_wake_brief_asks_and_only_once() {
-    let f = Fixture::new();
-    coordinator_here(&f);
-    seed_presence_away(&f, now_ns() - 60_000_000_000, None);
-    let base = tempfile::tempdir().unwrap();
-    let project = memory_store::project(f.root()).unwrap();
-
-    // AFK, no maybe_back yet: the coordinator is recorded and not asked.
-    let result = wake_at(&f, base.path(), "c");
-    assert!(!text(&result).contains(ASK_LINE), "{}", text(&result));
-    assert!(cort::afk_local::holds_coordinator(
-        base.path(),
-        &project,
-        "c"
-    ));
-
-    seed_maybe_back(&f);
-    let other = wake_at(&f, base.path(), "worker");
-    assert!(!text(&other).contains(ASK_LINE), "{}", text(&other));
-    assert!(!cort::afk_local::holds_coordinator(
-        base.path(),
-        &project,
-        "worker"
-    ));
-
-    let result = wake_at(&f, base.path(), "c");
-    let t = text(&result);
-    assert_eq!(t.lines().nth(1), Some(ASK_LINE), "{t}");
-    // Fix2 §3: the brief peeks, it does not spend. A second brief before any commit shows
-    // the line again; committing (the caller's after-output step) spends it for the period.
-    let uncommitted = wake_at(&f, base.path(), "c");
-    assert!(
-        text(&uncommitted).contains(ASK_LINE),
-        "{}",
-        text(&uncommitted)
-    );
-    result.ask.expect("the shown ask").commit();
-    let again = wake_at(&f, base.path(), "c");
-    assert!(!text(&again).contains(ASK_LINE), "{}", text(&again));
-    assert!(again.ask.is_none());
-}
-
-/// A binary seam database with an away + maybe_back seeded and `c` holding this project's
-/// coordinator lease: the live brief's ask is due for session `c`.
-fn coordinator_seam(bin: &Bin) -> PathBuf {
-    bin.configure("https://example.test");
-    let db = bin.root.parent().unwrap().join("seam.db");
-    let ledger = Ledger::with_transport(
-        "https://example.test",
-        "test",
-        Box::new(SqliteTransport::open(&db).unwrap()),
-    )
-    .unwrap();
-    let on = cort::afk_store::on_with(&ledger, "gone", None, None, None, None).unwrap();
-    let away_id = on.away_id.clone().unwrap();
-    cort::afk_store::maybe_back_with(&ledger, Some("x"), None, &"a".repeat(64), &away_id).unwrap();
-    role_store::define_with(
-        &bin.root,
-        DefineArgs {
-            role: "coordinator".into(),
-            ..Default::default()
-        },
-        None,
-        &ledger,
-    )
-    .unwrap();
-    let identity = Identity::new(Some("c"), None, None).unwrap();
-    role_store::claim_with(&bin.root, "coordinator", &identity, None, None, &ledger).unwrap();
-    db
 }
 
 fn brief_context(out: &std::process::Output) -> String {
@@ -4622,166 +4263,18 @@ fn brief_context(out: &std::process::Output) -> String {
         .to_string()
 }
 
+/// The question belongs to the session that received the message: a brief never asks it.
 #[test]
-fn a_headless_hook_wake_neither_shows_nor_spends_the_ask() {
-    // Fix2 §2: `sdk-cli` or `CORT_WAKE_CLAIM=0` decides in wake too — the AFK line still
-    // prints, the ask line neither shows nor is spent.
-    for envs in [
-        vec![
-            ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
-            ("CORT_WAKE_CLAIM", "1"),
-        ],
-        vec![("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CORT_WAKE_CLAIM", "0")],
-    ] {
-        let bin = Bin::new();
-        let db = coordinator_seam(&bin);
-        let seam = ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap());
-        let (out, _) = bin.run("hook-wake", &bin.payload("c"), &[seam, envs[0], envs[1]]);
-        let brief = brief_context(&out);
-        assert!(brief.starts_with("supervisor AFK since "), "{brief}");
-        assert!(!brief.contains(ASK_LINE), "{brief}");
-        // Unspent: the next interactive run still asks, exactly once.
-        let (out, _) = bin.run(
-            "hook-wake",
-            &bin.payload("c"),
-            &[seam, ("CLAUDE_CODE_ENTRYPOINT", "cli")],
-        );
-        let brief = brief_context(&out);
-        assert_eq!(brief.lines().nth(1), Some(ASK_LINE), "{brief}");
-        let (out, _) = bin.run(
-            "hook-wake",
-            &bin.payload("c"),
-            &[seam, ("CLAUDE_CODE_ENTRYPOINT", "cli")],
-        );
-        assert!(!brief_context(&out).contains(ASK_LINE));
-    }
-}
-
-#[test]
-fn a_hook_wake_watchdog_win_leaves_the_ask_unspent() {
-    // Fix2 §3 at the binary: the transport stalls past the watchdog, so nothing is printed
-    // and the ask is unspent; a normal run afterwards still asks, once.
-    let bin = Bin::new();
-    let db = coordinator_seam(&bin);
-    let (out, _) = bin.run(
-        "hook-wake",
-        &bin.payload("c"),
-        &[
-            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
-            ("CORT_TEST_WAKE_POST_DELAY_MS", "3000"),
-            ("CORT_TEST_WAKE_WATCHDOG_MS", "400"),
-            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-        ],
-    );
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "{out:?}");
-    let rows = bin.rows("hook-wake");
-    assert_eq!(rows[0]["hook"], "watchdog", "{rows:?}");
-    let (out, _) = bin.run(
-        "hook-wake",
-        &bin.payload("c"),
-        &[
-            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
-            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-        ],
-    );
-    let brief = brief_context(&out);
-    assert_eq!(brief.lines().nth(1), Some(ASK_LINE), "{brief}");
-    let (out, _) = bin.run(
-        "hook-wake",
-        &bin.payload("c"),
-        &[
-            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
-            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-        ],
-    );
-    assert!(!brief_context(&out).contains(ASK_LINE));
-}
-
-#[test]
-fn the_ask_line_is_not_printed_while_present() {
+fn a_wake_brief_never_asks_whether_the_supervisor_is_back() {
     let f = Fixture::new();
     coordinator_here(&f);
+    seed_presence_away(&f, now_ns() - 60_000_000_000, None);
     seed_maybe_back(&f);
     let base = tempfile::tempdir().unwrap();
     let result = wake_at(&f, base.path(), "c");
-    assert!(!text(&result).contains(ASK_LINE), "{}", text(&result));
-}
-
-/// #39: a release the session wrote itself, on purpose, outlasts its next wake.
-fn release(f: &Fixture, role: &str, session: &str, why: Option<&str>) {
-    let mut event = json!({
-        "id": format!("r{:015x}", NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-        "kind": "release", "role": role, "session": session,
-        "recorded_at": now_ns().to_string(),
-    });
-    if let Some(why) = why {
-        event["why"] = json!(why);
-    }
-    f.insert(event);
-}
-
-#[test]
-fn a_role_this_session_released_on_purpose_is_not_reclaimed_on_its_next_wake() {
-    let f = Fixture::new();
-    f.assign_here("dev");
-    assert_eq!(
-        f.wake("session-1", Source::Startup, None).lease,
-        Some("claimed")
-    );
-    release(&f, "dev", "session-1", Some("hand over to the NUC session"));
-    let before = f.events().len();
-    for source in [
-        Source::Startup,
-        Source::Clear,
-        Source::Resume,
-        Source::Compact,
-    ] {
-        let result = f.wake("session-1", source, None);
-        assert_eq!(result.lease, Some("none"), "{source:?}: {result:?}");
-        let t = text(&result);
-        let line = t
-            .lines()
-            .find(|l| l.starts_with("lease: dev released"))
-            .expect(t);
-        assert!(
-            line.starts_with("lease: dev released by this session at 20")
-                && line.contains(" (hand over to the NUC session); not reclaimed; ")
-                && line.ends_with(
-                    "claim it again with cort wake --role dev --claim --session session-1"
-                ),
-            "{line}"
-        );
-    }
-    assert_eq!(f.events().len(), before, "nothing is written");
-    // The releasing session still can, by asking for the role.
-    assert_eq!(
-        f.wake("session-1", Source::Startup, Some("dev")).lease,
-        Some("claimed")
-    );
-}
-
-#[test]
-fn a_release_with_no_why_counts_as_on_purpose_but_sleep_and_other_sessions_do_not() {
-    let f = Fixture::new();
-    f.assign_here("dev");
-    f.wake("session-1", Source::Startup, None);
-    release(&f, "dev", "session-1", None);
-    assert_eq!(
-        f.wake("session-1", Source::Startup, None).lease,
-        Some("none")
-    );
-    // A different session is not the one that let it go.
-    assert_eq!(
-        f.wake("session-2", Source::Startup, None).lease,
-        Some("claimed")
-    );
-    // A session end's sleep release is undone by the next start, as before.
-    release(&f, "dev", "session-2", Some("sleep"));
-    assert_eq!(
-        f.wake("session-2", Source::Startup, None).lease,
-        Some("claimed")
-    );
+    let t = text(&result);
+    assert!(t.starts_with("supervisor AFK since "), "{t}");
+    assert!(!t.contains("are you back?"), "{t}");
 }
 
 /// #40: after a manual `/compact` a note naming a next step wakes the session -- the notice on
