@@ -699,7 +699,27 @@ impl Haystack {
     pub fn text(self, entry: &MemoryEntry) -> String {
         match self {
             Haystack::KeyClaim => format!("{} {}", entry.key, entry.claim).to_lowercase(),
-            Haystack::Key => entry.key.to_lowercase(),
+            Haystack::Key => entry.key.to_lowercase().replace('-', ""),
+        }
+    }
+
+    /// The query's terms as this haystack is searched: split on whitespace, lowercased. A key is
+    /// searched without its hyphens, so `AP-107` and `ap107` find each other's keys; a term of
+    /// hyphens alone then says nothing and is dropped, unless the query holds nothing else.
+    pub fn terms(self, query: &str) -> Vec<String> {
+        let terms: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+        if self == Haystack::KeyClaim {
+            return terms;
+        }
+        let bare: Vec<String> = terms
+            .iter()
+            .map(|t| t.replace('-', ""))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if bare.is_empty() {
+            terms
+        } else {
+            bare
         }
     }
 }
@@ -1012,7 +1032,7 @@ pub fn recall_selection_in_scored_stale(
         exclude: false,
         demote: true,
     });
-    let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+    let terms = haystack.terms(query);
     let refs: Vec<&MemoryEntry> = active.iter().collect();
     let (mut selected, partial) =
         select_terms(&terms, &refs, true, haystack, scores, context.as_ref());
@@ -1049,7 +1069,7 @@ fn recall_ledger_inner(
     stale: Option<&StaleContext<'_>>,
     now_ns: i128,
 ) -> (MemoryRecall, usize) {
-    let terms: Vec<_> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+    let terms = haystack.terms(query);
     let mut active = active_entries(ledger);
     // Conflict counts every active entry under a key, hidden ones included: the key is still
     // taken for `record`. A given set was computed the same way over the whole ledger.

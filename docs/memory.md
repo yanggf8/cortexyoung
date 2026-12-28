@@ -131,6 +131,8 @@ quotes with `\`, `"`, `$` and backtick escaped -- one query asks for
 Since 2b a layer-1 row with an effective parent also carries `path` (ancestor keys root-first,
 own key last) and a `--tag` filter miss carries `tag_filtered: true` with the flags reproduced
 in `next` (Lifecycle, Recall `--tag` and Tree display below).
+Hyphens do not count in layer 1: `AP-107` finds `ap107-…` and the other way round (a partial hit's
+`matched_terms` are then the words without them). The content search still matches hyphens exactly.
 With `--keys`, `-f lean` (or `--lean`) prints one line per hit with exactly five TAB-separated
 fields, `key`, `id` (the full id, unlike `list --lean`'s 8-character one), `recorded_at_utc`,
 `state` and `conflict`, `-` for no state or no conflict; a global row's key field is prefixed

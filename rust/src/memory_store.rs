@@ -4670,7 +4670,11 @@ fn search_counted(
     req: &SearchRequest,
     now_ns: i128,
 ) -> Result<(SearchOutcome, usize), LedgerError> {
-    let terms: Vec<QueryTerms> = req.queries.iter().map(|q| query_terms(q)).collect();
+    let terms: Vec<QueryTerms> = req
+        .queries
+        .iter()
+        .map(|q| query_terms(q, req.haystack))
+        .collect();
     let first = match ledger.search_trip(project, req, &terms, true, now_ns)? {
         Trip::Read(read) => *read,
         Trip::Suspect {
