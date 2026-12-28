@@ -38,6 +38,9 @@ pub enum EventKind {
     /// the note.
     #[serde(rename = "note_retract")]
     NoteRetract,
+    /// Sets (`wake`) or clears (no `wake`) the window to wake when the reminder is due. An older
+    /// cort reads it as `Unknown`: the reminder stands and only its `wake` is not shown.
+    Wake,
     /// A kind written by a newer cort. The fold keeps it in its reminder's history (or the
     /// orphans) and lets it change nothing: not the state, the effective date, nor the last
     /// activity.
@@ -92,6 +95,14 @@ pub struct ReminderEvent {
     /// stable after a retract).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retract_note: Option<u32>,
+    /// The window to wake at the due instant, `<host>/<window>` (claudecat's patrol reads it;
+    /// cort only stores it). On an `add` or a `wake`; a value of another type reads as absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_or_none"
+    )]
+    pub wake: Option<String>,
     pub recorded_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_machine: Option<String>,
@@ -118,6 +129,7 @@ pub fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Close => "close",
         EventKind::Edit => "edit",
         EventKind::NoteRetract => "note_retract",
+        EventKind::Wake => "wake",
         EventKind::Unknown => "unknown",
     }
 }
@@ -171,7 +183,9 @@ pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| error.clone())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     match value.get("kind").and_then(|v| v.as_str()) {
-        Some("add" | "defer" | "close" | "edit" | "note_retract") | None => return Err(error),
+        Some("add" | "defer" | "close" | "edit" | "note_retract" | "wake") | None => {
+            return Err(error)
+        }
         Some(_) => {}
     }
     let id = text("id").ok_or_else(|| error.clone())?;
@@ -195,6 +209,7 @@ pub fn parse_event(body: &str) -> Result<ReminderEvent, String> {
             .get("retract_note")
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
+        wake: None,
         recorded_at: text("recorded_at").unwrap_or_else(|| "0".to_string()),
         recorded_machine: text("recorded_machine"),
         recorded_machine_source: text("recorded_machine_source"),
@@ -496,6 +511,8 @@ pub struct Reminder {
     pub state: State,
     pub effective: Due,
     pub lead: u32,
+    /// The window to wake when it is due: the newest `wake` before the close, else the add's.
+    pub wake: Option<String>,
     pub label: String,
     pub overdue_days: Option<i64>,
     pub close: Option<ReminderEvent>,
@@ -587,6 +604,31 @@ fn remaining_label(effective: &Due, now_ns: i128) -> String {
     }
 }
 
+/// The most characters `--wake` and `wake --to` take.
+pub const WAKE_LIMIT_CHARS: usize = 128;
+
+/// A window to wake is `<host>/<window>`: ASCII letters, digits, `.`, `_` and `-` around exactly
+/// one `/`. Whether such a window is registered is claudecat's to say.
+pub fn validate_wake(target: &str) -> Result<(), String> {
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if target.len() <= WAKE_LIMIT_CHARS
+        && target
+            .split_once('/')
+            .is_some_and(|(host, window)| name(host) && name(window))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "remind_wake_invalid: a window to wake is <host>/<window>, letters, digits, `.`, `_` \
+             and `-` only, at most {WAKE_LIMIT_CHARS} characters"
+        ))
+    }
+}
+
 /// Fold every event of a project into reminders. Non-closed reminders come first, by
 /// effective `due_at` ascending then id; closed ones after. A defer or close naming an id
 /// that is not in the component is an `orphan_event`, never dropped.
@@ -674,6 +716,16 @@ pub fn fold(events: Vec<ReminderEvent>, now_ns: i128) -> Folded {
                     }
                 }
             }
+            // As with the text: what lands after the close changes nothing. A value this version
+            // would not have written is never handed to a reader that types into a window.
+            let mut wake = add.wake.clone().filter(|w| validate_wake(w).is_ok());
+            for e in &events[..close_index.unwrap_or(events.len())] {
+                if e.kind == EventKind::Wake
+                    && e.wake.as_deref().is_none_or(|w| validate_wake(w).is_ok())
+                {
+                    wake = e.wake.clone();
+                }
+            }
             // Notes are numbered over every note-bearing event in order, retracted
             // ones included; a retract matches by the event id it names, falling back
             // to the position only when it names none.
@@ -710,6 +762,7 @@ pub fn fold(events: Vec<ReminderEvent>, now_ns: i128) -> Folded {
                 state,
                 effective,
                 lead,
+                wake,
                 label,
                 overdue_days,
                 close,

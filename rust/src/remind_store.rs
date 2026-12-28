@@ -31,6 +31,8 @@ pub struct AddArgs {
     pub force: bool,
     /// Close this reminder as `superseded --by` the new one, in the same write.
     pub supersedes: Option<String>,
+    /// The window to wake at the due instant, `<host>/<window>`.
+    pub wake: Option<String>,
     /// Run every check and report the event that would be written; write nothing.
     pub dry_run: bool,
 }
@@ -266,6 +268,7 @@ fn new_event(
         note: None,
         retracts: None,
         retract_note: None,
+        wake: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
@@ -569,6 +572,9 @@ fn reminder_json(r: &Reminder, with_events: bool) -> Value {
     if let Some(blocks) = &r.add.blocks {
         value["blocks"] = json!(blocks);
     }
+    if let Some(wake) = &r.wake {
+        value["wake"] = json!(wake);
+    }
     if let Some(days) = r.overdue_days {
         value["overdue_days"] = json!(days);
     }
@@ -632,6 +638,9 @@ pub fn add(root: &Path, args: AddArgs) -> Result<Value, LedgerError> {
 
 pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, LedgerError> {
     validate_add(&args.text, args.blocks.as_deref(), args.lead)?;
+    if let Some(wake) = &args.wake {
+        remind::validate_wake(wake)?;
+    }
     let due = parse_on(&args.on)?;
     let project = project(root)?;
     // Refused before any network round trip: a past date needs no read to answer.
@@ -674,6 +683,15 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
                     "outcome": "exists",
                     "reminder": reminder_json(earlier, false),
                 });
+                // Nothing is written on `exists`, so a window asked for here would be lost.
+                if let Some(wake) = args
+                    .wake
+                    .as_ref()
+                    .filter(|w| earlier.wake.as_ref() != Some(w))
+                {
+                    out["wake_command"] =
+                        json!(format!("cort remind wake {} --to {wake}", earlier.add.id));
+                }
                 if args.dry_run {
                     out["dry_run"] = json!(true);
                     out["would_write"] = Value::Null;
@@ -694,6 +712,7 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
     let mut event = new_event(EventKind::Add, &args.text, args.harness.clone())?;
     event.text = Some(args.text.clone());
     event.blocks = args.blocks;
+    event.wake = args.wake;
     event.lead = Some(args.lead.unwrap_or_else(|| due.default_lead()));
     event.on = Some(due.on.clone());
     event.at = due.at.clone();
@@ -1355,6 +1374,67 @@ pub fn edit_with(
     }))
 }
 
+pub fn wake(
+    root: &Path,
+    id: &str,
+    target: Option<&str>,
+    harness: Option<String>,
+    dry_run: bool,
+) -> Result<Value, LedgerError> {
+    wake_with(root, id, target, harness, dry_run, &Ledger::open()?)
+}
+
+/// Set (`Some`) or clear (`None`) the window to wake when the reminder is due. A target it
+/// already has writes nothing (`unchanged`). Refused on a closed reminder.
+pub fn wake_with(
+    root: &Path,
+    id: &str,
+    target: Option<&str>,
+    harness: Option<String>,
+    dry_run: bool,
+    ledger: &Ledger,
+) -> Result<Value, LedgerError> {
+    if let Some(target) = target {
+        remind::validate_wake(target)?;
+    }
+    let project = project(root)?;
+    let (folded, _, now, read_at) = load(ledger, &project).map_err(not_recorded)?;
+    let snap = Snap::new(&project, &folded, read_at, now).probing(dry_run);
+    let r = find(&folded, id).inspect_err(|_| snap.save(None))?;
+    let rid = r.add.id.clone();
+    if let Some(close) = &r.close {
+        snap.save(None);
+        return Err(LedgerError::Message(format!(
+            "remind_closed: {rid} is already closed ({})",
+            close.reason.as_deref().unwrap_or("-")
+        )));
+    }
+    if r.wake.as_deref() == target {
+        snap.save(None);
+        let mut out = json!({"outcome": "unchanged", "reminder": reminder_json(r, false)});
+        if dry_run {
+            out["dry_run"] = json!(true);
+            out["would_write"] = Value::Null;
+        }
+        return Ok(out);
+    }
+    let mut event = new_event(
+        EventKind::Wake,
+        &format!("{rid}\0{}", target.unwrap_or("")),
+        harness,
+    )?;
+    event.reminder = Some(rid);
+    event.wake = target.map(str::to_string);
+    if dry_run {
+        return Ok(dry_payload(&[event]));
+    }
+    snap.write(ledger, &event)?;
+    Ok(json!({
+        "outcome": if target.is_some() { "wake_set" } else { "wake_cleared" },
+        "reminder": after_write(r, &event, now),
+    }))
+}
+
 pub fn note_rm(
     root: &Path,
     id: &str,
@@ -1465,6 +1545,12 @@ fn render_lean_dry_run(payload: &Value) -> String {
             lean_field(r["state"].as_str().unwrap_or(""))
         );
     }
+    if payload["outcome"] == "unchanged" {
+        return format!(
+            "dry-run: unchanged {}\n",
+            lean_field(payload["reminder"]["id"].as_str().unwrap_or(""))
+        );
+    }
     let events: Vec<Value> = match &payload["would_write"] {
         Value::Array(list) => list.clone(),
         other => vec![other.clone()],
@@ -1512,6 +1598,7 @@ fn render_lean_dry_run(payload: &Value) -> String {
 /// it against the user's zone); `close` prints `closed <id> <label>`, where the label is the
 /// close reason plus the other reminder for a duplicate or superseded close
 /// (`superseded by <id8>`); `edit` prints `edited <id> <on> <utc_offset>` like defer;
+/// `wake` prints `wake_set <id> <host/window>`, `wake_cleared <id> -` or `unchanged ...`;
 /// `note-rm` prints `note_retracted <id> <n>`; `list` and its alias `show` print one TSV
 /// row per reminder (`<id8> <on> <state> <label> <text> <note|-> <blocks|->`, labels with
 /// `_` for spaces, the note being the latest unretracted one). No field is ever empty.
@@ -1531,6 +1618,10 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                 lean_on(r),
                 lean_field(r["state"].as_str().unwrap_or(""))
             ));
+            if let Some(command) = payload["wake_command"].as_str() {
+                out.pop();
+                out.push_str(&format!(" wake_command=\"{}\"\n", lean_field(command)));
+            }
         }
         "add" | "defer" => {
             let r = &payload["reminder"];
@@ -1574,6 +1665,15 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                 lean_field(r["id"].as_str().unwrap_or("")),
                 lean_on(r),
                 lean_field(r["utc_offset"].as_str().unwrap_or(""))
+            ));
+        }
+        "wake" => {
+            let r = &payload["reminder"];
+            out.push_str(&format!(
+                "{} {} {}\n",
+                lean_field(payload["outcome"].as_str().unwrap_or("")),
+                lean_field(r["id"].as_str().unwrap_or("")),
+                lean_field(r["wake"].as_str().unwrap_or(""))
             ));
         }
         "note-rm" => {

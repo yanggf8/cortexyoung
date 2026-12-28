@@ -385,6 +385,7 @@ fn args(text: &str, on: &str) -> AddArgs {
         harness: None,
         force: false,
         supersedes: None,
+        wake: None,
         dry_run: false,
     }
 }
@@ -2808,4 +2809,73 @@ fn dry_run_done_close_writes_no_reminder_and_no_memory() {
     );
     assert_eq!(f.rows(), reminder_rows);
     assert_eq!(f.memory_rows(), memory_rows);
+}
+
+/// `add --wake`, `wake --to` and `wake --none`: the list JSON carries `wake` only while one is
+/// set, a repeat writes nothing, and a closed reminder refuses.
+#[test]
+fn wake_is_set_changed_cleared_and_kept_across_a_defer() {
+    let f = Fixture::new();
+    let wake = |id: &str, to: Option<&str>, dry: bool| {
+        remind_store::wake_with(f.root(), id, to, None, dry, &f.ledger)
+    };
+    let listed = || f.list(ListFilter::Open)["reminders"][0].clone();
+    let add = |text: &str, to: Option<&str>| {
+        let mut a = args(text, &on_in_days(3));
+        a.wake = to.map(str::to_string);
+        remind_store::add_with(f.root(), a, &f.ledger)
+    };
+    let id = added_id(&add("check the poll", None).unwrap());
+    assert!(listed().get("wake").is_none());
+    let before = f.rows();
+    let dry = wake(&id, Some("NUC11i5/persona"), true).unwrap();
+    assert_eq!(dry["would_write"]["wake"], "NUC11i5/persona", "{dry}");
+    assert_eq!(
+        remind_store::render_lean("wake", &dry),
+        format!("dry-run: wake {id}\n")
+    );
+    assert_eq!(f.rows(), before);
+    let out = wake(&id, Some("NUC11i5/persona"), false).unwrap();
+    assert_eq!(out["outcome"], "wake_set", "{out}");
+    assert_eq!(
+        remind_store::render_lean("wake", &out),
+        format!("wake_set {id} NUC11i5/persona\n")
+    );
+    let due = listed()["due_at"].clone();
+    // The same window again: nothing is written.
+    for dry in [false, true] {
+        let same = wake(&id, Some("NUC11i5/persona"), dry).unwrap();
+        assert_eq!(same["outcome"], "unchanged", "{same}");
+    }
+    assert_eq!(f.rows(), before + 1);
+    f.defer(&id, &on_in_days(5), None, None).unwrap();
+    assert_eq!(listed()["wake"], "NUC11i5/persona");
+    assert_ne!(listed()["due_at"], due);
+    // An `exists` add writes nothing, so it says how to set the window that was asked for.
+    let mut again = args("check the poll", &on_in_days(5));
+    again.wake = Some("gpu/cortgpu".into());
+    let exists = remind_store::add_with(f.root(), again, &f.ledger).unwrap();
+    assert_eq!(exists["outcome"], "exists", "{exists}");
+    let command = format!("cort remind wake {id} --to gpu/cortgpu");
+    assert_eq!(exists["wake_command"], command.as_str());
+    let lean = remind_store::render_lean("add", &exists);
+    assert!(
+        lean.ends_with(&format!(" wake_command=\"{command}\"\n")),
+        "{lean}"
+    );
+    let cleared = wake(&id, None, false).unwrap();
+    assert_eq!(cleared["outcome"], "wake_cleared", "{cleared}");
+    assert_eq!(
+        remind_store::render_lean("wake", &cleared),
+        format!("wake_cleared {id} -\n")
+    );
+    assert!(listed().get("wake").is_none());
+    f.close(&id, CloseReason::Moot, None, None, None, None)
+        .unwrap();
+    let err = message(wake(&id, Some("a/b"), false).unwrap_err());
+    assert!(err.starts_with("remind_closed"), "{err}");
+    let out = add("another task entirely", Some("gpu/cortgpu")).unwrap();
+    assert_eq!(out["reminder"]["wake"], "gpu/cortgpu", "{out}");
+    let err = message(add("third thing", Some("no slash")).unwrap_err());
+    assert!(err.starts_with("remind_wake_invalid"), "{err}");
 }
