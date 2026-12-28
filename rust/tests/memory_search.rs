@@ -3745,6 +3745,117 @@ mod search {
         assert!(!lean.contains("[stale]"), "{lean}");
     }
 
+    /// `-f lean` on a content recall: a counting first line, seven non-empty fields per hit with
+    /// the whole claim last, and every warning the JSON carries in the status field.
+    #[test]
+    fn recall_lean_keeps_every_warning_and_the_whole_claim() {
+        let long = "word ".repeat(400);
+        let report = json!({
+            "ledger_status": "present",
+            "match": "partial",
+            "global_match_kind": "all",
+            "global_omitted": 2,
+            "hits": [
+                {"id":"aaaaaaaa1111","key":"deploy","recorded_at_utc":"2026-11-01T02:03:04Z",
+                 "evidence_status":"source_moved","source":"README.md","source_line":78,
+                 "source_line_now":91,"source_line_status":"moved","source_file_changed":true,
+                 "matched_terms":["deploy","plan"],"claim":format!("a\tb\n{long}end")},
+                {"id":"bbbbbbbb2222","key":"deploy","recorded_at_utc":"2026-11-02T00:00:00Z",
+                 "evidence_status":"conflict","source":"a.md","source_line":3,
+                 "source_line_status":"changed","lifecycle":"forgetting_candidate","stale":true,
+                 "waiting_until":"2026-11-05","claim":"x"},
+                {"id":"cccccccc3333","key":"lesson","recorded_at_utc":"2026-11-03T00:00:00Z",
+                 "evidence_status":"unsourced","scope":"global",
+                 "origin_project":"59fe9f81aaaabbbb","claim":"y"},
+            ],
+            "when_used": "if a hit shapes your answer or action, run: cort memory use <id>",
+        });
+        let lean = memory_store::render_recall_lean(&report);
+        let lines: Vec<&str> = lean.lines().collect();
+        assert_eq!(
+            lines[0],
+            "hits 3; partial: no entry held every term; these are candidates; \
+             2 more global hits left out"
+        );
+        let rows: Vec<Vec<&str>> = lines[1..4]
+            .iter()
+            .map(|l| l.split('\t').collect())
+            .collect();
+        for row in &rows {
+            assert_eq!(row.len(), 7, "{row:?}");
+            assert!(row.iter().all(|f| !f.trim().is_empty()), "{row:?}");
+        }
+        assert_eq!(
+            rows[0][..6],
+            [
+                "aaaaaaaa",
+                "deploy",
+                "2026-11-01",
+                "source_moved,file_changed",
+                "README.md:91",
+                "deploy,plan"
+            ]
+        );
+        assert_eq!(rows[0][6], format!("a b {long}end"));
+        assert_eq!(
+            rows[1][3..6],
+            [
+                "conflict,line_changed,forgetting_candidate,stale,waiting_since=2026-11-05",
+                "a.md:3",
+                "all"
+            ]
+        );
+        assert_eq!(
+            rows[2][1..6],
+            [
+                "global:lesson",
+                "2026-11-03",
+                "unsourced,from=59fe9f81",
+                "-",
+                "all"
+            ]
+        );
+        assert!(lines[4].starts_with("if a hit shapes"), "{}", lines[4]);
+        assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn recall_lean_from_real_answers() {
+        let f = fixture();
+        let one = |query: &str, also: &[String]| {
+            let v = memory_store::recall_report_with(
+                f.root(),
+                &memory_store::RecallRequest {
+                    query,
+                    also,
+                    keys: false,
+                    include_hidden: false,
+                    tags: &[],
+                },
+                &f.ledger,
+            )
+            .unwrap();
+            memory_store::render_recall_lean(&v)
+        };
+        assert_eq!(one("deploy", &[]), "ledger absent\n");
+        let at = now_ns() - 20 * DAY;
+        f.entry("k5000001", "deploy-plan", "ship it", at);
+        assert_eq!(one("zzz", &[]), "no hits\n");
+        let full = one("deploy plan", &[]);
+        assert!(
+            full.starts_with("hits 1\nk5000001\tdeploy-plan\t"),
+            "{full}"
+        );
+        assert!(full.contains("\tall\tship it\n"), "{full}");
+        assert!(one("deploy zzz", &[]).starts_with("hits 1; partial: "));
+        let many = one("deploy zzz", &strings(&["plan"]));
+        assert!(
+            many.starts_with("hits 1\nq0 partial \"deploy zzz\": "),
+            "{many}"
+        );
+        assert!(many.contains("\tq0,q1\tship it\n"), "{many}");
+    }
+
     #[test]
     fn keys_lean_status_lines() {
         let f = fixture();

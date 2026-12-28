@@ -106,11 +106,28 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-/// `(hits, partial)` of a recall result, or `None` when it is not a JSON recall answer.
+/// `(hits, partial)` of a recall result, JSON or `-f lean`, or `None` when it is neither.
 fn parse_recall(text: &str) -> Option<(usize, bool)> {
+    if let Some(lean) = parse_lean(text) {
+        return Some(lean);
+    }
     let value: Value = serde_json::from_str(text.trim()).ok()?;
     let hits = value["hits"].as_array()?.len();
     Some((hits, value["match"] == "partial"))
+}
+
+/// The first line of a `-f lean` answer carries the total, so a trimmed answer still counts right.
+fn parse_lean(text: &str) -> Option<(usize, bool)> {
+    let first = text.lines().next()?.trim_end();
+    if matches!(first, "no hits" | "ledger absent") {
+        return Some((0, false));
+    }
+    let rest = first.strip_prefix("hits ")?;
+    let (count, notes) = rest.split_once(';').unwrap_or((rest, ""));
+    Some((
+        count.parse().ok()?,
+        notes.trim_start().starts_with("partial"),
+    ))
 }
 
 #[derive(Default)]
@@ -345,9 +362,9 @@ fn read_word(cs: &[char], i: &mut usize) -> Option<(String, bool)> {
 }
 
 /// One invocation whose arguments start at `i`: its query, and whether it asked for `--keys`.
-/// `--root`, `--harness` and `--also` take a value; `--keys`, `--lean`, `--all`, `--json` and
-/// `--help` do not. The first other word is the query, and after `--` the next word is, even if
-/// it looks like a flag. Words are read to the end of the command, so a flag after the query
+/// `--root`, `--harness`, `--also`, `--tag`, `-f` and `--format` take a value; `--keys`, `--lean`,
+/// `--all`, `--json` and `--help` do not. The first other word is the query, and after `--` the
+/// next word is, even if it looks like a flag. Words are read to the end of the command, so a flag after the query
 /// still counts.
 fn call_at(cs: &[char], mut i: usize) -> (Option<String>, bool) {
     let mut after_dashes = false;
@@ -360,7 +377,7 @@ fn call_at(cs: &[char], mut i: usize) -> (Option<String>, bool) {
                     after_dashes = true;
                     continue;
                 }
-                "--root" | "--harness" | "--also" => {
+                "--root" | "--harness" | "--also" | "--tag" | "-f" | "--format" => {
                     if read_word(cs, &mut i).is_none() {
                         break;
                     }
@@ -981,6 +998,22 @@ mod tests {
         let next = "cort memory recall a | grep --keys";
         assert_eq!(invocations(next), vec![Some("a".to_string())]);
         assert_eq!(keys_calls(next), 0);
+    }
+
+    #[test]
+    fn lean_answers_are_counted_from_their_first_line() {
+        assert_eq!(parse_recall("hits 11\na\tb"), Some((11, false)));
+        assert_eq!(
+            parse_recall("hits 4; partial: no entry held every term"),
+            Some((4, true))
+        );
+        assert_eq!(parse_recall("hits 4; global partial"), Some((4, false)));
+        assert_eq!(parse_recall("no hits\n"), Some((0, false)));
+        assert_eq!(parse_recall("hits many"), None);
+        assert_eq!(
+            extract_query("cort memory recall -f lean --tag machine=x deploy"),
+            Some("deploy".to_string())
+        );
     }
 
     #[test]
