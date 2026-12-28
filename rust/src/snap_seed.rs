@@ -99,6 +99,24 @@ impl Note {
         texts.extend(self.waiting.iter().map(|text| format!("waiting: {text}")));
         texts
     }
+
+    /// The texts a sleep hands over (#41 D): the `next`, `promised` and `waiting` texts,
+    /// each with its field prefix, and `doing` only when the note has nothing else -- the
+    /// session's current step is not a handover while anything else is.
+    pub fn handover_texts(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        if let Some(next) = &self.next {
+            texts.push(format!("next: {next}"));
+        }
+        texts.extend(self.promised.iter().map(|text| format!("promised: {text}")));
+        texts.extend(self.waiting.iter().map(|text| format!("waiting: {text}")));
+        if texts.is_empty() {
+            if let Some(doing) = &self.doing {
+                texts.push(format!("doing: {doing}"));
+            }
+        }
+        texts
+    }
 }
 
 /// Resolve a session's note field-wise (#21 §2.2), never file-wise: a local seed file can exist

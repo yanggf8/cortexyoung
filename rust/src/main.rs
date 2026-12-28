@@ -80,10 +80,10 @@ fn usage_value() -> Value {
             "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|parent|tag|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "role": "cort role <define|undefine|show|assign|unassign|claim|release|renew|who> [options]  (roles, placement and leases per repo in the memory database; cort role --help lists each verb)",
-            "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the role this session holds; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
-            "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in a seed event for each role this session holds)",
+            "snap": "cort snap [--role R] [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION and --role to the held role, else (none); --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
+            "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event, held role or (none))",
             "zonein": "cort zonein [--session S] [--root P] [-f json|lean]  (prints this session's note and open background work after a compact, with their liveness and any pending board messages; --session defaults to CORT_SESSION; read-only)",
-            "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
+            "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the held role, else (none); --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|wake|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
@@ -94,8 +94,8 @@ fn usage_value() -> Value {
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown, the stale-note nudge, and, while the supervisor is AFK, that they may be back; no network; not a verb to type)",
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
-            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and prints the summary instructions (or nothing when there is no note and no open work); not a verb to type)",
-            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items and seeded items for roles still held, releases held leases, and outputs {}; not a verb to type)",
+            "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally and in the shared database (one seed event, held role or (none)), writes one zero-item snap when snap items are due, and prints the summary instructions (or nothing when there is no note and no open work); a dispatched run writes no database event; not a verb to type)",
+            "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap, note and seed items, releases held leases, and outputs {}; a dispatched run writes no handoff event; not a verb to type)",
             "hook-continue": "cort hook-continue --harness <h>  (PostCompact hook, manual only: when this session's local note names a next step, prints a notice on stderr and exits 2, which wakes the idle session; otherwise silent, exit 0; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
             "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
@@ -2139,7 +2139,7 @@ enum RoleAction {
     disable_version_flag = true
 )]
 struct SnapArgs {
-    /// Defaults to the role this session holds (live or stale); refused (`role_unknown`) when none.
+    /// Defaults to the role this session holds (live or stale); `(none)` when it holds none (#41).
     #[arg(long)]
     role: Option<String>,
     /// Defaults to `CORT_SESSION` when set.
@@ -2217,7 +2217,7 @@ struct ZoneinArgs {
     disable_version_flag = true
 )]
 struct SleepArgs {
-    /// Defaults to the role this session holds (live or stale); refused (`role_unknown`) when none.
+    /// Defaults to the role this session holds (live or stale); `(none)` when the session holds none (#41).
     #[arg(long)]
     role: Option<String>,
     /// Defaults to `CORT_SESSION` when set.
@@ -3194,10 +3194,11 @@ fn parse_hook_stdin(
 }
 
 /// `PreCompact` (`hook-snap`): seed the session's open background work into the local seed
-/// file (and, for a held role, a `seed` event in the shared database), write a zero-item snap
-/// for each held role when this session has active snap items to carry forward, then print the
-/// summary instructions (#21 §3.1) built from one re-read of the local file after the core
-/// returns -- on every path -- or nothing when there is no note and no open work. Exit 0.
+/// file and write the session's one `seed` event (#41: the held role or `(none)`) plus, when
+/// it has active snap items to carry forward, one zero-item snap, then print the summary
+/// instructions (#21 §3.1) built from one re-read of the local file after the core returns
+/// -- on every path -- or nothing when there is no note and no open work. A dispatched run
+/// (#41 §4: `sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`) writes no database event. Exit 0.
 fn cmd_hook_snap(
     args: &[String],
     usage: &mut UsageEvent,
@@ -3231,6 +3232,12 @@ fn cmd_hook_snap(
             seed: None,
         }
     } else {
+        // #41: the environment is read once at this edge; the core takes values only.
+        let headless = cort::afk_local::is_headless(
+            std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+            std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+        );
+        let place = cort::handoff_store::detect_place();
         cort::wake::run_snap(
             &root,
             session_id.as_deref(),
@@ -3238,6 +3245,8 @@ fn cmd_hook_snap(
             started,
             transcript_path.as_deref(),
             trigger.as_deref(),
+            headless,
+            &place,
         )
     };
     // The summary text is built after the core returns, on every path (normal, settle,
@@ -3306,6 +3315,12 @@ fn cmd_hook_sleep(
             seed: None,
         }
     } else {
+        // #41: the environment is read once at this edge; the core takes values only.
+        let headless = cort::afk_local::is_headless(
+            std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+            std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+        );
+        let place = cort::handoff_store::detect_place();
         cort::wake::run_sleep(
             &root,
             session_id.as_deref(),
@@ -3313,6 +3328,8 @@ fn cmd_hook_sleep(
             &harness,
             started,
             transcript_path.as_deref(),
+            headless,
+            &place,
         )
     };
     let mut row = hook_row(end.outcome, &harness, differs.as_deref(), model.as_deref());
@@ -6322,6 +6339,7 @@ fn snap_items(
             until: until[index].clone(),
             status: None,
             why: None,
+            origin: None,
         })
         .collect())
 }
@@ -6354,6 +6372,7 @@ fn sleep_items(
             until: until[index].clone(),
             status: Some(status[index].clone()),
             why: why[index].clone(),
+            origin: None,
         })
         .collect())
 }
@@ -6386,9 +6405,16 @@ fn cmd_snap(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> 
     let items = snap_items(&a.item, &a.probe, &a.until).map_err(memory_error)?;
     cort::handoff::validate_items(false, &items).map_err(memory_error)?;
     cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
-    let payload =
-        cort::handoff_store::snap_for(&a.root, a.role.as_deref(), &session, items, a.harness)
-            .map_err(handoff_error)?;
+    let place = cort::handoff_store::detect_place();
+    let payload = cort::handoff_store::snap_for(
+        &a.root,
+        a.role.as_deref(),
+        &session,
+        items,
+        a.harness,
+        &place,
+    )
+    .map_err(handoff_error)?;
     Ok(Emit {
         render_command: Some("handoff-snap"),
         format,
@@ -6417,7 +6443,8 @@ fn cmd_zoneout(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortErro
         clear: a.clear,
         root: a.root,
     };
-    match cort::zoneout::run(&input) {
+    let place = cort::handoff_store::detect_place();
+    match cort::zoneout::run(&input, &place) {
         Ok(outcome) => {
             usage.args_summary = cort::zoneout::row_fields(
                 outcome.fields_set(),
@@ -6507,9 +6534,16 @@ fn cmd_sleep(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError>
         sleep_items(&a.item, &a.status, &a.probe, &a.until, &a.why).map_err(memory_error)?;
     cort::handoff::validate_items(true, &items).map_err(memory_error)?;
     cort::handoff_store::check_until_not_past(&items).map_err(handoff_error)?;
-    let payload =
-        cort::handoff_store::sleep_for(&a.root, a.role.as_deref(), &session, items, a.harness)
-            .map_err(handoff_error)?;
+    let place = cort::handoff_store::detect_place();
+    let payload = cort::handoff_store::sleep_for(
+        &a.root,
+        a.role.as_deref(),
+        &session,
+        items,
+        a.harness,
+        &place,
+    )
+    .map_err(handoff_error)?;
     Ok(Emit {
         render_command: Some("handoff-sleep"),
         format,

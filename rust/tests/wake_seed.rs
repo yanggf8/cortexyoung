@@ -143,12 +143,11 @@ fn seed_fold_replaces_clears_on_empty_and_on_sleep_and_is_never_adoptable() {
     assert_eq!(current.items.len(), 1);
     assert_eq!(current.items[0].id, "t2");
     assert_eq!(current.items[0].kind, ItemKind::Background);
-    // Never an adoptable item, never a snap item, never `ended_without_sleep`.
+    // Never an adoptable item, never a snap item, and no un-slept session to read as ended.
     assert!(folded.items.is_empty());
     assert!(handoff::continuation(&folded, "s1").is_none());
-    let (adoption, in_flight) = wake::filtered_adoption(&folded, "dev", "s2", None);
-    assert!(adoption.items.is_empty() && adoption.ended_without_sleep.is_none());
-    assert!(in_flight.is_none());
+    let adoption = handoff::project_adoption(&folded, "s2", &handoff::Place::default(), 0);
+    assert!(adoption.items.is_empty() && adoption.ended.is_empty());
 
     // An empty seed clears the items.
     let empty = seed_event("3333000000000003", "dev", "s1", 300, &[]);
@@ -167,18 +166,17 @@ fn seed_fold_replaces_clears_on_empty_and_on_sleep_and_is_never_adoptable() {
     let state = &folded.sessions.iter().find(|s| s.session == "s1").unwrap();
     assert!(state.slept);
 
-    // A seed beside a snap never enters the snap's items and never sets the crash reading.
+    // A seed beside a snap never enters the snap's items, and without a place the snap's
+    // session reads as `not closed` (never ended), whatever the seed says.
     let snap = snap_event("5555000000000005", "dev", "s1", 500, &["real work"]);
     let folded = handoff::fold(vec![s2, snap.clone()], 1_000);
     let cont = handoff::continuation(&folded, "s1").expect("continuation");
     assert_eq!(cont.items.len(), 1);
     assert_eq!(cont.items[0].text, "real work");
-    let (adoption, _) = wake::filtered_adoption(&folded, "dev", "s2", None);
-    // The crash reading comes from the snap alone: adding the seed changes it not at all.
-    let (snap_only, _) =
-        wake::filtered_adoption(&handoff::fold(vec![snap.clone()], 1_000), "dev", "s2", None);
-    assert_eq!(adoption.ended_without_sleep, snap_only.ended_without_sleep);
-    assert_eq!(adoption.ended_without_sleep.as_deref(), Some("500"));
+    let adoption = handoff::project_adoption(&folded, "s2", &handoff::Place::default(), 0);
+    assert!(adoption.ended.is_empty());
+    assert_eq!(adoption.not_closed.len(), 1);
+    assert_eq!(adoption.not_closed[0].session, "s1");
     // The seed still stands beside the snap for this session.
     assert_eq!(
         handoff::current_seed(&folded, "s1").unwrap().items[0].text,
@@ -768,11 +766,13 @@ impl Fixture {
                         until: None,
                         status: None,
                         why: None,
+                        origin: None,
                     })
                     .collect(),
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap();
     }
@@ -832,6 +832,8 @@ fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() 
         "claude-code",
         &f.opts(Some(transcript), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(
@@ -893,6 +895,8 @@ fn hook_snap_without_local_file_uses_the_db_seed_as_previous() {
         "claude-code",
         &f.opts(Some(transcript), Some("auto")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.seed.unwrap().seeded, 1);
@@ -931,6 +935,8 @@ fn hook_snap_without_local_file_restores_the_database_note_into_the_local_seed()
         "claude-code",
         &f.opts(Some(transcript), Some("auto")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.seed.unwrap().seeded, 1);
@@ -949,7 +955,7 @@ fn hook_snap_without_local_file_restores_the_database_note_into_the_local_seed()
 }
 
 #[test]
-fn hook_snap_role_less_writes_no_event_but_writes_local_file() {
+fn hook_snap_role_less_writes_its_seed_event_and_the_local_file() {
     let f = Fixture::new();
     let transcript = f.write_transcript("t.jsonl", &bg_pair("u1", "task1", "worker job"));
     let res = wake::run_snap_with_seed(
@@ -959,13 +965,18 @@ fn hook_snap_role_less_writes_no_event_but_writes_local_file() {
         "claude-code",
         &f.opts(Some(transcript), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
-    assert_eq!(res.outcome, "no_role");
-    assert!(
-        f.events().is_empty(),
-        "a role-less session writes nothing to the db"
-    );
+    // #41: a role-less session writes its seed event with `(none)` -- the note and the
+    // seed are the handover, whatever the role. No snap was due (nothing to carry
+    // forward), so the snap outcome stays `noop`.
+    assert_eq!(res.outcome, "noop");
+    let events = f.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::Seed);
+    assert_eq!(events[0].role.as_deref(), Some(cort::handoff::NO_ROLE));
     let local = f.local_seed("s-none").expect("local seed only");
     assert_eq!(local.items.len(), 1);
     assert!(local.items[0].text.contains("worker job"));
@@ -1000,6 +1011,8 @@ fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
         "claude-code",
         &f.opts(Some(transcript), None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "noop");
@@ -1023,6 +1036,8 @@ fn hook_snap_writes_no_seed_event_when_seed_and_previous_are_both_empty() {
         "claude-code",
         &f.opts(None, Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "noop");
@@ -1053,6 +1068,8 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
         "claude-code",
         &f.opts(None, Some("auto")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let counts = res.seed.unwrap();
@@ -1123,6 +1140,8 @@ fn hook_snap_spawn_thread_stamps_the_local_file_it_writes() {
         "claude-code",
         &f.opts(Some(transcript.clone()), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let counts = res.seed.expect("seed counts");
@@ -1182,6 +1201,8 @@ fn hook_snap_finalize_stamps_the_local_file_it_writes() {
         "claude-code",
         &f.opts(Some(transcript.clone()), Some("auto")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.seed.unwrap().seeded, 1);
@@ -1223,6 +1244,8 @@ fn hook_snap_note_only_seed_writes_its_event() {
         "claude-code",
         &f.opts(None, Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "noop", "only the seed landed");
@@ -1279,6 +1302,8 @@ fn hook_snap_cleared_note_writes_the_clearing_event() {
         "claude-code",
         &f.opts(None, Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "noop", "only the seed landed");
@@ -1344,6 +1369,8 @@ fn hook_snap_noteless_local_file_neither_clears_nor_drops_the_database_note() {
         "claude-code",
         &f.opts(None, Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "noop", "only the seed landed");
@@ -1396,6 +1423,7 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
                     until: Some("2999-01-01".into()),
                     status: None,
                     why: None,
+                    origin: None,
                 },
                 cort::handoff::HandoffItem {
                     text: "snap only".into(),
@@ -1403,11 +1431,13 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
                     until: None,
                     status: None,
                     why: None,
+                    origin: None,
                 },
             ],
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let mut prev = Seed {
@@ -1429,6 +1459,8 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "slept");
@@ -1491,7 +1523,7 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
-        items: (0..25)
+        items: (0..65)
             .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: seeded {n}")))
             .collect(),
     };
@@ -1504,6 +1536,8 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "slept");
@@ -1515,17 +1549,19 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         .collect();
     assert_eq!(sleeps.len(), 1);
     let items = sleeps[0].items.as_ref().unwrap();
-    assert_eq!(items.len(), handoff::MAX_ITEMS);
+    assert_eq!(items.len(), handoff::MAX_HANDOVER_ITEMS);
     assert_eq!(items[0].text, "snap one");
     assert_eq!(items[1].text, "snap two");
-    assert_eq!(sleeps[0].why.as_deref(), Some("7 items left out: cap 20"));
+    assert_eq!(sleeps[0].why.as_deref(), Some("7 items left out: cap 60"));
 }
 
 #[test]
-fn hook_sleep_seed_goes_only_to_roles_still_held() {
+fn hook_sleep_hands_everything_over_in_its_one_sleep_whatever_the_snaps_role() {
     let f = Fixture::new();
     f.claim("dev", "s1");
-    // A snap on a role this session does not hold (lost or never taken).
+    // A snap on a role this session does not hold (lost or never taken): its items still
+    // hand over (#41: one sleep, and the snap's own role only names the sleep when that
+    // role is still held), beside the seed, which is no longer a role's to gate.
     f.snap("ops", "s1", &["ops snap work"]);
     let mut prev = Seed {
         note: None,
@@ -1543,36 +1579,23 @@ fn hook_sleep_seed_goes_only_to_roles_still_held() {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "slept");
-    let mut sleeps: Vec<_> = f
+    let sleeps: Vec<_> = f
         .events()
         .into_iter()
         .filter(|e| e.kind == EventKind::Sleep)
         .collect();
-    sleeps.sort_by(|a, b| a.role.cmp(&b.role));
-    assert_eq!(sleeps.len(), 2, "{sleeps:?}");
-    let dev: Vec<&str> = sleeps[0]
-        .items
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|i| i.text.as_str())
-        .collect();
-    assert_eq!(
-        dev,
-        ["background t1: seeded"],
-        "seed items reach the held role"
-    );
-    let ops: Vec<&str> = sleeps[1]
-        .items
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|i| i.text.as_str())
-        .collect();
-    assert_eq!(ops, ["ops snap work"], "the unheld role gets no seed items");
+    assert_eq!(sleeps.len(), 1, "{sleeps:?}");
+    assert_eq!(sleeps[0].role.as_deref(), Some("dev"));
+    let items = sleeps[0].items.as_ref().unwrap();
+    assert_eq!(items[0].text, "ops snap work");
+    assert_eq!(items[0].origin, None);
+    assert_eq!(items[1].text, "background t1: seeded");
+    assert_eq!(items[1].origin.as_deref(), Some("seed"));
 }
 
 #[test]
@@ -1599,6 +1622,8 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
         "claude-code",
         &f.opts(Some(transcript), None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(
@@ -1626,7 +1651,8 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
         ["background t0: carried", "background task1: open job"]
     );
 
-    // A role-less session with a local file: noop, and the file is still removed (§13.8).
+    // A role-less session with a local file: #41 hands its seed item over in its own
+    // sleep, role `(none)`, and the local file is still removed (§13.8).
     let mut prev = Seed {
         note: None,
         zoned_out_at_ns: None,
@@ -1643,10 +1669,30 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
-    assert_eq!(res.outcome, "noop");
-    assert!(f.local_seed("s-none").is_none(), "removed on every path");
+    assert_eq!(res.outcome, "slept");
+    assert!(
+        f.local_seed("s-none").is_none(),
+        "removed on the sleep's path"
+    );
+    let sleep = f
+        .events()
+        .into_iter()
+        .find(|e| e.kind == EventKind::Sleep && e.session.as_deref() == Some("s-none"))
+        .expect("the role-less session's sleep was written");
+    assert_eq!(sleep.role.as_deref(), Some(cort::handoff::NO_ROLE));
+    assert_eq!(
+        texts_of(&sleep),
+        ["background t9: worker"],
+        "the seed item, origin seed"
+    );
+    assert_eq!(
+        sleep.items.as_ref().unwrap()[0].origin.as_deref(),
+        Some("seed")
+    );
 }
 
 #[test]
@@ -1661,6 +1707,8 @@ fn hook_sleep_without_seed_keeps_the_existing_sleep_and_release() {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "released");
@@ -1703,6 +1751,8 @@ fn alias_remove_refuses_to_separate_a_sessions_seed_from_its_snap() {
         "claude-code",
         &f.opts(None, Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let seed_id = f
@@ -2460,6 +2510,8 @@ fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
         "claude-code",
         &f.opts(Some(transcript), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "remote_unreachable");
@@ -2502,6 +2554,8 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
         "claude-code",
         &f.opts(Some(transcript), None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "remote_unreachable");
@@ -2511,9 +2565,16 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
     assert!(!counts.seed_join_timed_out);
     assert_eq!(counts.row_fields()["seeded"], 1);
     assert_eq!(counts.row_fields()["seed_read_gave_up"], 0);
-    // Compared and removed exactly once on this path; the refused write landed nothing, so
-    // the lease is still held and no sleep stands.
-    assert!(f.local_seed("s1").is_none(), "the local file was removed");
+    // #41 A: the refused write landed nothing, so the lease is still held, no sleep stands,
+    // and both the ended marker and the local seed file stay -- the next non-headless
+    // hook-wake on this machine for this project re-sends the sleep from them.
+    assert!(f.local_seed("s1").is_some(), "the local file stays");
+    let marker = seed_store::read_ended_marker(&f.seed_base, "s1").expect("the marker stays");
+    assert_eq!(marker.session, "s1");
+    assert_eq!(marker.project, memory_store::project(f.root()).unwrap());
+    assert_eq!(marker.role, "dev");
+    assert_eq!(marker.event_id.len(), 16);
+    assert!(marker.ended_at_ns > 0);
     assert!(f.events().iter().all(|e| e.kind != EventKind::Sleep));
     assert_eq!(
         role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
@@ -2544,7 +2605,7 @@ fn with_seed_delay(session: &str, ms: u64, run: impl FnOnce()) {
 }
 
 #[test]
-fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
+fn hook_sleep_join_timeout_hands_over_the_stored_seed_and_releases() {
     let f = Fixture::new();
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap only work"]);
@@ -2560,8 +2621,10 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
     // the run must go on without the seed -- and must not wait for the thread.
     let (res, took) = {
         let mut out = None;
-        let started = Instant::now();
+        // Started once the shared delay lock is held: the other test's run is not this one's.
+        let mut started = Instant::now();
         with_seed_delay("s-timeout", 4_000, || {
+            started = Instant::now();
             out = Some(wake::run_sleep_with_seed(
                 &f.ledger,
                 f.root(),
@@ -2570,6 +2633,8 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
                 "claude-code",
                 &f.opts(None, None),
                 started,
+                false,
+                &cort::handoff::Place::default(),
             ));
         });
         (out.unwrap().unwrap(), started.elapsed())
@@ -2583,7 +2648,7 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
     assert!(counts.seed_join_timed_out);
     assert_eq!(counts.row_fields()["seed_join_timed_out"], 1);
     assert_eq!(counts.seeded, 0);
-    // The existing sleep (snap items only, no seed item) and the release both landed.
+    // The transcript was not read, so the stored seed stands in for it.
     let sleeps: Vec<_> = f
         .events()
         .into_iter()
@@ -2597,7 +2662,7 @@ fn hook_sleep_join_timeout_still_sleeps_and_releases_without_the_seed() {
         .iter()
         .map(|i| i.text.as_str())
         .collect();
-    assert_eq!(texts, ["snap only work"]);
+    assert_eq!(texts, ["snap only work", "background t1: seeded"]);
     assert!(
         role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
             .as_array()
@@ -2625,8 +2690,10 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     let transcript = f.write_transcript("t.jsonl", &bg_pair("u2", "t2", "fresh job"));
     let (res, took) = {
         let mut out = None;
-        let started = Instant::now();
+        // Started once the shared delay lock is held: the other test's run is not this one's.
+        let mut started = Instant::now();
         with_seed_delay("s-timeout", 4_000, || {
+            started = Instant::now();
             out = Some(wake::run_snap_with_seed(
                 &f.ledger,
                 f.root(),
@@ -2634,6 +2701,8 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
                 "claude-code",
                 &f.opts(Some(transcript), Some("auto")),
                 started,
+                false,
+                &cort::handoff::Place::default(),
             ));
         });
         (out.unwrap().unwrap(), started.elapsed())
@@ -2670,6 +2739,8 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(first.outcome, "slept");
@@ -2705,6 +2776,8 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(second.outcome, "slept");
@@ -2715,6 +2788,9 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         .collect();
     sleeps.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
     assert_eq!(sleeps.len(), 2, "{sleeps:?}");
+    // #41 D: the re-end hands the seed over whole (the newer sleep supersedes the first
+    // sleep's `origin` items in the fold, so nothing piles up), and no snap item comes
+    // back.
     let second_texts: Vec<&str> = sleeps[1]
         .items
         .as_ref()
@@ -2724,9 +2800,33 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         .collect();
     assert_eq!(
         second_texts,
-        ["background t2: resumed fresh"],
-        "only the new seed item: no duplicate of the first sleep, no resurrected snap item"
+        ["background t1: handed", "background t2: resumed fresh"],
+        "the whole seed, no resurrected snap item"
     );
+    let folded = handoff::fold(f.events(), now_ns());
+    let open: Vec<&str> = folded
+        .items
+        .iter()
+        .filter(|i| i.state == handoff::ItemState::Open)
+        .map(|i| i.text.as_str())
+        .collect();
+    // The first sleep's snap item (no `origin`) stays open; its seed item does not.
+    assert_eq!(
+        open,
+        [
+            "snap work",
+            "background t1: handed",
+            "background t2: resumed fresh",
+        ]
+    );
+    // The first sleep's copy of `background t1: handed` is superseded, not open.
+    let superseded: Vec<&str> = folded
+        .items
+        .iter()
+        .filter(|i| i.state == handoff::ItemState::Superseded)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(superseded, ["background t1: handed"]);
     assert!(
         role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
             .as_array()
@@ -2757,6 +2857,8 @@ fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
         "claude-code",
         &f.opts(Some(transcript), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.seed.unwrap().seeded, 1);
@@ -2823,6 +2925,8 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
         "claude-code",
         &f.opts(Some(transcript), Some("manual")),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     assert_eq!(res.outcome, "snapped");
@@ -2855,8 +2959,9 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
 // The note handed over at session end (#21 §2.3)
 // ---------------------------------------------------------------------------------------------
 
-const NOTE_TEXTS: [&str; 4] = [
-    "doing: building the cap",
+/// The note's texts a sleep hands over (#41 D): `next`, `promised`, `waiting` -- `doing`
+/// only when the note has nothing else, so it is not here.
+const NOTE_TEXTS: [&str; 3] = [
     "next: run the gate",
     "promised: report back by five",
     "waiting: the review",
@@ -2880,6 +2985,8 @@ fn sleep_now(f: &Fixture, session: &str) -> wake::HookEndResult {
         "claude-code",
         &f.opts(None, None),
         Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
     )
     .unwrap()
 }
@@ -2929,14 +3036,16 @@ fn hook_sleep_hands_over_note_texts_between_snap_and_seed_items_deduped() {
     );
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
     let all = sleeps(&f);
+    // #41 D: the note hands over `next`, `promised`, `waiting` -- `doing` last, only when the
+    // note has nothing else.
     assert_eq!(
         texts_of(&all[0]),
         [
             "next: run the gate",
             "snap only",
-            "doing: building the cap",
             "promised: report back by five",
             "waiting: the review",
+            "doing: building the cap",
             "background t2: seeded",
         ]
     );
@@ -2949,11 +3058,12 @@ fn hook_sleep_hands_over_note_texts_between_snap_and_seed_items_deduped() {
 }
 
 #[test]
-fn hook_sleep_writes_a_note_only_sleep_for_every_held_role_and_no_other() {
+fn hook_sleep_writes_one_sleep_whatever_the_roles_and_a_roleless_session_hands_over_too() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     // Startup retains an existing lease instead of claiming a second role. Insert a
-    // historical second lease directly to exercise sleep's per-held-role contract.
+    // historical second lease directly: #41 writes ONE sleep for the session, never one
+    // per held role.
     f.assign_here("ops");
     let project = memory_store::project(f.root()).unwrap();
     let body = json!({
@@ -2968,23 +3078,22 @@ fn hook_sleep_writes_a_note_only_sleep_for_every_held_role_and_no_other() {
     write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
     let all = sleeps(&f);
-    let mut roles: Vec<_> = all.iter().map(|e| e.role.clone().unwrap()).collect();
-    roles.sort();
-    assert_eq!(roles, ["dev", "ops"]);
-    for sleep in &all {
-        assert_eq!(texts_of(sleep), NOTE_TEXTS);
-    }
-    // A session holding no role hands nothing over.
+    assert_eq!(all.len(), 1);
+    assert_eq!(texts_of(&all[0]), NOTE_TEXTS);
+    // A session holding no role hands its note over too (#41: the role is `(none)`).
     write_local_seed(&f, "s2", Some(sample_note(5)), Vec::new());
-    assert_eq!(sleep_now(&f, "s2").outcome, "noop");
-    assert_eq!(sleeps(&f).len(), 2);
+    assert_eq!(sleep_now(&f, "s2").outcome, "slept");
+    let all = sleeps(&f);
+    assert_eq!(all.len(), 2);
+    assert_eq!(texts_of(&all[1]), NOTE_TEXTS);
+    assert_eq!(all[1].role.as_deref(), Some(cort::handoff::NO_ROLE));
 }
 
 #[test]
-fn hook_sleep_cap_keeps_snap_then_note_and_drops_seed_items() {
+fn hook_sleep_hands_a_full_snap_the_note_and_the_seed_over_whole() {
     let f = Fixture::new();
     f.claim("dev", "s1");
-    let snaps: Vec<String> = (0..15).map(|n| format!("snap {n}")).collect();
+    let snaps: Vec<String> = (0..20).map(|n| format!("snap {n}")).collect();
     let snaps: Vec<&str> = snaps.iter().map(String::as_str).collect();
     f.snap("dev", "s1", &snaps);
     let seeded = (0..5)
@@ -2992,11 +3101,11 @@ fn hook_sleep_cap_keeps_snap_then_note_and_drops_seed_items() {
         .collect();
     write_local_seed(&f, "s1", Some(sample_note(5)), seeded);
     let res = sleep_now(&f, "s1");
-    assert_eq!(res.seed.unwrap().row_fields()["seed_left_out"], 4);
+    assert_eq!(res.seed.unwrap().row_fields()["seed_left_out"], 0);
     let texts = texts_of(&sleeps(&f)[0]);
-    assert_eq!(texts.len(), 20);
-    assert_eq!(texts[15..19], NOTE_TEXTS);
-    assert_eq!(texts[19], "background t0");
+    assert_eq!(texts.len(), 28);
+    assert_eq!(texts[20..23], NOTE_TEXTS);
+    assert_eq!(texts[23], "background t0");
 }
 
 #[test]
@@ -3010,21 +3119,43 @@ fn hook_sleep_every_prefixed_note_text_fits_the_handoff_item_bound() {
     let note = Note {
         doing: Some(ascii.clone()),
         next: Some(chinese.clone()),
-        promised: vec![ascii, chinese.clone()],
+        promised: vec![ascii.clone(), chinese.clone()],
         waiting: vec![chinese],
         written_at_ns: 5,
     };
     write_local_seed(&f, "s1", Some(note), Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    // #41 D: `next`, `promised`, `waiting` -- `doing` only when the note has nothing else,
+    // so it is not handed over while anything else is.
     let texts = texts_of(&sleeps(&f)[0]);
-    assert_eq!(texts.len(), 5);
+    assert_eq!(texts.len(), 4);
     for text in &texts {
         assert!(text.len() <= handoff::MAX_ITEM_TEXT, "{} bytes", text.len());
     }
+    // A note with only `doing`: that one text is the handover, and it fits too.
+    let f = Fixture::new();
+    f.claim("dev", "s2");
+    let note = Note {
+        doing: Some(ascii),
+        next: None,
+        promised: Vec::new(),
+        waiting: Vec::new(),
+        written_at_ns: 5,
+    };
+    write_local_seed(&f, "s2", Some(note), Vec::new());
+    assert_eq!(sleep_now(&f, "s2").outcome, "slept");
+    let texts = texts_of(&sleeps(&f)[0]);
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].starts_with("doing: "), "{}", texts[0]);
+    assert!(
+        texts[0].len() <= handoff::MAX_ITEM_TEXT,
+        "{} bytes",
+        texts[0].len()
+    );
 }
 
 #[test]
-fn hook_sleep_of_a_resumed_session_hands_over_only_new_note_texts() {
+fn hook_sleep_of_a_resumed_session_hands_over_the_whole_note_again() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
@@ -3042,7 +3173,31 @@ fn hook_sleep_of_a_resumed_session_hands_over_only_new_note_texts() {
     note.next = Some("write the report".into());
     write_local_seed(&f, "s1", Some(note), Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
-    assert_eq!(texts_of(&sleeps(&f)[1]), ["next: write the report"]);
+    // #41 D: the re-end hands the note's texts over whole -- the first sleep's `origin`
+    // copies are superseded in the fold, so the earlier texts do not pile up open.
+    assert_eq!(
+        texts_of(&sleeps(&f)[1]),
+        [
+            "next: write the report",
+            "promised: report back by five",
+            "waiting: the review",
+        ]
+    );
+    let folded = handoff::fold(f.events(), now_ns());
+    let open: Vec<String> = folded
+        .items
+        .iter()
+        .filter(|i| i.state == handoff::ItemState::Open)
+        .map(|i| i.text.clone())
+        .collect();
+    assert_eq!(
+        open,
+        [
+            "next: write the report".to_string(),
+            "promised: report back by five".to_string(),
+            "waiting: the review".to_string(),
+        ]
+    );
 }
 
 #[test]
@@ -3071,8 +3226,9 @@ fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_c
         ..Seed::default()
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut cleared).unwrap();
-    assert_eq!(sleep_now(&f, "s1").outcome, "released");
-    assert!(sleeps(&f).is_empty());
+    // The sleep hands nothing over; it ends the note the database still shows.
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    assert!(sleeps(&f)[0].items.is_none());
 }
 
 #[test]
@@ -3191,11 +3347,20 @@ fn expected_hhmm(ns: i64) -> String {
     format!("{ns}ns")
 }
 
+/// The note section's full display lines (every field, `doing` first -- not the sleep's
+/// handover texts, which are [`NOTE_TEXTS`]).
+const NOTE_SECTION_TEXTS: [&str; 4] = [
+    "doing: building the cap",
+    "next: run the gate",
+    "promised: report back by five",
+    "waiting: the review",
+];
+
 fn note_from_local() -> String {
     format!(
         "note (written {}) (from the local file; database unreadable):\n{}",
         expected_hhmm(NOTE_AT_NS),
-        NOTE_TEXTS.join("\n")
+        NOTE_SECTION_TEXTS.join("\n")
     )
 }
 
@@ -3371,4 +3536,1060 @@ fn binary_hook_wake_prints_the_local_note_when_the_ledger_cannot_be_built() {
         &bin,
         "wake: unavailable (remote_unreachable); run cort role who",
     );
+}
+// ---------------------------------------------------------------------------------------------
+// #41 A: the ended markers -- a failed or unknown end-of-session write keeps them, and
+// the next non-headless hook-wake on the same machine for the same project re-sends the
+// sleep exactly once, by the marker's own event id.
+// ---------------------------------------------------------------------------------------------
+
+/// The default side reads every `run_with_seed` caller here passes (§6: a seam never
+/// spawns).
+fn skipped_sides() -> cort::zonein::SideReads {
+    cort::zonein::SideReads::Provided(
+        cort::zonein::ScanInput::default(),
+        cort::zonein::BoardView::skipped(),
+    )
+}
+
+fn text(result: &wake::WakeResult) -> &str {
+    result.text.as_deref().expect("a brief was printed")
+}
+
+/// A fixture whose session "s-worker" has a local seed (note and item) and a held lease,
+/// and whose hook-sleep against `fail_writes_ledger` writes no handoff row: the ended
+/// marker and the local seed file stay behind.
+#[test]
+fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    let note = sample_note(5);
+    let items = vec![bg_item("t1", "background t1: carried")];
+    write_local_seed(&f, "s-worker", Some(note), items);
+    let ledger = fail_writes_ledger(&f);
+    let res = wake::run_sleep_with_seed(
+        &ledger,
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "remote_unreachable");
+    // Both the marker and the local seed file stayed.
+    let marker =
+        seed_store::read_ended_marker(&f.seed_base, "s-worker").expect("the ended marker stays");
+    assert!(f.local_seed("s-worker").is_some(), "the seed file stays");
+
+    // A marker this young may belong to a hook-sleep still running: left alone.
+    next_wake(&f, "s-early");
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+    assert!(f.events().iter().all(|e| e.kind != EventKind::Sleep));
+    age_marker(&f, "s-worker");
+
+    // The next non-headless hook-wake on this machine for this project re-sends the sleep
+    // from the marker plus the seed file, under the marker's own event id -- and this
+    // brief already shows the items it landed.
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let t = text(&result);
+    assert!(t.contains("handoff: 4 open items from sleeps:"), "{t}");
+    assert!(t.contains(" next: run the gate (from s-worker/"), "{t}");
+    assert!(t.contains(" promised: report back by five ("), "{t}");
+    assert!(t.contains(" waiting: the review ("), "{t}");
+    assert!(t.contains(" background t1: carried ("), "{t}");
+
+    let project = memory_store::project(f.root()).unwrap();
+    let events = f.events();
+    let sleep = events
+        .iter()
+        .find(|e| e.kind == EventKind::Sleep)
+        .expect("the re-sent sleep");
+    assert_eq!(sleep.id, marker.event_id);
+    assert_eq!(sleep.role.as_deref(), Some("dev"));
+    assert_eq!(sleep.session.as_deref(), Some("s-worker"));
+    let texts: Vec<&str> = sleep
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review",
+            "background t1: carried",
+        ]
+    );
+    for item in sleep.items.as_ref().unwrap() {
+        assert_eq!(
+            item.origin.as_deref(),
+            Some(if item.text.starts_with("background ") {
+                "seed"
+            } else {
+                "note"
+            })
+        );
+    }
+    // Stored: the marker and the seed file are gone.
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert!(f.local_seed("s-worker").is_none());
+
+    // A second wake re-sends nothing: the marker is gone.
+    let sleeps_before = f
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Sleep)
+        .count();
+    wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-next-2",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let sleeps_after = f
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Sleep)
+        .count();
+    assert_eq!(sleeps_after, sleeps_before, "stored exactly once");
+    let _ = project;
+}
+
+/// The resumed session's own marker stands down while its seed file stays live (#41 A):
+/// the wake that starts under the same session id deletes the marker and keeps the seed.
+#[test]
+fn a_resumed_sessions_own_marker_is_deleted_and_its_seed_kept() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    let note = sample_note(5);
+    let items = vec![bg_item("t1", "background t1: carried")];
+    write_local_seed(&f, "s-worker", Some(note), items);
+    let ledger = fail_writes_ledger(&f);
+    let res = wake::run_sleep_with_seed(
+        &ledger,
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "remote_unreachable");
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+    assert!(f.local_seed("s-worker").is_some());
+
+    // The same session id wakes again: no sleep is re-sent (the marker was deleted, not
+    // stored), and the local seed file survives for the resumed session.
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-worker",
+        Source::Startup,
+        Some("glm-5.3"),
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let _ = text(&result);
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert!(f.local_seed("s-worker").is_some(), "the seed stays live");
+    assert!(
+        f.events().into_iter().all(|e| e.kind != EventKind::Sleep),
+        "no sleep was re-sent for the resumed session"
+    );
+}
+
+/// Makes the marker old enough that no `hook-sleep` can still be running for it.
+fn age_marker(f: &Fixture, session: &str) {
+    let mut marker = seed_store::read_ended_marker(&f.seed_base, session).expect("a marker");
+    marker.ended_at_ns -= 10_000_000_000;
+    seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+}
+
+fn next_wake(f: &Fixture, session: &str) -> String {
+    text(&wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        session,
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    ))
+    .to_string()
+}
+
+fn end_with(f: &Fixture, ledger: &Ledger, session: &str, transcript: Option<&Path>) -> String {
+    match wake::run_sleep_with_seed(
+        ledger,
+        f.root(),
+        session,
+        None,
+        "claude-code",
+        &f.opts(transcript.map(Path::to_path_buf), None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    ) {
+        Ok(result) => result.outcome.to_string(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+/// Ends `session` through the seed path against the working ledger.
+fn end_session(f: &Fixture, session: &str) -> wake::HookEndResult {
+    wake::run_sleep_with_seed(
+        &f.ledger,
+        f.root(),
+        session,
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap()
+}
+
+fn open_texts(f: &Fixture) -> Vec<String> {
+    let mut texts: Vec<String> = handoff::fold(f.events(), i128::from(i64::MAX))
+        .items
+        .into_iter()
+        .filter(|item| item.state == handoff::ItemState::Open && item.from_sleep)
+        .map(|item| item.text)
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// A re-sent sleep is built without reading the database, so it must not close the snap
+/// items only the database holds: they are handed over beside it, under their own ids.
+#[test]
+fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    f.snap("dev", "s-worker", &["snapped work"]);
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let ledger = fail_writes_ledger(&f);
+    wake::run_sleep_with_seed(
+        &ledger,
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    age_marker(&f, "s-worker");
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let t = text(&result);
+    assert_eq!(t.matches("snapped work").count(), 1, "shown once: {t}");
+    assert_eq!(
+        open_texts(&f),
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "snapped work",
+            "waiting: the review"
+        ]
+    );
+}
+
+/// The re-sent sleep keeps the bound every automatic handover has.
+#[test]
+fn a_re_sent_sleep_is_capped_like_every_other() {
+    let f = Fixture::new();
+    let items = (0..65)
+        .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: work")))
+        .collect();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), items);
+    wake::run_sleep_with_seed(
+        &fail_writes_ledger(&f),
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    age_marker(&f, "s-worker");
+    wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let events = f.events();
+    let sleep = events.iter().find(|e| e.kind == EventKind::Sleep).unwrap();
+    assert_eq!(
+        sleep.items.as_ref().unwrap().len(),
+        cort::handoff::MAX_HANDOVER_ITEMS
+    );
+    assert_eq!(sleep.why.as_deref(), Some("8 items left out: cap 60"));
+}
+
+/// Resuming a session, looking, and closing it again writes no new note: what it handed
+/// over before stays open, once. An explicit clear is what ends it.
+#[test]
+fn a_resume_that_writes_no_note_hands_the_earlier_one_over_again() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    assert_eq!(end_session(&f, "s-worker").outcome, "slept");
+    let note = [
+        "next: run the gate",
+        "promised: report back by five",
+        "waiting: the review",
+    ];
+    assert_eq!(open_texts(&f), note);
+
+    end_session(&f, "s-worker");
+    assert_eq!(open_texts(&f), note);
+
+    let mut cleared = Seed {
+        note_cleared_at_ns: Some(9),
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s-worker", &mut cleared).unwrap();
+    end_session(&f, "s-worker");
+    assert!(open_texts(&f).is_empty(), "{:?}", open_texts(&f));
+}
+
+fn resent_sleep(id: &str, session: &str, at: i128, items: Value) -> HandoffEvent {
+    handoff::parse_event(
+        &json!({
+            "id": id, "kind": "sleep", "role": "dev", "session": session,
+            "items": items, "recorded_at": at.to_string(), "handover": "local",
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// A note only the database holds survives a re-sent sleep that has none, and is adoptable.
+#[test]
+fn a_re_sent_sleep_without_a_note_hands_over_the_databases_note() {
+    let note = sample_note(100);
+    let events = vec![
+        seed_event_with_note("1111000000000001", "dev", "s1", 100, &[], Some(&note)),
+        resent_sleep(
+            "2222000000000002",
+            "s1",
+            200,
+            json!([{"text": "background t1: x", "status": "unhandled", "origin": "seed"}]),
+        ),
+    ];
+    let folded = handoff::fold(events.clone(), 1_000);
+    let open: Vec<&str> = folded
+        .items
+        .iter()
+        .filter(|i| i.state == handoff::ItemState::Open)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(open.len(), 4, "{open:?}");
+    let id = &folded
+        .items
+        .iter()
+        .find(|i| i.text == "next: run the gate")
+        .unwrap()
+        .id;
+    let adopt = handoff::parse_event(
+        &json!({"id": "3333000000000003", "kind": "adopt", "session": "s2", "item": id,
+                "recorded_at": "300"})
+        .to_string(),
+    )
+    .unwrap();
+    let folded = handoff::fold([events, vec![adopt]].concat(), 1_000);
+    assert!(folded.orphan_events.is_empty());
+    assert!(folded
+        .items
+        .iter()
+        .any(|i| i.text == "next: run the gate" && i.state == handoff::ItemState::Adopted));
+}
+
+/// A text another session took over stays closed when a re-sent sleep repeats it; one the
+/// session took back itself after a resume is still its to hand over.
+#[test]
+fn a_re_sent_text_stays_closed_only_when_someone_else_settled_it() {
+    let origin_sleep = |id: &str, at: i128| {
+        handoff::parse_event(
+            &json!({
+                "id": id, "kind": "sleep", "role": "dev", "session": "s1",
+                "items": [{"text": "next: ship", "status": "unhandled", "origin": "note"}],
+                "recorded_at": at.to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    for (adopter, open) in [("s2", 0), ("s1", 1)] {
+        let adopt = handoff::parse_event(
+            &json!({"id": "3333000000000003", "kind": "adopt", "session": adopter,
+                    "item": "1111000000000001:0", "recorded_at": "200"})
+            .to_string(),
+        )
+        .unwrap();
+        let folded = handoff::fold(
+            vec![
+                origin_sleep("1111000000000001", 100),
+                adopt,
+                resent_sleep(
+                    "2222000000000002",
+                    "s1",
+                    300,
+                    json!([{"text": "next: ship", "status": "unhandled", "origin": "note"}]),
+                ),
+            ],
+            1_000,
+        );
+        assert_eq!(
+            folded
+                .items
+                .iter()
+                .filter(|i| i.state == handoff::ItemState::Open)
+                .count(),
+            open,
+            "adopted by {adopter}"
+        );
+    }
+}
+
+/// Items past the 7-day window are counted even when nothing newer is listed.
+#[test]
+fn items_older_than_the_window_are_counted_when_nothing_else_is_shown() {
+    let f = Fixture::new();
+    let event = sleep_event(
+        "4444000000000004",
+        "dev",
+        "s1",
+        now_ns() - 8 * 86_400_000_000_000,
+    );
+    f.insert_handoff(&event.id, &serde_json::to_value(&event).unwrap());
+    let result = wake::run_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+    );
+    let t = text(&result);
+    assert!(
+        t.contains("handoff: 1 open items older than 7 days; run cort handoff list"),
+        "{t}"
+    );
+}
+
+/// How [`Faulty`] treats a pipeline that writes a handoff.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The insert commits and its answer is lost; so is the read-back's.
+    LandsUnanswered,
+    /// Each write statement alone answers with an SQL error.
+    StatementFails,
+    /// The insert never commits and its answer is lost; the read-back finds nothing.
+    LostUnanswered,
+}
+
+struct Faulty {
+    inner: Arc<SqliteTransport>,
+    fault: Fault,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for Faulty {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        use std::sync::atomic::Ordering;
+        let text = String::from_utf8_lossy(body).into_owned();
+        let writes = text.contains("INSERT OR IGNORE");
+        match self.fault {
+            Fault::LandsUnanswered if writes || self.lost.load(Ordering::SeqCst) => {
+                if writes {
+                    self.inner.post(url, body, headers)?;
+                    self.lost.store(true, Ordering::SeqCst);
+                }
+                let gone = SqliteTransport::new().unwrap();
+                gone.fail_next_status(502);
+                gone.post(url, body, headers)
+            }
+            Fault::LostUnanswered if writes => {
+                let gone = SqliteTransport::new().unwrap();
+                gone.fail_next_status(502);
+                gone.post(url, body, headers)
+            }
+            Fault::StatementFails if writes => {
+                let broken = text.replace("INSERT OR IGNORE", "INSERT OR NOTHING");
+                self.inner.post(url, broken.as_bytes(), headers)
+            }
+            _ => self.inner.post(url, body, headers),
+        }
+    }
+}
+
+fn faulty_ledger(f: &Fixture, fault: Fault) -> Ledger {
+    Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(Faulty {
+            inner: f.inner.clone(),
+            fault,
+            lost: false.into(),
+        }),
+    )
+    .unwrap()
+}
+
+/// Whatever became of the write, the next wake leaves exactly one open copy of each text.
+#[test]
+fn an_unanswered_or_refused_sleep_is_recovered_exactly_once() {
+    for fault in [
+        Fault::LandsUnanswered,
+        Fault::StatementFails,
+        Fault::LostUnanswered,
+    ] {
+        let f = Fixture::new();
+        f.snap("dev", "s-worker", &["snapped work"]);
+        write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+        let outcome = end_with(&f, &faulty_ledger(&f, fault), "s-worker", None);
+        assert!(!outcome.contains("slept"), "{outcome}");
+        assert!(
+            seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some(),
+            "{outcome}"
+        );
+        assert!(f.local_seed("s-worker").is_some(), "{outcome}");
+        age_marker(&f, "s-worker");
+        next_wake(&f, "s-next");
+        assert_eq!(
+            open_texts(&f),
+            [
+                "next: run the gate",
+                "promised: report back by five",
+                "snapped work",
+                "waiting: the review"
+            ]
+        );
+        assert_eq!(sleeps(&f).len(), 1);
+        assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+        assert!(f.local_seed("s-worker").is_none());
+    }
+}
+
+/// Work only the transcript showed survives a failed write, whether another session's wake
+/// sends the finished sleep again or the session itself resumes.
+#[test]
+fn work_only_the_transcript_showed_survives_a_failed_write() {
+    for resumes in [false, true] {
+        let f = Fixture::new();
+        let transcript = f.write_transcript("t.jsonl", &bg_pair("u1", "t1", "fresh job"));
+        end_with(
+            &f,
+            &fail_writes_ledger(&f),
+            "s-worker",
+            Some(transcript.as_path()),
+        );
+        age_marker(&f, "s-worker");
+        if resumes {
+            next_wake(&f, "s-worker");
+            assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+            end_session(&f, "s-worker");
+        } else {
+            next_wake(&f, "s-next");
+        }
+        assert_eq!(
+            open_texts(&f),
+            ["background t1: fresh job"],
+            "resumes: {resumes}"
+        );
+    }
+}
+
+/// An end that could not read replaces nothing it does not know: the earlier background task
+/// and the new one are both open, once.
+#[test]
+fn a_local_only_end_keeps_the_background_work_handed_over_earlier() {
+    let f = Fixture::new();
+    write_local_seed(
+        &f,
+        "s-worker",
+        None,
+        vec![bg_item("t1", "background t1: one")],
+    );
+    end_session(&f, "s-worker");
+    let local = resent_sleep(
+        "2222000000000002",
+        "s-worker",
+        now_ns(),
+        json!([{"text": "background t2: two", "status": "unhandled", "origin": "seed"}]),
+    );
+    f.insert_handoff(&local.id, &serde_json::to_value(&local).unwrap());
+    assert_eq!(open_texts(&f), ["background t1: one", "background t2: two"]);
+}
+
+/// A local file that lacks a task the database seed holds does not end that task.
+#[test]
+fn an_end_hands_over_a_task_only_the_database_seed_holds() {
+    let f = Fixture::new();
+    f.insert_handoff(
+        "1111000000000001",
+        &json!({"id": "1111000000000001", "kind": "seed", "role": "dev", "session": "s-worker",
+                "items": [{"kind": "background", "id": "t1", "text": "background t1: only there"}],
+                "recorded_at": (now_ns() - 60_000_000_000).to_string()}),
+    );
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    assert!(open_texts(&f).contains(&"background t1: only there".to_string()));
+}
+
+/// A local file that does not parse is neither removed nor replaced, and keeps its marker.
+#[test]
+fn an_unreadable_local_file_is_kept_with_its_marker() {
+    for fails in [false, true] {
+        let f = Fixture::new();
+        write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+        let path = seed_store::seed_path(&f.seed_base, "s-worker");
+        fs::write(&path, "{ damaged").unwrap();
+        let broken = fail_writes_ledger(&f);
+        end_with(
+            &f,
+            if fails { &broken } else { &f.ledger },
+            "s-worker",
+            None,
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+        assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+        age_marker(&f, "s-worker");
+        next_wake(&f, "s-next");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+    }
+}
+
+/// A damaged marker never reaches the shared database, where one bad row would fail the
+/// project's whole read; a copy under another name is not a marker at all.
+#[test]
+fn a_damaged_marker_is_never_sent() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    age_marker(&f, "s-worker");
+    let good = seed_store::read_ended_marker(&f.seed_base, "s-worker").unwrap();
+    let path = seed_store::ended_path(&f.seed_base, "s-worker");
+    fs::copy(
+        &path,
+        seed_store::ended_dir(&f.seed_base).join(".tmp.1.1.tmp"),
+    )
+    .unwrap();
+    fs::copy(&path, seed_store::ended_dir(&f.seed_base).join("copy.json")).unwrap();
+    assert_eq!(seed_store::ended_markers(&f.seed_base).len(), 1);
+    let mut no_role = good.clone();
+    no_role.role = " ".into();
+    no_role.event = None;
+    let mut no_id = good.clone();
+    no_id.event_id = String::new();
+    let mut bad_event = good.clone();
+    bad_event.event.as_mut().unwrap().role = None;
+    let mut upper = good.clone();
+    upper.event_id = "ABCDEF0123456789".into();
+    upper.event.as_mut().unwrap().id = upper.event_id.clone();
+    for bad in [no_role, no_id, bad_event, upper] {
+        seed_store::write_ended_marker(&f.seed_base, &bad).unwrap();
+        next_wake(&f, "s-next");
+        assert!(f.events().is_empty(), "{bad:?}");
+        assert!(f.local_seed("s-worker").is_some());
+    }
+}
+
+/// A wake that sent an older end must not remove the marker of a newer one.
+#[test]
+fn a_marker_is_removed_only_for_the_end_that_was_stored() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    assert!(!seed_store::remove_ended_marker_of(
+        &f.seed_base,
+        "s-worker",
+        "0000000000000000"
+    ));
+    let id = seed_store::read_ended_marker(&f.seed_base, "s-worker")
+        .unwrap()
+        .event_id;
+    assert!(seed_store::remove_ended_marker_of(
+        &f.seed_base,
+        "s-worker",
+        &id
+    ));
+}
+
+/// A manual `cort sleep` says nothing about the note, so it closes none of it; the session's
+/// own automatic end does.
+#[test]
+fn a_manual_sleep_does_not_close_the_earlier_note() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    cort::handoff_store::sleep_with(
+        f.root(),
+        cort::handoff_store::SleepArgs {
+            role: "dev".into(),
+            session: "s-worker".into(),
+            items: vec![cort::handoff::HandoffItem {
+                text: "unrelated".into(),
+                probe: None,
+                until: None,
+                status: Some("done".into()),
+                why: None,
+                origin: None,
+            }],
+            harness: None,
+        },
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_texts(&f),
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review"
+        ]
+    );
+}
+
+/// A background task handed over once is handed over again by a later end that did not see
+/// it, and dropped by one whose transcript shows it finished.
+#[test]
+fn an_earlier_background_item_stays_until_the_transcript_shows_it_ended() {
+    let f = Fixture::new();
+    write_local_seed(
+        &f,
+        "s-worker",
+        None,
+        vec![bg_item("t1", "background t1: long build")],
+    );
+    end_session(&f, "s-worker");
+    end_session(&f, "s-worker");
+    assert_eq!(open_texts(&f), ["background t1: long build"]);
+    let transcript = f.seed_base.join("transcript.jsonl");
+    let line = json!({
+        "type": "user", "isMeta": false,
+        "message": {"role": "user", "content":
+            "<task-notification>\n<task-id>t1</task-id>\n<output-file>/tmp/o</output-file>\n<status>completed</status>\n<summary>Background task ended</summary>\n</task-notification>"},
+        "origin": {"kind": "task-notification", "producer": "session-task"},
+        "promptSource": "system", "turnOrigin": "task-notification",
+        "timestamp": "2026-12-28T00:00:00.000Z",
+    });
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    end_with(&f, &f.ledger, "s-worker", Some(&transcript));
+    assert!(open_texts(&f).is_empty(), "{:?}", open_texts(&f));
+}
+
+/// A note the session took back itself is still its own to hand over.
+#[test]
+fn a_note_adopted_by_its_own_session_is_handed_over_again() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    let id = format!("{}:0", sleeps(&f)[0].id);
+    let body = json!({"id": "3333000000000003", "kind": "adopt", "session": "s-worker",
+        "item": id, "recorded_at": now_ns().to_string()});
+    f.insert_handoff("3333000000000003", &body);
+    assert_eq!(open_texts(&f).len(), 2);
+    end_session(&f, "s-worker");
+    assert_eq!(
+        open_texts(&f),
+        [
+            "next: run the gate",
+            "promised: report back by five",
+            "waiting: the review"
+        ]
+    );
+}
+
+/// The local-only sleep honours a clear, repeats no text the snap holds, and closes the older
+/// copy of a note it takes from the database.
+#[test]
+fn a_local_only_sleep_neither_revives_a_cleared_note_nor_doubles_a_text() {
+    let note = sample_note(100);
+    let open = |events: Vec<HandoffEvent>| -> Vec<String> {
+        handoff::fold(events, 1_000)
+            .items
+            .into_iter()
+            .filter(|i| i.state == handoff::ItemState::Open)
+            .map(|i| i.text)
+            .collect()
+    };
+    let seed = seed_event_with_note("1111000000000001", "dev", "s1", 100, &[], Some(&note));
+    let mut cleared = resent_sleep("2222000000000002", "s1", 200, json!([]));
+    cleared.note_cleared = Some(true);
+    assert!(open(vec![seed.clone(), cleared]).is_empty());
+
+    let snap = snap_event("4444000000000004", "dev", "s1", 100, &["next: ship"]);
+    let same = resent_sleep(
+        "2222000000000002",
+        "s1",
+        200,
+        json!([{"text": "next: ship", "status": "unhandled", "origin": "note"}]),
+    );
+    assert_eq!(open(vec![snap, same]), ["next: ship"]);
+
+    let mut earlier = resent_sleep(
+        "5555000000000005",
+        "s1",
+        50,
+        json!([{"text": "next: run the gate", "status": "unhandled", "origin": "note"}]),
+    );
+    earlier.handover = Some(handoff::HANDOVER_FULL.into());
+    let bare = resent_sleep("2222000000000002", "s1", 200, json!([]));
+    let texts = open(vec![earlier, seed, bare]);
+    assert_eq!(
+        texts.iter().filter(|t| *t == "next: run the gate").count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+/// A session that slept, resumed, wrote a note and then died shows as not closed.
+#[test]
+fn a_note_written_after_a_resume_is_visible_when_the_session_dies() {
+    let folded = handoff::fold(
+        vec![
+            sleep_event("4444000000000004", "dev", "s1", 100),
+            seed_event_with_note(
+                "1111000000000001",
+                "dev",
+                "s1",
+                200,
+                &[],
+                Some(&sample_note(200)),
+            ),
+        ],
+        1_000,
+    );
+    let view = handoff::project_adoption(&folded, "s2", &handoff::Place::default(), 1_000);
+    assert_eq!(view.not_closed.len(), 1);
+    assert_eq!(view.not_closed[0].text.as_deref(), Some("run the gate"));
+}
+
+/// Many crashed sessions in one pane stay a bounded section.
+#[test]
+fn ended_sessions_are_capped_with_a_count() {
+    let f = Fixture::new();
+    for n in 0..30 {
+        let mut event = snap_event(
+            &format!("{n:016x}"),
+            "dev",
+            &format!("crash-{n:02}"),
+            now_ns() - 1_000_000_000 * (n + 1),
+            &["left behind"],
+        );
+        event.seat = Some("host/win".into());
+        event.pane = Some("%1".into());
+        f.insert_handoff(&event.id, &serde_json::to_value(&event).unwrap());
+    }
+    let result = wake::run_with_seed_place(
+        &f.ledger,
+        f.root(),
+        "s-next",
+        Source::Startup,
+        None,
+        None,
+        None,
+        &f.seed_base,
+        skipped_sides(),
+        &handoff::Place {
+            seat: Some("host/win".into()),
+            pane: Some("%1".into()),
+        },
+    );
+    let t = text(&result);
+    assert_eq!(t.matches("left behind").count(), 3, "{t}");
+    assert!(
+        t.contains("handoff: 27 more sessions ended without a sleep"),
+        "{t}"
+    );
+}
+
+/// The environment reaches the core through the real binary: an interactive end that cannot
+/// reach the database leaves its marker and note, a dispatched one leaves neither.
+#[test]
+fn binary_hook_sleep_keeps_the_note_unless_the_run_was_dispatched() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    for (envs, kept) in [
+        (vec![], true),
+        (vec![("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")], false),
+        (vec![("CORT_WAKE_CLAIM", "0")], false),
+    ] {
+        let bin = Bin::new();
+        bin.configure(&format!("https://127.0.0.1:{closed}"));
+        let mut seed = Seed {
+            note: Some(sample_note(5)),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let payload = json!({
+            "hook_event_name": "SessionEnd", "session_id": "s-end", "cwd": bin.root,
+        })
+        .to_string();
+        let out = bin.run("hook-sleep", &payload, &envs);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            seed_store::read_ended_marker(&bin.data, "s-end").is_some(),
+            kept,
+            "{envs:?}"
+        );
+        assert_eq!(
+            seed_store::read_seed(&bin.data, "s-end").is_some(),
+            kept,
+            "{envs:?}"
+        );
+    }
+}
+
+/// A cleared note is ended in the database too, although the end has nothing to hand over.
+#[test]
+fn an_end_after_a_clear_ends_the_databases_note() {
+    let f = Fixture::new();
+    let event = seed_event_with_note(
+        "1111000000000001",
+        "dev",
+        "s-worker",
+        now_ns() - 60_000_000_000,
+        &[],
+        Some(&sample_note(5)),
+    );
+    let mut body = serde_json::to_value(&event).unwrap();
+    body["items"] = json!([]);
+    f.insert_handoff(&event.id, &body);
+    assert!(next_wake(&f, "s-next").contains("not closed:"));
+    let mut cleared = Seed {
+        note_cleared_at_ns: Some(9),
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s-worker", &mut cleared).unwrap();
+    assert_eq!(end_session(&f, "s-worker").outcome, "slept");
+    assert!(open_texts(&f).is_empty());
+    assert!(!next_wake(&f, "s-next").contains("not closed:"));
+}
+
+/// The session resumes (its wake removes the marker) while its old `hook-sleep` still waits
+/// for the database's answer.
+struct ResumesDuringRead {
+    inner: Arc<SqliteTransport>,
+    base: PathBuf,
+}
+
+impl Transport for ResumesDuringRead {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        let answer = self.inner.post(url, body, headers);
+        seed_store::remove_ended_marker(&self.base, "s-worker");
+        answer
+    }
+}
+
+#[test]
+fn an_end_still_running_when_its_session_resumes_leaves_it_alone() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(ResumesDuringRead {
+            inner: f.inner.clone(),
+            base: f.seed_base.clone(),
+        }),
+    )
+    .unwrap();
+    assert!(end_with(&f, &ledger, "s-worker", None).contains("noop"));
+    assert!(sleeps(&f).is_empty());
+    assert!(f.local_seed("s-worker").is_some());
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert_eq!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "the lease stays with the live session"
+    );
+}
+
+/// A marker past the seed lifetime is dropped, not sent.
+#[test]
+fn a_marker_older_than_a_week_is_dropped() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    let mut marker = seed_store::read_ended_marker(&f.seed_base, "s-worker").unwrap();
+    marker.ended_at_ns -= 8 * 86_400_000_000_000;
+    seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+    next_wake(&f, "s-next");
+    assert!(f.events().is_empty());
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
 }

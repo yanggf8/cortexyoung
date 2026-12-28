@@ -3,10 +3,13 @@
 
 use cort::handoff::*;
 
-/// The adoption rule that ships lives in wake (it also filters a live or stale holder's in-flight
-/// items); with no holder it is the plain rule these tests pin.
-fn adoption(handoffs: &Handoffs, role: &str, current_session: &str) -> Adoption {
-    cort::wake::filtered_adoption(handoffs, role, current_session, None).0
+/// The adoption rule that ships lives in the core now (#41: the project's open sleep items
+/// plus the un-slept sessions, seat-based); with no place it is the plain rule these tests
+/// pin. `role` stays so the old role-bound rows still exercise the fold. `now` is 0 so the
+/// 7-day window keeps every synthetic event.
+#[allow(unused_variables)]
+fn adoption(handoffs: &Handoffs, role: &str, current_session: &str) -> ProjectAdoption {
+    project_adoption(handoffs, current_session, &Place::default(), 0)
 }
 
 /// Midnight of `YYYY-MM-DD` read as UTC, in ns since the epoch (Howard Hinnant's
@@ -49,6 +52,7 @@ fn item(text: &str) -> HandoffItem {
         until: None,
         status: None,
         why: None,
+        origin: None,
     }
 }
 
@@ -721,27 +725,41 @@ fn continuation_and_adoption_answer_the_wake_questions() {
     assert!(continuation(&folded, "no-such-session").is_none());
     // s1 slept: its last event is a sleep, so there is nothing to continue from.
     assert!(continuation(&folded, "s1").is_none());
-    // Adoption: open items from other sessions on the role, oldest first.
+    // Adoption (#41: the project's open sleep items, whatever their role -- a role-bound
+    // filter is gone). From s2: the sleep items only; s2's own un-slept snap items are never
+    // adoption items, and the reviewer session's crash is another role's but still this
+    // project's, so it shows as not closed (one read-only line, no place to call same).
     let take = adoption(&folded, "integrator", "s2");
     let texts: Vec<&str> = take.items.iter().map(|item| item.text.as_str()).collect();
     assert_eq!(texts, ["watch the fleet"]);
-    // s2's own items are excluded; the reviewer role's crash is another role.
-    // The most recent previous session on the role (s3) slept, so no ended-without-sleep note.
-    assert_eq!(take.ended_without_sleep, None);
-    // From a fresh session: s2's crash items are open too, oldest first (s2's snap at 200
-    // before s3's sleep at 300). The note names only the most recent previous session, and
-    // that one (s3, last snap at 250) slept, so there is no note even though s2 crashed --
-    // s2's crash is visible in its items (no status word).
+    assert_eq!(take.older, 0);
+    assert!(take.ended.is_empty());
+    let not_closed: Vec<&str> = take.not_closed.iter().map(|s| s.session.as_str()).collect();
+    assert_eq!(not_closed, ["s4"]);
+    // From a fresh session: the same sleep items; s2 and the reviewer are the un-slept
+    // sessions, newest first, each one line naming what it is on.
     let take = adoption(&folded, "integrator", "s-fresh");
     let texts: Vec<&str> = take.items.iter().map(|item| item.text.as_str()).collect();
-    assert_eq!(texts, ["finish the gate", "re-read §5", "watch the fleet"]);
-    assert_eq!(take.ended_without_sleep, None);
-    // A role nobody snapped on answers empty.
+    assert_eq!(texts, ["watch the fleet"]);
+    let not_closed: Vec<(&str, Option<&str>)> = take
+        .not_closed
+        .iter()
+        .map(|s| (s.session.as_str(), s.text.as_deref()))
+        .collect();
+    assert_eq!(
+        not_closed,
+        [
+            ("s4", Some("review the PR")),
+            ("s2", Some("finish the gate")),
+        ]
+    );
+    // The role picks nothing anymore: a role nobody snapped on sees the same items.
     let take = adoption(&folded, "coordinator", "s2");
-    assert!(take.items.is_empty());
-    assert_eq!(take.ended_without_sleep, None);
-    // The note appears when the most recent previous session is the one that crashed.
-    let events = vec![
+    let texts: Vec<&str> = take.items.iter().map(|item| item.text.as_str()).collect();
+    assert_eq!(texts, ["watch the fleet"]);
+    // A same-place reader alone reads an un-slept session as ended (#41 B): same seat AND
+    // same pane, both present, makes its snap items adoptable.
+    let events = [
         sleep(
             "aaaa000000000010",
             "integrator",
@@ -757,9 +775,42 @@ fn continuation_and_adoption_answer_the_wake_questions() {
             &[item("crashed work")],
         ),
     ];
-    let folded = fold(events, NOW);
-    let take = adoption(&folded, "integrator", "s-fresh");
-    assert_eq!(take.ended_without_sleep.as_deref(), Some("400"));
+    let place = Place {
+        seat: Some("i51149R3050/bsrthink".into()),
+        pane: Some("%5".into()),
+    };
+    let mut seated = events[1].clone();
+    seated.seat = place.seat.clone();
+    seated.pane = place.pane.clone();
+    let folded = fold(vec![events[0].clone(), seated], NOW);
+    let take = project_adoption(&folded, "s-fresh", &place, 0);
+    assert_eq!(
+        take.items
+            .iter()
+            .map(|i| i.text.clone())
+            .collect::<Vec<_>>(),
+        ["older handover"]
+    );
+    assert_eq!(take.ended.len(), 1);
+    assert_eq!(take.ended[0].session, "s5");
+    assert_eq!(
+        take.ended[0]
+            .items
+            .iter()
+            .map(|i| i.text.clone())
+            .collect::<Vec<_>>(),
+        ["crashed work"]
+    );
+    assert!(take.not_closed.is_empty());
+    // The same seat but another pane is not the same place: read-only, not ended.
+    let other_pane = Place {
+        seat: place.seat.clone(),
+        pane: Some("%9".into()),
+    };
+    let take = project_adoption(&folded, "s-fresh", &other_pane, 0);
+    assert!(take.ended.is_empty());
+    assert_eq!(take.not_closed.len(), 1);
+    assert_eq!(take.not_closed[0].session, "s5");
 }
 
 #[test]
@@ -1020,12 +1071,17 @@ fn hook_helpers_follow_the_epochs() {
         take.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
         ["aaaa000000000002:0"]
     );
-    // Another session sees both (C is s1's crash reading from its point of view).
+    // Another session sees the sleep item; C is a snap item, so it is not an adoption item:
+    // s1 slept earlier and has since snapped, so from another session's view it is one
+    // `not closed` line naming what it is on (#41: adoptable only for a same-place reader).
     let take = adoption(&folded, "integrator", "s2");
-    assert_eq!(take.items.len(), 2);
-    // The session slept earlier and has since snapped: it is the one that ended without a
-    // sleep from another session's view.
-    assert_eq!(take.ended_without_sleep.as_deref(), Some("300"));
+    assert_eq!(
+        take.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["aaaa000000000002:0"]
+    );
+    assert_eq!(take.not_closed.len(), 1);
+    assert_eq!(take.not_closed[0].session, "s1");
+    assert_eq!(take.not_closed[0].text.as_deref(), Some("C"));
 }
 
 #[test]
@@ -1117,4 +1173,236 @@ fn the_probe_and_until_of_a_sleep_item_survive_into_the_fold() {
     assert_eq!(folded.items[0].probe.as_deref(), Some("cort status"));
     assert_eq!(folded.items[0].until.as_deref(), Some("2099-01-01"));
     assert_eq!(folded.items[0].state, ItemState::Open);
+}
+/// #41 D: an item without `origin` (a manual `cort sleep --item`, a snap item, an old
+/// row from before #41) is never superseded by a newer sleep; only the `origin` copies
+/// fold away. A newer sleep still supersedes an `origin` item whose identical text the
+/// same session already had adopted or dropped -- those are left out at write time, and
+/// the fold keeps the closed state of every one of them.
+#[test]
+fn supersede_keeps_old_rows_and_closes_only_origin_items() {
+    let old = sleep(
+        "bbbb000000000001",
+        "integrator",
+        "s1",
+        100,
+        &[("manual item", "unhandled"), ("old row", "handed_over")],
+    );
+    let mut origin = sleep(
+        "bbbb000000000002",
+        "integrator",
+        "s1",
+        200,
+        &[("note: seeded text", "unhandled")],
+    );
+    // Give the second sleep's item an origin, as hook-sleep does (#41 D).
+    for item in origin.items.as_mut().unwrap().iter_mut() {
+        item.origin = Some("note".into());
+    }
+    let mut again = sleep(
+        "bbbb000000000003",
+        "integrator",
+        "s1",
+        300,
+        &[("note: seeded text", "unhandled")],
+    );
+    for item in again.items.as_mut().unwrap().iter_mut() {
+        item.origin = Some("note".into());
+    }
+    let folded = fold(vec![old, origin, again], NOW);
+    let by_text = |text: &str| {
+        folded
+            .items
+            .iter()
+            .find(|i| i.text == text)
+            .unwrap_or_else(|| panic!("no item {text}"))
+    };
+    // Without `origin`: still open, however many sleeps followed.
+    assert_eq!(by_text("manual item").state, ItemState::Open);
+    assert_eq!(by_text("old row").state, ItemState::Open);
+    // With `origin`: the older copy is superseded, the newest stays open.
+    assert!(folded
+        .items
+        .iter()
+        .any(|i| i.text == "note: seeded text" && i.state == ItemState::Open));
+    let superseded: Vec<&str> = folded
+        .items
+        .iter()
+        .filter(|i| i.state == ItemState::Superseded)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(superseded, ["note: seeded text"]);
+    // An adopted `origin` copy keeps its adopted state under a newer sleep of its own
+    // session (the re-end leaves the text out instead of re-opening it).
+    let mut adopted_seed = sleep(
+        "bbbb000000000004",
+        "integrator",
+        "s2",
+        100,
+        &[("next: taken work", "handed_over")],
+    );
+    for item in adopted_seed.items.as_mut().unwrap().iter_mut() {
+        item.origin = Some("note".into());
+    }
+    let mut adopted = ev("bbbb000000000005", EventKind::Adopt, 150);
+    adopted = with_role_session(adopted, "integrator", "s3");
+    adopted.item = Some("bbbb000000000004:0".into());
+    let mut re_end = sleep(
+        "bbbb000000000006",
+        "integrator",
+        "s2",
+        300,
+        &[("next: taken work", "unhandled")],
+    );
+    for item in re_end.items.as_mut().unwrap().iter_mut() {
+        item.origin = Some("note".into());
+    }
+    let folded = fold(vec![adopted_seed, adopted, re_end], NOW);
+    let taken: Vec<(&str, ItemState)> = folded
+        .items
+        .iter()
+        .map(|i| (i.text.as_str(), i.state))
+        .collect();
+    assert_eq!(
+        taken,
+        [
+            ("next: taken work", ItemState::Adopted),
+            ("next: taken work", ItemState::Open),
+        ],
+        "the adopted copy keeps its adopted state (the supersede pass is for \
+         still-open items only), the re-end's copy stays open"
+    );
+}
+
+/// #41 D: items beyond the brief's 7-day window are one count, and so are un-slept
+/// sessions whose last activity is older. The same-seat reader's items sort first
+/// (#41 §5), an other-seat un-slept session is read-only (`not closed`), and a same
+/// seat with another pane is too.
+#[test]
+fn older_items_and_sessions_beyond_the_window_count_as_one_line() {
+    let same_seat = Place {
+        seat: Some("i51149R3050/bsrthink".into()),
+        pane: Some("%9".into()),
+    };
+    // A handover from the reader's own seat sorts first (#41 §5), and a newer handover
+    // from elsewhere follows.
+    let mut ours = sleep(
+        "cccc00000000000a",
+        "integrator",
+        "s1",
+        NOW - 2_000_000_000,
+        &[("from my seat", "unhandled")],
+    );
+    ours.seat = same_seat.seat.clone();
+    ours.pane = same_seat.pane.clone();
+    let within = sleep(
+        "cccc000000000001",
+        "reviewer",
+        "s2",
+        NOW - 1_000_000_000,
+        &[("fresh handover", "unhandled")],
+    );
+    let ancient = sleep(
+        "cccc000000000002",
+        "integrator",
+        "s3",
+        100,
+        &[("ancient handover", "unhandled")],
+    );
+    // An un-slept session on the reader's seat but another pane (#41 B: not the same
+    // place -- read-only), one on another seat, and one whose last activity is older
+    // than the window.
+    let mut seat_other_pane = snap(
+        "cccc000000000003",
+        "integrator",
+        "s4",
+        NOW - 1_000_000_000,
+        &[item("seat same pane other")],
+    );
+    seat_other_pane.seat = same_seat.seat.clone();
+    seat_other_pane.pane = Some("%1".into());
+    let crashed_other_seat = snap(
+        "cccc000000000004",
+        "integrator",
+        "s5",
+        NOW - 2_000_000_000,
+        &[item("other seat crash")],
+    );
+    let crashed_old = snap(
+        "cccc000000000006",
+        "integrator",
+        "s6",
+        100,
+        &[item("ancient crash")],
+    );
+    let folded = fold(
+        vec![
+            ours,
+            within,
+            ancient,
+            seat_other_pane,
+            crashed_other_seat,
+            crashed_old,
+        ],
+        NOW,
+    );
+    let take = project_adoption(&folded, "s-fresh", &same_seat, NOW);
+    assert_eq!(
+        take.items
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect::<Vec<_>>(),
+        ["from my seat", "fresh handover"]
+    );
+    assert_eq!(take.older, 1);
+    // Only the window's un-slept sessions read: the same-seat-other-pane one first
+    // (#41 B: `not closed`, never ended), then the other-seat one; the ancient one is
+    // not even a line.
+    let not_closed: Vec<&str> = take.not_closed.iter().map(|s| s.session.as_str()).collect();
+    assert_eq!(not_closed, ["s4", "s5"]);
+    assert!(take.ended.is_empty());
+    assert_eq!(
+        take.not_closed[0].seat.as_deref(),
+        same_seat.seat.as_deref()
+    );
+    assert_eq!(
+        take.not_closed[0].text.as_deref(),
+        Some("seat same pane other")
+    );
+    assert_eq!(take.not_closed[1].text.as_deref(), Some("other seat crash"));
+}
+
+/// #41 §2: the role field is never omitted, and a stored event with an unknown extra
+/// field still parses -- an older cort's `check_event` rule (a snap/sleep/seed without a
+/// non-empty role is refused) stays satisfied by every event this version writes.
+#[test]
+fn a_new_event_parses_under_the_old_required_field_rule() {
+    for kind in [EventKind::Snap, EventKind::Sleep] {
+        let mut event = with_role_session(ev("dddd000000000001", kind, 100), NO_ROLE, "s1");
+        event.items = Some(vec![item("x")]);
+        let mut body = serde_json::to_value(&event).unwrap();
+        // A newer cort's extra field: an older binary must still read the event.
+        body["future_field"] = serde_json::json!({"anything": ["goes"]});
+        let parsed = parse_event(&body.to_string()).expect("the event parses");
+        assert_eq!(parsed.role.as_deref(), Some(NO_ROLE));
+        assert!(!parsed.role.as_deref().unwrap_or("").trim().is_empty());
+        assert_eq!(parsed.kind, kind);
+        // The old rule, verbatim: a snap/sleep/seed without a role is refused.
+        let mut no_role = body.clone();
+        no_role["role"] = serde_json::Value::Null;
+        assert!(parse_event(&no_role.to_string()).is_err());
+    }
+    // A seed, in the stored body's shape (`items` in the db form): same rules.
+    let mut body = serde_json::json!({
+        "id": "dddd000000000002", "kind": "seed", "role": NO_ROLE, "session": "s1",
+        "items": [{"kind": "background", "id": "t1", "text": "background t1: x"}],
+        "recorded_at": "100",
+    });
+    body["future_field"] = serde_json::json!({"anything": ["goes"]});
+    let parsed = parse_event(&body.to_string()).expect("the seed parses");
+    assert_eq!(parsed.role.as_deref(), Some(NO_ROLE));
+    assert_eq!(parsed.kind, EventKind::Seed);
+    assert_eq!(parsed.seed_items.as_ref().unwrap()[0].id, "t1");
+    body["role"] = serde_json::Value::Null;
+    assert!(parse_event(&body.to_string()).is_err());
 }

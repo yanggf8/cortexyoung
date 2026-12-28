@@ -3264,10 +3264,12 @@ fn handoff_insert_survives_its_table_dropped_after_the_read() {
                 until: None,
                 status: None,
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let listed = cort::handoff_store::list_with(f.root(), None, false, &f.ledger).unwrap();

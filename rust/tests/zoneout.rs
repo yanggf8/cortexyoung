@@ -542,7 +542,7 @@ fn clear_removes_the_note_sets_the_stamp_and_leans_cleared() {
 }
 
 #[test]
-fn an_existing_local_file_writes_one_seed_event_per_held_role() {
+fn an_existing_local_file_writes_the_sessions_one_seed_event() {
     let bin = Bin::new();
     bin.configure();
     bin.ledger();
@@ -560,25 +560,23 @@ fn an_existing_local_file_writes_one_seed_event_per_held_role() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
+    // #41: the held roles still list, but ONE seed event is written -- the pick, never
+    // one per role.
     assert_eq!(value["roles"], json!(["role-a", "role-b"]), "{value}");
-    assert_eq!(value["db_written"], 2);
+    assert_eq!(value["db_written"], 1);
     assert!(value["db_error"].is_null());
 
     let events = bin.seed_events();
-    assert_eq!(events.len(), 2, "{events:?}");
-    let mut roles: Vec<&str> = events.iter().map(|e| e["role"].as_str().unwrap()).collect();
-    roles.sort();
-    assert_eq!(roles, ["role-a", "role-b"]);
-    for event in &events {
-        assert_eq!(event["session"], "s1");
-        assert_eq!(event["items"][0]["text"], "background t1: work");
-        assert_eq!(event["items"][0]["id"], "t1");
-        assert_eq!(event["note"]["doing"], "new doing");
-        assert!(
-            event["items"][0].get("output_path").is_none(),
-            "no path leaves the machine"
-        );
-    }
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["role"], "role-a");
+    assert_eq!(events[0]["session"], "s1");
+    assert_eq!(events[0]["items"][0]["text"], "background t1: work");
+    assert_eq!(events[0]["items"][0]["id"], "t1");
+    assert_eq!(events[0]["note"]["doing"], "new doing");
+    assert!(
+        events[0]["items"][0].get("output_path").is_none(),
+        "no path leaves the machine"
+    );
 
     let out = bin.run(
         &[
@@ -594,11 +592,10 @@ fn an_existing_local_file_writes_one_seed_event_per_held_role() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "zoneout: 1 texts; local written; db 2/2 roles\n"
+        "zoneout: 1 texts; local written; db 1 event\n"
     );
-    assert_eq!(bin.rows()[0]["db_written"], 2);
+    assert_eq!(bin.rows()[0]["db_written"], 1);
 }
-
 #[test]
 fn with_no_local_file_the_database_seed_items_are_read_first() {
     let bin = Bin::new();
@@ -641,9 +638,8 @@ fn with_no_local_file_the_database_seed_items_are_read_first() {
     assert_eq!(written["items"][0]["id"], "db1");
     assert_eq!(written["note"]["next"], "next step");
 }
-
 #[test]
-fn with_no_local_file_no_db_seed_and_no_role_the_local_file_starts_empty() {
+fn with_no_local_file_no_db_seed_and_no_role_the_seed_event_writes_as_none() {
     let bin = Bin::new();
     bin.configure();
     bin.ledger();
@@ -655,9 +651,13 @@ fn with_no_local_file_no_db_seed_and_no_role_the_local_file_starts_empty() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
+    // #41: no role held still writes the session's ONE seed event, role `(none)`.
     assert_eq!(value["roles"], json!([]));
-    assert_eq!(value["db_written"], 0);
+    assert_eq!(value["db_written"], 1);
     assert!(bin.local("s1").unwrap().items.is_empty());
+    let events = bin.seed_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["role"], "(none)");
 
     let out = bin.run(
         &["zoneout", "--session", "s1", "--doing", "y", "-f", "lean"],
@@ -665,10 +665,9 @@ fn with_no_local_file_no_db_seed_and_no_role_the_local_file_starts_empty() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "zoneout: 1 texts; local written; db 0/0 roles\n"
+        "zoneout: 1 texts; local written; db 1 event\n"
     );
 }
-
 #[test]
 fn with_no_local_file_a_failed_database_read_refuses_and_writes_nothing() {
     let bin = Bin::new();
@@ -906,7 +905,7 @@ fn a_failed_event_write_fills_db_error_appends_to_lean_and_exits_zero() {
     assert_eq!(lean.status.code(), Some(0));
     let lean = String::from_utf8_lossy(&lean.stdout);
     assert!(
-        lean.starts_with("zoneout: 1 texts; local written; db 0/2 roles; db error: "),
+        lean.starts_with("zoneout: 1 texts; local written; db 0 events; db error: "),
         "{lean}"
     );
     assert_eq!(
