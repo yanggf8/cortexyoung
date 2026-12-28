@@ -34,20 +34,6 @@ use std::time::Duration;
 pub const SOURCE_COMMAND: &str = "cort_command";
 /// Measurement restarted on 2026-10-28 at 00:00 Taiwan time (2026-10-27 16:00 UTC).
 pub const MEASURE_START_MS: i64 = 1_793_116_800_000;
-
-#[cfg(test)]
-mod start_tests {
-    use super::MEASURE_START_MS;
-
-    #[test]
-    fn restart_instant_is_taiwan_midnight() {
-        assert_eq!(MEASURE_START_MS, 1_793_116_800_000);
-        assert_eq!(
-            crate::measure::format_utc(MEASURE_START_MS),
-            "2026-10-27 16:00 UTC"
-        );
-    }
-}
 pub const SOURCE_COST: &str = "cost_daily";
 /// Index health observations. Their id is a content key
 /// (day + root + the row's payload without `id` or `ts`) rather than a rowid: re-observing the
@@ -929,4 +915,18 @@ fn try_upload(
         reason,
         watermark,
     })
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::MEASURE_START_MS;
+
+    #[test]
+    fn restart_instant_is_taiwan_midnight() {
+        assert_eq!(MEASURE_START_MS, 1_793_116_800_000);
+        assert_eq!(
+            crate::measure::format_utc(MEASURE_START_MS),
+            "2026-10-27 16:00 UTC"
+        );
+    }
 }

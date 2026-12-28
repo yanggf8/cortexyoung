@@ -1263,7 +1263,7 @@ pub fn scan_sample(
         });
         rest.truncate(n_rest);
         let taken = rest.len();
-        let rest_weight = (taken > 0).then(|| rest_population as f64 / taken as f64);
+        let rest_weight = (taken > 0).then_some(rest_population as f64 / taken as f64);
         let mut file = private_file(&dir.join("packets.jsonl"), false)
             .map_err(|e| format!("packets.jsonl: {e}"))?;
         let mut strata = serde_json::Map::new();

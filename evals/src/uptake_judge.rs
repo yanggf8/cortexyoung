@@ -267,7 +267,7 @@ fn read_audit(path: &Path, accepted: &[Value], seed: Option<u64>) -> Result<Valu
         "partial"
     };
     Ok(json!({"status":status,"n":n,"judged":judged,"agree":agree,
-        "agreement":(judged > 0).then(|| agree as f64 / judged as f64),
+        "agreement":(judged > 0).then_some(agree as f64 / judged as f64),
         "seed":drawn_with.or(seed)}))
 }
 
