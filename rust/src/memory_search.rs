@@ -31,8 +31,9 @@ pub struct QueryTerms {
     pub exempt: bool,
 }
 
-pub fn query_terms(query: &str) -> QueryTerms {
-    let terms: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+/// The query as `haystack` is searched (`Haystack::terms`), so SQL and the client agree.
+pub fn query_terms(query: &str, haystack: Haystack) -> QueryTerms {
+    let terms = haystack.terms(query);
     let partial = partial_terms(&terms);
     let exempt = terms.iter().any(|t| sql_exempt(t));
     QueryTerms {
@@ -74,7 +75,7 @@ fn haystack_sql(h: Haystack) -> String {
         Haystack::KeyClaim => lower_sql(
             "CASE WHEN json_valid(m.body) THEN json_extract(m.body,'$.key') || ' ' || json_extract(m.body,'$.claim') END",
         ),
-        Haystack::Key => lower_sql(&jx("m.body", "$.key")),
+        Haystack::Key => format!("replace({}, '-', '')", lower_sql(&jx("m.body", "$.key"))),
     }
 }
 

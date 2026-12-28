@@ -21,11 +21,11 @@ fn exempt_terms() {
 
 #[test]
 fn query_terms_lowercases_and_flags_exempt() {
-    let q = query_terms("The Deploy 部署 deploy");
+    let q = query_terms("The Deploy 部署 deploy", Haystack::KeyClaim);
     assert_eq!(q.terms, vec!["the", "deploy", "部署", "deploy"]);
     assert_eq!(q.partial, vec!["deploy", "部署"]);
     assert!(!q.exempt);
-    let q = query_terms("Café x");
+    let q = query_terms("Café x", Haystack::KeyClaim);
     assert_eq!(q.terms, vec!["café", "x"]);
     assert!(q.exempt);
 }
@@ -192,7 +192,7 @@ impl Fx {
 }
 
 fn s1(fx: &Fx, query: &str, h: Haystack, archived: bool) -> Vec<String> {
-    let t = query_terms(query);
+    let t = query_terms(query, h);
     fx.ids(stage1(
         PROJECT,
         &StageQuery {
@@ -205,7 +205,7 @@ fn s1(fx: &Fx, query: &str, h: Haystack, archived: bool) -> Vec<String> {
 }
 
 fn s2(fx: &Fx, query: &str, h: Haystack, gate: Stage2) -> Option<Vec<String>> {
-    let t = query_terms(query);
+    let t = query_terms(query, h);
     stage2(
         PROJECT,
         &StageQuery {
@@ -224,7 +224,7 @@ fn tree_ids(fx: &Fx, query: &str, archived: bool, wide: bool) -> Vec<String> {
     let terms: &[cort::memory_search::QueryTerms] = if wide {
         &[]
     } else {
-        owned = vec![query_terms(query)];
+        owned = vec![query_terms(query, Haystack::KeyClaim)];
         &owned
     };
     fx.ids(tree_statement(
@@ -475,7 +475,7 @@ fn stage1_returns_exactly_the_matching_rows() {
     ]);
     for h in [Haystack::KeyClaim, Haystack::Key] {
         for q in &queries {
-            let terms = query_terms(q);
+            let terms = query_terms(q, h);
             let mut want: Vec<String> = active
                 .iter()
                 .filter(|e| {
@@ -3189,7 +3189,7 @@ mod search {
                 "{name}"
             );
             // The stage statement does return the row now ...
-            let terms = query_terms("deploy plan");
+            let terms = query_terms("deploy plan", Haystack::KeyClaim);
             let stage = stage1(
                 &project,
                 &StageQuery {
@@ -3710,6 +3710,40 @@ mod search {
         );
         assert_five_fields(&lean);
         assert_eq!(memory_store::lifecycle_unreadable_line(&v), None);
+    }
+
+    /// `--keys` looks past hyphens on both sides, in SQL and in the client alike; the content
+    /// search does not.
+    #[test]
+    fn keys_ignore_hyphens() {
+        let f = fixture();
+        let at = now_ns() - 20 * DAY;
+        f.entry("k6000001", "ap107-late-fill", "one", at);
+        f.entry("k6000002", "ap-108 late fill", "two", at);
+        f.entry("k6000003", "other", "ap107 in the claim only", at);
+        let keys = |query: &str| {
+            let v = memory_store::recall_keys_with(f.root(), &strings(&[query]), &f.ledger, false)
+                .unwrap();
+            let kind = v["queries"][0]["match_kind"].as_str().map(str::to_string);
+            (ids(&v), kind)
+        };
+        let all = |id: &str| (vec![id.to_string()], Some("all".to_string()));
+        for query in ["AP-107", "ap107", "ap107-late", "AP-107 - late-fill"] {
+            assert_eq!(keys(query), all("k6000001"), "{query}");
+        }
+        for query in ["ap108", "AP-108", "ap-108 fill"] {
+            assert_eq!(keys(query), all("k6000002"), "{query}");
+        }
+        // The partial fallback counts the same terms.
+        assert_eq!(
+            keys("AP-107 zzz"),
+            (vec!["k6000001".to_string()], Some("partial".to_string()))
+        );
+        assert!(keys("--").0.is_empty());
+        assert!(f.old_recall("AP-107", false).unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     /// Hit lines are exactly five TAB-separated non-empty fields; every other line has no TAB.
