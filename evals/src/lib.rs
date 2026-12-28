@@ -12,6 +12,7 @@ pub mod cost_trial;
 pub mod demand;
 pub mod gate_audit;
 pub mod grade;
+pub mod hook_timeouts;
 pub mod recall;
 pub mod recall_hits;
 pub mod recall_sql;
