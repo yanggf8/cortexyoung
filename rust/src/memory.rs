@@ -719,6 +719,106 @@ pub(crate) fn partial_terms(terms: &[String]) -> Vec<String> {
     distinct
 }
 
+/// Whether a partial match counts `term` as held: an ASCII term must start a word, any other term
+/// may stand anywhere.
+fn partial_term_in(haystack: &str, term: &str) -> bool {
+    if term.is_ascii() {
+        haystack
+            .match_indices(term)
+            .any(|(start, _)| start == 0 || !haystack.as_bytes()[start - 1].is_ascii_alphanumeric())
+    } else {
+        haystack.contains(term)
+    }
+}
+
+/// Why a content recall found nothing: what an empty answer says beside `no hits`.
+#[derive(Debug, Serialize)]
+pub struct RecallMiss {
+    /// Query words that stand in no entry searched, in query order.
+    pub absent_terms: Vec<String>,
+    /// The entries holding the most words of one query, under the half a partial hit needs.
+    pub nearest: Vec<NearMiss>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NearMiss {
+    pub id: String,
+    pub key: String,
+    pub matched_terms: Vec<String>,
+    /// How many words the query had, ignored ones left out.
+    pub of: usize,
+}
+
+const NEAREST: usize = 3;
+
+/// The miss of `queries` over a whole ledger, with the hidden and `--tag` cuts recall makes.
+pub(crate) fn recall_miss(
+    queries: &[String],
+    ledger: &MemoryLedger,
+    view: &crate::memory_lifecycle::LifecycleView,
+    include_hidden: bool,
+    tag_filters: &[crate::memory_lifecycle::TagFilter],
+) -> RecallMiss {
+    let mut active = active_entries(ledger);
+    if !include_hidden {
+        active.retain(|entry| !view.state_of(&entry.id).is_some_and(|s| s.is_hidden()));
+    }
+    if !tag_filters.is_empty() {
+        active.retain(|e| crate::memory_lifecycle::tag_matches(Some(view), e, tag_filters));
+    }
+    let pool: Vec<(&MemoryEntry, String)> = active
+        .into_iter()
+        .map(|entry| (entry, Haystack::KeyClaim.text(entry)))
+        .collect();
+    let mut absent_terms: Vec<String> = Vec::new();
+    let mut near: Vec<(&MemoryEntry, Vec<String>, usize)> = Vec::new();
+    for query in queries {
+        let terms: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+        let distinct = partial_terms(&terms);
+        for term in &distinct {
+            if !absent_terms.contains(term) && !pool.iter().any(|(_, text)| text.contains(term)) {
+                absent_terms.push(term.clone());
+            }
+        }
+        for (entry, text) in &pool {
+            let matched: Vec<String> = distinct
+                .iter()
+                .filter(|term| partial_term_in(text, term))
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                near.push((entry, matched, distinct.len()));
+            }
+        }
+    }
+    near.sort_by(|(a, a_terms, _), (b, b_terms, _)| {
+        b_terms
+            .len()
+            .cmp(&a_terms.len())
+            .then(b.recorded_at.cmp(&a.recorded_at))
+            .then(a.id.cmp(&b.id))
+    });
+    let mut nearest: Vec<NearMiss> = Vec::new();
+    for (entry, matched_terms, of) in near {
+        if nearest.len() == NEAREST {
+            break;
+        }
+        // Two queries may both come near one entry; its better match came first.
+        if !nearest.iter().any(|n| n.id == entry.id) {
+            nearest.push(NearMiss {
+                id: entry.id.clone(),
+                key: entry.key.clone(),
+                matched_terms,
+                of,
+            });
+        }
+    }
+    RecallMiss {
+        absent_terms,
+        nearest,
+    }
+}
+
 type Selected<'a> = Vec<(&'a MemoryEntry, Option<Vec<String>>)>;
 
 /// One entry's strength score for recall ordering (2c §4.2 as amended 2026-12-15, reversing
@@ -841,16 +941,7 @@ fn select_terms<'a>(
                 let haystack = hay.text(entry);
                 let matched: Vec<_> = distinct
                     .iter()
-                    .filter(|term| {
-                        if term.is_ascii() {
-                            haystack.match_indices(term.as_str()).any(|(start, _)| {
-                                start == 0
-                                    || !haystack.as_bytes()[start - 1].is_ascii_alphanumeric()
-                            })
-                        } else {
-                            haystack.contains(term.as_str())
-                        }
-                    })
+                    .filter(|term| partial_term_in(&haystack, term))
                     .cloned()
                     .collect();
                 (matched.len() * 2 >= distinct.len()).then_some((*entry, Some(matched)))
