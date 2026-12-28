@@ -1650,6 +1650,7 @@ fn remembered_ends_are_bounded_and_yield_to_a_running_task() {
     };
     let mut window = Window::default();
     window.bg_ends.insert("new".into(), "completed".into());
+    window.bg_ended.push("new".into());
     let (seed, _) = apply(&prev, &window, 0);
     assert_eq!(seed.ended.len(), cort::snap_seed::MAX_ENDED);
     assert_eq!(seed.ended.first().map(String::as_str), Some("old1"));
@@ -1660,4 +1661,35 @@ fn remembered_ends_are_bounded_and_yield_to_a_running_task() {
     let (seed, _) = apply(&seed, &again, 0);
     assert!(!seed.ended.contains(&"new".to_string()));
     assert_eq!(seed.items.len(), 1);
+}
+
+/// Only a stop that was answered without an error is remembered: a refused one leaves the
+/// task running.
+#[test]
+fn a_refused_stop_is_not_remembered_as_an_end() {
+    for (is_error, remembered) in [(true, 0), (false, 1)] {
+        let ask = json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "call_1", "name": "TaskStop", "input": {"task_id": "b0alpha"}}]}});
+        let answer = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_1", "is_error": is_error, "content": "x"}]}});
+        let lines = [ask.to_string(), answer.to_string()];
+        let window = scan(lines.iter().map(String::as_str), 0);
+        let (seed, _) = apply(&Seed::default(), &window, 0);
+        assert_eq!(seed.ended.len(), remembered, "is_error: {is_error}");
+    }
+}
+
+/// A full file drops the remembered ends before any open work.
+#[test]
+fn the_byte_cap_drops_remembered_ends_before_open_work() {
+    let mut window = Window::default();
+    window
+        .bg_starts
+        .insert("b0alpha".into(), Default::default());
+    window.bg_open_order.push("b0alpha".into());
+    window.bg_ended.push("b0done".into());
+    let (mut seed, _) = apply(&Seed::default(), &window, 0);
+    let full = serde_json::to_vec(&seed).unwrap().len();
+    assert_eq!(seed.cap_bytes(full - 1), 0);
+    assert_eq!((seed.items.len(), seed.ended.len()), (1, 0));
 }

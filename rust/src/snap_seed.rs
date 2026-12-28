@@ -222,6 +222,11 @@ pub struct Window {
     /// (`completed`/`failed`/`killed`/`stopped`), or `stopped` for a `TaskStop` tool call. The
     /// zonein view prints it (`finished <status>`), so it must survive the scan.
     pub bg_ends: BTreeMap<String, String>,
+    /// Task ids known to have ended, in transcript order (#43): a notification said so, or a
+    /// `TaskStop` answered without an error. A stop that was only asked for is not here.
+    pub bg_ended: Vec<String>,
+    /// `TaskStop` calls (tool_use id → task id) whose answer the scan has not read.
+    pub stops_asked: BTreeMap<String, String>,
     pub wakeup: Option<WakeupStart>,
     pub wakeup_touched: bool,
     pub lines_unparsed: usize,
@@ -309,6 +314,7 @@ fn read_tool_use(
                 .and_then(|input| input.get("task_id"))
                 .and_then(|task| task.as_str())
             {
+                window.stops_asked.insert(id.to_string(), task.to_string());
                 // The first end recorded for a task wins: a TaskStop after the task already
                 // reported `completed` does not rewrite history.
                 window
@@ -425,6 +431,9 @@ fn read_user(
                 // An errored result never opens what it answers (§3.2).
                 continue;
             }
+            if let Some(task) = window.stops_asked.remove(&tool_use_id) {
+                confirm_end(window, task);
+            }
             if pair_bg {
                 let result = line.get("toolUseResult");
                 if let Some(task) = result
@@ -506,8 +515,15 @@ fn end_from_notification(window: &mut Window, text: &str) {
     if let Some(status) = status {
         if let Some(task) = tag(text, "task-id") {
             // The first end recorded for a task wins, as at the TaskStop site.
-            window.bg_ends.entry(task).or_insert(status);
+            window.bg_ends.entry(task.clone()).or_insert(status);
+            confirm_end(window, task);
         }
+    }
+}
+
+fn confirm_end(window: &mut Window, task: String) {
+    if !window.bg_ended.contains(&task) {
+        window.bg_ended.push(task);
     }
 }
 
@@ -527,7 +543,7 @@ fn ended_ids(prev: &[String], window: &Window) -> Vec<String> {
     let running =
         |id: &String| window.bg_starts.contains_key(id) && !window.bg_ends.contains_key(id);
     let mut ended: Vec<String> = prev.iter().filter(|id| !running(id)).cloned().collect();
-    for id in window.bg_ends.keys() {
+    for id in &window.bg_ended {
         if !ended.contains(id) {
             ended.push(id.clone());
         }
@@ -727,7 +743,13 @@ impl Seed {
     /// removal subtracts the front item's bytes and the comma that joined it, instead of
     /// re-serializing the whole seed per removed item.
     pub fn cap_bytes(&mut self, max_bytes: usize) -> usize {
-        let mut total = serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len());
+        let size = |seed: &Self| serde_json::to_vec(seed).map_or(usize::MAX, |bytes| bytes.len());
+        let mut total = size(self);
+        // Remembered ends only save a repeated line; open work goes after them.
+        if total > max_bytes && !self.ended.is_empty() {
+            self.ended.clear();
+            total = size(self);
+        }
         let sizes: Vec<usize> = self
             .items
             .iter()
