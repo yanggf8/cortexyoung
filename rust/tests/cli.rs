@@ -661,6 +661,11 @@ fn an_argument_error_is_invalid_argument_with_the_command_path() {
     assert_eq!(p["detail"]["command"], "memory check");
     assert_eq!(p["detail"]["argument"], "--format");
     assert!(p["detail"].get("known").is_none(), "stdout={:?}", r.stdout);
+    // The JSON answer ends with the same line on stderr, so `2>&1 | tail -1` shows the refusal.
+    assert_eq!(
+        r.stderr,
+        "error: invalid_argument --format: unexpected argument '--format' found\n"
+    );
     // Requested as lean, the same refusal is exactly one `error:` line on stderr and nothing
     // on stdout: the JSON envelope under `| tail -1` showed only `}` and read as success.
     let lean = run_cort(&["memory", "check", "--format", "lean"], &cwd, &cache);
@@ -3659,6 +3664,9 @@ fn recall_also_keys_and_lean_parse() {
         vec!["memory", "list", "-f", "lean"],
         vec!["memory", "review", "-f", "lean"],
         vec!["memory", "use", "0123456789", "-f", "lean"],
+        vec![
+            "memory", "record", "--key", "k", "--claim", "c", "-f", "lean",
+        ],
     ] {
         let r = run_cort_env(&args, &cwd, &cache, &[("CORT_MEMORY_DIR", mem)]);
         assert_ne!(r.code, 0);
