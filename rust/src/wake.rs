@@ -2536,6 +2536,7 @@ fn run_sleep_core(
             harness: Some(harness.to_string()),
             event_id: event_id.clone(),
             event: None,
+            seed_unread: false,
         };
         marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
     }
@@ -2596,6 +2597,16 @@ fn run_sleep_core(
         )
     });
     let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
+    // The local file is there but did not read: it may hold a note nobody has seen, so its
+    // marker stays whatever this end stores.
+    let seed_unread = seed_ctx
+        .zip(seed_final.as_ref())
+        .is_some_and(|((_, opts, _), f)| {
+            f.expected_bytes.is_none()
+                && !(f.timed_out
+                    && crate::seed_store::read_seed(&opts.base_dir, &session).is_some())
+                && crate::seed_store::seed_file_exists(&opts.base_dir, &session)
+        });
     let seed_base = seed_ctx.map(|(_, opts, _)| opts.base_dir.clone());
     let remove_seed_file = || {
         if let (Some(bytes), Some(base)) = (&expected_bytes, &seed_base) {
@@ -2912,6 +2923,7 @@ fn run_sleep_core(
                 harness: Some(harness.to_string()),
                 event_id: event_id.clone(),
                 event: Some(event.clone()),
+                seed_unread,
             };
             let _ = crate::seed_store::write_ended_marker(base, &marker);
         }
@@ -2948,14 +2960,7 @@ fn run_sleep_core(
     // machine for the same project to re-send.
     let remove_local = || {
         remove_seed_file();
-        // A local file that did not read may hold a note nobody has seen: keep its marker.
-        let unread = seed_final
-            .as_ref()
-            .is_some_and(|f| !f.timed_out && f.expected_bytes.is_none())
-            && marker_base
-                .as_ref()
-                .is_some_and(|base| crate::seed_store::seed_file_exists(base, &session));
-        if unread {
+        if seed_unread {
             return;
         }
         if let (Some(base), Some((event_id, _))) = (&marker_base, &prepared) {
@@ -3175,6 +3180,25 @@ fn resend_stmt(project: &str, marker: &handoff::EndedMarker, event: &HandoffEven
         return None;
     }
     handoff_store::insert_stmt(project, event).ok()
+}
+
+/// The marker that follows a stored sleep whose local seed file did not read: a new event id,
+/// recorded just after that sleep, and no event, so [`ended_resends`] builds one from the file.
+fn unread_seed_marker(sent: &handoff::EndedMarker) -> Option<handoff::EndedMarker> {
+    let (event_id, _) =
+        handoff_store::prepare_sleep_event(&sent.session, sent.harness.clone()).ok()?;
+    let recorded = sent
+        .event
+        .as_ref()
+        .and_then(|event| event.recorded_at.parse::<i64>().ok())
+        .unwrap_or(sent.ended_at_ns);
+    Some(handoff::EndedMarker {
+        event_id,
+        ended_at_ns: recorded.max(sent.ended_at_ns) + 1,
+        event: None,
+        seed_unread: false,
+        ..sent.clone()
+    })
 }
 
 /// The ended markers this non-headless, non-read-only wake re-sends (#41 A): for at most 3
@@ -3452,7 +3476,13 @@ fn wake(
                 // resumed session has removed the marker and may have written a new note.
                 let owned = crate::seed_store::read_ended_marker(base, &marker.session)
                     .is_some_and(|now| now.event_id == marker.event_id);
-                if owned {
+                if owned && marker.seed_unread {
+                    // The stored sleep never saw the local file. A marker without an event
+                    // hands that file over by itself, once it reads.
+                    if let Some(next) = unread_seed_marker(marker) {
+                        let _ = crate::seed_store::write_ended_marker(base, &next);
+                    }
+                } else if owned {
                     if let Some(bytes) = bytes {
                         let _ =
                             crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);

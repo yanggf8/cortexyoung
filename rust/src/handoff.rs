@@ -371,6 +371,10 @@ pub struct EndedMarker {
     /// replays it as it is. Absent when the hook got no further than the read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<HandoffEvent>,
+    /// `event` was built while the session's local seed file was there but did not read, so it
+    /// may lack that file's note: once it is stored, the file is still to be handed over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed_unread: bool,
 }
 
 /// `HandoffItem::origin` of a text taken from the session's note.

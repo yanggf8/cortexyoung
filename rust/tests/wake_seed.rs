@@ -4210,6 +4210,62 @@ fn an_unreadable_local_file_is_kept_with_its_marker() {
     }
 }
 
+/// A note whose file did not read when its session ended is handed over once it reads again,
+/// whether or not that end's own write landed, and beside the work the end did hand over.
+#[test]
+fn a_note_unreadable_at_the_end_is_handed_over_when_it_reads_again() {
+    let cases = [(false, true), (true, true), (true, false)].map(|(fails, recovers_first)| {
+        let f = Fixture::new();
+        f.claim("dev", "s-worker");
+        f.snap("dev", "s-worker", &["snap work"]);
+        write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+        let path = seed_store::seed_path(&f.seed_base, "s-worker");
+        let note = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "{ damaged").unwrap();
+        let broken = fail_writes_ledger(&f);
+        end_with(
+            &f,
+            if fails { &broken } else { &f.ledger },
+            "s-worker",
+            None,
+        );
+        (fails, recovers_first, f, path, note)
+    });
+    // Past the ending hook's own lifetime, in real time: the second hand-over is recorded just
+    // after the first, so shifting one timestamp would put them out of order.
+    std::thread::sleep(Duration::from_millis(6100));
+    for (fails, recovers_first, f, path, note) in cases {
+        if recovers_first {
+            fs::write(&path, &note).unwrap();
+        }
+        // The first wake settles the end itself; the note is still on this machine.
+        next_wake(&f, "s-next");
+        assert_eq!(open_texts(&f), ["snap work"]);
+        assert!(path.exists() && seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+        if !recovers_first {
+            next_wake(&f, "s-next-2");
+            assert_eq!(open_texts(&f), ["snap work"], "still unreadable");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+            fs::write(&path, &note).unwrap();
+        }
+        for reader in ["s-later", "s-latest"] {
+            next_wake(&f, reader);
+            assert_eq!(
+                open_texts(&f),
+                [
+                    "next: run the gate",
+                    "promised: report back by five",
+                    "snap work",
+                    "waiting: the review"
+                ],
+                "fails: {fails}, recovers first: {recovers_first}"
+            );
+        }
+        assert!(!path.exists());
+        assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    }
+}
+
 /// A damaged marker never reaches the shared database, where one bad row would fail the
 /// project's whole read; a copy under another name is not a marker at all.
 #[test]
