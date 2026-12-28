@@ -36,6 +36,9 @@ use std::collections::{BTreeMap, HashMap};
 /// local form.
 pub const MAX_SEED_BYTES: usize = 64 * 1024;
 
+/// How many ended background task ids the local seed file remembers, newest kept.
+pub const MAX_ENDED: usize = 200;
+
 /// One seeded piece of open work. `background` items are keyed by the harness's background task
 /// id; a `wakeup` item is the session's one scheduled wake-up, keyed by its `ScheduleWakeup`
 /// tool_use id (§13.6).
@@ -156,6 +159,11 @@ pub struct Seed {
     /// the next note is written (which removes this stamp). Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_cleared_at_ns: Option<i64>,
+    /// Background task ids a transcript window has seen end (#43), oldest first, at most
+    /// [`MAX_ENDED`]: a later window may no longer reach the end, and the task must not be
+    /// handed over again. Local only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<String>,
 }
 
 /// What one [`apply`] did. Returned, never stored (§13.6); t3 copies the numbers into the usage
@@ -513,6 +521,21 @@ fn open_bg(window: &mut Window, task: String, start: BgStart) {
     window.bg_open_order.push(task);
 }
 
+/// The remembered ended ids plus this window's, newest last. A task the window shows started
+/// and not ended is running, whatever was remembered of it.
+fn ended_ids(prev: &[String], window: &Window) -> Vec<String> {
+    let running =
+        |id: &String| window.bg_starts.contains_key(id) && !window.bg_ends.contains_key(id);
+    let mut ended: Vec<String> = prev.iter().filter(|id| !running(id)).cloned().collect();
+    for id in window.bg_ends.keys() {
+        if !ended.contains(id) {
+            ended.push(id.clone());
+        }
+    }
+    ended.drain(..ended.len().saturating_sub(MAX_ENDED));
+    ended
+}
+
 /// Fold the previous seed and one window into the next seed (§3.3): the previous open items
 /// minus those whose end appears in the window, plus the window's starts that have no end
 /// there, deduped by task id; a wake-up expires once its fire time passes. Text work on a new
@@ -580,6 +603,7 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
             zoned_out_at_ns: prev.zoned_out_at_ns,
             transcript_path: prev.transcript_path.clone(),
             note_cleared_at_ns: prev.note_cleared_at_ns,
+            ended: ended_ids(&prev.ended, window),
         },
         counts,
     )

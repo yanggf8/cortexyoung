@@ -272,6 +272,7 @@ fn stamped_compact_shows_the_note_zonein_liveness_and_counts() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![
                 bg_item("alpha", "background alpha: build"),
                 grown_item,
@@ -371,6 +372,7 @@ fn partial_window_scan_still_finishes_seen_tasks() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build"), item],
             note: None,
             zoned_out_at_ns: Some(stamp_ns()),
@@ -414,6 +416,7 @@ fn no_stamp_compact_form_and_snap_none_rules() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build")],
             note: Some(sample_note()),
             zoned_out_at_ns: None,
@@ -452,6 +455,7 @@ fn no_stamp_compact_form_and_snap_none_rules() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: Vec::new(),
             note: Some(sample_note()),
             zoned_out_at_ns: None,
@@ -477,6 +481,7 @@ fn no_stamp_compact_form_and_snap_none_rules() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: Vec::new(),
             note: None,
             zoned_out_at_ns: None,
@@ -498,6 +503,7 @@ fn resume_shows_the_note_without_the_zonein_view() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build")],
             note: Some(sample_note()),
             zoned_out_at_ns: Some(stamp_ns()),
@@ -524,6 +530,7 @@ fn resume_shows_the_note_without_the_zonein_view() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build")],
             note: None,
             zoned_out_at_ns: Some(stamp_ns()),
@@ -550,6 +557,7 @@ fn codex_gets_neither_the_note_nor_the_zonein_view() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build")],
             note: Some(sample_note()),
             zoned_out_at_ns: Some(stamp_ns()),
@@ -583,6 +591,7 @@ fn stamped_board_marks_new_and_the_hook_caps_at_eight_items() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items,
             note: None,
             zoned_out_at_ns: Some(stamp_ns()),
@@ -621,6 +630,7 @@ fn continuing_no_role_stays_above_the_zonein_header() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: vec![bg_item("alpha", "background alpha: build")],
             note: None,
             zoned_out_at_ns: Some(stamp_ns()),
@@ -963,6 +973,7 @@ impl Bin {
 
     fn stamped_seed(&self) -> Seed {
         Seed {
+            ended: Vec::new(),
             items: vec![bg_item("b0alpha", "background b0alpha: build")],
             note: Some(sample_note()),
             zoned_out_at_ns: Some(stamp_ns()),
@@ -1411,6 +1422,7 @@ fn hook_wake_compact_scans_the_payload_transcript_first() {
         zoned_out_at_ns: Some(stamp_ns()),
         transcript_path: Some(stored.display().to_string()),
         note_cleared_at_ns: None,
+        ended: Vec::new(),
     };
     bin.write_local("s1", &seed);
     let brief_of = |out: &Output| -> String {
@@ -1522,6 +1534,7 @@ fn stamped_compact_suppresses_snap_none_without_items_or_a_note() {
     f.write_seed(
         "s1",
         &Seed {
+            ended: Vec::new(),
             items: Vec::new(),
             note: None,
             zoned_out_at_ns: Some(stamp_ns()),

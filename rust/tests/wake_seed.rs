@@ -48,6 +48,7 @@ fn bg_item(id: &str, text: &str) -> SeedItem {
 /// A `seed` event body as the database stores it, parsed the way a reader parses it.
 fn seed_event(id: &str, role: &str, session: &str, at: i128, items: &[SeedItem]) -> HandoffEvent {
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -354,6 +355,7 @@ fn a_note_key_of_any_shape_on_another_kind_never_fails_its_parse() {
 fn seed_file_modes_symlink_refusal_and_round_trip() {
     let base = tempfile::tempdir().unwrap();
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -442,6 +444,7 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
 
     // The 64 KiB cap drops the oldest items first and counts them.
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -484,6 +487,7 @@ fn seed_file_write_cap_never_drops_the_note() {
     let base = tempfile::tempdir().unwrap();
     let note = sample_note(300);
     let mut seed = Seed {
+        ended: Vec::new(),
         note: Some(note.clone()),
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -513,6 +517,7 @@ fn seed_file_write_cap_never_drops_the_note() {
 fn remove_if_unchanged_keeps_a_newer_file() {
     let base = tempfile::tempdir().unwrap();
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -523,6 +528,7 @@ fn remove_if_unchanged_keeps_a_newer_file() {
     let (_, bytes) = seed_store::read_seed(base.path(), "s1").unwrap();
     // A later write lands before the removal is attempted.
     let mut newer = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -815,6 +821,7 @@ fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() 
     );
     // The local file holds a carried task; the window starts a second one.
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -986,6 +993,7 @@ fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1053,6 +1061,7 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1292,6 +1301,7 @@ fn hook_snap_cleared_note_writes_the_clearing_event() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: Some(900),
+        ended: Vec::new(),
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
     let res = wake::run_snap_with_seed(
@@ -1440,6 +1450,7 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
     )
     .unwrap();
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1518,6 +1529,7 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap one", "snap two"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1563,6 +1575,7 @@ fn hook_sleep_hands_everything_over_in_its_one_sleep_whatever_the_snaps_role() {
     // role is still held), beside the seed, which is no longer a role's to gate.
     f.snap("ops", "s1", &["ops snap work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1605,6 +1618,7 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
     // differs from the bytes read, so if the thread wrote the file it would survive the
     // compare-before-remove -- it must not write (§13.8).
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1653,6 +1667,7 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
     // A role-less session with a local file: #41 hands its seed item over in its own
     // sleep, role `(none)`, and the local file is still removed (§13.8).
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1736,6 +1751,7 @@ fn alias_remove_refuses_to_separate_a_sessions_seed_from_its_snap() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["A"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2392,6 +2408,7 @@ fn symlinked_seeds_directory_is_refused_by_read_seed_and_remove_if_unchanged() {
         .to_os_string();
     let target = elsewhere.path().join(name);
     let seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2493,6 +2510,7 @@ fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2536,6 +2554,7 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2609,6 +2628,7 @@ fn hook_sleep_join_timeout_hands_over_the_stored_seed_and_releases() {
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap only work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2679,6 +2699,7 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     f.claim("dev", "s-timeout");
     f.snap("dev", "s-timeout", &["snap work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2723,6 +2744,7 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2756,6 +2778,7 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         None,
     );
     let mut resumed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2838,6 +2861,7 @@ fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
     let f = Fixture::new();
     f.claim("dev", "s1");
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -2879,6 +2903,7 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
     f.claim("dev", "s1");
     f.snap("dev", "s1", &["snap work"]);
     let mut prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -4392,17 +4417,55 @@ fn an_earlier_background_item_stays_until_the_transcript_shows_it_ended() {
     end_session(&f, "s-worker");
     assert_eq!(open_texts(&f), ["background t1: long build"]);
     let transcript = f.seed_base.join("transcript.jsonl");
+    fs::write(&transcript, task_end_line("t1")).unwrap();
+    end_with(&f, &f.ledger, "s-worker", Some(&transcript));
+    assert!(open_texts(&f).is_empty(), "{:?}", open_texts(&f));
+}
+
+fn task_end_line(id: &str) -> String {
     let line = json!({
         "type": "user", "isMeta": false,
-        "message": {"role": "user", "content":
-            "<task-notification>\n<task-id>t1</task-id>\n<output-file>/tmp/o</output-file>\n<status>completed</status>\n<summary>Background task ended</summary>\n</task-notification>"},
+        "message": {"role": "user", "content": format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n<output-file>/tmp/o</output-file>\n<status>completed</status>\n<summary>Background task ended</summary>\n</task-notification>")},
         "origin": {"kind": "task-notification", "producer": "session-task"},
         "promptSource": "system", "turnOrigin": "task-notification",
         "timestamp": "2026-12-28T00:00:00.000Z",
     });
-    fs::write(&transcript, format!("{line}\n")).unwrap();
-    end_with(&f, &f.ledger, "s-worker", Some(&transcript));
-    assert!(open_texts(&f).is_empty(), "{:?}", open_texts(&f));
+    format!("{line}\n")
+}
+
+/// A task handed over, then seen to end by a compaction, is not handed over again once its end
+/// has left the transcript window; one nobody saw end still is (#43).
+#[test]
+fn a_task_seen_to_end_at_a_compaction_is_not_handed_over_again() {
+    let f = Fixture::new();
+    let items = vec![
+        bg_item("t1", "background t1: long build"),
+        bg_item("t2", "background t2: soak test"),
+    ];
+    write_local_seed(&f, "s-worker", None, items);
+    end_session(&f, "s-worker");
+    assert_eq!(open_texts(&f).len(), 2);
+    // Resumed: t1 ends, and a compaction reads that.
+    let transcript = f.seed_base.join("transcript.jsonl");
+    fs::write(&transcript, task_end_line("t1")).unwrap();
+    wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-worker",
+        "claude-code",
+        &f.opts(Some(transcript.clone()), Some("auto")),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    // The end is out of the window for this end and every later one.
+    fs::write(&transcript, "").unwrap();
+    for _ in 0..2 {
+        end_with(&f, &f.ledger, "s-worker", Some(&transcript));
+        assert_eq!(open_texts(&f), ["background t2: soak test"]);
+    }
 }
 
 /// A note the session took back itself is still its own to hand over.

@@ -495,8 +495,6 @@ enum SeedMsg {
         bytes: Vec<u8>,
         gave_up: bool,
         no_transcript: bool,
-        /// Background task ids the window saw end.
-        finished: Vec<String>,
     },
     Window {
         window: crate::snap_seed::Window,
@@ -685,7 +683,6 @@ fn spawn_seed(
                     bytes,
                     gave_up: read.gave_up,
                     no_transcript: read.no_transcript,
-                    finished: window.bg_ends.keys().cloned().collect(),
                 }
             }
             None => SeedMsg::Window {
@@ -818,8 +815,6 @@ struct SeedFinal {
     prev_items: usize,
     /// The local bytes the thread read, when it read a local file (hook-sleep removes them).
     expected_bytes: Option<Vec<u8>>,
-    /// Background task ids the transcript window saw end.
-    finished: Vec<String>,
 }
 
 fn finalize_seed(
@@ -838,9 +833,7 @@ fn finalize_seed(
             bytes,
             gave_up,
             no_transcript,
-            finished,
         }) => SeedFinal {
-            finished,
             counts: counts_from_parts(
                 &counts,
                 dropped_size,
@@ -878,7 +871,6 @@ fn finalize_seed(
                 seed,
                 prev_items,
                 expected_bytes: None,
-                finished: window.bg_ends.keys().cloned().collect(),
             }
         }
         None => {
@@ -895,7 +887,6 @@ fn finalize_seed(
                 seed: crate::snap_seed::Seed::default(),
                 prev_items: 0,
                 expected_bytes: None,
-                finished: Vec::new(),
             }
         }
     }
@@ -2723,10 +2714,16 @@ fn run_sleep_core(
     .map(|item| item.text)
     .collect();
     if let Some(f) = &seed_final {
+        // What this window saw end and what earlier ones did (#43).
+        let known: &[String] = if f.timed_out {
+            local_now.as_ref().map_or(&[], |seed| &seed.ended)
+        } else {
+            &f.seed.ended
+        };
         let ended = |text: &str| {
             text.strip_prefix("background ")
                 .and_then(|rest| rest.split([':', ' ']).next())
-                .is_some_and(|id| f.finished.iter().any(|done| done == id))
+                .is_some_and(|id| known.iter().any(|done| done == id))
         };
         // The database may hold a task the local file never got; a wake-up died with its epoch.
         let stored = db_seed(&handoffs, &session).unwrap_or_default().items;

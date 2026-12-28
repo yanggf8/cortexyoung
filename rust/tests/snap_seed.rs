@@ -878,6 +878,7 @@ fn a_start_without_its_result_line_opens_nothing() {
 #[test]
 fn a_prev_item_whose_start_is_outside_the_window_is_kept_until_its_end() {
     let prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1077,6 +1078,7 @@ fn stop_true_cancels_the_wakeup() {
     assert_eq!(counts.seeded, 0);
     // A stop in the window also clears a wake-up the previous seed carried.
     let prev = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1327,6 +1329,7 @@ fn the_db_form_carries_no_path_and_keeps_fire_at() {
 #[test]
 fn cap_bytes_drops_the_oldest_items_until_it_fits() {
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1374,6 +1377,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
         zoneout_output_mtime_ns: None,
     };
     let two_newest = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1382,6 +1386,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
     };
     let fits_two = serde_json::to_vec(&two_newest).unwrap().len();
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1392,6 +1397,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
     assert_eq!(seed.items, two_newest.items);
     assert_eq!(serde_json::to_vec(&seed).unwrap().len(), fits_two);
     let mut seed = Seed {
+        ended: Vec::new(),
         note: None,
         zoned_out_at_ns: None,
         transcript_path: None,
@@ -1472,6 +1478,7 @@ fn apply_keeps_the_note_its_clear_stamp_and_the_capture_fields() {
         zoned_out_at_ns: Some(111),
         transcript_path: Some("/tmp/t.jsonl".into()),
         note_cleared_at_ns: None,
+        ended: Vec::new(),
     };
     let (seed, _) = apply(&prev, &Window::default(), NOW);
     assert_eq!(seed.note, prev.note);
@@ -1486,6 +1493,7 @@ fn apply_keeps_the_note_its_clear_stamp_and_the_capture_fields() {
         zoned_out_at_ns: Some(111),
         transcript_path: Some("/tmp/t.jsonl".into()),
         note_cleared_at_ns: Some(222),
+        ended: Vec::new(),
     };
     let (seed, _) = apply(&prev, &Window::default(), NOW);
     assert_eq!(seed.note, None);
@@ -1628,4 +1636,28 @@ fn scan_and_apply_over_4_and_16_mib() {
             apply_elapsed.as_millis()
         );
     }
+}
+
+/// The remembered ended ids are bounded, keep the newest, and yield to a task the window shows
+/// running again (#43).
+#[test]
+fn remembered_ends_are_bounded_and_yield_to_a_running_task() {
+    let prev = Seed {
+        ended: (0..cort::snap_seed::MAX_ENDED)
+            .map(|n| format!("old{n}"))
+            .collect(),
+        ..Seed::default()
+    };
+    let mut window = Window::default();
+    window.bg_ends.insert("new".into(), "completed".into());
+    let (seed, _) = apply(&prev, &window, 0);
+    assert_eq!(seed.ended.len(), cort::snap_seed::MAX_ENDED);
+    assert_eq!(seed.ended.first().map(String::as_str), Some("old1"));
+    assert_eq!(seed.ended.last().map(String::as_str), Some("new"));
+    let mut again = Window::default();
+    again.bg_starts.insert("new".into(), Default::default());
+    again.bg_open_order.push("new".into());
+    let (seed, _) = apply(&seed, &again, 0);
+    assert!(!seed.ended.contains(&"new".to_string()));
+    assert_eq!(seed.items.len(), 1);
 }

@@ -229,6 +229,7 @@ fn old_note() -> Note {
 
 fn local_seed(items: Vec<SeedItem>, note: Option<Note>) -> Seed {
     Seed {
+        ended: Vec::new(),
         items,
         note,
         zoned_out_at_ns: Some(123),
