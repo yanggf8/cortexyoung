@@ -56,6 +56,9 @@ struct World {
     claudecat: PathBuf,
     ledger: Ledger,
     inner: Arc<SqliteTransport>,
+    /// When this world was made, in seconds: the `fetched_at` of a fresh claudecat cache. Never read
+    /// the clock for it after `inputs()`: a second later the cache is from the future and refused.
+    started_s: i64,
 }
 
 impl World {
@@ -87,6 +90,7 @@ impl World {
         // Provisions the roles table once.
         cort::role_store::who_with(&repo_a, &ledger).unwrap();
         World {
+            started_s: (now_ns() / 1_000_000_000) as i64,
             data: base.join("data"),
             claudecat: base.join("claudecat"),
             _temp: temp,
@@ -542,10 +546,6 @@ fn an_unconfigured_database_leaves_local_candidates_marked_unchecked() {
 
 // ---- #30: ~/ expansion, window rules, auto-read --------------------------------
 
-fn now_s() -> i64 {
-    (now_ns() / 1_000_000_000) as i64
-}
-
 fn claudecat_bases<'a>(r: &'a project_candidates::Resolution, project: &str) -> Vec<&'a str> {
     r.candidates
         .iter()
@@ -564,7 +564,7 @@ fn claudecat_bases<'a>(r: &'a project_candidates::Resolution, project: &str) -> 
 fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
     let w = World::new();
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some("codex"), "~/alpha")],
     );
     let mut inputs = w.inputs();
@@ -588,7 +588,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
     inputs.home = w.repo_a.clone();
     inputs.tmux_target = Some("bsrthink:codex".into());
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some("codex"), "~")],
     );
     let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
@@ -600,7 +600,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
     inputs.home = PathBuf::new();
     inputs.tmux_target = Some("bsrthink:codex".into());
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some("codex"), "~/alpha")],
     );
     let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
@@ -615,7 +615,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
 fn a_null_window_row_matches_the_same_tmux_session_as_claudecat_session() {
     let w = World::new();
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", None, &w.repo_a.to_string_lossy())],
     );
     let mut inputs = w.inputs();
@@ -642,7 +642,7 @@ fn a_null_window_row_matches_the_same_tmux_session_as_claudecat_session() {
 
     // An empty-string window cell is unspecified too.
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some(""), &w.repo_a.to_string_lossy())],
     );
     let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
@@ -657,7 +657,7 @@ fn a_null_window_row_matches_the_same_tmux_session_as_claudecat_session() {
 fn an_exact_window_match_wins_over_an_unspecified_row_for_the_same_session() {
     let w = World::new();
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![
             w.fleet_row("s", "codex", &w.repo_a),
             w.fleet_row_dir("s", None, &w.repo_b.to_string_lossy()),
@@ -682,7 +682,7 @@ fn an_exact_window_match_wins_over_an_unspecified_row_for_the_same_session() {
 #[test]
 fn a_named_window_is_never_a_wildcard_for_another_window() {
     let w = World::new();
-    w.write_claudecat(now_s(), vec![w.fleet_row("s", "other", &w.repo_a)]);
+    w.write_claudecat(w.started_s, vec![w.fleet_row("s", "other", &w.repo_a)]);
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("s:codex".into());
     let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
@@ -698,7 +698,7 @@ fn a_named_window_is_never_a_wildcard_for_another_window() {
 fn two_unspecified_rows_for_one_session_naming_two_projects_trust_neither() {
     let w = World::new();
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![
             w.fleet_row_dir("s", None, &w.repo_a.to_string_lossy()),
             w.fleet_row_dir("s", None, &w.repo_b.to_string_lossy()),
@@ -719,7 +719,7 @@ fn the_issue_row_shape_bsrthink_null_window_tilde_dir_auto_reads_at_a_bare_direc
     let w = World::new();
     let portal = make_repo(&w.base.join("c"), "agent-portal-tpm");
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", None, "~/c/agent-portal-tpm")],
     );
     let mut inputs = w.inputs();
@@ -757,7 +757,7 @@ fn the_issue_row_shape_bsrthink_null_window_tilde_dir_auto_reads_at_a_bare_direc
 fn an_explicit_claim_at_a_bare_directory_stays_read_only_through_the_auto_read() {
     let w = World::new();
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("bsrthink", None, &w.repo_a.to_string_lossy())],
     );
     let mut inputs = w.inputs();
@@ -795,7 +795,7 @@ fn a_registry_and_claudecat_disagreement_stays_a_conflict_refusal_and_writes_not
     let w = World::new();
     project_candidates::record_session_project(&w.data, "sess-1", &w.project_a(), &w.repo_a);
     w.write_claudecat(
-        now_s(),
+        w.started_s,
         vec![w.fleet_row_dir("s", None, &w.repo_b.to_string_lossy())],
     );
     let mut inputs = w.inputs();
