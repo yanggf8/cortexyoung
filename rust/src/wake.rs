@@ -3187,6 +3187,9 @@ struct Related {
     outcome: &'static str,
 }
 
+/// A marker whose sleep was sent, with the seed file's bytes as they were read for it.
+type SentMarker = (handoff::EndedMarker, Option<Vec<u8>>);
+
 /// One re-send's insert, or `None` when the event is not one every reader accepts: a damaged
 /// marker must never put a row in the shared database that fails the project's whole read.
 fn resend_stmt(project: &str, marker: &handoff::EndedMarker, event: &HandoffEvent) -> Option<Stmt> {
@@ -3213,11 +3216,7 @@ fn resend_stmt(project: &str, marker: &handoff::EndedMarker, event: &HandoffEven
 /// seed stays live), and its seed file is kept. Snap items are never in the re-sent sleep:
 /// they are already in the database, and the event's `handover: "local"` makes the fold keep
 /// them open beside it.
-fn ended_resends(
-    base: &Path,
-    project: &str,
-    session: &str,
-) -> (Vec<Stmt>, Vec<(handoff::EndedMarker, Option<Vec<u8>>)>) {
+fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<SentMarker>) {
     let mut stmts = Vec::new();
     let mut sent = Vec::new();
     let now = crate::remind_store::now_ns().unwrap_or(0);
