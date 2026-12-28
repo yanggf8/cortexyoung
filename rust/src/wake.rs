@@ -16,7 +16,7 @@
 //! (`HookEvent::timeout_secs`, 15 s) holds both with room to spare. `hook-snap` and `hook-sleep`
 //! run under a 4 s network deadline (`HOOK_END_DEADLINE`) inside their 5 s hook limit.
 
-use crate::handoff::{self, Adoption, EventKind, HandoffEvent, HandoffItem, SnapBrief};
+use crate::handoff::{self, EventKind, HandoffEvent, HandoffItem, ProjectAdoption, SnapBrief};
 use crate::handoff_store;
 use crate::memory::Haystack;
 use crate::memory_store::{
@@ -138,7 +138,7 @@ pub const WAKE_OUTCOMES: [&str; 9] = [
 pub const SNAP_OUTCOMES: [&str; 11] = [
     "snapped",
     "noop",
-    "no_role",
+    "headless",
     "watchdog",
     "not_configured",
     "no_project",
@@ -150,11 +150,12 @@ pub const SNAP_OUTCOMES: [&str; 11] = [
 ];
 
 /// The closed `hook` vocabulary of a `hook-sleep` usage row.
-pub const SLEEP_OUTCOMES: [&str; 12] = [
+pub const SLEEP_OUTCOMES: [&str; 13] = [
     "slept",
     "released",
     "partial",
     "noop",
+    "headless",
     "watchdog",
     "not_configured",
     "no_project",
@@ -1305,6 +1306,9 @@ pub fn run(
     );
     let (trust, trust_invalid) = load_trust();
     let mut seen = None;
+    // #41 B: this session's place, read at the same edge that read the headless env --
+    // the tmux lookup inside it keeps its own bound, and no tmux means no seat.
+    let place = handoff_store::detect_place();
     match wake(
         &ledger,
         &effective_root,
@@ -1328,6 +1332,7 @@ pub fn run(
         transcript_path,
         false,
         headless,
+        Some(&place),
         resolved_project.as_ref(),
         &mut seen,
     ) {
@@ -1399,6 +1404,7 @@ pub fn run_with_trust(
         None,
         None,
         skipped_sides(),
+        None,
     )
 }
 
@@ -1435,6 +1441,7 @@ pub fn run_with_seed(
         None,
         Some(seed_base.to_path_buf()),
         sides,
+        None,
     )
 }
 
@@ -1470,6 +1477,79 @@ pub fn run_with_seed_harness(
         None,
         Some(seed_base.to_path_buf()),
         sides,
+        None,
+    )
+}
+
+/// [`run_with_seed`] naming the reader's place (#41 B: the same seat and pane is what
+/// reads an un-slept session as ended) -- the seam the seat tests inject through, so no
+/// test depends on the machine's tmux.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_seed_place(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    seed_base: &Path,
+    sides: crate::zonein::SideReads,
+    place: &handoff::Place,
+) -> WakeResult {
+    run_with_options(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        None,
+        &Trust::empty(),
+        probe::PER_PROBE,
+        probe::TOTAL,
+        None,
+        Some(seed_base.to_path_buf()),
+        sides,
+        Some(place),
+    )
+}
+
+/// [`run_with_trust`] naming the reader's place (#41 B) -- the seam the same-place tests
+/// that also need a trust list use.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn run_with_trust_place(
+    ledger: &Ledger,
+    root: &Path,
+    session: &str,
+    source: Source,
+    model: Option<&str>,
+    explicit: Option<&str>,
+    no_claim: Option<&'static str>,
+    trust: &Trust,
+    per_probe: Duration,
+    total: Duration,
+    place: &handoff::Place,
+) -> WakeResult {
+    run_with_options(
+        ledger,
+        root,
+        session,
+        source,
+        model,
+        explicit,
+        no_claim,
+        None,
+        trust,
+        per_probe,
+        total,
+        None,
+        None,
+        skipped_sides(),
+        Some(place),
     )
 }
 
@@ -1501,6 +1581,7 @@ pub fn run_with_harness(
         None,
         None,
         skipped_sides(),
+        None,
     )
 }
 
@@ -1522,6 +1603,7 @@ fn run_with_options(
     watchdog: Option<(Instant, Duration)>,
     seed_base: Option<PathBuf>,
     sides: crate::zonein::SideReads,
+    place: Option<&handoff::Place>,
 ) -> WakeResult {
     let mut seen = None;
     match wake(
@@ -1545,6 +1627,7 @@ fn run_with_options(
         None,
         false,
         false,
+        place,
         None,
         &mut seen,
     ) {
@@ -1595,6 +1678,7 @@ pub fn run_with_watchdog(
         None,
         false,
         false,
+        None,
         None,
         &mut None,
     ) {
@@ -1665,6 +1749,14 @@ pub fn run_cli(
         Some((resolved_root, resolved)) => (resolved_root.as_path(), Some(resolved)),
         None => (root, None),
     };
+    // The edge reads the environment once: a dispatched run never shows or spends the ask.
+    let headless = crate::afk_local::is_headless(
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+        std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
+    );
+    // #41 B: the hand-run brief knows its own place too, so a same-place crashed session
+    // reads as ended here as well.
+    let cli_place = handoff_store::detect_place();
     match run_cli_inner_resolved(
         &ledger,
         effective_root,
@@ -1681,11 +1773,8 @@ pub fn run_cli(
         crate::zonein::SideReads::Live,
         None,
         false,
-        // The edge reads the environment once: a dispatched run never shows or spends the ask.
-        crate::afk_local::is_headless(
-            std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
-            std::env::var("CORT_WAKE_CLAIM").ok().as_deref(),
-        ),
+        headless,
+        Some(&cli_place),
         resolved_project,
     ) {
         Err(error) if resolved_project.is_none() && is_no_project(root, &error) => {
@@ -1755,6 +1844,7 @@ pub fn run_cli_with_candidates_role(
         None,
         false,
         false,
+        None,
         resolved_project,
     ) {
         Err(error) if resolved_project.is_none() && is_no_project(root, &error) => Err(
@@ -1934,6 +2024,7 @@ fn run_cli_inner(
         zonein_only,
         headless,
         None,
+        None,
     )
 }
 
@@ -1954,6 +2045,7 @@ fn run_cli_inner_resolved(
     transcript_path: Option<&str>,
     zonein_only: bool,
     headless: bool,
+    place: Option<&handoff::Place>,
     resolved_project: Option<&crate::project_candidates::ResolvedProject>,
 ) -> Result<CliWake, LedgerError> {
     if let Some(role) = role {
@@ -1986,6 +2078,7 @@ fn run_cli_inner_resolved(
         transcript_path,
         zonein_only,
         headless,
+        place,
         resolved_project,
         &mut None,
     )
@@ -2073,11 +2166,13 @@ pub(crate) fn write_end_pipeline(
     Ok((landed, first_err))
 }
 
-/// `cort hook-snap`: write a zero-item snap for each role this session holds when it has active
-/// snap items to carry forward, and a `seed` event beside it when the session holds a role
-/// (only then -- a role-less session writes nothing to the database). The seed thread starts
-/// before any network call and every return path joins it (§13.7). The stdout summary text is
-/// built by the caller after this returns (#21 §3.1); exit 0.
+/// `cort hook-snap`: write one zero-item snap for the session when it has active snap items
+/// to carry forward, and one `seed` event beside it -- whatever the session's role, the held
+/// role `pick_held_role` would choose, else `(none)` (#41: a role-less session writes both
+/// too). A dispatched run (`headless`) writes neither: its seed stays in the local file only.
+/// The seed thread starts before any network call and every return path joins it (§13.7). The
+/// stdout summary text is built by the caller after this returns (#21 §3.1); exit 0.
+#[allow(clippy::too_many_arguments)]
 pub fn run_snap(
     root: &Path,
     session: Option<&str>,
@@ -2085,6 +2180,8 @@ pub fn run_snap(
     started: Instant,
     transcript_path: Option<&str>,
     trigger: Option<&str>,
+    headless: bool,
+    place: &handoff::Place,
 ) -> HookEndResult {
     let Some(session) = session else {
         return hook_end("no_session_id");
@@ -2138,6 +2235,8 @@ pub fn run_snap(
         &session,
         harness,
         Some((&rx, &opts, started)),
+        headless,
+        place,
     ) {
         Ok(result) => result,
         Err(error) => {
@@ -2158,13 +2257,16 @@ pub fn run_snap_with(
     root: &Path,
     session: &str,
     harness: &str,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    run_snap_core(ledger, root, session, harness, None)
+    run_snap_core(ledger, root, session, harness, None, headless, place)
 }
 
 /// [`run_snap_with`] with the seed thread (test seam): `started` is the process start the
 /// thread's bounds measure from. A read failure before the join returns its error; the caller
 /// (the real hook) settles the thread on that path.
+#[allow(clippy::too_many_arguments)]
 pub fn run_snap_with_seed(
     ledger: &Ledger,
     root: &Path,
@@ -2172,9 +2274,19 @@ pub fn run_snap_with_seed(
     harness: &str,
     opts: &SeedOpts,
     started: Instant,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let rx = spawn_seed(session, opts, started, true);
-    run_snap_core(ledger, root, session, harness, Some((&rx, opts, started)))
+    run_snap_core(
+        ledger,
+        root,
+        session,
+        harness,
+        Some((&rx, opts, started)),
+        headless,
+        place,
+    )
 }
 
 fn run_snap_core(
@@ -2183,6 +2295,8 @@ fn run_snap_core(
     session: &str,
     harness: &str,
     seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
@@ -2203,12 +2317,6 @@ fn run_snap_core(
     let now = crate::remind_store::now_ns()?;
     let cast = role::fold(role_events, now);
     let handoffs = handoff::fold(handoff_events, now);
-    let mut roles: Vec<String> = cast
-        .held_by(&session)
-        .into_iter()
-        .map(|l| l.role.clone())
-        .collect();
-    roles.sort();
 
     // Join the seed thread on every path from here (§13.7), and finalize the seed against the
     // db seed -- used as the previous seed only when the local file was missing.
@@ -2233,19 +2341,24 @@ fn run_snap_core(
     // they stay `Err` as before.
     let joined = seed_ctx.is_some();
 
-    if roles.is_empty() {
-        // A role-less session writes nothing to the database; its seed lives only locally
-        // (already written by the thread, or by finalize when the file was missing).
-        return Ok(end("no_role"));
+    if headless {
+        // A dispatched run writes nothing to the shared database (#41 §4): the local seed
+        // file was written above (by the thread, or by the finalize when the file was
+        // missing), and nothing else is due.
+        return Ok(end("headless"));
     }
+    // #41: one role, one snap, one seed -- the hook never writes one event per held role.
+    // The held role `pick_held_role` would choose, else `(none)`.
+    let role = handoff_store::held_role_or_none(&cast, &session);
     // Do not write an empty snap at compaction when there is nothing to carry forward.
     let snap_due =
         !handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty());
-    // The seed event: written when the session holds a role and the seed is non-empty, or when
-    // the previous seed had items and none remain (an empty seed clears them, §3.1) -- or,
-    // additionally, when the resolved note differs from the database seed's note (#21 §2.2:
-    // a note-only session still publishes its note, and an explicit clear still clears the
-    // database's). The note is resolved field-wise against the local seed `apply` produced:
+    // The seed event: written when the seed is non-empty, or when the previous seed had
+    // items and none remain (an empty seed clears them, §3.1) -- or, additionally, when the
+    // resolved note differs from the database seed's note (#21 §2.2: a note-only session
+    // still publishes its note, and an explicit clear still clears the database's). A
+    // role-less session writes it too (#41): the note and the seed are the handover,
+    // whatever the role. The note is resolved field-wise against the local seed `apply` produced:
     // a local file that merely lacks a note resolves to the database note, so it never
     // clears it and any event written carries that note.
     let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
@@ -2260,21 +2373,20 @@ fn run_snap_core(
     }
     let mut snap_events = Vec::new();
     if snap_due {
-        for role in &roles {
-            match handoff_store::build_session_event(
-                EventKind::Snap,
-                role,
-                &session,
-                Vec::new(),
-                Some(harness.to_string()),
-            ) {
-                Ok(event) => snap_events.push(event),
-                Err(error) => {
-                    return if joined {
-                        Ok(end(failure_outcome(&error)))
-                    } else {
-                        Err(error)
-                    }
+        match handoff_store::build_session_event(
+            EventKind::Snap,
+            &role,
+            &session,
+            Vec::new(),
+            Some(harness.to_string()),
+            place,
+        ) {
+            Ok(event) => snap_events.push(event),
+            Err(error) => {
+                return if joined {
+                    Ok(end(failure_outcome(&error)))
+                } else {
+                    Err(error)
                 }
             }
         }
@@ -2285,16 +2397,19 @@ fn run_snap_core(
         // file re-publishes the database note, and a cleared note publishes its absence.
         let mut seed = seed_final.expect("seed_due implies a seed").seed.clone();
         seed.note = resolved_note.clone();
-        for role in &roles {
-            match handoff_store::build_seed_event(role, &session, &seed, Some(harness.to_string()))
-            {
-                Ok(event) => seed_events.push(event),
-                Err(error) => {
-                    return if joined {
-                        Ok(end(failure_outcome(&error)))
-                    } else {
-                        Err(error)
-                    }
+        match handoff_store::build_seed_event(
+            &role,
+            &session,
+            &seed,
+            Some(harness.to_string()),
+            place,
+        ) {
+            Ok(event) => seed_events.push(event),
+            Err(error) => {
+                return if joined {
+                    Ok(end(failure_outcome(&error)))
+                } else {
+                    Err(error)
                 }
             }
         }
@@ -2339,6 +2454,7 @@ fn run_snap_core(
 /// with the network read and never writes the local file; on every path the file is removed
 /// only when its bytes are still those read (§13.8). The sleep and release are never delayed
 /// or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
+#[allow(clippy::too_many_arguments)]
 pub fn run_sleep(
     root: &Path,
     session: Option<&str>,
@@ -2346,6 +2462,8 @@ pub fn run_sleep(
     harness: &str,
     started: Instant,
     transcript_path: Option<&str>,
+    headless: bool,
+    place: &handoff::Place,
 ) -> HookEndResult {
     let Some(session) = session else {
         return hook_end("no_session_id");
@@ -2361,18 +2479,22 @@ pub fn run_sleep(
         base_dir: crate::data_dir::data_dir(),
     };
     let rx = spawn_seed(&session, &opts, started, false);
-    let settle = |outcome: &'static str| HookEndResult {
+    // #41 A: a failure never removes a non-headless session's local file -- with the ended
+    // marker it is what the next wake re-sends, and without one a resume still finds it.
+    // Only a machine with no database or a directory with no project has nowhere to send it.
+    let settle_with = |outcome: &'static str, remove: bool| HookEndResult {
         outcome,
-        seed: Some(settle_seed_error(&rx, started, &opts, &session, true)),
+        seed: Some(settle_seed_error(&rx, started, &opts, &session, remove)),
     };
+    let settle = |outcome: &'static str| settle_with(outcome, headless);
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
-        Ok(None) => return settle("not_configured"),
+        Ok(None) => return settle_with("not_configured", true),
         Err(_) => return settle("failed"),
     };
     match crate::memory_store::session_project_ids(root) {
         Ok(_) => {}
-        Err(SessionProjectError::NoProject) => return settle("no_project"),
+        Err(SessionProjectError::NoProject) => return settle_with("no_project", true),
         Err(SessionProjectError::Failed(_)) => return settle("failed"),
     }
     let ledger = match Ledger::with_transport(
@@ -2396,6 +2518,8 @@ pub fn run_sleep(
         model,
         harness,
         Some((&rx, &opts, started)),
+        headless,
+        place,
     ) {
         Ok(result) => result,
         Err(error) => {
@@ -2409,19 +2533,22 @@ pub fn run_sleep(
 }
 
 /// [`run_sleep`] against a given ledger without the seed thread (test seam: the pre-seed
-/// behaviour, unchanged).
+/// behaviour, unchanged -- no local seed file, so no ended marker either).
 pub fn run_sleep_with(
     ledger: &Ledger,
     root: &Path,
     session: &str,
     model: Option<&str>,
     harness: &str,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    run_sleep_core(ledger, root, session, model, harness, None)
+    run_sleep_core(ledger, root, session, model, harness, None, headless, place)
 }
 
 /// [`run_sleep_with`] with the seed thread (test seam): the thread never writes the local
 /// file, and the file is removed on every path when its bytes are unchanged (§13.8).
+#[allow(clippy::too_many_arguments)]
 pub fn run_sleep_with_seed(
     ledger: &Ledger,
     root: &Path,
@@ -2430,6 +2557,8 @@ pub fn run_sleep_with_seed(
     harness: &str,
     opts: &SeedOpts,
     started: Instant,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let rx = spawn_seed(session, opts, started, false);
     run_sleep_core(
@@ -2439,9 +2568,12 @@ pub fn run_sleep_with_seed(
         model,
         harness,
         Some((&rx, opts, started)),
+        headless,
+        place,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sleep_core(
     ledger: &Ledger,
     root: &Path,
@@ -2449,9 +2581,41 @@ fn run_sleep_core(
     _model: Option<&str>,
     harness: &str,
     seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
+    headless: bool,
+    place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
+    // #41 A: a non-headless hook-sleep prepares the sleep's id and `recorded_at` and writes
+    // the ended marker under them, both before any network call -- the seed-less seams write
+    // no local files at all, so they keep the plain per-write id. The marker is written from
+    // the seed context's own base directory (the real hook's data dir).
+    let marker_base = seed_ctx.as_ref().map(|(_, opts, _)| opts.base_dir.clone());
+    let prepared: Option<(String, String)> = if headless || marker_base.is_none() {
+        None
+    } else {
+        handoff_store::prepare_sleep_event(&session, Some(harness.to_string())).ok()
+    };
+    let marker: Option<handoff::EndedMarker> = match (&prepared, &marker_base) {
+        (Some((event_id, recorded_at)), Some(base)) => {
+            let marker = handoff::EndedMarker {
+                session: session.clone(),
+                project: project.clone(),
+                role: handoff::NO_ROLE.to_string(),
+                seat: place.seat.clone(),
+                pane: place.pane.clone(),
+                ended_at_ns: recorded_at.parse::<i64>().unwrap_or(0),
+                harness: Some(harness.to_string()),
+                event_id: event_id.clone(),
+            };
+            if crate::seed_store::write_ended_marker(base, &marker).is_ok() {
+                Some(marker)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let stmts = [
         role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
@@ -2506,81 +2670,110 @@ fn run_sleep_core(
     // become an outcome carrying the joined counts (and the one compare-and-remove below),
     // never an `Err` the caller would settle on.
     let joined = seed_ctx.is_some();
-    // A session that already slept and then resumed under the same id hands its seed over
-    // again on this SessionEnd, as a new sleep -- minus any item whose text is already in
-    // that session's latest sleep, so what was handed over before is not duplicated. (Its
-    // snap behaviour is unchanged: no snap items are resurrected below.) A join timeout
-    // finalizes to an empty seed, so this is empty then too.
-    let latest_sleep_texts: Vec<&str> = if already_slept {
-        let latest = handoffs
+    // #41 §4: a dispatched run writes no handoff row and no marker (none was written above);
+    // it still releases every lease it holds and still removes the local seed file, as before.
+    if headless {
+        let mut release_events = Vec::with_capacity(held_roles.len());
+        for role in &held_roles {
+            match role_store::build_release_event(
+                role,
+                &session,
+                "sleep",
+                Some(harness.to_string()),
+            ) {
+                Ok(event) => release_events.push(event),
+                Err(error) => {
+                    remove_seed_file();
+                    return if joined {
+                        Ok(HookEndResult {
+                            outcome: failure_outcome(&error),
+                            seed: seed_counts,
+                        })
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+        }
+        let ops: Vec<EndWrite<'_>> = release_events.iter().map(EndWrite::Role).collect();
+        if !ops.is_empty() {
+            // Best effort: the releases' own outcome words are the hooks' vocabulary, not
+            // this one's -- the row says `headless` whatever landed.
+            let _ = write_end_pipeline(ledger, &project, &component, &ops);
+        }
+        remove_seed_file();
+        return Ok(HookEndResult {
+            outcome: "headless",
+            seed: seed_counts,
+        });
+    }
+    // The note is handed over too (#21 §2.3), resolved field-wise against the database
+    // seed's. A join timeout says nothing about the local file, so it is read here: a
+    // clear or a newer local note must not lose to the database copy. #41 D changed the
+    // texts: `next`, `promised` and `waiting`, `doing` only when the note has nothing else.
+    let resolved_note: Option<crate::snap_seed::Note> =
+        seed_ctx
+            .zip(seed_final.as_ref())
+            .and_then(|((_, opts, _), f)| {
+                let reread = f
+                    .timed_out
+                    .then(|| crate::seed_store::read_seed(&opts.base_dir, &session))
+                    .flatten()
+                    .map(|(seed, _bytes)| seed);
+                let local = if f.timed_out {
+                    reread.as_ref()
+                } else {
+                    Some(&f.seed)
+                };
+                let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
+                crate::snap_seed::resolve_note(local, db_note.as_ref())
+            });
+    // What this session's earlier sleep handed over and nobody has settled. A resume that
+    // wrote no new note, or whose seed could not be read, hands the same texts over again:
+    // the new sleep supersedes the old copies, so leaving them out would lose them. Only an
+    // explicit `cort zoneout --clear` drops the note.
+    let still_open = |origin: &str| -> Vec<String> {
+        handoffs
             .items
             .iter()
-            .filter(|i| i.session == session && i.from_sleep)
-            .max_by(|a, b| {
-                a.recorded_at
-                    .parse::<i128>()
-                    .unwrap_or(0)
-                    .cmp(&b.recorded_at.parse::<i128>().unwrap_or(0))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        match latest {
-            Some(item) => {
-                let event = item
-                    .id
-                    .rsplit_once(':')
-                    .map_or(item.id.as_str(), |(e, _)| e);
-                handoffs
-                    .items
-                    .iter()
-                    .filter(|i| {
-                        i.session == session
-                            && i.from_sleep
-                            && i.id.rsplit_once(':').map_or(i.id.as_str(), |(e, _)| e) == event
-                    })
-                    .map(|i| i.text.as_str())
-                    .collect()
-            }
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
+            .filter(|i| {
+                i.session == session
+                    && i.from_sleep
+                    && i.origin.as_deref() == Some(origin)
+                    && i.state == handoff::ItemState::Open
+            })
+            .map(|i| i.text.clone())
+            .collect()
     };
-    let seed_items: Vec<crate::snap_seed::SeedItem> = seed_final
-        .as_ref()
-        .map(|f| {
-            f.seed
-                .items
-                .iter()
-                .filter(|item| !latest_sleep_texts.contains(&item.text.as_str()))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    // The note is handed over too (#21 §2.3), resolved field-wise against the database seed's.
-    // A join timeout says nothing about the local file, so it is read here: a clear or a newer
-    // local note must not lose to the database copy.
-    let note_texts: Vec<String> = seed_ctx
-        .zip(seed_final.as_ref())
-        .and_then(|((_, opts, _), f)| {
-            let reread = f
-                .timed_out
-                .then(|| crate::seed_store::read_seed(&opts.base_dir, &session))
-                .flatten()
-                .map(|(seed, _bytes)| seed);
-            let local = if f.timed_out {
-                reread.as_ref()
-            } else {
-                Some(&f.seed)
-            };
-            let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
-            crate::snap_seed::resolve_note(local, db_note.as_ref())
-        })
-        .map(|note| note.texts())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|text| !latest_sleep_texts.contains(&text.as_str()))
-        .collect();
-
+    let timed_out = seed_final.as_ref().is_some_and(|f| f.timed_out);
+    let note_cleared = seed_ctx.is_some_and(|(_, opts, _)| {
+        crate::seed_store::read_seed(&opts.base_dir, &session)
+            .is_some_and(|(seed, _)| seed.note.is_none() && seed.note_cleared_at_ns.is_some())
+    });
+    let note_texts: Vec<String> = match resolved_note {
+        Some(note) => note.handover_texts(),
+        None if note_cleared => Vec::new(),
+        None => still_open(handoff::ORIGIN_NOTE),
+    };
+    // #41 D: the seed's items are handed over whole -- the old "already in the latest
+    // sleep" filter is gone (a re-end would otherwise drop them; the newer sleep
+    // supersedes that sleep's `origin` items in the fold instead).
+    let seed_texts: Vec<String> = if timed_out {
+        still_open(handoff::ORIGIN_SEED)
+    } else {
+        seed_final
+            .as_ref()
+            .map(|f| f.seed.items.iter().map(|item| item.text.clone()).collect())
+            .unwrap_or_default()
+    };
+    // An `origin` item whose identical text this session already had adopted or dropped is
+    // left out, so the sleep cannot re-open it as `unhandled` (#41 D).
+    let adopted_or_dropped = |text: &str| {
+        handoffs
+            .items
+            .iter()
+            .any(|i| i.session == session && i.text == text && handoff::closed_for_handover(i))
+    };
     // Do not write an empty sleep for a session that never snapped (or has no items in its
     // current epoch): the release's `why: sleep` already marks a clean end.
     //
@@ -2614,6 +2807,7 @@ fn run_sleep_core(
                         until: item.until.clone(),
                         status: Some("unhandled".to_string()),
                         why: None,
+                        origin: None,
                     })
                     .collect(),
             ),
@@ -2623,74 +2817,112 @@ fn run_sleep_core(
         (None, Vec::new())
     };
 
-    // One sleep per role still held (§13.9): written when there are snap items, note texts or
-    // seed items, even with no snap at all. Note texts and seed items go only to held roles; one
-    // whose text is already listed is dropped (so the snap item keeps its probe/until). At most
-    // `MAX_ITEMS`: snap items first, then the note, then seed; the left-out count goes into the sleep's
-    // `why` and the usage row. The snap role's own sleep stands even when the role is no
-    // longer held (as before), with snap items only.
-    let mut sleep_roles: Vec<String> = held_roles.clone();
-    if let Some(role) = &snap_role {
-        if !sleep_roles.contains(role) {
-            sleep_roles.push(role.clone());
-        }
-    }
-    let mut sleep_events: Vec<HandoffEvent> = Vec::new();
-    for role in &sleep_roles {
-        let base: Vec<HandoffItem> = if snap_role.as_deref() == Some(role.as_str()) {
-            snap_items.clone()
-        } else {
-            Vec::new()
-        };
-        let held = held_roles.contains(role);
-        let mut items = base;
-        if held {
-            let handed = note_texts
+    // #41: one sleep per session, never one per held role. Its role: the snap's own when
+    // this sleep hands snap items over and that role is still held; else the held role
+    // `pick_held_role` would choose; else `(none)`. Its items: the snap items first (their
+    // own probe and `until`, marked `unhandled`), then the note's texts (`origin: note`)
+    // and the seed's items (`origin: seed`) -- handed over whatever the role, because a
+    // role-less session's note and seed are its handover too (#41) -- deduped by text (a
+    // text already among the snap items is dropped, so the snap item keeps its
+    // probe/until), capped at `MAX_ITEMS` with the left-out count in the sleep's `why`
+    // and the usage row.
+    let sleep_role = match &snap_role {
+        Some(role) if !snap_items.is_empty() && held_roles.contains(role) => role.clone(),
+        _ => handoff_store::held_role_or_none(&cast, &session),
+    };
+    let mut items: Vec<HandoffItem> = snap_items.clone();
+    let handed = note_texts
+        .iter()
+        .map(|text| (text.as_str(), handoff::ORIGIN_NOTE))
+        .chain(
+            seed_texts
                 .iter()
-                .chain(seed_items.iter().map(|item| &item.text));
-            for text in handed {
-                if items.iter().any(|item| item.text == *text) {
-                    continue;
-                }
-                items.push(HandoffItem {
-                    text: text.clone(),
-                    probe: None,
-                    until: None,
-                    status: Some("unhandled".to_string()),
-                    why: None,
-                });
-            }
-        }
-        if items.is_empty() {
+                .map(|text| (text.as_str(), handoff::ORIGIN_SEED)),
+        );
+    for (text, origin) in handed {
+        if adopted_or_dropped(text) || items.iter().any(|item| item.text == text) {
             continue;
         }
-        let mut left_out = 0usize;
-        if items.len() > handoff::MAX_ITEMS {
-            left_out = items.len() - handoff::MAX_ITEMS;
-            items.truncate(handoff::MAX_ITEMS);
-        }
-        if let Some(counts) = &mut seed_counts {
-            counts.seed_left_out += left_out;
-        }
-        let mut event = match handoff_store::build_session_event(
-            EventKind::Sleep,
-            role,
-            &session,
-            items,
-            Some(harness.to_string()),
-        ) {
-            Ok(event) => event,
-            Err(error) => {
-                remove_seed_file();
-                return if joined {
-                    Ok(HookEndResult {
-                        outcome: failure_outcome(&error),
-                        seed: seed_counts,
-                    })
-                } else {
-                    Err(error)
-                };
-            }
+        items.push(HandoffItem {
+            text: text.to_string(),
+            probe: None,
+            until: None,
+            status: Some("unhandled".to_string()),
+            why: None,
+            origin: Some(origin.to_string()),
+        });
+    }
+    // A re-end with nothing new to hand over but still-open `origin` items writes an empty
+    // sleep, so the fold supersedes them (#41 D).
+    let open_origin_items = handoffs.items.iter().any(|i| {
+        i.session == session
+            && i.from_sleep
+            && i.origin.is_some()
+            && i.state == handoff::ItemState::Open
+    });
+    let mut left_out = 0usize;
+    if items.len() > handoff::MAX_ITEMS {
+        left_out = items.len() - handoff::MAX_ITEMS;
+        items.truncate(handoff::MAX_ITEMS);
+    }
+    if let Some(counts) = &mut seed_counts {
+        counts.seed_left_out += left_out;
+    }
+    // #41 A: the marker written before the read now carries the sleep's resolved role, so a
+    // re-send after a failed or unknown write replays it.
+    if let (Some(base), Some((event_id, recorded_at))) = (&marker_base, &prepared) {
+        let marker = handoff::EndedMarker {
+            session: session.clone(),
+            project: project.clone(),
+            role: sleep_role.clone(),
+            seat: place.seat.clone(),
+            pane: place.pane.clone(),
+            ended_at_ns: recorded_at.parse::<i64>().unwrap_or(0),
+            harness: Some(harness.to_string()),
+            event_id: event_id.clone(),
+        };
+        let _ = crate::seed_store::write_ended_marker(base, &marker);
+    }
+    let mut sleep_event: Option<HandoffEvent> = None;
+    if !items.is_empty() || open_origin_items {
+        let mut event = match &prepared {
+            // The marker's id and `recorded_at`, exactly (#41 A), so a re-send never
+            // duplicates an unknown write that did land.
+            Some((id, at)) => handoff_store::build_sleep_event_with(
+                id.as_str(),
+                at.as_str(),
+                &sleep_role,
+                &session,
+                items.clone(),
+                Some(harness.to_string()),
+                place,
+            ),
+            None => match handoff_store::build_session_event(
+                EventKind::Sleep,
+                &sleep_role,
+                &session,
+                items.clone(),
+                Some(harness.to_string()),
+                place,
+            ) {
+                Ok(event) => event,
+                Err(error) => {
+                    // #41 A: with a marker the write failed before anything landed -- the
+                    // marker and the seed file stay. Without one (the seed-less seam)
+                    // nothing is kept and the local file goes as before.
+                    if marker.is_none() {
+                        remove_seed_file();
+                    }
+                    return if joined {
+                        Ok(HookEndResult {
+                            outcome: failure_outcome(&error),
+                            seed: seed_counts,
+                        })
+                    } else {
+                        Err(error)
+                    };
+                }
+            },
         };
         if left_out > 0 {
             event.why = Some(format!(
@@ -2698,7 +2930,7 @@ fn run_sleep_core(
                 handoff::MAX_ITEMS
             ));
         }
-        sleep_events.push(event);
+        sleep_event = Some(event);
     }
 
     let mut release_events = Vec::with_capacity(held_roles.len());
@@ -2706,7 +2938,9 @@ fn run_sleep_core(
         match role_store::build_release_event(role, &session, "sleep", Some(harness.to_string())) {
             Ok(event) => release_events.push(event),
             Err(error) => {
-                remove_seed_file();
+                if marker.is_none() {
+                    remove_seed_file();
+                }
                 return if joined {
                     Ok(HookEndResult {
                         outcome: failure_outcome(&error),
@@ -2719,15 +2953,25 @@ fn run_sleep_core(
         }
     }
 
-    let mut ops = Vec::with_capacity(sleep_events.len() + release_events.len());
-    for ev in &sleep_events {
-        ops.push(EndWrite::Handoff(ev));
+    let mut ops = Vec::with_capacity(release_events.len() + usize::from(sleep_event.is_some()));
+    if let Some(event) = &sleep_event {
+        ops.push(EndWrite::Handoff(event));
     }
-    for ev in &release_events {
-        ops.push(EndWrite::Role(ev));
+    for event in &release_events {
+        ops.push(EndWrite::Role(event));
     }
-    if ops.is_empty() {
+    // #41 A: the marker and the seed file are removed only when the sleep is confirmed
+    // stored, or when the successful read showed there was nothing to hand over; a failed,
+    // unknown or timed-out write keeps both for the next non-headless hook-wake on this
+    // machine for the same project to re-send.
+    let remove_local = || {
         remove_seed_file();
+        if let Some(base) = &marker_base {
+            let _ = crate::seed_store::remove_ended_marker(base, &session);
+        }
+    };
+    if ops.is_empty() {
+        remove_local();
         return Ok(HookEndResult {
             outcome: "noop",
             seed: seed_counts,
@@ -2737,7 +2981,6 @@ fn run_sleep_core(
     let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
         Ok(pair) => pair,
         Err(error) => {
-            remove_seed_file();
             return if seed_ctx.is_some() {
                 Ok(HookEndResult {
                     outcome: failure_outcome(&error),
@@ -2748,11 +2991,15 @@ fn run_sleep_core(
             };
         }
     };
+    // The sleep's own slot: `Some(true)` and `Some(false)` (already present: the id landed
+    // in an earlier run and INSERT OR IGNORE ignored) are stored, `None` is unknown and
+    // keeps both files. No sleep due means nothing was to hand over at all.
+    let sleep_stored = sleep_event.is_none() || matches!(landed.first(), Some(Some(_)));
     let all_landed = landed.iter().all(|x| *x == Some(true));
     let any_landed = landed.contains(&Some(true));
     let result = if all_landed {
         Ok(HookEndResult {
-            outcome: if sleep_events.is_empty() {
+            outcome: if sleep_event.is_none() {
                 "released"
             } else {
                 "slept"
@@ -2783,10 +3030,11 @@ fn run_sleep_core(
             "sleep/release insert did not commit".into(),
         ))
     };
-    remove_seed_file();
+    if sleep_stored {
+        remove_local();
+    }
     result
 }
-
 /// What the lease step reported, for the lease line.
 enum LeaseStep {
     Claimed,
@@ -2856,27 +3104,17 @@ impl LeaseStep {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[doc(hidden)]
-pub struct InFlightNotice {
-    count: usize,
-    holder: String,
-    idle_since: String,
-}
-
 enum HandoffView {
     None,
     Continuation {
         snap: SnapBrief,
         probes: BTreeMap<usize, ProbeResult>,
     },
+    /// The new session's view (#41): the project's open sleep items, whatever their role,
+    /// plus the un-slept sessions -- same-place ones adoptable, others one read-only line
+    /// each. Never role-picked, never lease-gated: liveness is not inferred from leases.
     Adoption {
-        role: String,
-        adoption: Adoption,
-        in_flight: Option<InFlightNotice>,
-        /// The current holder's seed, read-only in-flight lines beside its snap items while
-        /// its lease is unreleased (§3.1): never adoptable, no output paths.
-        holder_seed: Option<HolderSeed>,
+        adoption: ProjectAdoption,
         probes: BTreeMap<usize, ProbeResult>,
     },
 }
@@ -2898,13 +3136,6 @@ struct OwnSeed {
     zoned_out_at_ns: Option<i64>,
 }
 
-/// Another session's current seed on the role, shown read-only (§3.1).
-#[derive(Clone, Debug)]
-struct HolderSeed {
-    holder: String,
-    items: Vec<crate::snap_seed::SeedItem>,
-}
-
 /// The related-memory section's outcome, built before the probes run (§5): its full lines
 /// (the degraded form is empty -- last section, dropped first under the brief caps), how
 /// many hits it shows, and its closed outcome word for the usage row.
@@ -2915,89 +3146,100 @@ struct Related {
     outcome: &'static str,
 }
 
-/// The open items a new session on `role` can take over, plus whether the most recent previous
-/// session on the role ended without a sleep: the one copy of the adoption rule (the pure fold
-/// has none). Other sessions' open items count, except in-flight snap items of `held_by_other`.
-/// The current session's own count only when a sleep of an earlier epoch handed them over (a
-/// resumed session gets back what it handed over); its own current-epoch snap items are its
-/// working set, not a handover. `pub` only so `rust/tests/handoff.rs` can drive the rule.
-#[doc(hidden)]
-pub fn filtered_adoption(
-    handoffs: &handoff::Handoffs,
-    role: &str,
-    current_session: &str,
-    held_by_other: Option<&Lease>,
-) -> (Adoption, Option<InFlightNotice>) {
-    // Another session whose lease on the role is not released (live OR stale) owns its
-    // in-flight snap items until this session explicitly takes the lease over. Items from sleeps
-    // (handed over) stay adoptable.
-    let mut in_flight_count = 0usize;
-    let items = handoffs
-        .items
-        .iter()
-        .filter(|item| {
-            if item.role != role
-                || item.state != handoff::ItemState::Open
-                || (item.session == current_session && !item.from_sleep)
-            {
-                return false;
+/// The ended markers this non-headless, non-read-only wake re-sends (#41 A): for at most 3
+/// markers whose session is not the one starting and whose project is this brief's, the
+/// sleep each marker names -- rebuilt from the marker plus the session's seed file, with
+/// the marker's exact id and `recorded_at` -- as an `INSERT OR IGNORE` statement, plus the
+/// statements' ids so the caller can drop each marker (and its seed file) once its sleep is
+/// stored. The marker of the session that is starting is deleted instead (it resumed: its
+/// seed stays live), and its seed file is kept. Snap items are never in the re-sent sleep:
+/// they are already in the database, and the event's `resent` mark makes the fold keep them
+/// open beside it.
+fn ended_resends(
+    base: &Path,
+    project: &str,
+    session: &str,
+) -> (Vec<Stmt>, Vec<(handoff::EndedMarker, Vec<u8>)>) {
+    let mut stmts = Vec::new();
+    let mut sent = Vec::new();
+    for marker in crate::seed_store::ended_markers(base) {
+        if marker.session == session {
+            // A resumed session's own end marker stands down; its seed file stays live.
+            let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
+            continue;
+        }
+        if marker.project != project || stmts.len() >= 3 {
+            continue;
+        }
+        // The sleep rebuilt from the marker plus the seed file: the note's `next`,
+        // `promised` and `waiting` texts (`origin: note`), the seed's items (`origin:
+        // seed`), nothing else -- the note and the seed are what the marker protects.
+        let Some((seed, bytes)) = crate::seed_store::read_seed(base, &marker.session) else {
+            // No local file, so nothing here that the database lacks: the session stays
+            // un-slept there, with its snap items and seed, and shows as such.
+            let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
+            continue;
+        };
+        let mut items: Vec<HandoffItem> = Vec::new();
+        let note_texts = seed
+            .note
+            .as_ref()
+            .map(|note| note.handover_texts())
+            .unwrap_or_default();
+        for (text, origin) in note_texts
+            .iter()
+            .map(|text| (text, handoff::ORIGIN_NOTE))
+            .chain(
+                seed.items
+                    .iter()
+                    .map(|item| (&item.text, handoff::ORIGIN_SEED)),
+            )
+        {
+            if items.iter().any(|handed| handed.text == *text) {
+                continue;
             }
-            if !item.from_sleep && held_by_other.is_some_and(|h| h.session == item.session) {
-                in_flight_count += 1;
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect();
-    let in_flight = held_by_other
-        .filter(|h| h.state == LeaseState::Stale && in_flight_count > 0)
-        .map(|h| InFlightNotice {
-            count: in_flight_count,
-            holder: h.session.clone(),
-            idle_since: h.last_seen.clone(),
-        });
-    // Compute ended-without-sleep over all snapped sessions for this role without first dropping
-    // the current holder, then suppress it when that latest session IS the current holder
-    // (never fall back to an older, already taken-over crash).
-    let latest_session = handoffs
-        .sessions
-        .iter()
-        .filter(|s| s.session != current_session)
-        .filter(|s| s.role.as_deref() == Some(role) && s.snapped)
-        .max_by(|a, b| {
-            a.last_activity
-                .parse::<i128>()
-                .unwrap_or(0)
-                .cmp(&b.last_activity.parse::<i128>().unwrap_or(0))
-                .then_with(|| a.session.cmp(&b.session))
-        });
-    let ended_without_sleep = latest_session
-        .filter(|s| held_by_other.is_none_or(|h| h.session != s.session))
-        .filter(|s| !s.slept)
-        .and_then(|s| s.last_snap.as_ref())
-        // A session whose snap items were all adopted or dropped elsewhere handed nothing over (and
-        // its hook-sleep writes no empty sleep): nothing to probe. Same test as hook-sleep's
-        // `closed_elsewhere`, so an expired item still counts.
-        .filter(|snap| {
-            snap.items.iter().any(|si| {
-                handoffs.items.iter().any(|i| {
-                    i.id == si.id
-                        && !matches!(
-                            i.state,
-                            handoff::ItemState::Adopted | handoff::ItemState::Dropped
-                        )
-                })
-            })
-        })
-        .map(|snap| snap.recorded_at.clone());
-    (
-        Adoption {
+            items.push(HandoffItem {
+                text: text.clone(),
+                probe: None,
+                until: None,
+                status: Some("unhandled".to_string()),
+                why: None,
+                origin: Some(origin.to_string()),
+            });
+        }
+        let left_out = items.len().saturating_sub(handoff::MAX_ITEMS);
+        items.truncate(handoff::MAX_ITEMS);
+        let mut event = handoff_store::build_sleep_event_with(
+            &marker.event_id,
+            &marker.ended_at_ns.to_string(),
+            &marker.role,
+            &marker.session,
             items,
-            ended_without_sleep,
-        },
-        in_flight,
-    )
+            marker.harness.clone(),
+            // The re-sent sleep carries the ended session's own place, not this reader's.
+            &handoff::Place {
+                seat: marker.seat.clone(),
+                pane: marker.pane.clone(),
+            },
+        );
+        event.resent = Some(true);
+        if left_out > 0 {
+            event.why = Some(format!(
+                "{left_out} items left out: cap {}",
+                handoff::MAX_ITEMS
+            ));
+        }
+        match handoff_store::insert_stmt(project, &event) {
+            Ok(stmt) => {
+                stmts.push(stmt);
+                sent.push((marker, bytes));
+            }
+            Err(_) => {
+                continue;
+            }
+        }
+    }
+    (stmts, sent)
 }
 
 fn read_only_step(cast: &Cast, role: Option<&str>, session: &str) -> LeaseStep {
@@ -3048,6 +3290,9 @@ fn wake(
     // A dispatched/headless run (read once at the edge): it neither shows nor spends the
     // coordinator ask line.
     headless: bool,
+    // #41 B: this reader's place -- `None` when the caller has none (the test seams), which
+    // sorts no seat first and reads every un-slept session as `not closed`.
+    place: Option<&handoff::Place>,
     // #30: the bare-directory project auto-read (`None` on every normal run, whose brief
     // stays byte-identical): shown as the `project:` head line and `resolved_project`.
     resolved_project: Option<&crate::project_candidates::ResolvedProject>,
@@ -3100,27 +3345,40 @@ fn wake(
             )
         }
     };
+    // #41 A: the ended markers a non-headless, non-read-only wake with a seed base re-sends
+    // go out as `INSERT OR IGNORE` statements **in front of the reads in this same
+    // pipeline** -- no extra round trip, and the brief this pipeline builds already shows
+    // the re-sent sleeps' items (the handoffs read follows the inserts). A failing insert
+    // drops that marker's re-send alone and never breaks the brief: the marker stays for
+    // the next wake.
+    let (resend_stmts, resent_markers) = match (&seed_base, headless || read_only) {
+        (Some(base), false) => ended_resends(base, &project, session),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let resends = resend_stmts.len();
     // The presence read rides in the same pipeline (§3): its own statement, its own result.
     // A missing table among the three required reads provisions once and retries, exactly as
     // `pipeline_provisioned` did; the presence read alone never provisions -- an SQL error
     // there drops that read alone and the brief still prints.
-    let stmts = [
+    let mut stmts = Vec::with_capacity(resends + 4);
+    stmts.extend(resend_stmts);
+    stmts.extend([
         role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
         wake_check_store::read_stmt(&project),
         crate::afk_store::read_stmt(),
-    ];
+    ]);
     let mut as_of_ns = crate::remind_store::now_ns()?;
     let mut results = ledger
         .db()
         .pipeline_each(&stmts)
         .map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != 4 {
+    if results.len() != stmts.len() {
         return Err(LedgerError::Message("missing remote wake result".into()));
     }
     if results
         .iter()
-        .take(3)
+        .take(3 + resends)
         .any(|r| r.as_ref().is_err_and(crate::memory_store::missing_table))
     {
         ledger
@@ -3132,12 +3390,29 @@ fn wake(
             .db()
             .pipeline_each(&stmts)
             .map_err(|e| LedgerError::Remote(e.kind))?;
-        if results.len() != 4 {
+        if results.len() != stmts.len() {
             return Err(LedgerError::Message("missing remote wake result".into()));
         }
     }
+    // A re-sent sleep that the pipeline stored (or that had already landed: INSERT OR
+    // IGNORE ignored it) drops its marker and its seed file; an unknown insert leaves both
+    // for the next wake. Any of the re-send statements failing breaks nothing.
+    for (result, (marker, bytes)) in results.iter().zip(&resent_markers) {
+        let stored = matches!(
+            result,
+            Ok(res) if res.affected_row_count <= 1
+        );
+        if stored {
+            if let Some(base) = &seed_base {
+                // Only the bytes that were sent: the session may have been resumed meanwhile.
+                let _ = crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);
+                let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
+            }
+        }
+    }
+    let reads = &results[resends..];
     let mut required = Vec::with_capacity(3);
-    for result in results.iter().take(3) {
+    for result in reads.iter().take(3) {
         match result {
             Ok(stmt) => required.push(stmt),
             Err(error) => return Err(LedgerError::Remote(error.kind)),
@@ -3152,7 +3427,7 @@ fn wake(
     let check_events = wake_check_store::parse_rows(&required[2].rows)?;
 
     let now = crate::remind_store::now_ns()?;
-    let afk = match &results[3] {
+    let afk = match &reads[3] {
         Ok(stmt) => crate::afk::PresenceRead::from_rows(&stmt.rows, now),
         Err(error) if error.kind == ErrorKind::Sql => crate::afk::PresenceRead::Dropped,
         Err(error) => crate::afk::PresenceRead::Unknown(error.kind.as_str()),
@@ -3293,47 +3568,19 @@ fn wake(
         crate::afk_local::record_coordinator(base, &project, session, coordinates);
     }
 
-    let held_by_other: Option<&Lease> =
-        if matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }) {
-            None
-        } else {
-            role.as_deref().and_then(|r| {
-                cast.leases
-                    .get(r)
-                    .filter(|l| l.state != LeaseState::Released && l.session != session)
-            })
-        };
-    // The holder's current seed, read-only beside its in-flight snap items while its lease
-    // is unreleased (§3.1). `held_by_other` is already `None` once this session claimed or
-    // took the role over, so the lines are gone the moment the lease moves.
-    let holder_seed: Option<HolderSeed> = held_by_other
-        .and_then(|lease| {
-            handoff::current_seed(&handoffs, &lease.session)
-                .filter(|seed| role.as_deref() == Some(seed.role.as_str()))
-                .map(|seed| HolderSeed {
-                    holder: lease.session.clone(),
-                    items: seed
-                        .items
-                        .iter()
-                        .map(crate::snap_seed::SeedItem::from)
-                        .collect(),
-                })
-        })
-        .filter(|seed| !seed.items.is_empty());
-    let make_adoption = |r: &str| {
-        let (adoption, in_flight) = filtered_adoption(&handoffs, r, session, held_by_other);
-        if adoption.items.is_empty()
-            && adoption.ended_without_sleep.is_none()
-            && in_flight.is_none()
-            && holder_seed.is_none()
-        {
+    // #41: the new session's adoption view is built for the whole project, not a role --
+    // every open item the project's sleeps left open, whatever their role, plus the
+    // un-slept sessions (same place adoptable, others one line). The lease the resolved
+    // role carries decides nothing here (liveness is never inferred from leases); the
+    // takeover line below still names it when the resolved role is held elsewhere.
+    let make_adoption = || {
+        let none = handoff::Place::default();
+        let adoption = handoff::project_adoption(&handoffs, session, place.unwrap_or(&none), now);
+        if adoption.is_empty() {
             HandoffView::None
         } else {
             HandoffView::Adoption {
-                role: r.to_string(),
                 adoption,
-                in_flight,
-                holder_seed: holder_seed.clone(),
                 probes: BTreeMap::new(),
             }
         }
@@ -3345,12 +3592,14 @@ fn wake(
                 probes: BTreeMap::new(),
             }
         } else if source == Source::Resume {
-            role.as_deref().map_or(HandoffView::None, make_adoption)
+            // A resumed session that slept: no continuation, so it gets the adoption view
+            // back (#41: its own sleep items included).
+            make_adoption()
         } else {
             HandoffView::None
         }
     } else {
-        role.as_deref().map_or(HandoffView::None, make_adoption)
+        make_adoption()
     };
 
     // This session's own seed, shown only when it is continuing (compact or resume, §3.1):
@@ -3471,8 +3720,8 @@ fn wake(
             })
             .collect(),
         HandoffView::Adoption { adoption, .. } => adoption
-            .items
-            .iter()
+            .shown_items()
+            .into_iter()
             .enumerate()
             .filter_map(|(idx, item)| {
                 item.probe.as_ref().map(|cmd| ProbeSpec {
@@ -3531,8 +3780,9 @@ fn wake(
         board = call.join(own_seed.as_ref().and_then(|seed| seed.zoned_out_at_ns));
     }
     // A message already named in an item this brief *displays* is not listed again
-    // (#32 §4): the handoff section's items (continuation and adoption list them all, the
-    // holder's seed caps at `MAX_SEEDED_LINES`) and this session's own seed items, capped
+    // (#32 §4): the handoff section's items (continuation lists them all; adoption lists
+    // the capped sleep items plus each same-place session's note and seed, its seed capped
+    // at `MAX_SEEDED_LINES`) and this session's own seed items, capped
     // at `MAX_SEEDED_LINES` (the uncapped `cort zonein` verb reads every one).
     if board.outcome != "skipped" {
         let mut board_texts: Vec<String> = match &handoff_view {
@@ -3541,19 +3791,25 @@ fn wake(
             HandoffView::Continuation { snap, .. } => {
                 snap.items.iter().map(|item| item.text.clone()).collect()
             }
-            HandoffView::Adoption {
-                adoption,
-                holder_seed,
-                ..
-            } => {
+            HandoffView::Adoption { adoption, .. } => {
                 let mut texts: Vec<String> = adoption
                     .items
                     .iter()
+                    .take(handoff::MAX_BRIEF_ITEMS)
                     .map(|item| item.text.clone())
                     .collect();
-                if let Some(seed) = holder_seed {
+                for ended in &adoption.ended {
+                    texts.extend(ended.items.iter().map(|item| item.text.clone()));
                     texts.extend(
-                        seed.items
+                        ended
+                            .note
+                            .as_ref()
+                            .map(|note| note.texts())
+                            .unwrap_or_default(),
+                    );
+                    texts.extend(
+                        ended
+                            .seed_items
                             .iter()
                             .take(MAX_SEEDED_LINES)
                             .map(|item| item.text.clone()),
@@ -3640,13 +3896,27 @@ fn wake(
         )
     });
     // Seeded items the brief's full forms show (at most `MAX_SEEDED_LINES` per seed block):
-    // a degraded section shows fewer, as probe counts already do.
+    // a degraded section shows fewer, as probe counts already do. #41: beside this
+    // session's own seed, each same-place session's read-only note-and-seed block counts.
     let seeded_lines = own_seed
         .as_ref()
         .map_or(0, |seed| seed.items.len().min(MAX_SEEDED_LINES))
-        + holder_seed
-            .as_ref()
-            .map_or(0, |seed| seed.items.len().min(MAX_SEEDED_LINES));
+        + match &handoff_view {
+            HandoffView::Adoption { adoption, .. } => adoption
+                .ended
+                .iter()
+                .map(|ended| {
+                    ended
+                        .note
+                        .as_ref()
+                        .map(|note| note.texts().len())
+                        .unwrap_or(0)
+                        .saturating_add(ended.seed_items.len())
+                        .min(MAX_SEEDED_LINES)
+                })
+                .sum::<usize>(),
+            _ => 0,
+        };
     // The usage row's board fields (#32 §4): every source that made a call. A conflict or
     // a no-name identity made no call; a seam (`Provided`) and a headless run made none
     // either.
@@ -4186,15 +4456,11 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
                 "items": items,
             })
         }
-        HandoffView::Adoption {
-            role,
-            adoption,
-            in_flight,
-            probes,
-            ..
-        } => {
+        HandoffView::Adoption { adoption, probes } => {
+            // The displayed items carry probe results in display order (#41): the capped
+            // sleep items, then each same-place session's snap items.
             let items: Vec<Value> = adoption
-                .items
+                .shown_items()
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| {
@@ -4209,16 +4475,19 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
                     v
                 })
                 .collect();
-            let mut obj = json!({
+            json!({
                 "mode": "adoption",
-                "role": role,
-                "ended_without_sleep": adoption.ended_without_sleep,
                 "items": items,
-            });
-            if let Some(info) = in_flight {
-                obj["in_flight"] = serde_json::to_value(info).unwrap_or(Value::Null);
-            }
-            obj
+                "older_items": adoption.older,
+                "ended": adoption.ended.iter().map(|ended| json!({
+                    "session": ended.session,
+                    "last_wrote": ended.last_wrote,
+                    "items": ended.items,
+                    "note": ended.note,
+                    "seed_items": ended.seed_items,
+                })).collect::<Vec<_>>(),
+                "not_closed": adoption.not_closed,
+            })
         }
     };
     let untrusted = view
@@ -4585,6 +4854,33 @@ fn board_section(view: &View) -> Section {
     }
 }
 
+/// One adoptable item's line (#41): the id, the text, then `from <session8>/<host>`, `until`
+/// and the probe result in parentheses. The probe result is `(stale)` for a non-ok probe
+/// outcome on an adoption item, as before.
+fn adoption_item_line(item: &handoff::FoldedItem, probe: Option<&ProbeResult>) -> String {
+    let mut meta = vec![format!(
+        "from {}/{}",
+        session8(&item.session),
+        clean(item.host.as_deref().unwrap_or("-"))
+    )];
+    if let Some(until) = &item.until {
+        meta.push(format!("until {}", clean(until)));
+    }
+    if let Some(res) = probe {
+        meta.push(match res.outcome {
+            ProbeOutcome::Ok => "probe ok".to_string(),
+            ProbeOutcome::Untrusted => format!("probe untrusted ({})", res.sha8),
+            other => format!("probe {} (stale)", probe_outcome_str(other)),
+        });
+    }
+    format!(
+        "- {} {} ({})",
+        clean(&item.id),
+        clean(&item.text),
+        meta.join("; ")
+    )
+}
+
 fn handoff_section(view: &View) -> Section {
     match view.handoff {
         HandoffView::None => Section::fixed(Vec::new()),
@@ -4625,109 +4921,137 @@ fn handoff_section(view: &View) -> Section {
             )];
             Section { full, degraded }
         }
-        HandoffView::Adoption {
-            role,
-            adoption,
-            in_flight,
-            holder_seed,
-            probes,
-        } => {
-            if adoption.items.is_empty()
-                && adoption.ended_without_sleep.is_none()
-                && in_flight.is_none()
-                && holder_seed.is_none()
-            {
+        HandoffView::Adoption { adoption, probes } => {
+            // #41: the new session's handoff section -- the project's open sleep items,
+            // whatever their role, plus the un-slept sessions; never a role's lease
+            // (liveness is not inferred from leases).
+            if adoption.is_empty() {
                 return Section::fixed(Vec::new());
             }
             let mut full = Vec::new();
             let mut degraded = Vec::new();
-            if let Some(last_snap) = &adoption.ended_without_sleep {
-                let warn = format!(
-                    "handoff: previous session ended without sleep; last snap {} — run every probe",
-                    local_time(last_snap)
-                );
-                full.push(warn.clone());
-                degraded.push(warn);
+            let mut idx = 0usize;
+            if !adoption.items.is_empty() {
+                let shown = adoption.items.len().min(handoff::MAX_BRIEF_ITEMS);
+                full.push(format!(
+                    "handoff: {} open items from sleeps:",
+                    adoption.items.len()
+                ));
+                for item in &adoption.items[..shown] {
+                    full.push(adoption_item_line(item, probes.get(&idx)));
+                    idx += 1;
+                }
+                if adoption.items.len() > handoff::MAX_BRIEF_ITEMS {
+                    full.push(format!(
+                        "handoff: {} of {} shown; run cort handoff list",
+                        handoff::MAX_BRIEF_ITEMS,
+                        adoption.items.len()
+                    ));
+                }
             }
-            if let Some(info) = in_flight {
-                let takeover = if view.offer_takeover {
-                    format!(
-                        "; take over with {} to adopt them (only on explicit human authorization)",
-                        takeover_command(role, view.session)
-                    )
-                } else {
-                    String::new()
-                };
+            if adoption.older > 0 {
                 let line = format!(
-                    "handoff: {} in-flight {} with holder {} (idle since {}){}",
-                    info.count,
-                    if info.count == 1 {
-                        "item stays"
-                    } else {
-                        "items stay"
-                    },
-                    session8(&info.holder),
-                    local_time(&info.idle_since),
-                    takeover,
+                    "handoff: {} open items older than 7 days; run cort handoff list",
+                    adoption.older
                 );
                 full.push(line.clone());
                 degraded.push(line);
             }
-            // The holder's seed beside its in-flight snap items (§3.1): read-only lines,
-            // never adoptable, and no output paths -- they never left the holder's machine.
-            if let Some(seed) = holder_seed {
-                full.push(format!(
-                    "handoff: holder {} seed (read-only):",
-                    session8(&seed.holder)
+            // The un-slept sessions this brief reads as same place (#41 B): their snap
+            // items are adoptable crash items, their note and seed show read-only lines
+            // beside, headed as ended without a sleep and when they last wrote.
+            for ended in &adoption.ended {
+                let warn = format!(
+                    "handoff: {} ended without a sleep (last wrote {}); run every probe:",
+                    session8(&ended.session),
+                    local_time(&ended.last_wrote)
+                );
+                full.push(warn);
+                degraded.push(format!(
+                    "handoff: {} ended without a sleep; run cort handoff list",
+                    session8(&ended.session)
                 ));
-                for item in seed.items.iter().take(MAX_SEEDED_LINES) {
-                    full.push(format!("- {}", clean(&item.text)));
+                for item in &ended.items {
+                    full.push(adoption_item_line(item, probes.get(&idx)));
+                    idx += 1;
                 }
-                if seed.items.len() > MAX_SEEDED_LINES {
+                let mut read_only: Vec<String> = ended
+                    .note
+                    .as_ref()
+                    .map(|note| note.texts())
+                    .unwrap_or_default();
+                read_only.extend(ended.seed_items.iter().map(|item| item.text.clone()));
+                if !read_only.is_empty() {
                     full.push(format!(
-                        "seeded: {} of {} shown; run cort handoff list",
-                        MAX_SEEDED_LINES,
-                        seed.items.len()
+                        "handoff: {} note and seed (read-only):",
+                        session8(&ended.session)
                     ));
+                    for line in read_only.iter().take(MAX_SEEDED_LINES) {
+                        full.push(format!("- {}", clean(line)));
+                    }
+                    if read_only.len() > MAX_SEEDED_LINES {
+                        full.push(format!(
+                            "seeded: {} of {} shown; run cort handoff list",
+                            MAX_SEEDED_LINES,
+                            read_only.len()
+                        ));
+                    }
                 }
             }
-            if !adoption.items.is_empty() {
+            // Every other un-slept session, read-only (#41 C): at most 3 lines, each
+            // naming where it is, when it last wrote, and one text of what it is on.
+            // Seed items get no ids and stay non-adoptable.
+            for not_closed in adoption.not_closed.iter().take(3) {
+                let where_at = not_closed
+                    .seat
+                    .as_deref()
+                    .or(not_closed.host.as_deref())
+                    .unwrap_or("-");
+                let tail = not_closed
+                    .text
+                    .as_deref()
+                    .map(|text| format!(": next: {}", clean(text)))
+                    .unwrap_or_default();
                 full.push(format!(
-                    "handoff: {} open items for {}:",
-                    adoption.items.len(),
-                    clean(role)
+                    "not closed: {} {}, last wrote {}{}",
+                    clean(where_at),
+                    session8(&not_closed.session),
+                    local_time(&not_closed.last_wrote),
+                    tail
                 ));
-                for (idx, item) in adoption.items.iter().enumerate() {
-                    let mut meta = vec![format!(
-                        "from {}/{}",
-                        session8(&item.session),
-                        clean(item.host.as_deref().unwrap_or("-"))
-                    )];
-                    if let Some(until) = &item.until {
-                        meta.push(format!("until {}", clean(until)));
-                    }
-                    if let Some(res) = probes.get(&idx) {
-                        meta.push(match res.outcome {
-                            ProbeOutcome::Ok => "probe ok".to_string(),
-                            ProbeOutcome::Untrusted => format!("probe untrusted ({})", res.sha8),
-                            other => format!("probe {} (stale)", probe_outcome_str(other)),
-                        });
-                    }
-                    full.push(format!(
-                        "- {} {} ({})",
-                        clean(&item.id),
-                        clean(&item.text),
-                        meta.join("; ")
-                    ));
-                }
+            }
+            if adoption.not_closed.len() > 3 {
+                full.push(format!(
+                    "not closed: {} more sessions; run cort handoff list",
+                    adoption.not_closed.len() - 3
+                ));
+            }
+            if !adoption.ended.is_empty() || !adoption.not_closed.is_empty() {
+                // #41 C: the one line saying how to take an un-slept session's work over.
+                full.push(
+                    "handoff: take over: write what you continue into your own note with cort \
+                     zoneout; snap items use cort handoff adopt"
+                        .to_string(),
+                );
+            }
+            let open = adoption.items.len()
+                + adoption
+                    .ended
+                    .iter()
+                    .map(|ended| ended.items.len())
+                    .sum::<usize>();
+            if open > 0 {
+                // The adopt line names the ids of everything listed above: the sleep
+                // items and each ended session's snap items are all adoptable (#41).
                 full.push(format!(
                     "adopt: cort handoff adopt <id> --session {}",
                     clean(view.session)
                 ));
+            }
+            if open > 0 || !adoption.not_closed.is_empty() {
                 degraded.push(format!(
-                    "handoff: {} open items for {}; run cort handoff list",
-                    adoption.items.len(),
-                    clean(role)
+                    "handoff: {open} open items, {} sessions not closed; run cort handoff list",
+                    adoption.ended.len() + adoption.not_closed.len()
                 ));
             }
             Section { full, degraded }

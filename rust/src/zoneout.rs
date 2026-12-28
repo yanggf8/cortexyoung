@@ -107,8 +107,9 @@ impl Outcome {
     }
 
     /// The `-f lean` line (§2.1): one line, `db none` when the database is absent,
-    /// `db unavailable: <msg>` when the roles read failed, and `; db error: <msg>`
-    /// appended when an event write failed.
+    /// `db unavailable: <msg>` when the roles read failed, `db <n> event(s)` for the
+    /// session's one-or-none seed event (#41: the held roles no longer bound it), and
+    /// `; db error: <msg>` appended when the event write failed.
     pub fn render_lean(&self) -> String {
         let head = if self.cleared {
             "zoneout: cleared".to_string()
@@ -120,8 +121,13 @@ impl Outcome {
         } else if self.db_absent {
             "db none".to_string()
         } else {
-            let roles = self.roles.as_ref().map_or(0, Vec::len);
-            format!("db {}/{} roles", self.db_written, roles)
+            // #41: the session's ONE seed event, never one per held role -- so the line
+            // says the event count, not a fraction of the roles.
+            format!(
+                "db {} event{}",
+                self.db_written,
+                if self.db_written == 1 { "" } else { "s" }
+            )
         };
         let mut line = format!("{head}; local written; {db}");
         if let Some(error) = &self.write_error {
@@ -315,7 +321,10 @@ enum DbRead {
     Present {
         ledger: Ledger,
         project: String,
+        /// Every role the session holds (for the outcome's JSON).
         roles: Vec<String>,
+        /// The role the seed event carries (#41): the pick, else `(none)`.
+        role: String,
         items: Vec<crate::snap_seed::SeedItem>,
     },
 }
@@ -409,29 +418,28 @@ fn read_db(root: &Path, session: &str) -> DbRead {
         ledger,
         project,
         roles,
+        // #41: the pick `pick_held_role` would make, else `(none)` -- the note goes to the
+        // database whatever the role now, so the event always exists.
+        role: crate::handoff_store::held_role_or_none(&cast, session),
         items,
     }
 }
 
-/// Write one `seed` event per held role in one pipeline (the `hook-snap` write shape):
-/// each statement is checked on its own, and a lost answer is settled by one read-back
-/// across the uncertain ids. Returns `(written, error)`.
+/// Write the session's one `seed` event (#41: one per session, never one per held role) in
+/// the `hook-snap` write shape: each statement checked on its own, and a lost answer
+/// settled by one read-back across the uncertain ids. Returns `(written, error)`.
 fn write_events(
     ledger: &Ledger,
     project: &str,
-    roles: &[String],
+    role: &str,
     session: &str,
     seed: &Seed,
+    place: &handoff::Place,
 ) -> (usize, Option<String>) {
-    if roles.is_empty() {
-        return (0, None);
-    }
-    let mut events = Vec::with_capacity(roles.len());
-    for role in roles {
-        match crate::handoff_store::build_seed_event(role, session, seed, None) {
-            Ok(event) => events.push(event),
-            Err(error) => return (0, Some(ledger_error_text(&error))),
-        }
+    let mut events = Vec::with_capacity(1);
+    match crate::handoff_store::build_seed_event(role, session, seed, None, place) {
+        Ok(event) => events.push(event),
+        Err(error) => return (0, Some(ledger_error_text(&error))),
     }
     // The `hook-snap`/`hook-sleep` write shape, shared: one pipeline, each statement checked,
     // a lost answer settled by one read-back across the uncertain ids. Seed events are
@@ -460,14 +468,17 @@ fn write_events(
 ///
 /// - a local file exists (`seed_store::read_seed` returned a seed): write it with the new
 ///   note (items and capture fields kept; a new note removes `note_cleared_at_ns`, a
-///   `--clear` removes the note and sets it), then read the held roles and write one
-///   `seed` event per held role. A failed read or write fills `db_error`; exit 0.
+///   `--clear` removes the note and sets it), then read the held roles and write the
+///   session's one `seed` event (#41: the held role or `(none)` -- the note goes to the
+///   database whatever the role). A failed read or write fills `db_error`; exit 0.
 /// - no local file: read the held roles and the database's current seed first, whatever
 ///   the role. A failed read refuses the whole call and writes nothing; absent config or
 ///   no project writes the local file with `items: []` and no events.
 ///
-/// A failed local write is an error and no events are written.
-pub fn run(input: &Input) -> Result<Outcome, ZoneoutError> {
+/// A failed local write is an error and no events are written. `place` is this process's
+/// seat and pane (#41), detected by the caller; the events carry them so a later brief can
+/// tell "same place" from "not closed".
+pub fn run(input: &Input, place: &handoff::Place) -> Result<Outcome, ZoneoutError> {
     let note = validate(input)?;
     let session =
         handoff::normalize_identity("session", &input.session).map_err(|message| ZoneoutError {
@@ -511,9 +522,11 @@ pub fn run(input: &Input) -> Result<Outcome, ZoneoutError> {
                 ledger,
                 project,
                 roles,
+                role,
                 ..
             } => {
-                let (written, error) = write_events(&ledger, &project, &roles, &session, &seed);
+                let (written, error) =
+                    write_events(&ledger, &project, &role, &session, &seed, place);
                 outcome.roles = Some(roles);
                 outcome.db_written = written;
                 outcome.write_error = error;
@@ -567,10 +580,11 @@ pub fn run(input: &Input) -> Result<Outcome, ZoneoutError> {
         ledger,
         project,
         roles,
+        role,
         ..
     }) = present
     {
-        let (written, error) = write_events(&ledger, &project, &roles, &session, &seed);
+        let (written, error) = write_events(&ledger, &project, &role, &session, &seed, place);
         outcome.roles = Some(roles);
         outcome.db_written = written;
         outcome.write_error = error;

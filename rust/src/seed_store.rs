@@ -196,6 +196,75 @@ pub fn remove_if_unchanged(base: &Path, session: &str, expected: &[u8]) -> bool 
     fs::read(&path).is_ok_and(|bytes| bytes == expected) && fs::remove_file(&path).is_ok()
 }
 
+// #41 A: the ended markers, `ended/<sha256(session)>.json` under the memory data
+// directory. A non-headless `hook-sleep` writes one before any network call -- session,
+// project, role, seat, pane, ended-at, harness, and the event id and `recorded_at` the
+// sleep will use -- so a failed read, a failed or unknown write, a timeout or a watchdog
+// exit can never lose the session's end-of-session handover: the next non-headless
+// `hook-wake` on that machine for the same project rebuilds the sleep from the marker plus
+// the seed file and re-sends it as `INSERT OR IGNORE` with the same id. Same 0700/0600,
+// no-symlink, temp+rename helpers as the seed file; pruned after 7 days like seeds.
+
+/// The ended-marker directory under the memory data directory `base`.
+pub fn ended_dir(base: &Path) -> PathBuf {
+    base.join("ended")
+}
+
+/// The ended-marker path for `session`: the full sha256 hex of the session id, as the
+/// seed file hashes it.
+pub fn ended_path(base: &Path, session: &str) -> PathBuf {
+    ended_dir(base).join(format!("{}.json", crate::memory::hash(session.as_bytes())))
+}
+
+/// Write the ended marker for its own session (0700 directory, 0600 temp+rename, refusing
+/// a symlinked directory or a symlink at the target, pruning as every seed write does).
+pub fn write_ended_marker(base: &Path, marker: &crate::handoff::EndedMarker) -> Result<(), String> {
+    let dir = ended_dir(base);
+    private_dir(&dir)?;
+    sweep(&dir);
+    let body = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
+    replace_file(&dir, &ended_path(base, &marker.session), &body)
+}
+
+/// Read the session's ended marker: `None` when missing, a symlink, not a regular file, or
+/// undecodable -- all read as "no marker".
+pub fn read_ended_marker(base: &Path, session: &str) -> Option<crate::handoff::EndedMarker> {
+    if fs::symlink_metadata(ended_dir(base)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let path = ended_path(base, session);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(&path).ok()?).ok()
+}
+
+/// Every ended marker under `base` (undecodable entries skipped), oldest ended first.
+pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
+    let Ok(entries) = fs::read_dir(ended_dir(base)) else {
+        return Vec::new();
+    };
+    let mut markers: Vec<crate::handoff::EndedMarker> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+        .collect();
+    markers.sort_by_key(|marker| marker.ended_at_ns);
+    markers
+}
+
+/// Remove the session's ended marker. Returns whether it removed.
+pub fn remove_ended_marker(base: &Path, session: &str) -> bool {
+    if fs::symlink_metadata(ended_dir(base)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let path = ended_path(base, session);
+    fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        && fs::remove_file(&path).is_ok()
+}
+
 /// What one transcript-window read produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowRead {

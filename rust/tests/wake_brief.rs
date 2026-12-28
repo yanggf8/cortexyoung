@@ -191,11 +191,13 @@ impl Fixture {
                         until: None,
                         status: None,
                         why: None,
+                        origin: None,
                     })
                     .collect(),
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap();
     }
@@ -377,100 +379,104 @@ fn a_role_with_no_snap_and_no_seed_says_snap_none_on_compact() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn holder_seed_is_read_only_in_flight_and_gone_once_the_lease_is_released() {
+fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
     let f = Fixture::new();
     f.assign_here("dev");
-    // A live holder on another host, with a snap and a seed of its own.
+    // A holder on this same seat and pane (its events carry both, #41 B), with a snap and
+    // a seed of its own -- it never slept, so a same-place reader reads it as ended and
+    // shows the note and seed read-only beside its adoptable snap items.
+    let place = cort::handoff::Place {
+        seat: Some(format!("{}/bsrthink", cort::measure::host_name())),
+        pane: Some("%1".into()),
+    };
+    let seat = place.seat.clone().unwrap();
     f.insert_table(
-        "project_roles",
+        "project_handoffs",
         "c000000000000001",
         &json!({
-            "id": "c000000000000001", "kind": "claim", "role": "dev",
-            "session": "holder1", "host": "other-host",
-            "model": "other-model", "account": "other-account",
+            "id": "c000000000000001", "kind": "snap", "role": "dev",
+            "session": "holder1",
+            "items": [{"text": "holder snap work"}],
             "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+            "seat": seat, "pane": "%1",
         }),
     );
-    f.snap("dev", "holder1", &["holder snap work"]);
-    f.insert_seed_event(
+    f.insert_table(
+        "project_handoffs",
         "aaaa000000000003",
-        "dev",
-        "holder1",
-        &[("ht", "background ht: holder seeded work")],
+        &json!({
+            "id": "aaaa000000000003", "kind": "seed", "role": "dev",
+            "session": "holder1",
+            "items": [{"kind": "background", "id": "ht", "text": "background ht: holder seeded work"}],
+            "recorded_at": now_ns().to_string(),
+            "seat": seat, "pane": "%1",
+        }),
     );
 
-    let cli = wake::run_cli_with_seed(
+    let result = wake::run_with_seed_place(
         &f.ledger,
         f.root(),
         "obs1",
-        Some("dev"),
-        false,
         Source::Startup,
-        &cort::probe::Trust::empty(),
+        Some("glm-5.3"),
+        Some("dev"),
         None,
-        Duration::from_secs(2),
-        Duration::from_secs(5),
         &f.seed_base,
         skipped_sides(),
-    )
-    .unwrap();
-    let t = text(&cli.result);
-    assert!(t.contains("seed (read-only):"), "{t}");
+        &place,
+    );
+    let t = text(&result);
+    assert!(t.contains("ended without a sleep"), "{t}");
+    assert!(t.contains("note and seed (read-only):"), "{t}");
     assert!(t.contains("- background ht: holder seeded work"), "{t}");
     assert!(
         !t.contains("output:"),
         "no path leaves the holder's machine: {t}"
     );
-    // Never adoptable: the handoff JSON offers neither the seed nor the live holder's snap.
-    let items = cli.json["handoff"]["items"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(items.is_empty(), "{items:?}");
-    assert_eq!(cli.result.seeded_lines, 1);
+    // The snap items are adoptable; the seed's items are not (no ids, never adoptable).
+    assert!(t.contains("- c000000000000001:0 holder snap work ("), "{t}");
+    assert!(
+        t.contains("adopt: cort handoff adopt <id> --session obs1"),
+        "{t}"
+    );
+    assert_eq!(result.seeded_lines, 1);
 
-    // The lease is released; the seed lines are gone with it.
+    // The holder slept: its note and seed are gone with them (its own sleep clears its
+    // seed), and only its sleep's items remain adoptable.
     f.insert_table(
-        "project_roles",
+        "project_handoffs",
         "c000000000000002",
         &json!({
-            "id": "c000000000000002", "kind": "release", "role": "dev",
-            "session": "holder1", "why": "sleep",
+            "id": "c000000000000002", "kind": "sleep", "role": "dev",
+            "session": "holder1",
+            "items": [{"text": "holder snap work", "status": "unhandled"}],
             "recorded_at": now_ns().to_string(),
+            "seat": seat, "pane": "%1",
         }),
     );
-    // Already gone while the role merely stands released (before anyone takes it): the
-    // lid is the unreleased lease, not the takeover.
-    let released_cli = wake::run_cli_with_seed(
+    let result = wake::run_with_seed_place(
         &f.ledger,
         f.root(),
         "obs1",
-        Some("dev"),
-        false,
         Source::Startup,
-        &cort::probe::Trust::empty(),
+        Some("glm-5.3"),
+        Some("dev"),
         None,
-        Duration::from_secs(2),
-        Duration::from_secs(5),
         &f.seed_base,
         skipped_sides(),
-    )
-    .unwrap();
-    assert!(
-        !text(&released_cli.result).contains("holder seeded work"),
-        "gone once released: {}",
-        text(&released_cli.result)
+        &place,
     );
-    let result = f.wake_seed("obs1", Source::Startup, None);
     let t = text(&result);
     assert!(
-        matches!(result.lease, Some("claimed" | "takeover")),
-        "the observer now takes the role: {t}"
+        !t.contains("holder seeded work"),
+        "gone once the holder slept: {t}"
     );
-    assert!(!t.contains("holder seeded work"), "gone once released: {t}");
+    assert!(
+        t.contains("holder snap work"),
+        "its sleep's item stands: {t}"
+    );
     assert_eq!(result.seeded_lines, 0);
 }
-
 // ---------------------------------------------------------------------------------------------
 // Related memory (§5)
 // ---------------------------------------------------------------------------------------------
@@ -715,6 +721,7 @@ fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
                     until: None,
                     status: Some("unhandled".into()),
                     why: None,
+                    origin: None,
                 },
                 handoff::HandoffItem {
                     text: "newest beta words".into(),
@@ -722,11 +729,13 @@ fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
                     until: None,
                     status: Some("unhandled".into()),
                     why: None,
+                    origin: None,
                 },
             ],
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let result = f.wake_seed("obs1", Source::Startup, None);
@@ -969,10 +978,12 @@ fn snap_none_shows_on_resume_even_when_other_sessions_items_are_adoptable() {
                 until: None,
                 status: Some("unhandled".into()),
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let result = f.wake_seed("s1", Source::Resume, None);
@@ -1004,10 +1015,12 @@ fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
                     until: None,
                     status: Some("unhandled".into()),
                     why: None,
+                    origin: None,
                 }],
                 harness: None,
             },
             &f.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap();
         let result = f.wake_seed("obs1", source, None);

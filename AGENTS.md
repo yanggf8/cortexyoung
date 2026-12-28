@@ -295,20 +295,44 @@ transcript file.
 or renews this session's role lease and prints a brief of at most 60 lines and 6000 bytes under its
 own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
 probe group before exit). It claims only a post nobody holds: a stale holder is reported, never taken
-(and its in-flight snap items stay with it until an explicit takeover), and headless sessions or
-`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claim. First-prompt rule (#26):
+(nor do its un-slept snap items become adoptable by that). A headless session or
+`CORT_WAKE_CLAIM=0` (set it in dispatch wrappers) never claims, and since #41 its two end hooks write
+no handoff row either: they still release a lease and maintain the seed file. First-prompt rule (#26):
 on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the
 brief's actual facts — what loaded and what is not yet done (lease held by this session or
 not, handoffs awaiting check) — never claiming a load the hook did not deliver or that
 reported unreadable/no project; a concrete task instead recalls its topic first. The cort
-skill carries the full protocol. `Snap` (`PreCompact`, `hook-snap`, 5 s)
-carries forward active snap items for each held role (writing nothing to the database when no role is
-held; with a held role it may still write a `seed` event even when there are no snap items to carry
-forward, and does when the resolved note differs from the database seed's), and `Sleep` (`SessionEnd`,
-`hook-sleep`, 5 s) writes an `unhandled` sleep for unslept snapped items, then the note's texts and the
-seed's open items (note and seed only for roles still held, deduped by text), and releases the session's
+skill carries the full protocol. Since #41 the handoff needs no role: every snap/sleep/seed
+event carries the held role or the constant `(none)` (never omitted — an older cort refuses a
+role-less snap/sleep/seed row), and the seat `<host>/<tmux session>` plus the pane
+(`$TMUX_PANE` as `%`+digits) when the writer is in tmux (absent otherwise), so a later brief
+can tell "same place" (same seat AND pane) from "not closed". `Snap` (`PreCompact`,
+`hook-snap`, 5 s) carries active snap items forward in ONE zero-item snap for the session
+(whatever the role) and writes ONE `seed` event beside it — even when there are no snap items
+to carry, whenever the seed is non-empty, clears a previous one, or the resolved note differs
+from the database seed's (so a note-only session writes one: a role-less session's note and
+seed are its handover too) — while a dispatched run writes neither. `Sleep` (`SessionEnd`,
+`hook-sleep`, 5 s) writes the session's ONE `unhandled` sleep for unslept snapped items,
+then the note's `next`/`promised`/`waiting` texts (`doing` only when the note has nothing
+else), then the seed's open items — each marked with `origin: note|seed`, so a newer sleep of
+the same session supersedes its own older sleeps' still-open `origin` items (`superseded`, not
+open), and an `origin` item whose identical text of this session was dropped, or adopted by another
+session, is left out; a re-end with no new note hands the still-open note texts over again (only
+`cort zoneout --clear` ends them), and one with nothing left to hand over writes an empty sleep so
+the older items are superseded — and releases the session's
 leases in one pipeline (writing no empty sleep when a session has no snap items, note texts or seed
-items); both run under a 4 s network deadline and 4.5 s watchdog (derived from the 5 s limit; to be
+items, and no open `origin` items); a non-headless run writes an `ended/<sha256(session)>.json`
+marker under the memory data directory before any network call, carrying the exact event id
+and `recorded_at` the sleep will use, so a failed read, a failed or unknown write, a timeout or
+a watchdog exit can never lose the end handover: the marker and the local seed file are removed
+only when the sleep is confirmed stored (or the read showed there was nothing to hand over),
+and the next non-headless `hook-wake` on that machine for the same project re-sends the sleep
+as `INSERT OR IGNORE` with the marker's own id, its statements in front of the reads in the
+same pipeline (no extra round trip, a failure never breaking the brief). That event says
+`resent: true`, because it was built without reading the database: the fold keeps the session's
+snap items open beside it, hands over a note only the database held, and lets it supersede only
+older items of an origin it carries itself; the marker of the
+session that is starting is deleted instead, and its seed file stays live; both run under a 4 s network deadline and 4.5 s watchdog (derived from the 5 s limit; to be
 measured on the fleet later), exit 0, and record a `v: 1` usage row. Their stdout differs:
 `hook-sleep` prints `{}`; `hook-snap` prints summary instructions for the compaction summary -- a fixed
 header, the note lines when the local file carries a note, and at most 8 open-background-work texts

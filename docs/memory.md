@@ -1170,7 +1170,7 @@ keeps its error.
 | UC3: open work exists only in the transcript | PreCompact seeds background tasks and the scheduled wake-up from the last 16 MiB window, incrementally over the previous seed | this session's seeded lines (at most 8, then a count) | `cort snap --item "<text>"` for work the transcript cannot show; `cort handoff list` |
 | UC4: a `claude --bg` job | it reports `CLAUDE_CODE_ENTRYPOINT=cli`, so it is treated as interactive unless a dispatch wrapper sets `CORT_WAKE_CLAIM=0` | the same proposal and claim rules as an interactive session | `CORT_WAKE_CLAIM=0` in the wrapper when it must never claim |
 | UC5: a worker (headless, or `CORT_WAKE_CLAIM=0`) | its seed stays in the local file only; nothing is written to the shared database, and `hook-sleep` writes nothing for it | `continuing (no role)` and then its seeded items after compact or resume | none across machines: read the local output path on this machine |
-| UC6: `/compact`, `clear`, exit and resume | PreCompact (`hook-snap`) writes the seed; SessionEnd (`hook-sleep`) hands over snap and seed items for roles still held and releases the leases in one pipeline | compact and resume continue the same session (snap items, seed, related memory); clear and a new session are offered the handed-over items | `cort handoff adopt <id> --session <id>` or `cort handoff drop <id>` |
+| UC6: `/compact`, `clear`, exit and resume | PreCompact (`hook-snap`) writes ONE seed event and, when snap items are due, ONE zero-item snap -- the held role or `(none)` (#41: a role-less session's note and seed are its handover too); SessionEnd (`hook-sleep`) hands over snap items, the note's texts and the seed's items in ONE sleep (the `ended/` marker keeps a failed or unknown write recoverable), and releases the leases in one pipeline | compact and resume continue the same session (snap items, seed, related memory); clear and a new session are offered the handed-over items | `cort handoff adopt <id> --session <id>` or `cort handoff drop <id>` |
 
 A `fork` source reads as startup for the brief's behaviour; the usage row records the payload's
 `source` word (`startup|resume|compact|clear|fork|other`).
@@ -1198,11 +1198,14 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     `hook-sleep` never writes this file (`docs/superpowers/specs/2026-12-10-wake-compact-defaults-design.md`
     §13.8): it reads it, and at the end removes it only when the bytes are still the ones it read,
     on every path, so a later write is never lost.
-  - **A `seed` event, only when the session holds a role.** The body carries `session`, `role` and
+  - **A `seed` event, one per session (#41: whatever the role, the held one or `(none)`; a
+    dispatched run writes none and keeps its seed local only).** The body carries `session`, `role`
+    and
     `items` (`kind`, `id`, `text`, `fire_at_ns` -- never a path, a command, a prompt or a tool
     result), and beside `items` the resolved `note` when there is one (below); an older binary
     reads only `items` and ignores it, and a note that does not decode makes the event read as
-    unknown, never a crash. A role-less session writes nothing to the shared database. The newest `seed` of a
+    unknown, never a crash. #41: the role is the held one or `(none)`, and the body also carries
+    `seat`/`pane` when the writer is in tmux. The newest `seed` of a
     session replaces its earlier ones; an empty `seed` (written when the previous one had items
     and none remain) clears them; the session's `sleep` clears its seed; a seed never sets
     `ended_without_sleep`, and an older binary reads the new kind as unknown and changes nothing,
@@ -1211,7 +1214,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     the adopt/drop fold are untouched. The one way its work becomes adoptable is the sleep at
     session end, which copies each item once into the sleep's own items. The same session after
     compact on the same machine reads the local file first and the event only when the file is
-    missing; another session on the role sees the holder's current seed read-only (below).
+    missing; another session reading in the same place (#41 B) sees the un-slept session's note
+    and seed read-only (below).
 
   Privacy and time: each item's raw `description` or `reason` is screened whole, before any
   truncation, by `notes::looks_secret`; an item that trips it is dropped and counted
@@ -1312,22 +1316,26 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   and no U+2028/U+2029. The secret screen (`notes::looks_secret`) runs on each raw text first: a
   text that looks like a secret refuses the whole call, nothing is written, and the error names each
   offending field (`--promised #2` for the second repeat). Every refusal exits 1. The note lives in
-  the local seed file first, beside the seed items, and -- for each role this session holds -- in
-  one `seed` event per role in the shared database, beside `items`; the verb works with or without
+  the local seed file first, beside the seed items, and in the session's ONE `seed` event in the
+  shared database (#41: the held role or `(none)`), beside `items`; the verb works with or without
   a role and never touches a lease. Write order, so a local file never shadows the database's
   items: when a local seed file already exists it is rewritten with the new note, then the seed
-  events are written (a failed read or write is reported as `db_error` in the outcome and the call
+  event is written (a failed read or write is reported as `db_error` in the outcome and the call
   still exits 0); with no local file the database's current seed is read first, whatever role is
   held now, and a failed read refuses the whole call with nothing written -- but an absent config
   (`Ok(None)`) or no project writes the local file with `items: []` and no events. The note is
   resolved field-wise everywhere it is read: the local note when present; else none, when the local
   file carries `note_cleared_at_ns` (an explicit `--clear`, removed by the next note); else the
   database seed's note. A local file that merely lacks a note never clears the database copy.
-  `hook-sleep` hands the note over at session end (§2.3 of the zoneout design): each text, prefixed
-  `doing: `, `next: `, `promised: ` or `waiting: `, becomes an `unhandled` sleep item for each role
-  still held, after the snap items and before the seed items, deduped by text under the same
-  20-item cap; a session that already slept hands over only texts not in its latest sleep. A held
-  role gets a sleep when there are note texts even with no snap or seed items.
+  `hook-sleep` hands the note over at session end (§2.3 of the zoneout design, reshaped by #41 D):
+  the `next`, `promised` and `waiting` texts (`doing` only when the note has nothing else), each
+  with its field prefix, become `unhandled` sleep items carrying `origin: note`, after the snap
+  items and before the seed items (each carrying `origin: seed`), deduped by text under the same
+  20-item cap, in the session's ONE sleep whatever the role; a session that already slept hands
+  the note over whole again -- its own earlier sleep's `origin` items are superseded in the fold,
+  and an `origin` item whose identical text of this session was dropped, or adopted by another
+  session, is left out -- so the earlier texts never pile up open. A sleep is written whenever there are note
+  texts, snap items or seed items, even with no role held.
 - **Keeping the note through the compact.** `hook-snap` stamps the local file (`zoned_out_at_ns`,
   the payload's `transcript_path`, and each background item's output size/mtime baselines) and then
   prints summary instructions on stdout, built from one re-read of the local file after the core
@@ -1608,20 +1616,27 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   (`lease: not claimed (headless|CORT_WAKE_CLAIM=0)`) and never claims, though it still renews a
   lease it already holds on resume and compact. **Dispatch wrappers should set
   `CORT_WAKE_CLAIM=0`.** An unknown `source` reads as `startup`.
-- **Handoffs in the brief.** On `compact` and `resume` (when this session has an active snap in the
-  current epoch), the brief shows continuation: this session's last snap items, each with its
-  probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome>`) when it carries a
-  probe. On `startup` and `clear` (and `resume` after a `sleep`), it shows adoption for the
-  resolved role: open items from other sessions **whose lease on the role is not held** (when
-  another session holds an unreleased live or stale lease and this session did not take it over,
-  that holder's in-flight snap items are not adoptable; for a stale holder the brief prints
-  `handoff: <n> in-flight items stay with holder <s8> (idle since <t>); take over with cort wake --role <role> --claim --session <id> to adopt them (only on explicit human authorization)` (`item` when there is one; no takeover clause for a headless or `CORT_WAKE_CLAIM=0` session),
-  while sleep/handed-over items stay adoptable and an explicit takeover makes the previous holder's
-  snap items adoptable). Each adoptable item shows its id, text, `from <session8>/<host>`, `until`,
-  and probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
-  non-ok outcomes), plus `previous session ended without sleep; last snap <local time> — run every
-  probe` when the role's latest snapped session is not the current holder and never slept, and
-  `adopt: cort handoff adopt <id> --session <this session>`.
+- **Handoffs in the brief (#41).** On `compact` and `resume` (when this session has an active snap
+  in the current epoch), the brief shows continuation: this session's last snap items, each with
+  its probe result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome>`) when it carries
+  a probe. On `startup`, `clear` (and `resume` after a `sleep`), it shows the project's adoption,
+  whatever this session's role: every open item the project's sleeps left open, whatever their
+  role — at most 8 lines, this seat's items first, then newest first, then the count line
+  `handoff: 8 of N shown; run cort handoff list`, plus one more count line for the open items
+  older than 7 days (`handoff: N open items older than 7 days; run cort handoff list`). The un-slept sessions are read by place alone (#41 B: same seat AND same
+  pane, both present; never by lease — liveness is not inferred from leases, and no heartbeat
+  writes exist for it). A same-place un-slept session is read as ended: one line `handoff: <s8>
+  ended without a sleep (last wrote <local time>); run every probe:`, its still-open snap items
+  adoptable beneath it, and its note and seed as read-only lines (no ids, never adoptable, at
+  most 8 with the same count line). Every other un-slept session with activity in the last
+  7 days is one line — `not closed: <seat or host> <s8>, last wrote <time>: next: <text>` (the
+  `next` text, else `doing`, else the first item), at most 3, then `not closed: <n> more
+  sessions; run cort handoff list` — and the section ends with `handoff: take over: write what
+  you continue into your own note with cort zoneout; snap items use cort handoff adopt`;
+  seed items get no ids and stay non-adoptable, and taking anything over stays explicit.
+  Each listed adoptable item shows its id, text, `from <session8>/<host>`, `until`, and probe
+  result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
+  non-ok outcomes), and `adopt: cort handoff adopt <id> --session <this session>`.
 - **Checks in the brief.** Startup checks matching the resolved role or having no `--role` run
   through `probe::run_probes`, showing one line per trusted check (`ok|missing|timeout|skipped|error`,
   plus `--if-missing` text for non-ok outcomes) and a count line for untrusted checks pointing to
@@ -1658,32 +1673,55 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
 - **`hook-snap` and `hook-sleep`.** `PreCompact` runs `cort hook-snap`: it reads `session_id`,
   `cwd`, `transcript_path` and `trigger` (`manual|auto`), and its seed thread (started at
   process start, before any network call) writes the local seed file first. It then writes, in
-  one checked pipeline, a zero-item snap for each held role only when the session has active snap
-  items to carry forward, and a `seed` event for each held role when the seed is non-empty or
-  clears a previous non-empty seed, or when the resolved note differs from the database seed's
-  (so a note-only session writes one); with no role held its seed stays local only and nothing goes
-  to the shared database, and with neither a snap nor a seed due it writes nothing. It prints the
-  summary instructions (or nothing when there is no note and no open work), exits 0, and records
+  one checked pipeline, the session's ONE zero-item snap when it has active snap items to
+  carry forward, and its ONE `seed` event when the seed is non-empty or clears a previous
+  non-empty seed, or when the resolved note differs from the database seed's (so a
+  note-only session writes one) — whatever the role: the held one `pick_held_role` would
+  choose, else `(none)` (#41: a role-less session writes both too, and so does the note that
+  lives only in the database). A dispatched run (`sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`)
+  writes neither: its seed stays in the local file only, and the row says `headless`. With
+  neither a snap nor a seed due it writes nothing. It prints the summary instructions (or
+  nothing when there is no note and no open work), exits 0, and records
   `{"hook":"<outcome>","v":1}` plus the seed counts below and `note`/`summary_bytes`.
   `SessionEnd` runs `cort hook-sleep`: its seed thread only reads the local file and the
-  transcript window (in parallel with the network read) and never writes the local file. For
-  each role the session still holds it writes a sleep when there are snap items, note texts or
-  seed items, even with no snap at all, marking them `unhandled` beside the snap items (a note or
-  seed item whose text equals a snap item's is dropped, and the snap item keeps its probe and
-  `until`); the snap role's own sleep, with snap items only, still stands when that role is no
-  longer held, as before. It never writes an empty sleep for a session that never snapped and has
-  no snap items, note texts or seed items to hand over. The sleep holds at most 20 items: snap
-  items first, then the note's texts, then seed items; the number left out goes into the sleep's
-  `why` (`<n> items left out: cap 20`) and into the usage row.
-  Note and seed hand-over goes only to roles still held at the end. During the session (at compact or
-  resume) a session that lost its role keeps its local seed, and its role-scoped `seed` event
-  stays under the role it held; `hook-sleep` removes the local seed file when its bytes are
-  unchanged, on every path, role or not. The sleep(s) and the release of every lease the session
-  holds (`why: "sleep"`) go out in one checked pipeline (reporting `partial` when a sleep landed
-  and a release did not). With no transcript, no
-  local file and no seed event there is nothing extra to hand over, and the existing sleep and
-  release are never delayed or skipped because of the seed. It prints `{}`, exits 0, and records
-  `{"hook":"<outcome>","v":1}` plus the seed counts below.
+  transcript window (in parallel with the network read) and never writes the local file. A
+  non-headless run first writes a small ended marker (#41 A) `ended/<sha256(session)>.json`
+  under the memory data directory (the same 0700/0600, no-symlink, temp+rename helpers as the
+  seed file, pruned after 7 days like seeds) — session, project id, role, seat, pane, ended-at,
+  harness, and the event id and `recorded_at` the sleep will use, so the sleep is built with
+  exactly them — before any network call: a failed read, a failed or unknown write, a timeout
+  or a watchdog exit can then never lose the session's end handover. It then writes the
+  session's ONE sleep when there are snap items, note texts or seed items (even with no snap
+  at all), marking them `unhandled` (a note or seed item whose text equals a snap item's is
+  dropped, and the snap item keeps its probe and `until`): snap items first, then the note's
+  `next`, `promised` and `waiting` texts (`doing` only when the note has nothing else), then
+  seed items; the role is the snap's own when that sleep hands snap items over and the role
+  is still held, else the held pick, else `(none)`. An `origin` item whose identical text of this
+  session was dropped, or adopted by another session, is left out. A resumed session that ends
+  without a new note hands its still-open note texts over again; only `cort zoneout --clear` ends
+  them. A re-end with nothing to hand over but still-open `origin` items writes an empty sleep so
+  the fold supersedes them (#41 D:
+  only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
+  are). The sleep holds at most 20 items; the number left out goes into the sleep's `why`
+  (`<n> items left out: cap 20`) and into the usage row. The marker and the local seed file
+  are removed only when the sleep is confirmed stored, or when the successful read showed
+  there was nothing to hand over; a failed, unknown or timed-out write keeps both, and the
+  next non-headless `hook-wake` on that machine for the same project re-sends the sleep as
+  `INSERT OR IGNORE` with the marker's own event id, rebuilt from the marker plus the seed
+  file (the marker of the session that is starting is deleted instead, and its seed file
+  stays live) — the statements go in front of the reads in the wake's own pipeline, so there
+  is no extra round trip, a failing statement never breaks the brief, and the brief this
+  pipeline builds already shows the re-sent items. The re-sent event carries `resent: true`: it was
+  built without reading the database, so the fold keeps the session's snap items open beside it
+  (their own ids), hands over a note that only the database held, and lets it supersede only older
+  items of an origin it carries itself. With a marker but no seed file nothing is re-sent, and the
+  session shows as un-slept. A dispatched run writes no marker and no
+  handoff row, but still releases the leases it holds and removes the local seed file. The
+  sleep and the release of every lease the session holds (`why: "sleep"`) go out in one
+  checked pipeline (reporting `partial` when a sleep landed and a release did not). With no
+  transcript, no local file and no seed event there is nothing extra to hand over, and the
+  existing sleep and release are never delayed or skipped because of the seed. It prints
+  `{}`, exits 0, and records `{"hook":"<outcome>","v":1}` plus the seed counts below.
   Both usage rows carry counts only, never text: `seeded`, `seed_dropped_secret`,
   `seed_dropped_size`, `seed_text_truncated`, `seed_read_gave_up` (0 or 1),
   `seed_no_transcript` (0 or 1), `seed_join_timed_out` (0 or 1) and `seed_left_out`; `hook-snap`
@@ -1720,8 +1758,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
 `cort snap`, `cort sleep` and `cort handoff` carry a role's open work from one agent session to
 the next (issue #13 §5). Events are append-only rows in `project_handoffs`, the same shape and
 checked-write rule as `project_reminders`. On `cort snap` and `cort sleep`, `--session` defaults to
-`CORT_SESSION` if set, `--role` defaults to the role this session holds (live or stale; refused with
-`role_unknown` when none), and `cort sleep` also releases every lease the session holds
+`CORT_SESSION` if set, `--role` defaults to the role this session holds (live or stale; else the
+constant `(none)` -- #41: never refused, never omitted, so an older cort still reads the event), and
+`cort sleep` also releases every lease the session holds
 (`why: "sleep"`) and reports what it released. `--probe` on an item is stored and run during wake
 once trusted locally with `cort wake trust`.
 
@@ -1762,9 +1801,12 @@ cort handoff drop <item-id> [--why T]    # close it without taking it
   `--resume` reuses the session id, so a session can sleep and then snap again). Within an
   epoch the latest snap is the working set: a later snap replaces it, and a snap with no
   `--item` carries the previous snap's items forward (same ids; `carried_from` names the snap
-  that wrote them). A snap before a sleep belongs to an earlier epoch, so a zero-item snap right
-  after a sleep carries nothing. Every sleep's `handed_over`/`unhandled` items stay open until
-  adopted, dropped or expired, whatever the session snaps afterwards; `done` and `abandoned`
+  that wrote them). The snap before a sleep belongs to an earlier epoch, so a zero-item snap right
+  after a sleep carries nothing. A session's newer sleep supersedes its own older sleeps'
+  still-open `origin` items (#41 D: `origin: note|seed`, set by `hook-sleep`; snap items,
+  manual `--item`s and old rows carry none and are never superseded): they become
+  `superseded`, not open. Every sleep's `handed_over`/`unhandled` items stay open until
+  adopted, dropped or expired, whatever the session snaps afterwards; `done`/`abandoned`
   stay closed. The last snap of a session whose last event is a snap (no sleep: a crash) is open
   too. Snap items never carry a status. `slept` is true when the session's last event is a
   sleep. Adopt and drop close an open item. A second adopt by another session is reported as a

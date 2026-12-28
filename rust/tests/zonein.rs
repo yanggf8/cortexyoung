@@ -1344,10 +1344,12 @@ fn zonein_runs_no_probes() {
                 until: None,
                 status: None,
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     // Both probes are trusted, so only the zonein-only guard keeps them from running.

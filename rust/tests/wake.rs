@@ -234,6 +234,7 @@ impl Fixture {
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap()
     }
@@ -266,7 +267,14 @@ fn handoff_item(
         until: until.map(str::to_string),
         status: None,
         why: None,
+        origin: None,
     }
+}
+
+/// The no-place default every `run_snap_with`/`run_sleep_with` seam call passes (#41: the
+/// seat tests inject a real one; no test reads the machine's tmux).
+fn no_place() -> cort::handoff::Place {
+    cort::handoff::Place::default()
 }
 
 fn trust_cmds(cmds: &[&str]) -> cort::probe::Trust {
@@ -804,7 +812,15 @@ fn a_sleep_release_after_a_racing_alias_remove_is_not_released() {
         }),
     )
     .unwrap();
-    let result = wake::run_sleep_with(&racing, f.root(), "session-1", None, "claude-code");
+    let result = wake::run_sleep_with(
+        &racing,
+        f.root(),
+        "session-1",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    );
     if let Ok(res) = result {
         panic!("a refused release must not report {res:?}");
     }
@@ -1980,8 +1996,10 @@ fn brief_continuation_on_compact_runs_trusted_probes_and_skips_untrusted() {
 }
 
 #[test]
-fn brief_adoption_excludes_live_holders_items_and_notes_ended_without_sleep() {
-    // 1. Live holder's snap items are its own in-flight work, never adoptable.
+fn brief_adoption_is_project_wide_and_unslept_sessions_read_by_place() {
+    // 1. A live holder's snap items are never adoption items (#41: an un-slept session is
+    //    one read-only `not closed` line -- liveness is not inferred from leases), while
+    //    an older handed-over item from any session IS adoptable, whatever its role.
     let f = Fixture::new();
     f.assign_here("dev");
     f.foreign_claim("dev", "live-holder-1", "other-host", 1);
@@ -2002,56 +2020,90 @@ fn brief_adoption_excludes_live_holders_items_and_notes_ended_without_sleep() {
                 until: Some("2099-12-31".into()),
                 status: Some("handed_over".into()),
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap();
     let res = f.wake("observer-s2", Source::Startup, Some("dev"));
     let t = text(&res);
-    assert!(!t.contains("live in-flight task"), "{t}");
+    // No adoptable line for the holder's snap item: only the `not closed` line names it.
     assert!(
-        !t.contains("previous session ended without sleep"),
-        "a live holder has not ended: {t}"
+        !t.lines().any(|l| l.contains("live in-flight task (")),
+        "{t}"
+    );
+    assert!(
+        t.lines().any(|l| l.starts_with("not closed: ")
+            && l.contains(" live-hol, last wrote ")
+            && l.ends_with(": next: live in-flight task")),
+        "{t}"
+    );
+    assert!(
+        !t.contains("ended without a sleep"),
+        "no place to read a crash by: {t}"
     );
     assert!(t.contains("old handed over"), "{t}");
     assert!(
         t.contains("adopt: cort handoff adopt <id> --session observer-s2"),
         "{t}"
     );
+    assert!(
+        t.contains("take over: write what you continue into your own note with cort zoneout"),
+        "{t}"
+    );
 
-    // 2. Stale/crashed previous session (no sleep) triggers ended-without-sleep line and probe
-    //    results (`stale` when not ok).
+    // 2. A crashed session the reader shares seat AND pane with (#41 B) is ended: its snap
+    //    items are adoptable crash items with probe results (`stale` when not ok), and one
+    //    line heads them saying the session ended without a sleep and when it last wrote.
     let f = Fixture::new();
     f.assign_here("dev");
     f.foreign_claim("dev", "crashed-session-1", "crashed-host", 45);
     let sentinel = f.root().join("untrusted-adopt.sentinel");
     let untrusted_cmd = format!("touch '{}'", sentinel.display());
-    let snap = f.snap(
-        "dev",
-        "crashed-session-1",
-        vec![
-            handoff_item("ok item", Some("true"), Some("2099-12-31")),
-            handoff_item("stale item", Some("false"), None),
-            handoff_item("untrusted item", Some(&untrusted_cmd), None),
-        ],
-    );
+    let place = cort::handoff::Place {
+        seat: Some(format!("{}/bsrthink", f.host)),
+        pane: Some("%1".into()),
+    };
+    let snap = cort::handoff_store::snap_with(
+        f.root(),
+        cort::handoff_store::SnapArgs {
+            role: "dev".into(),
+            session: "crashed-session-1".into(),
+            items: vec![
+                handoff_item("ok item", Some("true"), Some("2099-12-31")),
+                handoff_item("stale item", Some("false"), None),
+                handoff_item("untrusted item", Some(&untrusted_cmd), None),
+            ],
+            harness: None,
+        },
+        &f.ledger,
+        &place,
+    )
+    .unwrap();
     let event_id = snap["event"].as_str().unwrap();
     let trust = trust_cmds(&["true", "false"]);
-    let res = f.wake_with_trust(
+    let res = wake::run_with_trust_place(
+        &f.ledger,
+        f.root(),
         "fresh-session",
         Source::Startup,
+        Some("glm-5.3"),
         Some("dev"),
+        None,
         &trust,
         Duration::from_secs(2),
         Duration::from_secs(5),
+        &place,
     );
     let t = text(&res);
     assert!(
-        t.lines().any(|l| l
-            .starts_with("handoff: previous session ended without sleep; last snap ")
-            && l.ends_with(" — run every probe")),
+        t.lines().any(
+            |l| l.starts_with("handoff: crashed- ended without a sleep (last wrote ")
+                && l.ends_with("); run every probe:")
+        ),
         "{t}"
     );
     assert!(
@@ -2122,20 +2174,37 @@ fn brief_checks_show_role_and_roleless_lines_if_missing_and_untrusted_count() {
 }
 
 #[test]
-fn brief_degrades_cleanly_with_twenty_items_and_twenty_checks() {
+fn brief_caps_adoption_items_and_keeps_every_check_whole() {
     let f = Fixture::new();
     f.assign_here("dev");
     f.foreign_claim("dev", "old-sess", "old-host", 45);
-    let items: Vec<_> = (0..20)
-        .map(|i| {
-            handoff_item(
-                &format!("handoff work item {i:02} {}", "x".repeat(250)),
-                None,
-                None,
-            )
-        })
-        .collect();
-    f.snap("dev", "old-sess", items);
+    // #41: 25 sleep items across two sleeps -- adoptable whatever the role, but capped at
+    // 8 with an overflow line; the 20 checks beside them stay whole lines.
+    for (session, count) in [("old-sess", 20), ("older-sess", 5)] {
+        let items: Vec<_> = (0..count)
+            .map(|i| {
+                let mut item = handoff_item(
+                    &format!("handoff work item {i:02} {}", "x".repeat(250)),
+                    None,
+                    None,
+                );
+                item.status = Some("handed_over".into());
+                item
+            })
+            .collect();
+        cort::handoff_store::sleep_with(
+            f.root(),
+            cort::handoff_store::SleepArgs {
+                role: "dev".into(),
+                session: session.into(),
+                items,
+                harness: None,
+            },
+            &f.ledger,
+            &no_place(),
+        )
+        .unwrap();
+    }
     let mut cmds = Vec::new();
     for i in 0..20 {
         let cmd = format!("true # check-{i:02}");
@@ -2160,12 +2229,14 @@ fn brief_degrades_cleanly_with_twenty_items_and_twenty_checks() {
     );
     let t = text(&res);
     assert_within_caps(t);
+    assert!(t.contains("handoff: 25 open items from sleeps:"), "{t}");
     assert!(
-        t.contains("handoff: 20 open items for dev; run cort handoff list"),
+        t.contains("handoff: 8 of 25 shown; run cort handoff list"),
         "{t}"
     );
-    // With handoff degraded to 2 lines, the 20 short check lines fit cleanly without being cut.
+    // All 20 check lines fit cleanly, whole, without being cut.
     assert!(t.contains("- chk-00: ok\n"), "{t}");
+    assert!(t.contains("- chk-19: ok\n"), "{t}");
     // No line is ever cut mid-item.
     for line in t.lines() {
         assert!(!line.ends_with("..."), "cut line: {line}");
@@ -2225,11 +2296,20 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
             .parse()
             .unwrap()
     };
-    // No role held -> no write (row counts stay unchanged).
+    // #41: no role held -> nothing due, so no write, but the outcome is the plain `noop`
+    // (a role-less session writes its snap and seed like any other when they are due).
     let roles_before = role_count(&f);
     let handoffs_before = handoff_count(&f);
-    let res = wake::run_snap_with(&f.ledger, f.root(), "s-none", "claude-code").unwrap();
-    assert_eq!(res.outcome, "no_role");
+    let res = wake::run_snap_with(
+        &f.ledger,
+        f.root(),
+        "s-none",
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "noop");
     assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
     assert_eq!(role_count(&f), roles_before);
     assert_eq!(handoff_count(&f), handoffs_before);
@@ -2239,7 +2319,8 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
     f.wake("s1", Source::Startup, None);
     let roles_before = role_count(&f);
     let handoffs_before = handoff_count(&f);
-    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    let res =
+        wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code", false, &no_place()).unwrap();
     assert_eq!(res.outcome, "noop");
     assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
     assert_eq!(role_count(&f), roles_before);
@@ -2255,7 +2336,8 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
         ],
     );
     let first_id = first["event"].as_str().unwrap().to_string();
-    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    let res =
+        wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code", false, &no_place()).unwrap();
     assert_eq!(res.outcome, "snapped");
     assert!(wake::SNAP_OUTCOMES.contains(&res.outcome));
     assert_eq!(handoff_count(&f), 2);
@@ -2271,7 +2353,8 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
     // After sleeping (new epoch with nothing to carry forward), hook-snap writes nothing.
     f.insert_sleep_only("dev", "s1");
     let before = handoff_count(&f);
-    let res = wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code").unwrap();
+    let res =
+        wake::run_snap_with(&f.ledger, f.root(), "s1", "claude-code", false, &no_place()).unwrap();
     assert_eq!(res.outcome, "noop");
     assert_eq!(handoff_count(&f), before);
 }
@@ -2300,8 +2383,16 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
     ));
     // First hook-sleep: writes sleep with unhandled items (even with a past `--until`!) and
     // releases the lease with `why: "sleep"`.
-    let res =
-        wake::run_sleep_with(&f.ledger, f.root(), "s1", Some("glm-5.3"), "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        Some("glm-5.3"),
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "slept");
     assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     let who = role_store::who_with(f.root(), &f.ledger).unwrap();
@@ -2336,7 +2427,16 @@ fn hook_sleep_writes_unhandled_sleep_releases_leases_and_skips_duplicate_sleep()
         cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
             .unwrap()
             .len();
-    let res = wake::run_sleep_with(&f.ledger, f.root(), "s-already", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s-already",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "released");
     assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     let after_handoffs =
@@ -2385,7 +2485,16 @@ fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline()
         }),
     )
     .unwrap();
-    let res = wake::run_sleep_with(&counted, f.root(), "s-nosnap", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &counted,
+        f.root(),
+        "s-nosnap",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "released");
     assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     assert_eq!(posts.load(Ordering::Relaxed), 2);
@@ -2423,7 +2532,16 @@ fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline()
         }),
     )
     .unwrap();
-    let res = wake::run_sleep_with(&counted, f.root(), "s-snapped", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &counted,
+        f.root(),
+        "s-snapped",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "slept");
     assert_eq!(posts.load(Ordering::Relaxed), 2);
     assert_eq!(
@@ -2446,7 +2564,16 @@ fn hook_sleep_skips_empty_sleep_when_never_snapped_and_batches_in_one_pipeline()
         }),
     )
     .unwrap();
-    let res = wake::run_sleep_with(&counted, f.root(), "s-empty", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &counted,
+        f.root(),
+        "s-empty",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "noop");
     assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
     assert_eq!(posts.load(Ordering::Relaxed), 1);
@@ -2545,7 +2672,16 @@ fn hook_sleep_reports_partial_completion_and_settles_lost_answers() {
             }),
         )
         .unwrap();
-        let res = wake::run_sleep_with(&ledger, f.root(), "s-p", None, "claude-code").unwrap();
+        let res = wake::run_sleep_with(
+            &ledger,
+            f.root(),
+            "s-p",
+            None,
+            "claude-code",
+            false,
+            &no_place(),
+        )
+        .unwrap();
         assert_eq!(res.outcome, expected_outcome);
         assert!(wake::SLEEP_OUTCOMES.contains(&res.outcome));
         let handoffs = cort::handoff_store::read_events_with(
@@ -2663,41 +2799,33 @@ fn cort_wake_cli_is_read_only_unless_role_and_claim_are_both_given() {
 }
 
 #[test]
-fn snap_and_sleep_resolve_held_role_refuse_role_unknown_and_sleep_releases_leases() {
+fn snap_and_sleep_store_no_role_when_none_held_and_sleep_releases_leases() {
     let f = Fixture::new();
-    // No role held -> refused with `role_unknown`.
-    let err =
-        cort::handoff_store::snap_for_with(f.root(), None, "s-orphan", Vec::new(), None, &f.ledger)
-            .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            cort::memory_store::LedgerError::Refused {
-                code: "role_unknown",
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    let err = cort::handoff_store::sleep_for_with(
+    // No role held -> stored with `(none)` (#41: the role is a label, never a gate; an
+    // empty snap with no lease is still a write, exactly as with one).
+    let snapped = cort::handoff_store::snap_for_with(
         f.root(),
         None,
         "s-orphan",
         Vec::new(),
         None,
         &f.ledger,
+        &no_place(),
     )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            cort::memory_store::LedgerError::Refused {
-                code: "role_unknown",
-                ..
-            }
-        ),
-        "{err:?}"
-    );
+    .unwrap();
+    assert_eq!(snapped["role"], cort::handoff::NO_ROLE);
+    let slept = cort::handoff_store::sleep_for_with(
+        f.root(),
+        None,
+        "s-orphan",
+        Vec::new(),
+        None,
+        &f.ledger,
+        &no_place(),
+    )
+    .unwrap();
+    assert_eq!(slept["role"], cort::handoff::NO_ROLE);
+    assert_eq!(slept["released_leases"], json!([]));
 
     // Held stale role resolves on `snap_for_with` and `sleep_for_with`, and `sleep` releases it.
     f.foreign_claim("dev", "s-stale", &f.host, 45);
@@ -2708,6 +2836,7 @@ fn snap_and_sleep_resolve_held_role_refuse_role_unknown_and_sleep_releases_lease
         vec![handoff_item("stale snap", None, None)],
         None,
         &f.ledger,
+        &no_place(),
     )
     .unwrap();
     assert_eq!(snapped["role"], "dev");
@@ -2721,9 +2850,11 @@ fn snap_and_sleep_resolve_held_role_refuse_role_unknown_and_sleep_releases_lease
             until: None,
             status: Some("done".into()),
             why: None,
+            origin: None,
         }],
         None,
         &f.ledger,
+        &no_place(),
     )
     .unwrap();
     assert_eq!(slept["role"], "dev");
@@ -2931,7 +3062,7 @@ fn probe_budget_recomputes_after_slow_network_and_skips_probes_when_exhausted() 
 }
 
 #[test]
-fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
+fn unslept_holders_items_are_never_offered_and_takeover_keeps_working() {
     let f = Fixture::new();
     f.assign_here("dev");
     // Earlier slept handover item stays adoptable even when a stale holder exists.
@@ -2946,10 +3077,12 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
                 until: None,
                 status: Some("handed_over".into()),
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &f.ledger,
+        &no_place(),
     )
     .unwrap();
 
@@ -2967,8 +3100,9 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     );
     let trust = trust_cmds(&[&probe_cmd]);
 
-    // 1. Another session starts up without explicit takeover: stale holder is NOT taken over,
-    //    its snap items are NOT adoptable, sleep item stays adoptable, and its probe does NOT run.
+    // 1. Another session starts up without explicit takeover: the stale holder is NOT taken
+    //    over and its snap items are NOT offered (#41: one `not closed` line names the
+    //    first one), the sleep item stays adoptable, and its probe does NOT run.
     let res = f.wake_with_trust(
         "observer-1",
         Source::Startup,
@@ -2982,16 +3116,18 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
         t.contains("lease: dev holder stale-h1 on watch-host idle since "),
         "{t}"
     );
+    assert!(!t.contains("stay with holder"), "{t}");
     assert!(
-        t.contains("2 in-flight items stay with holder stale-h1 (idle since ")
-            && t.contains(
-                "); take over with cort wake --role dev --claim --session observer-1 to adopt them (only on explicit human authorization)"
-            ),
+        t.lines().any(|l| l.starts_with("not closed: ")
+            && l.contains(" stale-h1, last wrote ")
+            && l.ends_with(": next: in-flight alpha")),
         "{t}"
     );
-    assert!(!t.contains("in-flight alpha"), "{t}");
-    assert!(!t.contains("in-flight beta"), "{t}");
-    assert!(!t.contains("previous session ended without sleep"), "{t}");
+    assert!(
+        !t.lines().any(|l| l.contains("in-flight alpha (")),
+        "the holder's items are not offered: {t}"
+    );
+    assert!(!t.contains("ended without a sleep"), "{t}");
     assert!(t.contains("handed over earlier"), "{t}");
     assert!(
         t.contains("adopt: cort handoff adopt <id> --session observer-1"),
@@ -3002,7 +3138,8 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
         "stale holder's item probe must not run"
     );
 
-    // 2. When there are ONLY the stale holder's snap items (no sleep items), there is NO `adopt:` line.
+    // 2. When there are ONLY the stale holder's snap items (no sleep items), there is NO
+    //    `adopt:` line -- only the one `not closed` line.
     let f_only = Fixture::new();
     f_only.assign_here("dev");
     f_only.foreign_claim("dev", "stale-only", "watch-host", 45);
@@ -3014,18 +3151,17 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     let res_only = f_only.wake("observer-2", Source::Startup, None);
     let t_only = text(&res_only);
     assert!(
-        t_only.contains("1 in-flight item stays with holder stale-on"),
+        t_only.lines().any(|l| l.starts_with("not closed: ")
+            && l.contains(" stale-on, last wrote ")
+            && l.ends_with(": next: only in-flight")),
         "{t_only}"
     );
-    assert!(!t_only.contains("only in-flight"), "{t_only}");
     assert!(!t_only.contains("adopt:"), "{t_only}");
-    assert!(
-        !t_only.contains("previous session ended without sleep"),
-        "{t_only}"
-    );
+    assert!(!t_only.contains("ended without a sleep"), "{t_only}");
 
-    // 3. Explicit takeover (`explicit = Some("dev")`): this session now holds the lease, so the
-    //    previous holder's snap items ARE adoptable and its probes run.
+    // 3. Explicit takeover (`explicit = Some("dev")`) still takes the lease (#41 §7) -- and
+    //    the holder's snap items stay un-offered until a same-place reader reads them: the
+    //    lease moves, the seat does not.
     let res_take = f.wake_with_trust(
         "taker-1",
         Source::Startup,
@@ -3036,22 +3172,20 @@ fn stale_holders_snap_items_stay_with_it_until_explicit_takeover() {
     );
     let t_take = text(&res_take);
     assert!(t_take.contains("lease: takeover from stale-h1"), "{t_take}");
-    assert!(!t_take.contains("stay with holder"), "{t_take}");
-    assert!(t_take.contains("in-flight alpha"), "{t_take}");
-    assert!(t_take.contains("in-flight beta"), "{t_take}");
+    assert!(
+        !t_take.lines().any(|l| l.contains("in-flight alpha (")),
+        "{t_take}"
+    );
+    assert!(!t_take.contains("ended without a sleep"), "{t_take}");
     assert!(
         t_take.contains("adopt: cort handoff adopt <id> --session taker-1"),
         "{t_take}"
     );
-    assert!(
-        t_take.contains("previous session ended without sleep"),
-        "{t_take}"
-    );
-    assert!(probe_sentinel.exists());
+    assert!(!probe_sentinel.exists());
 }
 
 #[test]
-fn ended_without_sleep_suppresses_live_holder_without_falling_back_to_older_crash() {
+fn an_unslept_live_holder_is_not_read_as_ended_without_a_place() {
     let f = Fixture::new();
     f.assign_here("dev");
     // Older session s1 crashed without sleeping (snapped, no sleep).
@@ -3069,15 +3203,30 @@ fn ended_without_sleep_suppresses_live_holder_without_falling_back_to_older_cras
         vec![handoff_item("live newer item", None, None)],
     );
 
-    // Observer s3 inspects `dev`: the latest session on `dev` is `live-newer` (the live holder),
-    // so `ended without sleep` must be suppressed — never falling back to `crashed-older`.
+    // Observer s3 inspects `dev`: with no place, neither un-slept session is read as
+    // ended -- liveness is never inferred from leases (#41 §6) -- and both get one line,
+    // newest first.
     let res = f.wake("observer-3", Source::Startup, Some("dev"));
     let t = text(&res);
     assert!(
-        !t.contains("previous session ended without sleep"),
-        "must not fall back to older crash while live holder is latest: {t}"
+        !t.contains("ended without a sleep"),
+        "no place names a crash: {t}"
     );
-    assert!(!t.contains("live newer item"), "{t}");
+    let not_closed: Vec<&str> = t
+        .lines()
+        .filter(|l| l.starts_with("not closed: "))
+        .collect();
+    assert_eq!(not_closed.len(), 2, "{t}");
+    assert!(
+        not_closed[0].contains(" live-new, last wrote ")
+            && not_closed[0].contains(": next: live newer item"),
+        "{t}"
+    );
+    assert!(
+        not_closed[1].contains(" crashed-, last wrote ")
+            && not_closed[1].contains(": next: older crash item"),
+        "{t}"
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -3138,6 +3287,7 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
             harness: None,
         },
         &ledger,
+        &no_place(),
     )
     .unwrap();
     bin.configure("https://example.test");
@@ -3310,12 +3460,13 @@ fn docs_and_skill_reflect_wake_and_handoff_rules() {
     assert!(skill_doc.contains("--claim"));
 }
 
-/// The brief's takeover lines print the whole command (`--role` alone is read-only) and a
-/// session that never claims is not offered one. A hand-run read-only brief says it did not try
-/// the claim, and a single in-flight item reads as singular.
+/// The brief's lease takeover line prints the whole command (`--role` alone is read-only)
+/// and a session that never claims is not offered one. A hand-run read-only brief says it
+/// did not try the claim, and the holder's single item reads as one `not closed` line.
 #[test]
 fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
-    // In-flight line, claiming session: the full command with this session's id.
+    // Stale holder with one in-flight item, claiming session: the full command with this
+    // session's id, beside the one `not closed` line that names the item (#41).
     let f = Fixture::new();
     f.assign_here("dev");
     f.foreign_claim("dev", "stale-only", "watch-host", 45);
@@ -3326,22 +3477,25 @@ fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
     );
     let t = text(&f.wake("observer-1", Source::Startup, None)).to_string();
     assert!(
-        t.contains("1 in-flight item stays with holder stale-on")
-            && t.contains(
-                "; take over with cort wake --role dev --claim --session observer-1 to adopt them (only on explicit human authorization)"
-            ),
+        t.contains("take over with cort wake --role dev --claim --session observer-1"),
         "{t}"
     );
-    assert!(!t.contains("in-flight items"), "{t}");
-    // Headless and CORT_WAKE_CLAIM=0 never claim, so the brief must not offer a takeover.
+    assert!(
+        t.lines().any(|l| l.starts_with("not closed: ")
+            && l.contains(" stale-on, last wrote ")
+            && l.ends_with(": next: only in-flight")),
+        "{t}"
+    );
+    // Headless and CORT_WAKE_CLAIM=0 never claim, so the lease line offers no takeover.
     for why in ["headless", "CORT_WAKE_CLAIM=0"] {
         let res = f.wake_no_claim("observer-2", Source::Startup, why);
         let t = text(&res);
         assert!(
-            t.contains("1 in-flight item stays with holder stale-on"),
+            t.lines()
+                .any(|l| l.starts_with("not closed: ") && l.contains(" stale-on, ")),
             "{why}: {t}"
         );
-        assert!(!t.contains("take over"), "{why}: {t}");
+        assert!(!t.contains("take over with cort wake"), "{why}: {t}");
         assert!(!t.contains("--claim"), "{why}: {t}");
     }
     // A hand-run read-only brief (`cort wake`) is typed by a person: it offers the command.
@@ -3532,7 +3686,16 @@ fn hook_sleep_leaves_out_items_another_session_adopted_or_dropped() {
     )
     .unwrap();
     // S1 ends: only gamma is still its own to hand over.
-    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "slept");
     let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
     let sleep = events
@@ -3571,7 +3734,16 @@ fn hook_sleep_leaves_out_items_another_session_adopted_or_dropped() {
     let before = cort::handoff_store::read_events_with(&g.ledger, &gp)
         .unwrap()
         .len();
-    let res = wake::run_sleep_with(&g.ledger, g.root(), "s1", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &g.ledger,
+        g.root(),
+        "s1",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "noop");
     let after = cort::handoff_store::read_events_with(&g.ledger, &gp)
         .unwrap()
@@ -3592,16 +3764,35 @@ fn session_whose_snap_items_were_all_taken_is_not_ended_without_sleep() {
     let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
     let id = cort::handoff::fold(events, now_ns()).items[0].id.clone();
     cort::handoff_store::adopt_with(f.root(), &id, "s2", None, &f.ledger).unwrap();
-    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "noop");
     // S2 releases (its own sleep), then a third session wakes on the role.
-    wake::run_sleep_with(&f.ledger, f.root(), "s2", None, "claude-code").unwrap();
+    wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s2",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     let t = text(&f.wake("s3", Source::Startup, None)).to_string();
     assert!(!t.contains("ended without sleep"), "{t}");
     let events = cort::handoff_store::read_events_with(&f.ledger, &project).unwrap();
     let folded = cort::handoff::fold(events, now_ns());
-    let (adoption, _) = wake::filtered_adoption(&folded, "dev", "s3", None);
-    assert_eq!(adoption.ended_without_sleep, None);
+    let adoption = cort::handoff::project_adoption(&folded, "s3", &no_place(), now_ns());
+    assert!(adoption.ended.is_empty());
+    assert!(adoption.not_closed.is_empty());
 }
 
 /// The takeover command is display-only but is meant to be pasted: a session id or role with a
@@ -3636,7 +3827,16 @@ fn hook_sleep_releases_only_its_own_lease_when_another_session_holds_one() {
     f.assign_here("dev");
     f.wake("s1", Source::Startup, None);
     f.foreign_claim("rev", "s-other", "other-host", 1);
-    let res = wake::run_sleep_with(&f.ledger, f.root(), "s1", None, "claude-code").unwrap();
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s1",
+        None,
+        "claude-code",
+        false,
+        &no_place(),
+    )
+    .unwrap();
     assert_eq!(res.outcome, "released");
     let who = role_store::who_with(f.root(), &f.ledger).unwrap();
     let holders = who["holders"].as_array().unwrap();
@@ -3738,10 +3938,12 @@ fn snapped_session() -> (
                 until: None,
                 status: None,
                 why: None,
+                origin: None,
             }],
             harness: None,
         },
         &ledger,
+        &no_place(),
     )
     .unwrap();
     (temp, ledger, posts, handle)
@@ -4006,9 +4208,17 @@ fn an_end_pipeline_that_never_left_reports_the_error_with_no_read_back() {
         // Post 1 is the hook's read, post 2 the whole end pipeline; a read-back would be post 3.
         refuse.refuse(before + 2);
         let result = if sleeping {
-            wake::run_sleep_with(&ledger, temp.path(), "s1", None, "claude")
+            wake::run_sleep_with(
+                &ledger,
+                temp.path(),
+                "s1",
+                None,
+                "claude",
+                false,
+                &no_place(),
+            )
         } else {
-            wake::run_snap_with(&ledger, temp.path(), "s1", "claude")
+            wake::run_snap_with(&ledger, temp.path(), "s1", "claude", false, &no_place())
         };
         match result {
             Err(cort::memory_store::LedgerError::Remote(cort::remote::ErrorKind::Unreachable)) => {}
@@ -4646,4 +4856,180 @@ fn hook_continue_wakes_only_a_manual_compact_with_a_next_step() {
             "failed"
         ]
     );
+}
+/// #41: with no lease at all -- a manual snap, then hook-snap and hook-sleep -- every
+/// event carries `(none)`, one snap and one sleep per session, and a new session's brief
+/// shows the items and can adopt them. (The zoneout half of the no-lease flow -- one seed
+/// event, role `(none)` -- is `tests/zoneout.rs`'s
+/// `with_no_local_file_no_db_seed_and_no_role_the_seed_event_writes_as_none`.)
+#[test]
+fn no_lease_snap_and_sleep_write_one_event_each_as_none() {
+    let f = Fixture::new();
+    let place = cort::handoff::Place::default();
+    // A manual snap without --role: stored with `(none)` too, no refusal.
+    let snapped = cort::handoff_store::snap_for_with(
+        f.root(),
+        None,
+        "s-worker",
+        vec![handoff_item("worker item", None, None)],
+        None,
+        &f.ledger,
+        &place,
+    )
+    .unwrap();
+    assert_eq!(snapped["role"], cort::handoff::NO_ROLE);
+
+    // hook-snap: one zero-item snap carrying the item forward, still `(none)`.
+    let res = wake::run_snap_with(
+        &f.ledger,
+        f.root(),
+        "s-worker",
+        "claude-code",
+        false,
+        &place,
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "snapped");
+    let handoffs = || {
+        let project = memory_store::project(f.root()).unwrap();
+        cort::handoff_store::read_events_with(&f.ledger, &project).unwrap()
+    };
+    let kinds: Vec<&str> = handoffs()
+        .into_iter()
+        .map(|e| cort::handoff::kind_name(e.kind))
+        .collect();
+    assert_eq!(kinds, ["snap", "snap"]);
+    assert!(handoffs().into_iter().all(|e| {
+        e.role
+            .as_deref()
+            .is_some_and(|role| role == cort::handoff::NO_ROLE)
+    }));
+
+    // hook-sleep (the seed-less seam): one sleep with the snap item `unhandled`, all in
+    // ONE event with `(none)` -- the note itself is handed over only through the seed
+    // thread, which this run has not.
+    let res = wake::run_sleep_with(
+        &f.ledger,
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        false,
+        &place,
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "slept");
+    let sleep = handoffs()
+        .into_iter()
+        .find(|e| e.kind == cort::handoff::EventKind::Sleep)
+        .expect("the sleep");
+    assert_eq!(sleep.role.as_deref(), Some(cort::handoff::NO_ROLE));
+    let texts: Vec<&str> = sleep
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(texts, ["worker item"]);
+
+    // The new session's brief shows the items, whatever their role-less origin, and an
+    // adopt takes one over.
+    let brief = f.wake("s-new", Source::Startup, None);
+    let t = text(&brief);
+    assert!(t.contains("handoff: 1 open items from sleeps:"), "{t}");
+    assert!(t.contains(" worker item (from s-worker/"), "{t}");
+    assert!(
+        t.contains("adopt: cort handoff adopt <id> --session s-new"),
+        "{t}"
+    );
+    let folded = cort::handoff::fold(
+        cort::handoff_store::read_events_with(&f.ledger, &memory_store::project(f.root()).unwrap())
+            .unwrap(),
+        now_ns(),
+    );
+    let real_id = folded
+        .items
+        .iter()
+        .find(|i| i.text == "worker item" && i.state == cort::handoff::ItemState::Open)
+        .map(|i| i.id.clone())
+        .expect("the item is open");
+    let adopted =
+        cort::handoff_store::adopt_with(f.root(), &real_id, "s-new", None, &f.ledger).unwrap();
+    assert_eq!(adopted["outcome"], "adopted");
+}
+
+/// #41 §4: a dispatched run (`sdk-*` entrypoint, and `CORT_WAKE_CLAIM=0`) writes no
+/// handoff row on either hook -- not the seed, not the snap, not the sleep -- and still
+/// releases a held lease and removes the local seed file at the end.
+#[test]
+fn headless_snap_and_sleep_write_nothing_but_still_release() {
+    let f = Fixture::new();
+    f.assign_here("dev");
+    f.wake("s-h", Source::Startup, None);
+    let snap = f.snap(
+        "dev",
+        "s-h",
+        vec![handoff_item("headless work", None, None)],
+    );
+    assert_eq!(snap["event"].as_str().unwrap().len(), 16);
+    let count = || {
+        f.sql("SELECT COUNT(*) FROM project_handoffs")[0][0]["value"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let before = count();
+    assert_eq!(before, 1, "the manual snap");
+
+    // The seed base the hooks write under: inside this test's own temp root, never the
+    // machine's data directory.
+    let seed_base = f.root().join("headless-seed-base");
+    std::fs::create_dir(&seed_base).unwrap();
+    let opts = wake::SeedOpts {
+        transcript_path: None,
+        trigger: Some("manual".into()),
+        zoned_out_at_ns: Some(0),
+        base_dir: seed_base.clone(),
+    };
+    let res = wake::run_snap_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-h",
+        "claude-code",
+        &opts,
+        Instant::now(),
+        true,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "headless");
+    assert_eq!(count(), before, "the headless compact wrote no handoff row");
+
+    let res = wake::run_sleep_with_seed(
+        &f.ledger,
+        f.root(),
+        "s-h",
+        None,
+        "claude-code",
+        &opts,
+        Instant::now(),
+        true,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, "headless");
+    assert_eq!(count(), before, "the headless end wrote no handoff row");
+    // The lease was still released, and the local seed file (which the snap's thread
+    // wrote) was removed by the end.
+    assert!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(cort::seed_store::read_seed(&seed_base, "s-h").is_none());
+    // No ended marker was written for it either.
+    assert!(cort::seed_store::read_ended_marker(&seed_base, "s-h").is_none());
 }

@@ -180,6 +180,7 @@ impl Fixture {
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap()
     }
@@ -194,6 +195,7 @@ impl Fixture {
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap()
     }
@@ -215,6 +217,7 @@ impl Fixture {
                 harness: None,
             },
             &self.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap()
     }
@@ -231,6 +234,7 @@ fn item(text: &str) -> HandoffItem {
         until: None,
         status: None,
         why: None,
+        origin: None,
     }
 }
 
@@ -376,14 +380,24 @@ fn a_lost_write_response_is_settled_by_reading_the_id_back() {
     // Posts 1-2 were the first snap's read and insert; post 4 is this snap's insert. Forward
     // it, lose both answers: the read-back of the id settles it as written.
     f.arm(2, Action::ForwardThenTimeout);
-    let out =
-        handoff_store::snap_with(f.root(), snap_args("s2", "write the report"), &f.ledger).unwrap();
+    let out = handoff_store::snap_with(
+        f.root(),
+        snap_args("s2", "write the report"),
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
     assert_eq!(out["outcome"], "snapped");
     assert_eq!(f.rows(), 2);
     // The same post lost without forwarding wrote nothing.
     f.arm(2, Action::TimeoutOnly);
-    let err =
-        handoff_store::snap_with(f.root(), snap_args("s3", "nothing"), &f.ledger).unwrap_err();
+    let err = handoff_store::snap_with(
+        f.root(),
+        snap_args("s3", "nothing"),
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap_err();
     match err {
         LedgerError::NotRecorded { .. } => {}
         other => panic!("expected NotRecorded, got {other:?}"),
@@ -404,6 +418,7 @@ fn writes_validate_before_the_network() {
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap_err();
     assert!(message(err).starts_with("handoff_item_too_long"));
@@ -417,6 +432,7 @@ fn writes_validate_before_the_network() {
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap_err();
     assert!(message(err).starts_with("handoff_status_required"));
@@ -566,7 +582,13 @@ fn sleep_keeps_probe_and_until_per_item() {
     let mut kept = with_status("watch the fleet", "handed_over");
     kept.probe = Some("cort status --root .".into());
     kept.until = Some("2099-12-20".into());
-    handoff_store::sleep_with(f.root(), sleep_args(vec![kept]), &f.ledger).unwrap();
+    handoff_store::sleep_with(
+        f.root(),
+        sleep_args(vec![kept]),
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap();
     let list = f.list(None, false);
     assert_eq!(list["items"][0]["probe"], "cort status --root .");
     assert_eq!(list["items"][0]["until"], "2099-12-20");
@@ -595,13 +617,19 @@ fn until_and_identity_are_refused_before_the_network() {
                 harness: None,
             },
             &f.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap_err();
         assert!(message(err).starts_with(code), "{until}");
         let mut sleeping = with_until(until);
         sleeping.status = Some("handed_over".into());
-        let err =
-            handoff_store::sleep_with(f.root(), sleep_args(vec![sleeping]), &f.ledger).unwrap_err();
+        let err = handoff_store::sleep_with(
+            f.root(),
+            sleep_args(vec![sleeping]),
+            &f.ledger,
+            &cort::handoff::Place::default(),
+        )
+        .unwrap_err();
         assert!(message(err).starts_with(code), "sleep {until}");
     }
     for (role, session, code) in [
@@ -618,6 +646,7 @@ fn until_and_identity_are_refused_before_the_network() {
                 harness: None,
             },
             &f.ledger,
+            &cort::handoff::Place::default(),
         )
         .unwrap_err();
         assert!(message(err).starts_with(code), "{code}");
@@ -871,6 +900,7 @@ fn an_unreadable_read_back_is_outcome_unknown_with_the_id() {
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap_err();
     match err {
@@ -980,7 +1010,13 @@ fn a_sleep_whose_lease_release_never_left_says_the_sleep_was_written() {
     let before = f.control.lock().unwrap().posts;
     // Posts: 1 read, 2 the sleep insert, 3 the release's read, 4 the release insert (refused).
     f.arm(4, Action::NeverSent);
-    let error = handoff_store::sleep_with(f.root(), sleep_args(vec![]), &f.ledger).unwrap_err();
+    let error = handoff_store::sleep_with(
+        f.root(),
+        sleep_args(vec![]),
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap_err();
     let text = message(error);
     assert!(text.contains("sleep event"), "{text}");
     assert!(text.contains("WAS written"), "{text}");
@@ -1007,6 +1043,7 @@ fn a_handoff_write_that_never_left_is_not_recorded_with_no_read_back() {
             harness: None,
         },
         &f.ledger,
+        &cort::handoff::Place::default(),
     )
     .unwrap_err();
     assert!(

@@ -11,6 +11,17 @@ use std::collections::HashMap;
 pub const MAX_ITEM_TEXT: usize = 300;
 /// Items per one snap or sleep.
 pub const MAX_ITEMS: usize = 20;
+/// The role a snap/sleep/seed event carries when the session holds no lease (#41): the
+/// event's `role` field is never omitted, because an older cort's `check_event` refuses a
+/// snap/sleep/seed without one and the whole project's handoff read then fails. The
+/// parenthesis can never collide with a real role name (the name is `[a-z0-9-]`), and an
+/// older cort's fold keeps skipping these items' role filter.
+pub const NO_ROLE: &str = "(none)";
+/// A handoff item the brief lists is recorded within this window (#41 D): older open items
+/// are one count line pointing at `cort handoff list`.
+pub const BRIEF_ITEMS_MAX_AGE_NS: i128 = 7 * 24 * 60 * 60 * 1_000_000_000;
+/// How many adoption items a new session's brief lists; the rest is a count line (#41).
+pub const MAX_BRIEF_ITEMS: usize = 8;
 /// `--why` bound, bytes.
 pub const MAX_WHY: usize = 200;
 /// `--probe` bound, bytes: a probe is one shell command, stored only (the wake tickets run it).
@@ -49,6 +60,10 @@ pub fn kind_name(kind: EventKind) -> &'static str {
 
 /// One item of a snap or a sleep. `status` is a sleep's final word on the item; on a snap it is
 /// absent (the write bounds refuse one, and the fold ignores any a hand-written row carries).
+/// `origin` names where a sleep's item came from (`note` or `seed`, #41 D): set on the items a
+/// sleep takes from the note or the seed, absent on snap items and on every manual `--item`, so
+/// only an `origin` item is superseded by the same session's newer sleep. An old row without it
+/// is never superseded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffItem {
     pub text: String,
@@ -60,6 +75,8 @@ pub struct HandoffItem {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// One item of a `seed` event, in the db form (`snap_seed::Seed::to_db`): `kind`, `id`, `text`
@@ -138,6 +155,19 @@ pub struct HandoffEvent {
     pub recorded_machine_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    /// Where the event was written: `<host>/<tmux session>` (#41). Absent when the writer
+    /// was not in tmux. A "same place" reader (same seat AND same pane) may treat an
+    /// un-slept writer as ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    /// The tmux pane the event was written in (`%` + digits, `$TMUX_PANE`, #41 B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    /// `true` only on a sleep a later `hook-wake` rebuilt from an ended marker (#41 A). It
+    /// was built without reading the database, so the fold never lets it close what only the
+    /// database holds: the session's un-slept snap items, and a note the local file lacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resent: Option<bool>,
 }
 
 /// A known kind carries the fields its fold needs. A row without them is an error like any
@@ -249,7 +279,97 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
         recorded_machine: text("recorded_machine"),
         recorded_machine_source: text("recorded_machine_source"),
         harness: text("harness"),
+        seat: text("seat"),
+        pane: text("pane"),
+        resent: None,
     })
+}
+
+/// Where a session writes from (#41): the seat (`<host>/<tmux session>`, `None` outside
+/// tmux) and the tmux pane (`$TMUX_PANE` as `%` + digits). Carried on every snap/sleep/seed
+/// event a hook or a manual verb writes, so a later brief can tell "same place" (same seat
+/// AND same pane, both present) from "not closed" -- and adopt an un-slept same-place
+/// session's snap items as a crash. The detection is injectable: [`Place::detect`] takes
+/// the env and the tmux lookup as inputs, so no test depends on the machine's tmux.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub seat: Option<String>,
+    pub pane: Option<String>,
+}
+
+impl Place {
+    /// Detect this process's place from the pieces [`handoff_store::detect_place`] passes
+    /// in: `$TMUX_PANE` (validated as `%` + digits) and the tmux lookup's
+    /// `session:window` answer (the same bounded `tmux display-message` call
+    /// `board_identity` resolves with, never run on this pure core's own). No tmux, an
+    /// error or a timeout means no seat; a pane that is not `%` + digits is no pane.
+    pub fn detect(
+        tmux_pane: impl FnOnce() -> Option<String>,
+        tmux_target: impl FnOnce() -> Option<String>,
+        host: impl FnOnce() -> String,
+    ) -> Place {
+        let pane = tmux_pane().filter(|pane| valid_pane(pane));
+        let seat = tmux_target()
+            .and_then(|target| target.split(':').next().map(str::to_string))
+            .filter(|session| !session.is_empty())
+            .map(|session| format!("{}/{}", host(), session));
+        Place { seat, pane }
+    }
+
+    /// Same seat AND same pane, both present: the one reader an un-slept writer is
+    /// "ended" for (#41 B).
+    pub fn same_place(&self, seat: Option<&str>, pane: Option<&str>) -> bool {
+        self.seat.is_some()
+            && self.pane.is_some()
+            && seat == self.seat.as_deref()
+            && pane == self.pane.as_deref()
+    }
+}
+
+/// A tmux pane id's shape: `%` followed by one or more digits.
+pub fn valid_pane(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() > 1 && bytes[0] == b'%' && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// The marker a non-headless `hook-sleep` writes before any network call (#41 A), under
+/// `ended/<sha256(session)>.json` in the memory data directory, so a session's end can
+/// never lose its handover to a failed read, a failed or unknown write, a timeout or a
+/// watchdog exit: the next non-headless `hook-wake` on that machine for the same project
+/// re-sends the sleep as `INSERT OR IGNORE` with this event id, built from this marker plus
+/// the seed file. `ended_at_ns` is the sleep's `recorded_at`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedMarker {
+    pub session: String,
+    pub project: String,
+    /// The role the sleep carries (`(none)` when the session held none).
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    /// The sleep event's `recorded_at`, as ns since the epoch.
+    pub ended_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// The sleep event's id: the re-send uses exactly this id, so an unknown write that did
+    /// land is not duplicated.
+    pub event_id: String,
+}
+
+/// `HandoffItem::origin` of a text taken from the session's note.
+pub const ORIGIN_NOTE: &str = "note";
+/// `HandoffItem::origin` of an item taken from the session's seed.
+pub const ORIGIN_SEED: &str = "seed";
+
+/// Whether an item is settled for its own session's next sleep: dropped, or adopted by
+/// another session. A session that took its own item back after a resume still has it to do.
+pub fn closed_for_handover(item: &FoldedItem) -> bool {
+    match item.state {
+        ItemState::Dropped => true,
+        ItemState::Adopted => item.adopted_by.as_deref() != Some(item.session.as_str()),
+        _ => false,
+    }
 }
 
 /// An item's id: the event that wrote it, and its index there.
@@ -271,6 +391,10 @@ pub enum ItemState {
     Done,
     /// A sleep's `abandoned`.
     Abandoned,
+    /// The same session ended again and a newer sleep superseded this `origin` item (#41
+    /// D): still in the fold, no longer open, never adoptable. An item without `origin`
+    /// never lands here.
+    Superseded,
 }
 
 impl ItemState {
@@ -282,6 +406,7 @@ impl ItemState {
             ItemState::Expired => "expired",
             ItemState::Done => "done",
             ItemState::Abandoned => "abandoned",
+            ItemState::Superseded => "superseded",
         }
     }
 }
@@ -328,6 +453,14 @@ pub struct FoldedItem {
     pub dropped_by: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adopt_conflicts: Vec<AdoptConflict>,
+    /// The writing event's seat (#41): sorts a same-seat reader's items first in the brief's
+    /// adoption list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    /// Where the item came from when a sleep took it from the note or the seed (#41 D);
+    /// absent on snap items, manual `--item`s and every old row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// One item of a snap as the wake brief shows it: the working set, not a claim about state.
@@ -390,6 +523,15 @@ pub struct SessionState {
     pub seed: Option<SessionSeed>,
     /// The newest `recorded_at` among the session's events.
     pub last_activity: String,
+    /// The host of its newest event that names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The session's last known place (#41): the seat and pane of its newest event that
+    /// carries one, whatever kind it was. `None` outside tmux or on every old row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -415,14 +557,203 @@ pub struct SnapBrief {
     pub items: Vec<SnapItem>,
 }
 
-/// What a new session on a role can take over.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Adoption {
-    /// Open items from other sessions on this role, oldest first.
+/// An un-slept session this brief reads as **same place** (#41 B: same seat AND same pane,
+/// both present): it probably ended without closing, so its snap items are adoptable crash
+/// items and its note and seed show read-only. Its seed is display-only, exactly as before:
+/// never adoptable, never an id.
+#[derive(Clone, Debug, Serialize)]
+pub struct EndedSession {
+    pub session: String,
+    /// The session's newest `recorded_at` -- "when it last wrote".
+    pub last_wrote: String,
+    /// Its last snap's still-open items, adoptable (the crash reading).
     pub items: Vec<FoldedItem>,
-    /// The most recent previous session on this role that has a snap ended without a sleep:
-    /// its last snap's `recorded_at`. `None` when it slept, or there was no previous session.
-    pub ended_without_sleep: Option<String>,
+    /// Its current seed's note, when the seed carries one.
+    pub note: Option<crate::snap_seed::Note>,
+    /// Its current seed's items, read-only beside the note.
+    pub seed_items: Vec<SeedDbItem>,
+}
+
+/// An un-slept session somewhere else, read-only (#41 C): one line naming where it is and
+/// when it last wrote, and one text of what it is on. To take its work over a reader adopts
+/// explicitly -- its snap items are never offered as adoptable.
+#[derive(Clone, Debug, Serialize)]
+pub struct NotClosed {
+    pub session: String,
+    pub seat: Option<String>,
+    pub host: Option<String>,
+    pub last_wrote: String,
+    /// The `next` text, else `doing`, else the first open item's text.
+    pub text: Option<String>,
+}
+
+/// What a new session can take over (#41): the project's open sleep items, whatever their
+/// role, plus the un-slept sessions the brief reports. Replaces the role-based adoption.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProjectAdoption {
+    /// Open items the project's sleeps left open, whatever their role: this seat's first,
+    /// then newest first.
+    pub items: Vec<FoldedItem>,
+    /// Open sleep items recorded before the brief's 7-day window: a count, not lines.
+    pub older: usize,
+    /// Un-slept sessions this brief reads as same place, newest last wrote first.
+    pub ended: Vec<EndedSession>,
+    /// Other un-slept sessions (activity within the window), same seat first then newest
+    /// first.
+    pub not_closed: Vec<NotClosed>,
+}
+
+impl ProjectAdoption {
+    /// Whether the brief has nothing to say in the handoff section.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+            && self.older == 0
+            && self.ended.is_empty()
+            && self.not_closed.is_empty()
+    }
+
+    /// The adoptable items the brief lists with ids, in display order: the capped sleep
+    /// items, then each same-place session's snap items. The probe specs and the section's
+    /// rendering share this order.
+    pub fn shown_items(&self) -> Vec<&FoldedItem> {
+        let mut out: Vec<&FoldedItem> = self.items.iter().take(MAX_BRIEF_ITEMS).collect();
+        for ended in &self.ended {
+            out.extend(ended.items.iter());
+        }
+        out
+    }
+}
+
+/// Whether an un-slept session has anything a brief reports: a still-open snap item, or a
+/// current seed (items or a note; the fold never keeps a `Some` empty seed).
+fn unslept_has_handover(state: &SessionState, handoffs: &Handoffs) -> bool {
+    let open_snap = state.last_snap.as_ref().is_some_and(|snap| {
+        snap.items.iter().any(|item| {
+            handoffs.items.iter().any(|folded| {
+                folded.id == item.id
+                    && !matches!(folded.state, ItemState::Adopted | ItemState::Dropped)
+            })
+        })
+    });
+    open_snap || state.seed.is_some()
+}
+
+/// The new session's adoption view (#41): every open item the project's sleeps left open,
+/// whatever their role (a resumed session gets back what it handed over; a session's own
+/// un-slept snap items are never adoption items -- they show only through the seat rules
+/// below), capped at [`MAX_BRIEF_ITEMS`] with older open items as one count; and the
+/// un-slept sessions, read-only unless this brief reads as same place. Liveness is never
+/// inferred from leases here (#41 §6): an un-slept session is either same place (its snap
+/// items adoptable, its note and seed read-only) or `not closed` (one line).
+pub fn project_adoption(
+    handoffs: &Handoffs,
+    current_session: &str,
+    place: &Place,
+    now_ns: i128,
+) -> ProjectAdoption {
+    let mut items: Vec<FoldedItem> = Vec::new();
+    let mut older = 0usize;
+    for item in &handoffs.items {
+        if item.state != ItemState::Open || !item.from_sleep {
+            continue;
+        }
+        if now_ns.saturating_sub(ns(&item.recorded_at)) > BRIEF_ITEMS_MAX_AGE_NS {
+            older += 1;
+            continue;
+        }
+        items.push(item.clone());
+    }
+    // This seat's items first, then newest first.
+    let same_seat = |item: &FoldedItem| {
+        place
+            .seat
+            .as_deref()
+            .is_some_and(|seat| item.seat.as_deref() == Some(seat))
+    };
+    items.sort_by(|a, b| {
+        same_seat(b)
+            .cmp(&same_seat(a))
+            .then_with(|| ns(&b.recorded_at).cmp(&ns(&a.recorded_at)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut ended: Vec<EndedSession> = Vec::new();
+    let mut not_closed: Vec<NotClosed> = Vec::new();
+    // Un-slept sessions, activity within the window, never this one. Same place first,
+    // then same seat, then newest.
+    let mut unslept: Vec<&SessionState> = handoffs
+        .sessions
+        .iter()
+        .filter(|s| s.session != current_session && !s.slept)
+        .filter(|s| now_ns.saturating_sub(ns(&s.last_activity)) <= BRIEF_ITEMS_MAX_AGE_NS)
+        .filter(|s| unslept_has_handover(s, handoffs))
+        .collect();
+    let same_place = |s: &SessionState| place.same_place(s.seat.as_deref(), s.pane.as_deref());
+    let session_seat_here = |s: &SessionState| {
+        place
+            .seat
+            .as_deref()
+            .is_some_and(|seat| s.seat.as_deref() == Some(seat))
+    };
+    unslept.sort_by(|a, b| {
+        same_place(b)
+            .cmp(&same_place(a))
+            .then_with(|| session_seat_here(b).cmp(&session_seat_here(a)))
+            .then_with(|| ns(&b.last_activity).cmp(&ns(&a.last_activity)))
+            .then_with(|| b.session.cmp(&a.session))
+    });
+    for state in unslept {
+        let open_snap_items: Vec<FoldedItem> = handoffs
+            .items
+            .iter()
+            .filter(|item| {
+                item.session == state.session && !item.from_sleep && item.state == ItemState::Open
+            })
+            .cloned()
+            .collect();
+        if same_place(state) {
+            ended.push(EndedSession {
+                session: state.session.clone(),
+                last_wrote: state.last_activity.clone(),
+                items: open_snap_items,
+                note: state.seed.as_ref().and_then(|seed| seed.note.clone()),
+                seed_items: state
+                    .seed
+                    .as_ref()
+                    .map(|seed| seed.items.clone())
+                    .unwrap_or_default(),
+            });
+        } else {
+            let note = state.seed.as_ref().and_then(|seed| seed.note.as_ref());
+            let first_item = open_snap_items
+                .first()
+                .map(|item| item.text.clone())
+                .or_else(|| {
+                    state
+                        .seed
+                        .as_ref()
+                        .and_then(|seed| seed.items.first())
+                        .map(|item| item.text.clone())
+                });
+            let text = note
+                .and_then(|note| note.next.clone())
+                .or_else(|| note.and_then(|note| note.doing.clone()))
+                .or(first_item);
+            not_closed.push(NotClosed {
+                session: state.session.clone(),
+                seat: state.seat.clone(),
+                host: state.host.clone(),
+                last_wrote: state.last_activity.clone(),
+                text,
+            });
+        }
+    }
+    ProjectAdoption {
+        items,
+        older,
+        ended,
+        not_closed,
+    }
 }
 
 fn ns(raw: &str) -> i128 {
@@ -513,10 +844,14 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         .collect();
     events.sort_by(order);
 
-    // Per session, in arrival order: its snaps and sleeps, and the last activity.
+    // Per session, in arrival order: its snaps and sleeps, the last activity, and the last
+    // known place (#41: the newest event carrying a seat or pane, whatever kind it was).
     struct SessionAcc {
         events: Vec<HandoffEvent>,
         last_activity: String,
+        host: Option<String>,
+        seat: Option<String>,
+        pane: Option<String>,
     }
     let mut acc: HashMap<String, SessionAcc> = HashMap::new();
     let mut orphan_events = Vec::new();
@@ -529,9 +864,24 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                     let a = acc.entry(session).or_insert(SessionAcc {
                         events: Vec::new(),
                         last_activity: event.recorded_at.clone(),
+                        host: None,
+                        seat: None,
+                        pane: None,
                     });
                     if ns(&event.recorded_at) > ns(&a.last_activity) {
                         a.last_activity = event.recorded_at.clone();
+                    }
+                    // The newest place wins: the events are in `(recorded_at, id)` order, so
+                    // a later event's seat/pane replaces an earlier one's, kind
+                    // notwithstanding.
+                    if event.host.is_some() {
+                        a.host = event.host.clone();
+                    }
+                    if event.seat.is_some() {
+                        a.seat = event.seat.clone();
+                    }
+                    if event.pane.is_some() {
+                        a.pane = event.pane.clone();
                     }
                     a.events.push(event.clone());
                 } else {
@@ -553,6 +903,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         at: String,
         item: HandoffItem,
         from_sleep: bool,
+        seat: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut sessions: Vec<SessionState> = Vec::new();
@@ -592,6 +943,54 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                 snapped = true;
                 effective = Some(next_effective(effective.take(), event));
             } else {
+                if event.resent == Some(true) {
+                    // Rebuilt without the database (#41 A): the snap items stay open under
+                    // their own ids, and a database-only note is handed over as items of the
+                    // seed event that carried it.
+                    let own = event.items.as_deref().unwrap_or_default();
+                    if let Some(snap) = effective.as_ref() {
+                        for source in &snap.items {
+                            let mut item = source.item.clone();
+                            item.status = None;
+                            candidates.push(Candidate {
+                                id: item_id(&source.event, source.index),
+                                role: snap.event.role.clone().unwrap_or_default(),
+                                session: session.clone(),
+                                host: snap.event.host.clone(),
+                                at: event.recorded_at.clone(),
+                                item,
+                                from_sleep: true,
+                                seat: snap.event.seat.clone(),
+                            });
+                        }
+                    }
+                    if !own.iter().any(|i| i.origin.as_deref() == Some(ORIGIN_NOTE)) {
+                        if let Some((seed, note)) = current_seed
+                            .as_ref()
+                            .and_then(|seed| seed.note.as_ref().map(|note| (seed, note)))
+                        {
+                            for (index, text) in note.handover_texts().into_iter().enumerate() {
+                                candidates.push(Candidate {
+                                    id: item_id(&seed.event, index),
+                                    role: seed.role.clone(),
+                                    session: session.clone(),
+                                    host: event.host.clone(),
+                                    at: event.recorded_at.clone(),
+                                    item: HandoffItem {
+                                        text,
+                                        probe: None,
+                                        until: None,
+                                        status: None,
+                                        why: None,
+                                        origin: Some(ORIGIN_NOTE.to_string()),
+                                    },
+                                    from_sleep: true,
+                                    seat: event.seat.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
                 slept = true;
                 current_seed = None;
                 effective = None;
@@ -605,6 +1004,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                         at: event.recorded_at.clone(),
                         item: item.clone(),
                         from_sleep: true,
+                        seat: event.seat.clone(),
                     });
                 }
             }
@@ -623,6 +1023,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                     at: source.at.clone(),
                     item,
                     from_sleep: false,
+                    seat: snap.event.seat.clone(),
                 });
             }
         }
@@ -650,6 +1051,9 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
             snapped,
             seed: current_seed,
             last_activity: a.last_activity.clone(),
+            host: a.host.clone(),
+            seat: a.seat.clone(),
+            pane: a.pane.clone(),
         });
     }
 
@@ -677,6 +1081,8 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                 adopted_by: None,
                 dropped_by: None,
                 adopt_conflicts: Vec::new(),
+                seat: c.seat,
+                origin: c.item.origin,
             }
         })
         .collect();
@@ -725,6 +1131,70 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         }
     }
 
+    // #41 D: a session's newer sleep supersedes its own older sleeps' still-open `origin`
+    // items (the note and seed texts a re-end hands over again; without this every re-end
+    // or re-sent sleep would pile up one more open copy of the same text). An item without
+    // `origin` -- a snap item, a manual `cort sleep --item`, an old row -- is never
+    // superseded, and an item already adopted or dropped keeps that state: only a
+    // still-open `origin` item becomes `superseded`, never adoptable.
+    // A re-sent sleep knows only the local file, so it supersedes an older item only when it
+    // carries an item of the same origin itself.
+    //
+    // An older copy of the same text that another session adopted, or anyone dropped, also
+    // closes a re-sent copy: `hook-sleep` leaves such a text out, a re-sent one could not.
+    let closed_texts: Vec<(String, String, i128)> = items
+        .iter()
+        .filter(|item| closed_for_handover(item))
+        .map(|item| {
+            (
+                item.session.clone(),
+                item.text.clone(),
+                ns(&item.recorded_at),
+            )
+        })
+        .collect();
+    let mut sleeps_of: HashMap<&str, Vec<&HandoffEvent>> = HashMap::new();
+    for event in &events {
+        if event.kind != EventKind::Sleep {
+            continue;
+        }
+        let Some(session) = event.session.as_deref() else {
+            continue;
+        };
+        sleeps_of.entry(session).or_default().push(event);
+    }
+    for item in &mut items {
+        if item.state != ItemState::Open || !item.from_sleep || item.origin.is_none() {
+            continue;
+        }
+        let Some(sleeps) = sleeps_of.get(item.session.as_str()) else {
+            continue;
+        };
+        let item_event = item.id.split(':').next().unwrap_or_default();
+        let at = ns(&item.recorded_at);
+        let superseded = sleeps.iter().any(|sleep| {
+            (ns(&sleep.recorded_at), sleep.id.as_str()) > (at, item_event)
+                // An item re-opened by a re-sent sleep carries that sleep's time, not its id.
+                && !(ns(&sleep.recorded_at) == at && sleep.resent == Some(true))
+                && (sleep.resent != Some(true)
+                    || sleep
+                        .items
+                        .iter()
+                        .flatten()
+                        .any(|own| own.origin == item.origin))
+        });
+        let from_resent = sleeps
+            .iter()
+            .any(|sleep| sleep.id == item_event && sleep.resent == Some(true));
+        let closed_before = from_resent
+            && closed_texts.iter().any(|(session, text, when)| {
+                *session == item.session && *text == item.text && *when < at
+            });
+        if superseded || closed_before {
+            item.state = ItemState::Superseded;
+        }
+    }
+
     // Expiry last: an item adopted or dropped before its day ended keeps that state.
     for item in &mut items {
         if item.state == ItemState::Open {
@@ -756,7 +1226,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
 
 /// This session's last snap: what a `compact` or `resume` continues from. `None` when the
 /// session never wrote one, or when its last event is a sleep (it is gone; a resume starts a
-/// new epoch and takes its handover back through `wake::filtered_adoption`).
+/// new epoch and takes its handover back through `wake`'s adoption view).
 pub fn continuation(handoffs: &Handoffs, session: &str) -> Option<SnapBrief> {
     let state = handoffs.sessions.iter().find(|s| s.session == session)?;
     if state.slept {
