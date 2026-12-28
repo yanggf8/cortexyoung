@@ -265,6 +265,15 @@ pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
             (entry.path() == ended_path(base, &marker.session)).then_some(marker)
         })
         .collect();
+    // Writes prune by age; a machine where no session ended for a week has only this.
+    let now = crate::remind_store::now_ns().unwrap_or(0);
+    markers.retain(|marker| {
+        let fresh = now - i128::from(marker.ended_at_ns) <= SEED_MAX_AGE.as_nanos() as i128;
+        if !fresh {
+            remove_ended_marker_of(base, &marker.session, &marker.event_id);
+        }
+        fresh
+    });
     markers.sort_by_key(|marker| marker.ended_at_ns);
     markers
 }

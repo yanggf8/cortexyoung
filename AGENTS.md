@@ -333,7 +333,9 @@ marker left before that is rebuilt from the seed file as `handover: "local"`, an
 the session's snap items open beside it, hands over the note and background items only the database
 held, and lets it supersede only origins it carries. A marker younger than 6 s is left alone (its
 hook may still run), one that does not read as a sound sleep is never sent, and it is removed only
-while it names the event that was stored. A manual `cort sleep` closes no note; the marker of the
+while it names the event that was stored; a `hook-sleep` whose marker is gone stops, because its session
+has resumed. An end with nothing to hand over still writes an empty sleep when the database holds a
+seed for the session. A manual `cort sleep` closes no note; the marker of the
 session that is starting is deleted instead, and its seed file stays live; both run under a 4 s network deadline and 4.5 s watchdog (derived from the 5 s limit; to be
 measured on the fleet later), exit 0, and record a `v: 1` usage row. Their stdout differs:
 `hook-sleep` prints `{}`; `hook-snap` prints summary instructions for the compaction summary -- a fixed

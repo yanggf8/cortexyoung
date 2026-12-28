@@ -2615,6 +2615,7 @@ fn run_sleep_core(
     } else {
         handoff_store::prepare_sleep_event(&session, Some(harness.to_string())).ok()
     };
+    let mut marked = false;
     if let (Some((event_id, recorded_at)), Some(base)) = (&prepared, &marker_base) {
         let marker = handoff::EndedMarker {
             session: session.clone(),
@@ -2627,7 +2628,7 @@ fn run_sleep_core(
             event_id: event_id.clone(),
             event: None,
         };
-        let _ = crate::seed_store::write_ended_marker(base, &marker);
+        marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
     }
     // A dispatched run writes no handoff, so it reads none: a row it could not decode must not
     // keep its lease held.
@@ -2915,8 +2916,29 @@ fn run_sleep_core(
     if let Some(counts) = &mut seed_counts {
         counts.seed_left_out += left_out;
     }
+    // A seed the database still shows for this session (its note cleared, its work finished)
+    // needs a sleep too: only that ends it there.
+    let stored_seed = handoff::current_seed(&handoffs, &session).is_some();
+    // The session's own wake removes this marker when it resumes. If that happened while this
+    // hook was reading, the session is live again: its leases, note and seed are its own.
+    let resumed = || {
+        marked
+            && marker_base
+                .as_ref()
+                .zip(prepared.as_ref())
+                .is_some_and(|(base, (event_id, _))| {
+                    crate::seed_store::read_ended_marker(base, &session)
+                        .is_none_or(|marker| marker.event_id != *event_id)
+                })
+    };
+    if resumed() {
+        return Ok(HookEndResult {
+            outcome: "noop",
+            seed: seed_counts,
+        });
+    }
     let mut sleep_event: Option<HandoffEvent> = None;
-    if !items.is_empty() || open_origin_items {
+    if !items.is_empty() || open_origin_items || stored_seed {
         let mut event = match &prepared {
             // The marker's id and `recorded_at`, exactly (#41 A), so a re-send never
             // duplicates an unknown write that did land.
@@ -3071,7 +3093,7 @@ fn run_sleep_core(
             "sleep/release insert did not commit".into(),
         ))
     };
-    if sleep_stored {
+    if sleep_stored && !resumed() {
         remove_local();
     }
     result

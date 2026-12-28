@@ -1718,7 +1718,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   With neither a finished sleep nor a seed file nothing is re-sent, and the session shows as un-slept.
   A marker younger than 6 s is skipped, because its hook may still be running; one that would not read
   back as a sound sleep is never sent; and a marker is removed only while it names the event that was
-  stored. An older cort reads a `local` sleep as an ordinary one, so it does not list that session's
+  stored. A `hook-sleep` that finds its marker gone stops and keeps the lease and the seed file,
+  because its session has resumed. When the database still holds a seed for the session, an end with
+  nothing to hand over writes an empty sleep, which ends that seed. An older cort reads a `local` sleep as an ordinary one, so it does not list that session's
   snap items until it is updated. A dispatched run writes no marker and no
   handoff row, but still releases the leases it holds and removes the local seed file. The
   sleep and the release of every lease the session holds (`why: "sleep"`) go out in one

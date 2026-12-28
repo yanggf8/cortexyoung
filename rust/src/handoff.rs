@@ -1032,6 +1032,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                                 .entry(event.id.clone())
                                 .or_default()
                                 .push(origin.to_string());
+                            kept.push(text.clone());
                             candidates.push(Candidate {
                                 id: item_id(&seed.event, index),
                                 role: seed.role.clone(),

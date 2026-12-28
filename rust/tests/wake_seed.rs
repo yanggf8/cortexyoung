@@ -3226,8 +3226,9 @@ fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_c
         ..Seed::default()
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut cleared).unwrap();
-    assert_eq!(sleep_now(&f, "s1").outcome, "released");
-    assert!(sleeps(&f).is_empty());
+    // The sleep hands nothing over; it ends the note the database still shows.
+    assert_eq!(sleep_now(&f, "s1").outcome, "slept");
+    assert!(sleeps(&f)[0].items.is_none());
 }
 
 #[test]
@@ -4420,4 +4421,92 @@ fn binary_hook_sleep_keeps_the_note_unless_the_run_was_dispatched() {
             "{envs:?}"
         );
     }
+}
+
+/// A cleared note is ended in the database too, although the end has nothing to hand over.
+#[test]
+fn an_end_after_a_clear_ends_the_databases_note() {
+    let f = Fixture::new();
+    let event = seed_event_with_note(
+        "1111000000000001",
+        "dev",
+        "s-worker",
+        now_ns() - 60_000_000_000,
+        &[],
+        Some(&sample_note(5)),
+    );
+    let mut body = serde_json::to_value(&event).unwrap();
+    body["items"] = json!([]);
+    f.insert_handoff(&event.id, &body);
+    assert!(next_wake(&f, "s-next").contains("not closed:"));
+    let mut cleared = Seed {
+        note_cleared_at_ns: Some(9),
+        ..Seed::default()
+    };
+    seed_store::write_seed(&f.seed_base, "s-worker", &mut cleared).unwrap();
+    assert_eq!(end_session(&f, "s-worker").outcome, "slept");
+    assert!(open_texts(&f).is_empty());
+    assert!(!next_wake(&f, "s-next").contains("not closed:"));
+}
+
+/// The session resumes (its wake removes the marker) while its old `hook-sleep` still waits
+/// for the database's answer.
+struct ResumesDuringRead {
+    inner: Arc<SqliteTransport>,
+    base: PathBuf,
+}
+
+impl Transport for ResumesDuringRead {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        let answer = self.inner.post(url, body, headers);
+        seed_store::remove_ended_marker(&self.base, "s-worker");
+        answer
+    }
+}
+
+#[test]
+fn an_end_still_running_when_its_session_resumes_leaves_it_alone() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(ResumesDuringRead {
+            inner: f.inner.clone(),
+            base: f.seed_base.clone(),
+        }),
+    )
+    .unwrap();
+    assert!(end_with(&f, &ledger, "s-worker", None).contains("noop"));
+    assert!(sleeps(&f).is_empty());
+    assert!(f.local_seed("s-worker").is_some());
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert_eq!(
+        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "the lease stays with the live session"
+    );
+}
+
+/// A marker past the seed lifetime is dropped, not sent.
+#[test]
+fn a_marker_older_than_a_week_is_dropped() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    let mut marker = seed_store::read_ended_marker(&f.seed_base, "s-worker").unwrap();
+    marker.ended_at_ns -= 8 * 86_400_000_000_000;
+    seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+    next_wake(&f, "s-next");
+    assert!(f.events().is_empty());
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
 }
