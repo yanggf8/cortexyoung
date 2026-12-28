@@ -863,10 +863,9 @@ written through the same checked-write path as questions (`outcome_unknown` on a
   Taiwan, so check it and, when it is wrong, `defer <id> --on YYYY-MM-DD±HH:MM` to the same day with
   the right offset. A date whose day has already ended is refused (`remind_date_past`).
 - **Window to wake** (claudecat #48). `add --wake <host>/<window>` or `wake <id> --to ...` names the
-  window claudecat's patrol is to wake when the reminder is due (its half ships separately);
-  `wake <id> --none` removes it. A `defer`
-  keeps it, setting it changes no date, and one filed with `--supersedes` does not inherit it. cort
-  only stores it: `list -f json` carries `wake` while one is set (lean does not show it), and
+  window claudecat's patrol wakes once the reminder is due and that window is idle (first live wake
+  2026-12-28); `wake <id> --none` removes it. A `defer` keeps it,
+  setting it changes no date, and one filed with `--supersedes` does not inherit it. cort only stores it: `list -f json` carries `wake` while one is set (lean does not show it), and
   nothing checks that the window is registered. The change is its own event kind, which an older
   cort skips; such a machine still lists the reminder, without `wake`.
 - **Times of day** (2026-11-24). `YYYY-MM-DDTHH:MM` is that time in the writing machine's zone and
