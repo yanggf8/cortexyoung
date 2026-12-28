@@ -74,7 +74,8 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
         | HookEvent::Remind
         | HookEvent::Wake
         | HookEvent::Snap
-        | HookEvent::Sleep => None,
+        | HookEvent::Sleep
+        | HookEvent::Continue => None,
     }
 }
 
@@ -502,6 +503,7 @@ fn trusted_at(path: &Path, hooks: &Table, gi: usize, hi: usize, event: HookEvent
         // Not wired for Codex (events_for omits them); unverified keys, only so the match is total.
         HookEvent::Snap => "pre_compact",
         HookEvent::Sleep => "session_end",
+        HookEvent::Continue => "post_compact",
     };
     let basename = path
         .file_name()

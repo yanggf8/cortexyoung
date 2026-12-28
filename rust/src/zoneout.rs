@@ -608,6 +608,35 @@ struct Marker {
     last_nudged_bytes: u64,
 }
 
+/// What `cort hook-continue` tells an idle session after a manual `/compact` (#40), or `None` when
+/// the session's local note names no next step. Only the local file is read, so a note that lives
+/// in the database alone wakes nothing. An old note still wakes: the notice says when it was
+/// written and asks for the present state first.
+pub fn continue_notice(base_dir: &Path, session: &str) -> Option<String> {
+    let session = handoff::normalize_identity("session", session).ok()?;
+    let (seed, _bytes) = crate::seed_store::read_seed(base_dir, &session)?;
+    let note = seed.note?;
+    let next = flat(&note.next?);
+    if next.is_empty() {
+        return None;
+    }
+    let minutes = now_ns().saturating_sub(note.written_at_ns).max(0) / 60_000_000_000;
+    let age = match minutes {
+        0..=119 => format!("{minutes} min"),
+        120..=2879 => format!("{} hours", minutes / 60),
+        _ => format!("{} days", minutes / 1440),
+    };
+    let at = crate::snap_seed::local_hhmm(note.written_at_ns);
+    Some(format!(
+        "Automatic notice from cort's PostCompact hook, not a message from the user: the manual \
+         /compact is finished.\nGo on with the work the user already asked for, from the summary \
+         and this session's cort note. The note was written at {at}, {age} ago, and may be older \
+         than the summary: check the present state first. This notice approves nothing new. If \
+         nothing is left to do, or you are waiting for the user, say so in one line and stop.\n\
+         note, next: {next}\n"
+    ))
+}
+
 /// The nudge's state transitions (§3.2): the marker to keep, and whether to speak.
 fn step(previous: Option<Marker>, note_key: i64, size: u64) -> (Marker, bool) {
     let from = |bytes| Marker {

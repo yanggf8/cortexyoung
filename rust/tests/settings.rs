@@ -680,18 +680,19 @@ fn an_entry_with_our_command_but_a_foreign_matcher_is_not_in_shape() {
     ));
 }
 
-/// Claude Code wires seven events: the prompt reminder is a `UserPromptSubmit` group with no
+/// Claude Code wires eight events: the prompt reminder is a `UserPromptSubmit` group with no
 /// matcher, and the three wake events (`SessionStart` beside recall, `PreCompact`, `SessionEnd`) are
-/// groups of their own. Install-then-uninstall of all seven returns the file byte for byte.
+/// groups of their own. Install-then-uninstall of all eight returns the file byte for byte.
 #[test]
-fn claude_code_wires_seven_events_and_round_trips_byte_for_byte() {
+fn claude_code_wires_eight_events_and_round_trips_byte_for_byte() {
     let (_d, p) = tmp();
     with_existing_hooks(&p);
     let body = fs::read_to_string(&p).unwrap();
     fs::write(&p, format!("{body}\n")).unwrap();
     let before = fs::read(&p).unwrap();
     let events = cort::settings::events_for("claude-code");
-    assert_eq!(events.len(), 7);
+    assert_eq!(events.len(), 8);
+    assert!(events.contains(&HookEvent::Continue));
     assert!(events.contains(&HookEvent::Remind));
     for wake in [HookEvent::Wake, HookEvent::Snap, HookEvent::Sleep] {
         assert!(events.contains(&wake), "{wake:?}");
@@ -787,6 +788,7 @@ fn codex_gets_remind_and_wake_only_kimi_none_and_kimi_refuses_the_prompt_reminde
     for (event, name) in [
         (HookEvent::Snap, "hook-snap"),
         (HookEvent::Sleep, "hook-sleep"),
+        (HookEvent::Continue, "hook-continue"),
     ] {
         assert!(cort::settings_toml::install_hook(
             &toml,
@@ -799,6 +801,7 @@ fn codex_gets_remind_and_wake_only_kimi_none_and_kimi_refuses_the_prompt_reminde
         (HookEvent::Wake, "hook-wake"),
         (HookEvent::Snap, "hook-snap"),
         (HookEvent::Sleep, "hook-sleep"),
+        (HookEvent::Continue, "hook-continue"),
     ] {
         assert!(cort::settings_kimi::install_hook(
             &kimi,
@@ -888,6 +891,12 @@ fn the_wake_events_name_parse_and_round_trip() {
         ("wake", HookEvent::Wake, "SessionStart", "hook-wake"),
         ("snap", HookEvent::Snap, "PreCompact", "hook-snap"),
         ("sleep", HookEvent::Sleep, "SessionEnd", "hook-sleep"),
+        (
+            "continue",
+            HookEvent::Continue,
+            "PostCompact",
+            "hook-continue",
+        ),
     ] {
         assert_eq!(HookEvent::parse(flag), Some(event));
         assert_eq!(event.flag_name(), flag);
@@ -984,6 +993,7 @@ fn a_drifted_wake_entry_is_out_of_shape_and_rewritten_in_place() {
     for (event, sub) in [
         (HookEvent::Snap, "hook-snap"),
         (HookEvent::Sleep, "hook-sleep"),
+        (HookEvent::Continue, "hook-continue"),
     ] {
         let command = format!("/bin/cort {sub} --harness claude-code");
         install_hook(&p, &command, event).unwrap();
@@ -995,4 +1005,40 @@ fn a_drifted_wake_entry_is_out_of_shape_and_rewritten_in_place() {
         ));
         assert_eq!(read(&p)["hooks"][event.name()][0]["hooks"][0]["timeout"], 5);
     }
+}
+
+/// #40: the entry wakes an idle session only as `asyncRewake`, and only a manual compact may fire
+/// it. An entry without either is out of shape and rewritten; somebody else's `PostCompact` hook,
+/// such as the trial script this replaces, is left alone by install and uninstall alike.
+#[test]
+fn the_continue_entry_is_manual_and_async_rewake_and_spares_other_hooks() {
+    let (_d, p) = tmp();
+    let ours = "/bin/cort hook-continue --harness claude-code";
+    let theirs = json!({"matcher": "manual", "hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/compact-continue.sh",
+         "asyncRewake": true, "timeout": 30}]});
+    let root = json!({"hooks": {"PostCompact": [theirs]}});
+    fs::write(&p, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+    install_hook(&p, ours, HookEvent::Continue).unwrap();
+    let want = json!({"matcher": "manual", "hooks": [
+        {"type": "command", "command": ours, "timeout": 5, "asyncRewake": true}]});
+    assert_eq!(read(&p)["hooks"]["PostCompact"], json!([theirs, want]));
+    let in_shape = || cort::settings::entry_shape_ok("claude-code", &p, HookEvent::Continue, ours);
+    assert!(in_shape());
+    for (pointer, bad) in [
+        ("/hooks/PostCompact/1/hooks/0/asyncRewake", json!(false)),
+        ("/hooks/PostCompact/1/matcher", json!("auto")),
+    ] {
+        let mut value = read(&p);
+        *value.pointer_mut(pointer).unwrap() = bad;
+        fs::write(&p, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        assert!(!in_shape(), "{pointer}");
+        assert_eq!(
+            install_hook(&p, ours, HookEvent::Continue).unwrap().change,
+            Change::Updated
+        );
+        assert_eq!(read(&p)["hooks"]["PostCompact"], json!([theirs, want]));
+    }
+    remove_hook(&p).unwrap();
+    assert_eq!(read(&p)["hooks"]["PostCompact"], json!([theirs]));
 }

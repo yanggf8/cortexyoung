@@ -4573,3 +4573,77 @@ fn a_release_with_no_why_counts_as_on_purpose_but_sleep_and_other_sessions_do_no
         Some("claimed")
     );
 }
+
+/// #40: after a manual `/compact` a note naming a next step wakes the session -- the notice on
+/// stderr and exit 2 -- however old the note is. Every other case is silent and exits 0, because
+/// any exit 2 from an `asyncRewake` entry starts a turn.
+#[test]
+fn hook_continue_wakes_only_a_manual_compact_with_a_next_step() {
+    use cort::snap_seed::{Note, Seed};
+    let bin = Bin::new();
+    let write = |session: &str, next: Option<&str>, age_min: i64| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut seed = Seed {
+            note: Some(Note {
+                doing: Some("something".into()),
+                next: next.map(str::to_string),
+                written_at_ns: now.as_nanos() as i64 - age_min * 60_000_000_000,
+                ..Note::default()
+            }),
+            ..Seed::default()
+        };
+        cort::seed_store::write_seed(&bin.data, session, &mut seed).unwrap();
+    };
+    write("s-next", Some("ship #40"), 180);
+    write("s-idle", None, 1);
+    let payload = |session: &str, trigger: &str| {
+        json!({"hook_event_name": "PostCompact", "session_id": session, "trigger": trigger,
+               "cwd": bin.root})
+        .to_string()
+    };
+    let (out, took) = bin.run("hook-continue", &payload("s-next", "manual"), &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert!(stderr.contains("not a message from the user"), "{stderr}");
+    assert!(stderr.contains(", 3 hours ago"), "{stderr}");
+    assert!(stderr.contains("approves nothing new"), "{stderr}");
+    assert!(stderr.ends_with("\nnote, next: ship #40\n"), "{stderr}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let silent = |payload: &str, envs: &[(&str, &str)]| {
+        let (out, _) = bin.run("hook-continue", payload, envs);
+        assert_eq!(out.status.code(), Some(0), "{payload}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    };
+    silent(&payload("s-next", "auto"), &[]);
+    silent(&payload("s-idle", "manual"), &[]);
+    silent(&payload("s-unknown", "manual"), &[]);
+    silent(&payload("s-next", "manual"), &[("CORT_WAKE_CLAIM", "0")]);
+    silent(
+        &payload("s-next", "manual"),
+        &[("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")],
+    );
+    silent(
+        &json!({"trigger": "manual", "cwd": bin.root}).to_string(),
+        &[],
+    );
+    silent("not json", &[]);
+    let outcomes: Vec<String> = bin
+        .rows("hook-continue")
+        .iter()
+        .map(|row| row["hook"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "woken",
+            "not_manual",
+            "no_next",
+            "no_next",
+            "headless",
+            "headless",
+            "no_session_id",
+            "failed"
+        ]
+    );
+}
