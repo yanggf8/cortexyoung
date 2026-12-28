@@ -131,7 +131,7 @@ quotes with `\`, `"`, `$` and backtick escaped -- one query asks for
 Since 2b a layer-1 row with an effective parent also carries `path` (ancestor keys root-first,
 own key last) and a `--tag` filter miss carries `tag_filtered: true` with the flags reproduced
 in `next` (Lifecycle, Recall `--tag` and Tree display below).
-`--lean`, accepted only with `--keys`, prints one line per hit with exactly five TAB-separated
+With `--keys`, `-f lean` (or `--lean`) prints one line per hit with exactly five TAB-separated
 fields, `key`, `id` (the full id, unlike `list --lean`'s 8-character one), `recorded_at_utc`,
 `state` and `conflict`, `-` for no state or no conflict; a global row's key field is prefixed
 `global:` so the scope survives the five fields. After the hit lines come status lines --
@@ -142,7 +142,22 @@ not be read, `--lean` says so in one stderr line instead. A content answer with 
 `--keys`) ends with `when_used`, the `cort memory use` command to run if a hit was relied on: with
 its id when there is one hit, a placeholder otherwise.
 
-`cort memory list [--root <ROOT>] [--epoch <YYYY-MM-DD>] [--lean]` is a read-only listing of the
+`cort memory recall "<q>" -f lean` (or `--lean`, with `--also`, `--all` and `--tag` allowed) is the
+content answer in short form. The first line holds no TAB and counts every hit, so a trimmed answer
+still says how many there were: `hits <n>`, then `; partial: ...` when no entry held every term, or
+`no hits`, or `ledger absent`; with `--also`, one `q<i> partial "<query>"` line per partial query
+follows. Then one line per hit of exactly seven TAB-separated fields, none empty: the 8-character
+id, `key` (`global:` prefixed for a global lesson), UTC date, status, source, match, claim. Status is
+comma-joined: `evidence_status`, then where they apply `line_<source_line_status>` (on a conflict),
+`file_changed`, the lifecycle state, `stale`, `waiting_since=<date>` and `from=<origin id8>`. Source
+is `<file>:<line>` at the line the cited text sits on now; match is `all`, the terms a partial hit
+held, or `q0,q1` for the queries that found it. The claim is whole and last. `when_used` ends the
+answer. Tags, parent, children and hashes are in the JSON only, which stays the default.
+
+Every memory verb that has `--lean` also takes `-f json|lean` (`--format`), as the other command
+groups do; giving both is refused.
+
+`cort memory list [--root <ROOT>] [--epoch <YYYY-MM-DD>] [-f json|lean]` is a read-only listing of the
 active entries (oldest first) with the tier each would get under the two-tier proposal (issue #11,
 phase 0): long-term when recorded before `epoch - 7d`, otherwise short-term expiring at
 `max(recorded, epoch) + 7d`; `--epoch` defaults to today's local midnight. JSON by default (summary

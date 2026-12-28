@@ -4346,6 +4346,133 @@ pub fn render_keys_lean(report: &Value) -> String {
     out
 }
 
+/// `-f lean` on a content recall. The first line holds no TAB and counts every hit, so a reader who
+/// cuts the output knows what was cut: `hits <n>`, then `; partial: ...` when no entry held every
+/// term (one line per partial query with `--also`), or `no hits`, or `ledger absent`. Then one
+/// line per hit of exactly seven TAB-separated fields, none empty: id8, key (`global:` prefixed for
+/// a global lesson), UTC date, status, source, match, claim. The claim is whole and last, so
+/// trimming a line's end never drops a warning. The `when_used` line is last.
+pub fn render_recall_lean(report: &Value) -> String {
+    use crate::memory_tiers::lean_field;
+    const CANDIDATES: &str = "no entry held every term; these are candidates";
+    let hits = report["hits"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = if report["ledger_status"] == "absent" && hits.is_empty() {
+        "ledger absent".to_string()
+    } else if hits.is_empty() {
+        "no hits".to_string()
+    } else {
+        format!("hits {}", hits.len())
+    };
+    if !hits.is_empty() {
+        if report["match"] == "partial" {
+            out.push_str(&format!("; partial: {CANDIDATES}"));
+        }
+        if report["global_match_kind"] == "partial" {
+            out.push_str("; global partial");
+        }
+    }
+    if let Some(n) = report["global_omitted"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!("; {n} more global hits left out"));
+    }
+    out.push('\n');
+    for (i, query) in report["queries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let has_rows = query["hits"].as_array().is_some_and(|h| !h.is_empty());
+        if query["match_kind"] == "partial" && has_rows {
+            let text = lean_field(query["query"].as_str().unwrap_or(""));
+            out.push_str(&format!(
+                "q{i} partial {}: {CANDIDATES}\n",
+                shell_quote(&text)
+            ));
+        }
+    }
+    for hit in hits {
+        let text = |name: &str| hit[name].as_str().unwrap_or("");
+        let key = if hit["scope"] == "global" {
+            format!("global:{}", text("key"))
+        } else {
+            text("key").to_string()
+        };
+        let fields = [
+            text("id").chars().take(8).collect(),
+            key,
+            text("recorded_at_utc").chars().take(10).collect(),
+            recall_lean_status(hit),
+            recall_lean_source(hit),
+            recall_lean_match(hit),
+            text("claim").to_string(),
+        ];
+        out.push_str(&fields.map(|field| lean_field(&field)).join("\t"));
+        out.push('\n');
+    }
+    if let Some(line) = report["when_used"].as_str() {
+        out.push_str(&lean_field(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// Everything that qualifies a hit, comma-joined: its evidence status first, then what the JSON
+/// says only by carrying a field.
+fn recall_lean_status(hit: &Value) -> String {
+    let text = |name: &str| hit[name].as_str();
+    let mut marks: Vec<String> = text("evidence_status")
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    // `conflict` takes the place of the source check's own answer, which still matters.
+    if text("evidence_status") == Some("conflict") {
+        if let Some(line) = text("source_line_status").filter(|s| *s != "same_line") {
+            marks.push(format!("line_{line}"));
+        }
+    }
+    if hit["source_file_changed"] == true {
+        marks.push("file_changed".into());
+    }
+    marks.extend(text("lifecycle").map(str::to_string));
+    if hit["stale"] == true {
+        marks.push("stale".into());
+    }
+    marks.extend(text("waiting_until").map(|date| format!("waiting_since={date}")));
+    marks.extend(
+        text("origin_project")
+            .filter(|_| hit["scope"] == "global")
+            .map(|origin| format!("from={}", origin_short(origin))),
+    );
+    marks.join(",")
+}
+
+/// `<file>:<line>` at the line the cited text sits on now, else the line it was recorded at.
+fn recall_lean_source(hit: &Value) -> String {
+    let line = hit["source_line_now"]
+        .as_u64()
+        .or_else(|| hit["source_line"].as_u64());
+    match (hit["source"].as_str(), line) {
+        (Some(source), Some(line)) => format!("{source}:{line}"),
+        (Some(source), None) => source.to_string(),
+        (None, _) => String::new(),
+    }
+}
+
+/// `all`, or the terms a partial hit held; with `--also`, the queries that found it (`q0,q1`).
+fn recall_lean_match(hit: &Value) -> String {
+    if let Some(queries) = hit["matched_queries"].as_array() {
+        let names: Vec<String> = queries.iter().map(|q| format!("q{q}")).collect();
+        return names.join(",");
+    }
+    match hit["matched_terms"].as_array() {
+        Some(terms) => {
+            let terms: Vec<&str> = terms.iter().filter_map(Value::as_str).collect();
+            terms.join(",")
+        }
+        None => "all".into(),
+    }
+}
+
 /// What a search asks for: one or more queries over one haystack.
 pub struct SearchRequest<'a> {
     pub queries: &'a [String],

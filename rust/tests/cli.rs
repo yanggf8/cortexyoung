@@ -652,18 +652,18 @@ fn an_unknown_command_is_still_a_failure_not_usage() {
 #[test]
 fn an_argument_error_is_invalid_argument_with_the_command_path() {
     let (_p, cwd, _c, cache) = sandbox();
-    // `--format` is not a flag of `memory recall`; requested as json, the error is the pretty
+    // `--format` is not a flag of `memory check`; requested as json, the error is the pretty
     // envelope on stdout exactly as before.
-    let r = run_cort(&["memory", "recall", "x", "--format", "json"], &cwd, &cache);
+    let r = run_cort(&["memory", "check", "--format", "json"], &cwd, &cache);
     assert_eq!(r.code, 1);
     let p = payload(&r);
     assert_eq!(p["error"], "invalid_argument", "stdout={:?}", r.stdout);
-    assert_eq!(p["detail"]["command"], "memory recall");
+    assert_eq!(p["detail"]["command"], "memory check");
     assert_eq!(p["detail"]["argument"], "--format");
     assert!(p["detail"].get("known").is_none(), "stdout={:?}", r.stdout);
     // Requested as lean, the same refusal is exactly one `error:` line on stderr and nothing
     // on stdout: the JSON envelope under `| tail -1` showed only `}` and read as success.
-    let lean = run_cort(&["memory", "recall", "x", "--format", "lean"], &cwd, &cache);
+    let lean = run_cort(&["memory", "check", "--format", "lean"], &cwd, &cache);
     assert_eq!(lean.code, 1);
     assert_eq!(lean.stdout, "", "stdout must stay empty");
     assert_eq!(
@@ -3623,7 +3623,8 @@ fn unquoted_two_word_query_is_refused() {
 }
 
 /// `--also` and `--keys [--lean]` parse and reach the read (here: no connection configured,
-/// so a memory error, never the network); `--lean` belongs to `--keys` alone.
+/// so a memory error, never the network); both spellings of lean work with and without
+/// `--keys`, and giving both at once is refused.
 #[test]
 fn recall_also_keys_and_lean_parse() {
     let (_p, cwd, _c, cache) = sandbox();
@@ -3636,6 +3637,8 @@ fn recall_also_keys_and_lean_parse() {
         ],
         vec!["memory", "recall", "--keys", "deploy"],
         vec!["memory", "recall", "--keys", "deploy", "--lean"],
+        vec!["memory", "recall", "deploy", "--lean"],
+        vec!["memory", "recall", "deploy", "--format", "json"],
         vec![
             "memory", "recall", "--keys", "deploy", "--also", "部署", "--all",
         ],
@@ -3649,8 +3652,25 @@ fn recall_also_keys_and_lean_parse() {
             r.stdout
         );
     }
+    // `-f lean` errors are one stderr line, as in every other command group.
+    for args in [
+        vec!["memory", "recall", "--keys", "deploy", "-f", "lean"],
+        vec!["memory", "recall", "deploy", "-f", "lean"],
+        vec!["memory", "list", "-f", "lean"],
+        vec!["memory", "review", "-f", "lean"],
+        vec!["memory", "use", "0123456789", "-f", "lean"],
+    ] {
+        let r = run_cort_env(&args, &cwd, &cache, &[("CORT_MEMORY_DIR", mem)]);
+        assert_ne!(r.code, 0);
+        assert_eq!(r.stdout, "", "{args:?}");
+        assert!(
+            r.stderr.starts_with("error: memory_error "),
+            "{args:?} {:?}",
+            r.stderr
+        );
+    }
     let r = run_cort_env(
-        &["memory", "recall", "deploy", "--lean"],
+        &["memory", "recall", "deploy", "-f", "json", "--lean"],
         &cwd,
         &cache,
         &[("CORT_MEMORY_DIR", mem)],
@@ -3663,9 +3683,28 @@ fn recall_also_keys_and_lean_parse() {
         "stdout={:?}",
         r.stdout
     );
-    assert_eq!(p["detail"]["argument"], "--keys", "stdout={:?}", r.stdout);
     let message = p["detail"]["message"].as_str().unwrap();
-    assert!(message.contains("--keys"), "{message}");
+    assert!(message.contains("cannot be used with"), "{message}");
+}
+
+/// A reader that is gone (`cort ... | head`) is no failure: no panic, and the usage row is kept.
+#[test]
+fn a_closed_stdout_is_not_a_crash() {
+    let (_p, cwd, _c, cache) = sandbox();
+    let mut child = Command::new(cort_bin())
+        .args(["usage", "7"])
+        .current_dir(&cwd)
+        .env("CORT_CACHE_DIR", &cache)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    latest_command_row(&cache.join("usage.db"), "usage");
 }
 
 /// An empty or blank `--also` is refused at parse time with a message naming the fix, before

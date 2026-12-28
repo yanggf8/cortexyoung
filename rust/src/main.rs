@@ -658,6 +658,16 @@ fn write_after_remind(_started: Instant, work: impl FnOnce()) {
     work();
 }
 
+/// Write to stdout and flush; whether all of it went out. `print!` panics when the reader is gone
+/// (`cort ... | head`), which exits 101 and skips the usage row.
+fn write_stdout(text: &str) -> bool {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .is_ok()
+}
+
 fn render_emit(emit: &Emit) -> String {
     if emit.render_command == Some("usage") && emit.format == Format::Lean {
         usage::render_usage_lean(&emit.payload)
@@ -698,8 +708,10 @@ fn render_emit(emit: &Emit) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
-    } else if emit.render_command == Some("memory-recall-lean") {
+    } else if emit.render_command == Some("memory-keys-lean") {
         cort::memory_store::render_keys_lean(&emit.payload)
+    } else if emit.render_command == Some("memory-recall-lean") {
+        cort::memory_store::render_recall_lean(&emit.payload)
     } else if matches!(
         emit.render_command,
         Some("hook-recall" | "hook-remind" | "hook-wake" | "hook-snap")
@@ -1191,6 +1203,23 @@ struct MemoryArgs {
     action: MemoryAction,
 }
 
+/// The output choice of the `memory` verbs that have a lean form: `-f json|lean`, as every other
+/// command group spells it, or the older `--lean`.
+#[derive(clap::Args, Debug)]
+#[group(skip)]
+struct LeanArg {
+    #[arg(short = 'f', long = "format", value_parser = ["json", "lean"], conflicts_with = "lean")]
+    format: Option<String>,
+    #[arg(long)]
+    lean: bool,
+}
+
+impl LeanArg {
+    fn on(&self) -> bool {
+        self.lean || self.format.as_deref() == Some("lean")
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum MemoryAction {
     /// Link, list, or unlink the project id a renamed repository had before (its old origin).
@@ -1260,11 +1289,9 @@ enum MemoryAction {
         claim: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// `lean` prints `globalized <new-id8> from <origin-id8>`; `json` (default) the outcome.
-        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"], conflicts_with = "lean")]
-        format: Option<String>,
-        #[arg(long, conflicts_with = "format")]
-        lean: bool,
+        /// Lean prints `globalized <new-id8> from <origin-id8>`.
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Alias for record with repeated --supersedes.
     ///
@@ -1313,9 +1340,9 @@ enum MemoryAction {
         /// Layer 1: search the keys alone; one compact row per hit, no claims.
         #[arg(long)]
         keys: bool,
-        /// With --keys: one tab-separated line per hit.
-        #[arg(long, requires = "keys")]
-        lean: bool,
+        /// One tab-separated line per hit, claims whole; with --keys the five key fields.
+        #[command(flatten)]
+        lean: LeanArg,
     },
     Status {
         #[arg(long, default_value = ".")]
@@ -1332,8 +1359,8 @@ enum MemoryAction {
         /// Tiers epoch as a local date; default: today.
         #[arg(long, value_name = "YYYY-MM-DD")]
         epoch: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     Check {
         #[arg(long, default_value = ".")]
@@ -1359,8 +1386,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Hide an entry from recall; an entry that mentions the user needs --superseded-by or --quote.
     Archive {
@@ -1381,8 +1408,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Discard a short-term entry; same release rule as archive.
     Drop {
@@ -1403,8 +1430,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Bring an archived, dropped or wrong entry back.
     Restore {
@@ -1421,8 +1448,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Prune an entry that was never true from every recall surface at once; evidence is
     /// mandatory: --quote (at most 600 bytes) or --superseded-by, not both, not neither.
@@ -1444,8 +1471,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Record that this entry was cited/applied in real work (2c §2.2's cited channel):
     /// writes today's `use` row under the entry's own project; a same-day repeat answers
@@ -1462,8 +1489,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Set an entry's declared parent, or clear it with --none (2b; needs `lifecycle on`
     /// and a visible entry; the target must be long_term or forgetting_candidate).
@@ -1488,8 +1515,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Set or remove an entry's tags (2b): positional <name>=<value> sets and
     /// --remove <name> removals may appear together; one event per name that changes.
@@ -1513,8 +1540,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Switch the lifecycle (tiers, hiding) on or off for this project (or the bound namespace).
     Lifecycle {
@@ -1532,8 +1559,8 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Entries due for review across the whole system (every enabled component plus the global
     /// namespace, each entry once), oldest due first, each with the commands that settle it;
@@ -1548,8 +1575,8 @@ enum MemoryAction {
         /// List only the global namespace's dues (#20 §6.3's symmetric filter).
         #[arg(long, value_name = "global", value_parser = ["global"])]
         scope: Option<String>,
-        #[arg(long)]
-        lean: bool,
+        #[command(flatten)]
+        lean: LeanArg,
     },
 }
 
@@ -4927,7 +4954,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             id,
             claim,
             root,
-            format,
             lean,
         } => {
             // §11: the globalize row names the global namespace this write lands in and the
@@ -4936,15 +4962,10 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 json!({"v": 1, "verb": "globalize", "outcome": "globalized", "scope": "global"})
                     .to_string();
             usage.project_id = Some(cort::memory_store::global_project().to_string());
-            let format = if lean {
-                Format::Lean
-            } else {
-                resolve_fmt(format.as_deref())?
-            };
             let payload = cort::memory_store::globalize(&root, &id, claim.as_deref())
                 .map_err(memory_ledger_error)?
                 .to_json();
-            if format == Format::Lean {
+            if lean.on() {
                 return Ok(Emit {
                     render_command: Some("memory-list-lean"),
                     format: Format::Lean,
@@ -4977,7 +4998,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             if keys {
                 row["keys"] = json!(true);
             }
-            if lean {
+            if lean.on() {
                 row["lean"] = json!(true);
             }
             usage.args_summary = row.to_string();
@@ -5009,13 +5030,17 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 row["global_omitted"] = json!(counted.global_omitted);
             }
             usage.args_summary = row.to_string();
-            if lean {
+            if lean.on() {
                 // Stdout stays hit lines, status lines and `next`; the disclosure goes to stderr.
                 if let Some(line) = cort::memory_store::lifecycle_unreadable_line(&report) {
                     eprintln!("{line}");
                 }
                 return Ok(Emit {
-                    render_command: Some("memory-recall-lean"),
+                    render_command: Some(if keys {
+                        "memory-keys-lean"
+                    } else {
+                        "memory-recall-lean"
+                    }),
                     format: Format::Lean,
                     payload: report,
                 });
@@ -5051,7 +5076,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             let ledger = cort::memory_store::Ledger::open().map_err(memory_read_error)?;
             let report = cort::memory_store::list_report_with(&root, &ledger, epoch, now)
                 .map_err(memory_read_error)?;
-            if lean {
+            if lean.on() {
                 return Ok(Emit {
                     render_command: Some("memory-list-lean"),
                     format: Format::Lean,
@@ -5101,7 +5126,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "promote",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 result,
@@ -5123,7 +5148,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "restore",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::act_scoped(
@@ -5155,7 +5180,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "archive",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::act_scoped(
@@ -5190,7 +5215,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "drop",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::act_scoped(
@@ -5225,7 +5250,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "mark-wrong",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::act_scoped(
@@ -5257,7 +5282,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "use",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::use_entry(&root, &id, binding),
@@ -5284,7 +5309,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "parent",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::set_parent_scoped(
@@ -5315,7 +5340,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "tag",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::tag_scoped(
@@ -5345,7 +5370,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 "lifecycle",
                 &root,
                 &harness,
-                lean,
+                lean.on(),
                 bound,
                 scope.is_some(),
                 cort::lifecycle_store::switch_scoped(
@@ -5390,7 +5415,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 }
                 usage.args_summary = row.to_string();
             }
-            if lean {
+            if lean.on() {
                 return Ok(Emit {
                     render_command: Some("memory-list-lean"),
                     format: Format::Lean,
@@ -7913,7 +7938,7 @@ fn main() {
             narrow_usage(usage_value(), &args)
         };
         if !background_quiet {
-            print!("{}", render(None, Format::Json, &usage));
+            write_stdout(&render(None, Format::Json, &usage));
         }
         return;
     }
@@ -7942,23 +7967,8 @@ fn main() {
                     std::thread::park();
                 }
             }
-            if !background_quiet {
-                if recall_hook || wake_hook || end_hook {
-                    let mut stdout = std::io::stdout().lock();
-                    if stdout
-                        .write_all(rendered.as_bytes())
-                        .and_then(|()| stdout.flush())
-                        .is_ok()
-                    {
-                        commit_shown_ask();
-                    }
-                } else {
-                    print!("{rendered}");
-                    // `print!` may leave the text in the buffer, whose failure at exit is silent.
-                    if std::io::stdout().flush().is_ok() {
-                        commit_shown_ask();
-                    }
-                }
+            if !background_quiet && write_stdout(&rendered) {
+                commit_shown_ask();
             }
             let bytes_out = if background_quiet { 0 } else { rendered.len() };
             if usage_ev.command == "hook-remind" {
@@ -7998,7 +8008,7 @@ fn main() {
             let rendered = match render_error(format, &err) {
                 ErrorOutput::Stdout(text) => {
                     if !background_quiet {
-                        print!("{text}");
+                        write_stdout(&text);
                     }
                     text.len()
                 }
@@ -8242,19 +8252,17 @@ mod tests {
             super::MemoryAction::Globalize {
                 id,
                 claim,
-                format,
                 lean,
                 ..
             } if id == "abcdef01"
                 && claim.as_deref() == Some("reshaped")
-                && format.as_deref() == Some("lean")
-                && !lean
+                && lean.on()
         ));
         let parsed =
             super::MemoryArgs::try_parse_from(["globalize", "abcdef01", "--lean"]).unwrap();
         assert!(matches!(
             parsed.action,
-            super::MemoryAction::Globalize { lean: true, .. }
+            super::MemoryAction::Globalize { lean, .. } if lean.on()
         ));
         // `-f` and `--lean` are two spellings of one answer; both at once is a usage error.
         assert!(super::MemoryArgs::try_parse_from([
@@ -8467,7 +8475,7 @@ mod tests {
             "next": "cort memory recall \"deploy\" --also \"<the same words in the other language>\"",
         });
         let emit = super::Emit {
-            render_command: Some("memory-recall-lean"),
+            render_command: Some("memory-keys-lean"),
             format: super::Format::Lean,
             payload: payload.clone(),
         };
