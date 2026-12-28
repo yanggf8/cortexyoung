@@ -372,14 +372,16 @@ fn resume_and_compact_renew_instead_of_claiming_again() {
 }
 
 #[test]
-fn a_resumed_session_with_a_stale_lease_of_its_own_renews_it_and_does_not_reclaim() {
-    let f = Fixture::new();
-    f.assign_here("dev");
-    f.foreign_claim("dev", "session-1", &f.host, 45);
-    let result = f.wake("session-1", Source::Resume, None);
-    assert_eq!(result.lease, Some("renewed"), "{result:?}");
-    assert!(text(&result).contains("role: dev (held)"));
-    assert_eq!((f.count("claim"), f.count("renew")), (1, 1));
+fn a_session_with_a_stale_lease_of_its_own_renews_it_and_does_not_reclaim() {
+    for source in [Source::Resume, Source::Startup, Source::Clear, Source::Fork] {
+        let f = Fixture::new();
+        f.assign_here("dev");
+        f.foreign_claim("dev", "session-1", &f.host, 45);
+        let result = f.wake("session-1", source, None);
+        assert_eq!(result.lease, Some("renewed"), "{result:?}");
+        assert!(text(&result).contains("role: dev (held)"));
+        assert_eq!((f.count("claim"), f.count("renew")), (1, 1));
+    }
 }
 
 /// #36: another machine removed the project alias between the claim's read and its INSERT
@@ -1060,7 +1062,7 @@ fn a_non_coordinator_sees_the_coordinator_state_and_the_absence_text_when_it_is_
     // The coordinator itself gets no coordinator line.
     let f = Fixture::new();
     f.assign_here("coordinator");
-    let me = f.wake("session-c", Source::Startup, None);
+    let me = f.wake("session-c", Source::Startup, Some("coordinator"));
     assert!(!text(&me).contains("coordinator:"), "{}", text(&me));
 }
 
@@ -2240,7 +2242,7 @@ fn hook_snap_carries_forward_and_writes_nothing_when_no_role_held() {
 
     // Role held, never snapped (nothing to carry forward) -> no empty snap written!
     f.assign_here("dev");
-    f.wake("s1", Source::Startup, None);
+    f.wake("s1", Source::Startup, Some("dev"));
     let roles_before = role_count(&f);
     let handoffs_before = handoff_count(&f);
     let res =
@@ -3379,10 +3381,10 @@ fn docs_and_skill_reflect_wake_and_handoff_rules() {
 }
 
 /// The brief's lease takeover line prints the whole command (`--role` alone is read-only)
-/// and a session that never claims is not offered one. A hand-run read-only brief says it
+/// and a hook's brief offers none. A hand-run read-only brief says it
 /// did not try the claim, and the holder's single item reads as one `not closed` line.
 #[test]
-fn takeover_lines_print_the_claim_command_and_headless_briefs_offer_none() {
+fn only_a_hand_run_brief_offers_the_takeover_command() {
     // Stale holder with one in-flight item, claiming session: the full command with this
     // session's id, beside the one `not closed` line that names the item (#41).
     let f = Fixture::new();
@@ -4270,6 +4272,7 @@ fn a_wake_brief_never_asks_whether_the_supervisor_is_back() {
     coordinator_here(&f);
     seed_presence_away(&f, now_ns() - 60_000_000_000, None);
     seed_maybe_back(&f);
+    f.foreign_claim("coordinator", "c", &f.host, 1);
     let base = tempfile::tempdir().unwrap();
     let result = wake_at(&f, base.path(), "c");
     let t = text(&result);
@@ -4459,7 +4462,10 @@ fn no_lease_snap_and_sleep_write_one_event_each_as_none() {
 fn headless_snap_and_sleep_write_nothing_but_still_release() {
     let f = Fixture::new();
     f.assign_here("dev");
-    f.wake("s-h", Source::Startup, None);
+    assert_eq!(
+        f.wake("s-h", Source::Startup, Some("dev")).lease,
+        Some("claimed")
+    );
     let snap = f.snap(
         "dev",
         "s-h",

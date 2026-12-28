@@ -1580,15 +1580,14 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     most the one question. The counts are from the last session-start recall and have no age limit,
     and a child that fails is not retried in that period.
 
-- **Which action** (NUC's rule, aib claude-code #8019). `resume` and `compact` renew the lease the
+- **Which action** (NUC's rule, aib claude-code #8019). Every start renews the lease the
   session holds (live, or stale and still its own) and name that role (`held`) even when it is no
   longer assigned to this host. Nothing else is written: since
   2026-12-28 no start claims a role, free or not, and the lease line then says `lease: none held by
   this session`. An explicit role (`cort wake --role R --claim`) claims, a stale takeover included; a
   read-only `cort wake` names a stale holder as `lease: <role> holder <session8> on <host> idle since
   <local time>; not held by this session; take over with cort wake --role <role> --claim --session
-  <id> only on explicit human authorization`. `role who -f json` carries the ended lease's `ended_at`
-  and `ended_why`. **Dispatch wrappers should set `CORT_WAKE_CLAIM=0`**: it marks a dispatched run,
+  <id> only on explicit human authorization`. **Dispatch wrappers should set `CORT_WAKE_CLAIM=0`**: it marks a dispatched run,
   which reads no board and writes no handoff. An unknown `source` reads as `startup`.
 - **Handoffs in the brief (#41).** On `compact` and `resume` (when this session has an active snap
   in the current epoch), the brief shows continuation: this session's last snap items, each with

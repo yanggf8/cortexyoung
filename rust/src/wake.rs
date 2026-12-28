@@ -1519,38 +1519,7 @@ pub fn run_with_trust_place(
     )
 }
 
-/// [`run_with`] naming the harness the hook declared (test seam): the zonein view
-/// and the note section depend on it.
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)]
-pub fn run_with_harness(
-    ledger: &Ledger,
-    root: &Path,
-    session: &str,
-    source: Source,
-    model: Option<&str>,
-    harness: Option<&str>,
-) -> WakeResult {
-    run_with_options(
-        ledger,
-        root,
-        session,
-        source,
-        model,
-        None,
-        harness,
-        &Trust::empty(),
-        probe::PER_PROBE,
-        probe::TOTAL,
-        None,
-        None,
-        skipped_sides(),
-        None,
-    )
-}
-
-/// The shared body of the `run_with*` seams: [`wake`] with an optional harness, where `None` is
-/// the no-filter default every seam but [`run_with_harness`] means.
+/// The shared body of the `run_with*` seams: [`wake`] with an optional harness.
 #[allow(clippy::too_many_arguments)]
 fn run_with_options(
     ledger: &Ledger,
@@ -3528,20 +3497,16 @@ fn wake(
     let resolution = role::resolve_role(&cast, &identity.host, session, explicit);
 
     let held_roles = cast.held_by(session);
-    // A session that holds a lease and is continuing (resume, compact) -- or already holds a live
-    // one -- renews it and speaks about the role it holds, whatever the resolution says: its role
-    // may have been unassigned, or every placement may be held by others, and it is still the
-    // holder. An explicit role for a different post is a claim, not a renewal.
+    // A session that holds a lease, live or stale, renews it and speaks about the role it holds,
+    // whatever the source and the resolution say: its role may have been unassigned, or every
+    // placement may be held by others, and it is still the holder. An explicit role for a different post is a claim, not a renewal.
     let held_role: Option<String> = match &resolution {
         Resolution::Held { role } => Some(role.clone()),
         _ => held_roles.iter().map(|l| l.role.clone()).min(),
     };
     let continuing = held_role
         .as_ref()
-        .filter(|held| {
-            (source.continues() || matches!(resolution, Resolution::Held { .. }))
-                && explicit.is_none_or(|e| e == held.as_str())
-        })
+        .filter(|held| explicit.is_none_or(|e| e == held.as_str()))
         .cloned();
     let (role, how) = match (&continuing, &resolution) {
         (_, Resolution::Explicit { role }) => (Some(role.clone()), "explicit"),
@@ -5032,6 +4997,16 @@ fn handoff_section(view: &View) -> Section {
 /// lines (resume still gets the note section). `snap: none` never prints when a note exists
 /// under the gate, nor in the stamped zonein view; it still prints on a compact without a
 /// stamp and without a note, and on resume.
+/// The role this session holds a lease on; a role merely assigned to this host is not held.
+fn held_role<'a>(view: &View<'a>) -> Option<&'a str> {
+    view.role.filter(|role| {
+        view.cast
+            .leases
+            .get(*role)
+            .is_some_and(|l| l.session == view.session && l.state != LeaseState::Released)
+    })
+}
+
 fn seeded_section(view: &View) -> Section {
     let gate = zonein_gate(view.source, view.harness);
     let note_shown =
@@ -5049,7 +5024,7 @@ fn seeded_section(view: &View) -> Section {
         HandoffView::Adoption { .. } | HandoffView::None => true,
     };
     if gate && view.source == Source::Compact {
-        let show_snap_none = view.role.is_some()
+        let show_snap_none = held_role(view).is_some()
             && own_snap_empty
             && view.own_seed.is_none_or(|seed| seed.items.is_empty())
             && !note_shown;
@@ -5061,7 +5036,7 @@ fn seeded_section(view: &View) -> Section {
             states: view.item_states,
             board: view.board,
             session: view.session,
-            continuing_no_role: view.role.is_none(),
+            continuing_no_role: held_role(view).is_none(),
             show_snap_none,
             uncapped: view.zonein_cmd,
         });
@@ -5072,14 +5047,14 @@ fn seeded_section(view: &View) -> Section {
         // Only this session's own snap counts here: an adoption view is other
         // sessions' (or a slept earlier epoch's) items, never this session's snap.
         let show_snap_none = view.source.continues()
-            && view.role.is_some()
+            && held_role(view).is_some()
             && own_snap_empty
             && view.own_seed.is_none_or(|seed| seed.items.is_empty())
             && !note_shown;
         let (full, _) = seeded_items_lines(&[], false, false, show_snap_none, false);
         return Section::fixed(full);
     };
-    let continuing_no_role = view.source.continues() && view.role.is_none();
+    let continuing_no_role = view.source.continues() && held_role(view).is_none();
     let (full, degraded) = seeded_items_lines(
         &seed.items,
         seed.from_local,
@@ -5367,7 +5342,7 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
     // The coordinator's state, for anyone who is not the coordinator.
     let mut extra: Vec<String> = Vec::new();
     let mut pointer: Vec<String> = Vec::new();
-    if view.role != Some(COORDINATOR) {
+    if held_role(view) != Some(COORDINATOR) {
         let state = match view.cast.leases.get(COORDINATOR).map(|l: &Lease| l.state) {
             Some(LeaseState::Live) => "live",
             Some(LeaseState::Stale) => "stale",
