@@ -3691,6 +3691,15 @@ pub fn recall_report_counted_with(
             .count();
         let global_omitted = recall.global_omitted.unwrap_or(0);
         let mut value = serde_json::to_value(&recall).unwrap_or(Value::Null);
+        let queries = [req.query.to_string()];
+        add_miss(
+            &mut value,
+            root,
+            &queries,
+            ledger,
+            req.include_hidden,
+            &tags,
+        );
         add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         return Ok(RecallReport {
@@ -3715,6 +3724,14 @@ pub fn recall_report_counted_with(
     } else {
         let (mut value, selections, global_hits, global_omitted) =
             recall_many_internal(root, &queries, ledger, req.include_hidden, &tags)?;
+        add_miss(
+            &mut value,
+            root,
+            &queries,
+            ledger,
+            req.include_hidden,
+            &tags,
+        );
         add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         Ok(RecallReport {
@@ -3724,6 +3741,81 @@ pub fn recall_report_counted_with(
             global_omitted,
         })
     }
+}
+
+/// Says under `miss` why a content recall came back empty: the words no entry holds, and up to
+/// three entries that hold some but under half. The search returns no such rows, so this reads the
+/// whole project ledger once, on an empty answer only. A failed read leaves the answer as it was:
+/// the recall itself succeeded.
+fn add_miss(
+    report: &mut Value,
+    root: &Path,
+    queries: &[String],
+    ledger: &Ledger,
+    include_hidden: bool,
+    tag_filters: &[crate::memory_lifecycle::TagFilter],
+) {
+    let empty = report["hits"].as_array().is_some_and(|h| h.is_empty());
+    if report["ledger_status"] != "present" || !empty {
+        return;
+    }
+    let miss = || -> Result<memory::RecallMiss, LedgerError> {
+        let read = ledger.read_with_lifecycle_counted(&project(root)?)?;
+        let now_ns = crate::remind_store::now_ns()?;
+        let view = crate::memory_lifecycle::fold(
+            &read.ledger,
+            read.rows.events,
+            read.rows.unreadable,
+            now_ns,
+            None,
+        );
+        Ok(memory::recall_miss(
+            queries,
+            &read.ledger,
+            &view,
+            include_hidden,
+            tag_filters,
+        ))
+    };
+    if let Ok(miss) = miss() {
+        report["miss"] = json!(miss);
+    }
+}
+
+/// The lean lines of `miss`, after `no hits`: the absent words, then one line per near entry of
+/// three TAB-separated fields -- id8, key, the words it holds.
+fn render_miss_lean(miss: &Value) -> String {
+    use crate::memory_tiers::lean_field;
+    let words = |list: &Value| {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(lean_field)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::new();
+    let absent = words(&miss["absent_terms"]);
+    if !absent.is_empty() {
+        out.push_str(&format!("in no project entry searched: {absent}\n"));
+    }
+    let nearest = miss["nearest"].as_array().map_or(&[][..], Vec::as_slice);
+    if !nearest.is_empty() {
+        out.push_str("nearest, holding under half the words (leads, not hits):\n");
+    }
+    for near in nearest {
+        let id: String = near["id"].as_str().unwrap_or("").chars().take(8).collect();
+        out.push_str(&format!(
+            "{}\t{}\t{} of {}: {}\n",
+            lean_field(&id),
+            lean_field(near["key"].as_str().unwrap_or("")),
+            near["matched_terms"].as_array().map_or(0, Vec::len),
+            near["of"],
+            words(&near["matched_terms"]),
+        ));
+    }
+    out
 }
 
 /// The citation prompt on a content answer (#25, on trial with `hook_recall::HEADER`'s): how to
@@ -4409,6 +4501,7 @@ pub fn render_recall_lean(report: &Value) -> String {
         out.push_str(&fields.map(|field| lean_field(&field)).join("\t"));
         out.push('\n');
     }
+    out.push_str(&render_miss_lean(&report["miss"]));
     if let Some(line) = report["when_used"].as_str() {
         out.push_str(&lean_field(line));
         out.push('\n');

@@ -3860,7 +3860,24 @@ mod search {
         assert_eq!(one("deploy", &[]), "ledger absent\n");
         let at = now_ns() - 20 * DAY;
         f.entry("k5000001", "deploy-plan", "ship it", at);
-        assert_eq!(one("zzz", &[]), "no hits\n");
+        // A miss names the words no entry holds and the entries under half, best first; the first
+        // line stays `no hits`.
+        assert_eq!(
+            one("zzz", &[]),
+            "no hits\nin no project entry searched: zzz\n"
+        );
+        assert_eq!(
+            one("deploy yyy zzz", &[]),
+            "no hits\nin no project entry searched: yyy, zzz\n\
+             nearest, holding under half the words (leads, not hits):\n\
+             k5000001\tdeploy-plan\t1 of 3: deploy\n"
+        );
+        assert_eq!(
+            one("yyy", &strings(&["ship qqq www vvv it"])),
+            "no hits\nin no project entry searched: yyy, qqq, www, vvv\n\
+             nearest, holding under half the words (leads, not hits):\n\
+             k5000001\tdeploy-plan\t1 of 4: ship\n"
+        );
         let full = one("deploy plan", &[]);
         assert!(
             full.starts_with("hits 1\nk5000001\tdeploy-plan\t"),
@@ -3874,6 +3891,36 @@ mod search {
             "{many}"
         );
         assert!(many.contains("\tq0,q1\tship it\n"), "{many}");
+    }
+
+    #[test]
+    fn a_miss_leaves_hidden_entries_out() {
+        let f = fixture();
+        let at = now_ns() - 20 * DAY;
+        f.entry("k5000001", "deploy-plan", "ship it", at);
+        f.entry("k5000002", "old-plan", "hush deploy", at + 1);
+        f.life("l1", "on", None, at + 2);
+        f.life("l2", "archive", Some("k5000002"), at + 3);
+        let miss = |include_hidden: bool| {
+            memory_store::recall_report_with(
+                f.root(),
+                &memory_store::RecallRequest {
+                    query: "hush yyy zzz",
+                    also: &[],
+                    keys: false,
+                    include_hidden,
+                    tags: &[],
+                },
+                &f.ledger,
+            )
+            .unwrap()["miss"]
+                .clone()
+        };
+        assert_eq!(
+            miss(false),
+            json!({"absent_terms": ["hush", "yyy", "zzz"], "nearest": []})
+        );
+        assert_eq!(miss(true)["nearest"][0]["id"], "k5000002");
     }
 
     #[test]

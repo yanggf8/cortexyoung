@@ -154,6 +154,13 @@ is `<file>:<line>` at the line the cited text sits on now; match is `all`, the t
 held, or `q0,q1` for the queries that found it. The claim is whole and last. `when_used` ends the
 answer. Tags, parent, children and hashes are in the JSON only, which stays the default.
 
+An empty content answer says why. After `no hits`, lean prints `in no project entry searched: <words>`
+and up to three entries holding some of the words but under the half a partial hit needs, as
+`<id8>`, key and `<n> of <m>: <words>`, TAB-separated. The JSON has the same under `miss`
+(`absent_terms`, `nearest`). They are leads, not hits: nothing is recorded for them. The search
+returns no such rows, so an empty answer costs one more read, of the whole project ledger; if that
+read fails the answer is the plain `no hits`. `--keys` is unchanged.
+
 `record` and `resolve` under `-f lean` print one line, `recorded <id8> <key>` (`resolved ...`), then
 ` (supersedes <id8>,...)` when something was replaced. A JSON error, from any command, is followed by
 the one-line `error: <code> ...` on stderr, so `2>&1 | tail -1` shows a refusal instead of `}`.
