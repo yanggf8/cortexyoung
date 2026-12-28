@@ -4266,6 +4266,25 @@ fn a_note_unreadable_at_the_end_is_handed_over_when_it_reads_again() {
     }
 }
 
+/// An end that cannot say its sleep lacks the unread file's note does not store that sleep: the
+/// next wake would otherwise take the file for handed over.
+#[test]
+fn an_unread_file_whose_marker_cannot_be_updated_stores_no_sleep() {
+    let f = Fixture::new();
+    f.claim("dev", "s-worker");
+    f.snap("dev", "s-worker", &["snap work"]);
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let path = seed_store::seed_path(&f.seed_base, "s-worker");
+    fs::write(&path, "{ damaged").unwrap();
+    // The marker directory refuses every write, the first marker's included.
+    let ended = f.seed_base.join("ended");
+    let _ = fs::remove_dir_all(&ended);
+    fs::write(&ended, "").unwrap();
+    end_session(&f, "s-worker");
+    assert!(sleeps(&f).is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+}
+
 /// A damaged marker never reaches the shared database, where one bad row would fail the
 /// project's whole read; a copy under another name is not a marker at all.
 #[test]

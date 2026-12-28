@@ -2597,14 +2597,18 @@ fn run_sleep_core(
         )
     });
     let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
+    // With no answer from the seed thread the local file is read here, once: every decision
+    // below about its note, its items and whether it read at all uses this one copy.
+    let local_now: Option<crate::snap_seed::Seed> = seed_ctx.and_then(|(_, opts, _)| {
+        crate::seed_store::read_seed(&opts.base_dir, &session).map(|(seed, _bytes)| seed)
+    });
     // The local file is there but did not read: it may hold a note nobody has seen, so its
     // marker stays whatever this end stores.
     let seed_unread = seed_ctx
         .zip(seed_final.as_ref())
         .is_some_and(|((_, opts, _), f)| {
             f.expected_bytes.is_none()
-                && !(f.timed_out
-                    && crate::seed_store::read_seed(&opts.base_dir, &session).is_some())
+                && !(f.timed_out && local_now.is_some())
                 && crate::seed_store::seed_file_exists(&opts.base_dir, &session)
         });
     let seed_base = seed_ctx.map(|(_, opts, _)| opts.base_dir.clone());
@@ -2660,22 +2664,15 @@ fn run_sleep_core(
     // clear or a newer local note must not lose to the database copy. #41 D changed the
     // texts: `next`, `promised` and `waiting`, `doing` only when the note has nothing else.
     let resolved_note: Option<crate::snap_seed::Note> =
-        seed_ctx
-            .zip(seed_final.as_ref())
-            .and_then(|((_, opts, _), f)| {
-                let reread = f
-                    .timed_out
-                    .then(|| crate::seed_store::read_seed(&opts.base_dir, &session))
-                    .flatten()
-                    .map(|(seed, _bytes)| seed);
-                let local = if f.timed_out {
-                    reread.as_ref()
-                } else {
-                    Some(&f.seed)
-                };
-                let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
-                crate::snap_seed::resolve_note(local, db_note.as_ref())
-            });
+        seed_ctx.zip(seed_final.as_ref()).and_then(|(_, f)| {
+            let local = if f.timed_out {
+                local_now.as_ref()
+            } else {
+                Some(&f.seed)
+            };
+            let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
+            crate::snap_seed::resolve_note(local, db_note.as_ref())
+        });
     // What this session's earlier sleep handed over and nobody has settled. A resume that
     // wrote no new note, or whose seed could not be read, hands the same texts over again:
     // the new sleep supersedes the old copies, so leaving them out would lose them. Only an
@@ -2697,10 +2694,9 @@ fn run_sleep_core(
             .map(|i| i.text.clone())
             .collect()
     };
-    let note_cleared = seed_ctx.is_some_and(|(_, opts, _)| {
-        crate::seed_store::read_seed(&opts.base_dir, &session)
-            .is_some_and(|(seed, _)| seed.note.is_none() && seed.note_cleared_at_ns.is_some())
-    });
+    let note_cleared = local_now
+        .as_ref()
+        .is_some_and(|seed| seed.note.is_none() && seed.note_cleared_at_ns.is_some());
     let note_texts: Vec<String> = match resolved_note {
         Some(note) => note.handover_texts(),
         None if note_cleared => Vec::new(),
@@ -2712,16 +2708,16 @@ fn run_sleep_core(
     // A resumed session's transcript window need not show a task it handed over before, so an
     // earlier background item is handed over again unless the window saw that task end. With
     // no answer from the seed thread, the stored seed stands in for it.
-    let mut seed_texts: Vec<String> = match (&seed_final, seed_ctx) {
-        (Some(f), Some((_, opts, _))) if f.timed_out => {
-            crate::seed_store::read_seed(&opts.base_dir, &session)
-                .map(|(seed, _)| seed)
+    let mut seed_texts: Vec<String> = match &seed_final {
+        Some(f) if f.timed_out => {
+            local_now
+                .clone()
                 .or_else(|| db_seed(&handoffs, &session))
                 .unwrap_or_default()
                 .items
         }
-        (Some(f), _) => f.seed.items.clone(),
-        (None, _) => Vec::new(),
+        Some(f) => f.seed.items.clone(),
+        None => Vec::new(),
     }
     .into_iter()
     .map(|item| item.text)
@@ -2925,9 +2921,14 @@ fn run_sleep_core(
                 event: Some(event.clone()),
                 seed_unread,
             };
-            let _ = crate::seed_store::write_ended_marker(base, &marker);
+            let saved = crate::seed_store::write_ended_marker(base, &marker).is_ok();
+            // Without that marker nothing would say the stored sleep lacks the unread file's
+            // note. The first marker is still there: the next wake hands over from it, and
+            // the snap items stay open in the database.
+            sleep_event = (saved || !seed_unread).then_some(event);
+        } else {
+            sleep_event = Some(event);
         }
-        sleep_event = Some(event);
     }
 
     let mut release_events = Vec::with_capacity(held_roles.len());
@@ -3194,7 +3195,7 @@ fn unread_seed_marker(sent: &handoff::EndedMarker) -> Option<handoff::EndedMarke
         .unwrap_or(sent.ended_at_ns);
     Some(handoff::EndedMarker {
         event_id,
-        ended_at_ns: recorded.max(sent.ended_at_ns) + 1,
+        ended_at_ns: recorded.max(sent.ended_at_ns).checked_add(1)?,
         event: None,
         seed_unread: false,
         ..sent.clone()
