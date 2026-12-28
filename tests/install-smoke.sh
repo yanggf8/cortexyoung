@@ -1173,7 +1173,10 @@ if command -v codex >/dev/null 2>&1; then
     echo "  SKIP: codex prompt-input returned nothing; loader visibility not exercised"
   # A here-string, not a pipe: grep -q exits at the first match, and under pipefail the writer's
   # SIGPIPE on a prompt past the pipe buffer (~90 KB with Codex 0.164) failed this half the time.
-  elif grep -qF -- "$SKILL_PROBE" <<<"$PROMPT_INPUT"; then
+  # Codex 0.180 leaves descriptions out by default (`omit_skill_descriptions`): the skill is then
+  # listed by name and file alone, which is still the loader having accepted it.
+  elif grep -qF -- "$SKILL_PROBE" <<<"$PROMPT_INPUT" \
+    || grep -qE -- '- cort: \(file: [^)]*cort/SKILL\.md\)' <<<"$PROMPT_INPUT"; then
     pass "deployed skill is visible in a real Codex prompt (loader accepted it)"
   else
     fail "deployed skill is on disk but invisible to the Codex loader"
@@ -1423,23 +1426,25 @@ fi
 # No wiring restore: Test 20 below brings its own HOME, so nothing later reads this one.
 rm -rf "$STALEBIN"
 
-# ── 20. all fifteen wired entries, not just the one this file used to check ──
-# Fifteen entries ship (`HOOK_TARGETS`): each of three harnesses has two tool events and recall --
+# ── 20. all sixteen wired entries, not just the one this file used to check ──
+# Sixteen entries ship (`HOOK_TARGETS`): each of three harnesses has two tool events and recall --
 # SessionStart for Claude Code and Codex, UserPromptSubmit for Kimi, which discards SessionStart
 # output -- Claude Code and Codex also have the UserPromptSubmit reminder entry, and both get the
-# SessionStart wake entry, Claude Code alone PreCompact snap and SessionEnd sleep (Claude Code 7,
+# SessionStart wake entry, Claude Code alone PreCompact snap, PostCompact continue and SessionEnd sleep (Claude Code 8,
 # Codex 5, Kimi 3). Until 2026-09-03 every hook assertion in this
 # file pointed at `~/.claude/settings.json` and at the pre event, so five of the six were deployed
 # with no install-level test at all -- including both of Kimi's, whose file is a third TOML dialect,
 # and both post events. A deploy path with no assertion is the failure mode this whole file exists
 # for; `--check` reading green is not the same claim, because `--check` asks the same binary that
 # wrote the entry.
-echo "--- Test 20: all fifteen hook entries are deployed, per harness per shipped event ---"
+echo "--- Test 20: all sixteen hook entries are deployed, per harness per shipped event ---"
 fresh_home_with_install
 CLAUDE_CFG="$HOME/.claude/settings.json"
 assert_contains "$CLAUDE_CFG" "hook-remind --harness claude-code" "Claude Code prompt reminder is wired"
 assert_contains "$CLAUDE_CFG" '"SessionStart"' "Claude Code has a SessionStart group"
 assert_contains "$CLAUDE_CFG" "hook-recall --harness claude-code" "Claude Code recall is wired"
+assert_contains "$CLAUDE_CFG" "hook-continue --harness claude-code" "Claude Code continue-after-compact is wired"
+assert_contains "$CLAUDE_CFG" '"asyncRewake": true' "the continue entry can wake an idle session"
 SESSION_COUNT="$(grep -c 'hook-recall --harness claude-code' "$CLAUDE_CFG" || true)"
 if [ "$SESSION_COUNT" = "1" ]; then pass "Claude Code starts with exactly one recall entry"
 else fail "Claude Code starts with $SESSION_COUNT recall entries"; fi

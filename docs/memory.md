@@ -1692,6 +1692,13 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   sleep". Each `cort snap --item` replaces the previous snap: snap every item still in flight.
   Both enforce a 4 s network deadline (and a 4.5 s watchdog) derived from their 5 s hook limit
   (to be measured on the fleet later).
+- **`hook-continue`.** `PostCompact` runs `cort hook-continue` on Claude Code, for a manual
+  `/compact` only. When the session's local note has a `next` (`cort zoneout --next "…"`), it prints
+  a notice on stderr and exits 2; the entry's `asyncRewake: true` turns that into a new turn, so the
+  session goes on without a keystroke. Claude Code shows the notice as `Stop hook blocking error`;
+  it is a wake-up, not an error. Without a `next` the session stays at the prompt. To stop a session
+  from continuing, leave `--next` out of the note or clear it with `cort zoneout --clear`. The usage
+  row's `hook` is `woken`, `no_next`, `not_manual`, `headless`, `no_session_id` or `failed`.
 - **Wiring.** Claude Code gets `hook-wake` (`SessionStart`, 15 s, a separate entry from recall),
   `hook-snap` (`PreCompact`, 5 s) and `hook-sleep` (`SessionEnd`, 5 s); Codex gets `hook-wake`
   only, because only its `SessionStart` payload has been intercepted; Kimi gets none. Run

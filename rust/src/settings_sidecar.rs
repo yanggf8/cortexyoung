@@ -149,6 +149,7 @@ fn events_of(key: &str) -> &'static [HookEvent] {
         "SessionStart" => &[HookEvent::Recall, HookEvent::Wake],
         "PreCompact" => &[HookEvent::Snap],
         "SessionEnd" => &[HookEvent::Sleep],
+        "PostCompact" => &[HookEvent::Continue],
         _ => &[],
     }
 }

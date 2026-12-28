@@ -1923,8 +1923,8 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     let lines: Vec<&str> = r.stdout.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(
         lines.len(),
-        15,
-        "claude-code 7 events, codex 5 (remind and wake, no snap/sleep), kimi 3: {lines:?}"
+        16,
+        "claude-code 8 events, codex 5 (remind and wake, no snap/sleep), kimi 3: {lines:?}"
     );
     assert_eq!(
         lines
@@ -1968,7 +1968,7 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
         .filter(|l| !l.is_empty())
         .map(|l| l.split('\t').nth(3).unwrap())
         .collect();
-    assert_eq!(files.len(), 15);
+    assert_eq!(files.len(), 16);
     // Which harness gets which wake event: claude-code all three, codex wake only, kimi none.
     let events_of = |harness: &str| -> Vec<String> {
         s.stdout
@@ -2014,12 +2014,12 @@ fn the_lean_hook_report_has_six_non_empty_fields_on_every_line() {
     assert_eq!(
         files.iter().collect::<std::collections::HashSet<_>>().len(),
         3,
-        "fifteen entries across three files: {files:?}"
+        "sixteen entries across three files: {files:?}"
     );
     let removed = run(&["--all", "--remove", "--lean"]);
     assert_eq!(removed.code, 0, "{}", removed.stderr);
     let removed_rows: Vec<&str> = removed.stdout.lines().collect();
-    assert_eq!(removed_rows.len(), 15);
+    assert_eq!(removed_rows.len(), 16);
     assert_eq!(
         removed_rows
             .iter()
@@ -2091,6 +2091,9 @@ fn sidecar_seed_hooks() -> Value {
             "SessionEnd": [
                 {"hooks": [{"type": "command", "command": "/bin/cort hook-sleep --harness claude-code", "timeout": 5}]},
                 {"hooks": [{"type": "command", "command": "/Users/x/.config/iterm2/cc-status"}]}
+            ],
+            "PostCompact": [
+                {"matcher": "manual", "hooks": [{"type": "command", "command": "/bin/cort hook-continue --harness claude-code", "timeout": 5, "asyncRewake": true}]}
             ],
             "Stop": [
                 {"hooks": [{"type": "command", "command": "/Users/x/.config/iterm2/cc-status"}]}
@@ -2201,7 +2204,7 @@ fn the_json_report_carries_the_sidecar_sweep() {
         "no config.toml on this machine, so no flag to read"
     );
     let f = &sweep["files"][0];
-    assert_eq!(f["ours_removed"].as_u64(), Some(7));
+    assert_eq!(f["ours_removed"].as_u64(), Some(8));
     assert_eq!(f["foreign_removed"].as_u64(), Some(6));
     assert_eq!(f["foreign_all_copies"].as_bool(), Some(true));
     assert_eq!(f["change"].as_str(), Some("removed"));
@@ -2232,7 +2235,7 @@ fn all_remove_sweeps_ours_from_the_sidecars_and_leaves_the_imports() {
     assert_eq!(payload["codex_sidecar"]["mode"].as_str(), Some("uninstall"));
     assert_eq!(
         payload["codex_sidecar"]["files"][0]["ours_removed"].as_u64(),
-        Some(7),
+        Some(8),
         "{}",
         r.stdout
     );
@@ -2258,6 +2261,7 @@ fn all_remove_sweeps_ours_from_the_sidecars_and_leaves_the_imports() {
         "hook-wake",
         "hook-snap",
         "hook-sleep",
+        "hook-continue",
         "hook-remind",
     ] {
         assert!(!rendered.contains(gone), "{gone} survived: {rendered}");

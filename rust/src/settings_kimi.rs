@@ -53,7 +53,8 @@ fn matcher_for(event: HookEvent) -> Option<&'static str> {
         | HookEvent::Remind
         | HookEvent::Wake
         | HookEvent::Snap
-        | HookEvent::Sleep => None,
+        | HookEvent::Sleep
+        | HookEvent::Continue => None,
     }
 }
 fn event_name(event: HookEvent) -> &'static str {

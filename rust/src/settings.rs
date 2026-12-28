@@ -124,10 +124,14 @@ pub enum HookEvent {
     /// `SessionEnd` (`cort hook-sleep`): write an `unhandled` sleep for unslept snap items and
     /// release the session's leases in one pipeline (silent `{}` and exit 0 on every path).
     Sleep,
+    /// `PostCompact` after a manual `/compact` (`cort hook-continue`, #40): exit 2 with a notice
+    /// on stderr wakes the idle session when its note names a next step; silent exit 0 otherwise.
+    /// Its entry carries `asyncRewake`, without which exit 2 wakes nothing.
+    Continue,
 }
 
 /// Every event we know, which is what JSON remove/prune and `ours_subcommand` recognise.
-pub const EVENTS: [HookEvent; 7] = [
+pub const EVENTS: [HookEvent; 8] = [
     HookEvent::Suggest,
     HookEvent::Refresh,
     HookEvent::Recall,
@@ -135,6 +139,7 @@ pub const EVENTS: [HookEvent; 7] = [
     HookEvent::Wake,
     HookEvent::Snap,
     HookEvent::Sleep,
+    HookEvent::Continue,
 ];
 
 /// Codex keeps five: `Remind` is wired from the `UserPromptSubmit` payload intercepted on 2026-12-09
@@ -179,6 +184,7 @@ impl HookEvent {
             HookEvent::Wake => "SessionStart",
             HookEvent::Snap => "PreCompact",
             HookEvent::Sleep => "SessionEnd",
+            HookEvent::Continue => "PostCompact",
         }
     }
     pub fn subcommand(self) -> &'static str {
@@ -190,6 +196,7 @@ impl HookEvent {
             HookEvent::Wake => "hook-wake",
             HookEvent::Snap => "hook-snap",
             HookEvent::Sleep => "hook-sleep",
+            HookEvent::Continue => "hook-continue",
         }
     }
     /// Seconds the harness allows this hook before killing it: the one table all three dialects
@@ -207,7 +214,8 @@ impl HookEvent {
             | HookEvent::Refresh
             | HookEvent::Remind
             | HookEvent::Snap
-            | HookEvent::Sleep => 5,
+            | HookEvent::Sleep
+            | HookEvent::Continue => 5,
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -219,6 +227,7 @@ impl HookEvent {
             "wake" => Some(HookEvent::Wake),
             "snap" => Some(HookEvent::Snap),
             "sleep" => Some(HookEvent::Sleep),
+            "continue" => Some(HookEvent::Continue),
             _ => None,
         }
     }
@@ -233,6 +242,7 @@ impl HookEvent {
             HookEvent::Wake => "wake",
             HookEvent::Snap => "snap",
             HookEvent::Sleep => "sleep",
+            HookEvent::Continue => "continue",
         }
     }
 }
@@ -290,17 +300,22 @@ pub(crate) fn ours_subcommand(command: &str) -> Option<HookEvent> {
 /// The one shape an entry of ours is allowed to have. Factored out because `install_hook` has to
 /// be able to normalise an existing entry to it, not only to create one.
 fn hook_command_entry(command: &str, event: HookEvent) -> Value {
-    json!({
+    let mut entry = json!({
         "type": "command",
         "command": command,
         "timeout": event.timeout_secs(),
-    })
+    });
+    if event == HookEvent::Continue {
+        entry["asyncRewake"] = json!(true);
+    }
+    entry
 }
 
 fn matcher_for(event: HookEvent) -> Option<&'static str> {
     match event {
         HookEvent::Suggest => Some(MATCHER),
         HookEvent::Refresh => Some(EDIT_MATCHER),
+        HookEvent::Continue => Some("manual"),
         HookEvent::Recall
         | HookEvent::Remind
         | HookEvent::Wake
@@ -656,7 +671,8 @@ fn entry_shape_ok_json(path: &Path, event: HookEvent, expected_command: &str) ->
                     && (matcher_for(event).is_some() || group.get("matcher").is_none())
                     && h.get("type").and_then(Value::as_str) == Some("command")
                     && h.get("timeout").and_then(Value::as_u64)
-                        == Some(u64::from(event.timeout_secs()));
+                        == Some(u64::from(event.timeout_secs()))
+                    && (event != HookEvent::Continue || h["asyncRewake"] == true);
             }
         }
     }

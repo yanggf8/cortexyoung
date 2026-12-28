@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 30] = [
+const KNOWN_COMMANDS: [&str; 31] = [
     "index",
     "status",
     "projects",
@@ -59,6 +59,7 @@ const KNOWN_COMMANDS: [&str; 30] = [
     "hook-wake",
     "hook-snap",
     "hook-sleep",
+    "hook-continue",
     "hook-gate",
     "hook-install",
     "internal-shim",
@@ -95,6 +96,7 @@ fn usage_value() -> Value {
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: claims or renews this session's role lease and prints the bounded wake brief from the shared database; not a verb to type)",
             "hook-snap": "cort hook-snap --harness <h>  (PreCompact hook: seeds open background work locally (and in the shared database for a held role), writes a zero-item snap for each role with snap items to carry forward, and prints the summary instructions (or nothing when there is no note and no open work); not a verb to type)",
             "hook-sleep": "cort hook-sleep --harness <h>  (SessionEnd hook: sleeps unhandled snap items and seeded items for roles still held, releases held leases, and outputs {}; not a verb to type)",
+            "hook-continue": "cort hook-continue --harness <h>  (PostCompact hook, manual only: when this session's local note names a next step, prints a notice on stderr and exits 2, which wakes the idle session; otherwise silent, exit 0; not a verb to type)",
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
             "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
             "internal-shim": "cort internal-shim --cort-home <dir>  (installer-invoked: renders the $BIN_DIR/cort shim for a CORT_HOME; not a verb to type)",
@@ -714,7 +716,7 @@ fn render_emit(emit: &Emit) -> String {
         cort::memory_store::render_recall_lean(&emit.payload)
     } else if matches!(
         emit.render_command,
-        Some("hook-recall" | "hook-remind" | "hook-wake" | "hook-snap")
+        Some("hook-recall" | "hook-remind" | "hook-wake" | "hook-snap" | "hook-continue")
     ) {
         emit.payload.as_str().unwrap_or_default().to_string()
     } else if let Some(verb) = emit
@@ -2566,6 +2568,7 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("hook-wake") => cmd_hook_wake(&args[1..], usage, started),
         Some("hook-snap") => cmd_hook_snap(&args[1..], usage, started),
         Some("hook-sleep") => cmd_hook_sleep(&args[1..], usage, started),
+        Some("hook-continue") => cmd_hook_continue(&args[1..], usage),
         Some("hook-gate") => cmd_hook_gate(&args[1..]),
         Some("hook-install") => cmd_hook_install(&args[1..], usage),
         Some("internal-shim") => cmd_internal_shim(&args[1..], usage),
@@ -3302,6 +3305,48 @@ fn cmd_hook_sleep(
         payload: json!({}),
         format: Format::Lean,
         render_command: Some("hook-sleep"),
+    })
+}
+
+/// `PostCompact` after a manual `/compact` (`hook-continue`, #40). A session compacted by hand
+/// stops at the prompt, and no hook's context starts a turn; an `asyncRewake` entry that exits 2
+/// does. The payload is the notice for stderr, empty for "stay idle"; `main` turns it into the
+/// exit code. An automatic compact continues by itself, and a dispatched run is nobody's idle
+/// session, so neither wakes. Reads one local file; no network.
+fn cmd_hook_continue(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
+    let (parsed, harness, differs, model, session_id, root) = parse_hook_stdin(args);
+    usage.project_id = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|p| p.to_str().map(project_id_for));
+    let env = |name: &str| std::env::var(name).ok();
+    let mut notice = String::new();
+    let outcome = if parsed.is_none() {
+        "failed"
+    } else if parsed.as_ref().and_then(|v| v["trigger"].as_str()) != Some("manual") {
+        "not_manual"
+    } else if cort::afk_local::is_headless(
+        env("CLAUDE_CODE_ENTRYPOINT").as_deref(),
+        env("CORT_WAKE_CLAIM").as_deref(),
+    ) {
+        "headless"
+    } else if let Some(session) = &session_id {
+        match cort::zoneout::continue_notice(&cort::data_dir::data_dir(), session) {
+            Some(text) => {
+                notice = text;
+                "woken"
+            }
+            None => "no_next",
+        }
+    } else {
+        "no_session_id"
+    };
+    let mut row = hook_row(outcome, &harness, differs.as_deref(), model.as_deref());
+    row["v"] = json!(1);
+    usage.args_summary = row.to_string();
+    Ok(Emit {
+        payload: json!(notice),
+        format: Format::Lean,
+        render_command: Some("hook-continue"),
     })
 }
 
@@ -7983,6 +8028,20 @@ fn main() {
     match dispatch(&args, &mut usage_ev, started) {
         Ok(emitted) => {
             let rendered = render_emit(&emitted);
+            if usage_ev.command == "hook-continue" {
+                // The exit code is the answer, so the row may not hold it up: a busy usage.db
+                // gets a second, inside the entry's 5 s.
+                eprint!("{rendered}");
+                let code = if rendered.is_empty() { 0 } else { 2 };
+                let bytes_out = rendered.len();
+                let (done, wait) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    finish_record(&usage_ev, "ok", None, bytes_out);
+                    let _ = done.send(());
+                });
+                let _ = wait.recv_timeout(Duration::from_secs(1));
+                std::process::exit(code);
+            }
             if (recall_hook || wake_hook || end_hook)
                 && claim
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

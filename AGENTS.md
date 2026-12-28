@@ -389,6 +389,14 @@ the brief says `during compact: unknown (no zoneout stamp)`, and the board still
 marks. When the database cannot be read the brief still prints the local note alone, headed `(from the
 local file; database unreadable)`; no local note means no lines, and whether the database holds one is
 unknown.
+`Continue` (`PostCompact`, matcher `manual`, `hook-continue`, 5 s, Claude Code only, #40) makes a
+session go on after a hand-typed `/compact`, which otherwise stops at the prompt: no hook's context
+starts a turn, but an entry with `asyncRewake: true` that exits 2 does (run live on
+i514400RTX4060Ti, Claude Code 2.1.358, 2026-12-28: idle without a `next`, went on with one). It exits 2
+with a notice on stderr only when the session's **local** note has a `next`; an old note still wakes,
+and the notice says when it was written, asks for the present state first and approves nothing. An
+automatic compact (it continues by itself), a dispatched run, open background work without a `next`,
+and every failure are silent, exit 0. Never let another path of it exit 2.
 Recall and `Wake` also print the supervisor-AFK line first in their blocks when the shared presence
 record says AFK: `supervisor AFK since HH:MM (until HH:MM | overdue | no time given): file questions
 with cort question add, do not open a questionnaire, do not stop and wait.` It is one more optional
@@ -439,7 +447,7 @@ under its unchanged claim rules (it only ever claims a post nobody holds). `ambi
 `conflict`, `untrusted` and `none` keep today's behaviour verbatim: the CLI exits
 `project_unresolved` with read-only `cort wake --root <root>` suggestions and the hook stays
 silent.
-Claude Code gets all three; **Codex gets `Wake` only and Kimi none**, because the repo
+Claude Code gets all of them; **Codex gets `Wake` only and Kimi none**, because the repo
 wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
 `SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a
 detached `cort role renew --background` at most once per 5 minutes per session. Details: `docs/memory.md`
