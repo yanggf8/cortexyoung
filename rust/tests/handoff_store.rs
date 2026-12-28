@@ -170,11 +170,10 @@ impl Fixture {
         self.query("SELECT id FROM project_handoffs").len()
     }
 
-    fn snap(&self, role: &str, session: &str, texts: &[&str]) -> Value {
+    fn snap(&self, session: &str, texts: &[&str]) -> Value {
         handoff_store::snap_with(
             self.root(),
             SnapArgs {
-                role: role.into(),
                 session: session.into(),
                 items: texts.iter().map(|text| item(text)).collect(),
                 harness: None,
@@ -185,11 +184,10 @@ impl Fixture {
         .unwrap()
     }
 
-    fn snap_items(&self, role: &str, session: &str, items: Vec<HandoffItem>) -> Value {
+    fn snap_items(&self, session: &str, items: Vec<HandoffItem>) -> Value {
         handoff_store::snap_with(
             self.root(),
             SnapArgs {
-                role: role.into(),
                 session: session.into(),
                 items,
                 harness: None,
@@ -200,11 +198,10 @@ impl Fixture {
         .unwrap()
     }
 
-    fn sleep(&self, role: &str, session: &str, statuses: &[(&str, &str)]) -> Value {
+    fn sleep(&self, session: &str, statuses: &[(&str, &str)]) -> Value {
         handoff_store::sleep_with(
             self.root(),
             SleepArgs {
-                role: role.into(),
                 session: session.into(),
                 items: statuses
                     .iter()
@@ -257,10 +254,9 @@ fn ids_of(list: &Value) -> Vec<String> {
 #[test]
 fn snap_then_list_and_a_later_snap_replaces() {
     let f = Fixture::new();
-    let first = f.snap("integrator", "s1", &["finish the gate", "re-read §5"]);
+    let first = f.snap("s1", &["finish the gate", "re-read §5"]);
     assert_eq!(first["outcome"], "snapped");
     assert_eq!(first["items_written"], 2);
-    assert_eq!(first["role"], "integrator");
     let event = first["event"].as_str().unwrap();
     assert_eq!(event.len(), 16);
     // The reply reports the effective snap: its own items here.
@@ -271,7 +267,7 @@ fn snap_then_list_and_a_later_snap_replaces() {
     assert_eq!(ids_of(&list), [format!("{event}:0"), format!("{event}:1")]);
     // A zero-item snap carries the items forward, and list keeps addressing them by the first
     // snap's ids.
-    let second = f.snap("integrator", "s1", &[]);
+    let second = f.snap("s1", &[]);
     let second_event = second["event"].as_str().unwrap();
     assert_ne!(event, second_event);
     assert_eq!(second["effective"]["carried_from"].as_str().unwrap(), event);
@@ -280,7 +276,7 @@ fn snap_then_list_and_a_later_snap_replaces() {
         [format!("{event}:0"), format!("{event}:1")]
     );
     // A snap with new items replaces them.
-    f.snap("integrator", "s1", &["write the report"]);
+    f.snap("s1", &["write the report"]);
     let list = f.list(None, false);
     assert_eq!(ids_of(&list).len(), 1);
     assert_eq!(list["items"][0]["text"], "write the report");
@@ -289,9 +285,8 @@ fn snap_then_list_and_a_later_snap_replaces() {
 #[test]
 fn sleep_then_list_shows_statuses_and_open_items() {
     let f = Fixture::new();
-    f.snap("integrator", "s1", &["finish the gate", "watch the fleet"]);
+    f.snap("s1", &["finish the gate", "watch the fleet"]);
     let slept = f.sleep(
-        "integrator",
         "s1",
         &[
             ("finish the gate", "done"),
@@ -310,9 +305,11 @@ fn sleep_then_list_shows_statuses_and_open_items() {
     assert_eq!(open["items"][0]["status"], "handed_over");
     let all = f.list(None, true);
     assert_eq!(ids_of(&all).len(), 2);
-    // --role filters.
-    f.snap("reviewer", "s2", &["review the PR"]);
-    assert_eq!(ids_of(&f.list(Some("reviewer"), false)).len(), 1);
+    // --role filters: new rows carry `(none)`, an older row the role it was written with.
+    f.snap("s2", &["review the PR"]);
+    assert_eq!(ids_of(&f.list(Some("integrator"), false)).len(), 0);
+    f.query("UPDATE project_handoffs SET body = json_set(body, '$.role', 'integrator') WHERE json_extract(body, '$.session') = 's1'");
+    assert_eq!(ids_of(&f.list(Some("(none)"), false)).len(), 1);
     assert_eq!(ids_of(&f.list(Some("integrator"), false)).len(), 1);
     // The session list says who slept.
     let sessions = f.list(Some("integrator"), true)["sessions"]
@@ -327,7 +324,7 @@ fn sleep_then_list_shows_statuses_and_open_items() {
 #[test]
 fn adopt_and_drop_by_prefix_close_items() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish the gate", "re-read §5"]);
+    let snap = f.snap("s1", &["finish the gate", "re-read §5"]);
     let event = snap["event"].as_str().unwrap();
     // A unique 8-character prefix of the event id plus the index.
     let prefix = &event[..8];
@@ -369,10 +366,9 @@ fn adopt_and_drop_by_prefix_close_items() {
 #[test]
 fn a_lost_write_response_is_settled_by_reading_the_id_back() {
     let f = Fixture::new();
-    f.snap("integrator", "s1", &["finish the gate"]);
+    f.snap("s1", &["finish the gate"]);
     assert_eq!(f.rows(), 1);
     let snap_args = |session: &str, text: &str| SnapArgs {
-        role: "integrator".into(),
         session: session.into(),
         items: vec![item(text)],
         harness: None,
@@ -412,7 +408,6 @@ fn writes_validate_before_the_network() {
     let err = handoff_store::snap_with(
         f.root(),
         SnapArgs {
-            role: "integrator".into(),
             session: "s1".into(),
             items: vec![item(&"x".repeat(301))],
             harness: None,
@@ -426,7 +421,6 @@ fn writes_validate_before_the_network() {
     let err = handoff_store::sleep_with(
         f.root(),
         SleepArgs {
-            role: "integrator".into(),
             session: "s1".into(),
             items: vec![item("work")],
             harness: None,
@@ -438,14 +432,14 @@ fn writes_validate_before_the_network() {
     assert!(message(err).starts_with("handoff_status_required"));
     assert_eq!(f.control.lock().unwrap().posts, posts);
     // An empty sleep is allowed: the session ended with nothing to hand over.
-    let slept = f.sleep("integrator", "s9", &[]);
+    let slept = f.sleep("s9", &[]);
     assert_eq!(slept["items_written"], 0);
 }
 
 #[test]
 fn reads_cover_the_alias_component_and_provision_the_table() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish the gate"]);
+    let snap = f.snap("s1", &["finish the gate"]);
     let event = snap["event"].as_str().unwrap();
     // Move the row to another project id: the current project reads nothing until the two are
     // aliased. The alias empty check counts handoff events, so the old id needs nothing else.
@@ -472,12 +466,11 @@ fn lean_renders_no_empty_field_and_never_the_probe() {
     let mut probed = item("watch the fleet");
     probed.probe = Some("cort status --root .".into());
     probed.until = Some("2099-12-20".into());
-    let snap = f.snap_items("integrator", "s1", vec![probed, item("plain")]);
+    let snap = f.snap_items("s1", vec![probed, item("plain")]);
     let event = snap["event"].as_str().unwrap();
     let lean = handoff_store::render_lean("snap", &snap);
     assert_eq!(lean, format!("snapped {event} items=2\n"));
     let slept = f.sleep(
-        "integrator",
         "s1",
         &[("watch the fleet", "handed_over"), ("plain", "done")],
     );
@@ -525,7 +518,6 @@ fn project_of(f: &Fixture) -> String {
 
 fn sleep_args(items: Vec<HandoffItem>) -> SleepArgs {
     SleepArgs {
-        role: "integrator".into(),
         session: "s1".into(),
         items,
         harness: None,
@@ -544,10 +536,10 @@ fn with_status(text: &str, status: &str) -> HandoffItem {
 #[test]
 fn a_resumed_session_keeps_its_handover_open_through_later_snaps() {
     let f = Fixture::new();
-    f.snap("integrator", "s1", &["A", "B"]);
-    let slept = f.sleep("integrator", "s1", &[("A", "done"), ("B", "handed_over")]);
+    f.snap("s1", &["A", "B"]);
+    let slept = f.sleep("s1", &[("A", "done"), ("B", "handed_over")]);
     let sleep_event = slept["event"].as_str().unwrap().to_string();
-    let resumed = f.snap("integrator", "s1", &[]);
+    let resumed = f.snap("s1", &[]);
     assert_eq!(resumed["effective"]["items"].as_array().unwrap().len(), 0);
     assert!(resumed["effective"]["carried_from"].is_null());
     assert_eq!(
@@ -557,7 +549,7 @@ fn a_resumed_session_keeps_its_handover_open_through_later_snaps() {
     );
     assert_eq!(ids_of(&f.list(None, true)).len(), 2);
     // A snap with items: B and the new item are both open.
-    let third = f.snap("integrator", "s1", &["C"]);
+    let third = f.snap("s1", &["C"]);
     let third_event = third["event"].as_str().unwrap();
     assert_eq!(
         ids_of(&f.list(None, false)),
@@ -572,7 +564,7 @@ fn a_resumed_session_keeps_its_handover_open_through_later_snaps() {
         &f.ledger,
     )
     .unwrap();
-    f.snap("integrator", "s1", &[]);
+    f.snap("s1", &[]);
     assert_eq!(ids_of(&f.list(None, false)), [format!("{third_event}:0")]);
 }
 
@@ -611,7 +603,6 @@ fn until_and_identity_are_refused_before_the_network() {
         let err = handoff_store::snap_with(
             f.root(),
             SnapArgs {
-                role: "integrator".into(),
                 session: "s1".into(),
                 items: vec![with_until(until)],
                 harness: None,
@@ -632,43 +623,32 @@ fn until_and_identity_are_refused_before_the_network() {
         .unwrap_err();
         assert!(message(err).starts_with(code), "sleep {until}");
     }
-    for (role, session, code) in [
-        ("r".repeat(129), "s".to_string(), "handoff_role_too_long"),
-        ("r".into(), "a\nb".into(), "handoff_control_chars"),
-        (" ".into(), "s".into(), "handoff_role_empty"),
-    ] {
-        let err = handoff_store::snap_with(
-            f.root(),
-            SnapArgs {
-                role,
-                session,
-                items: vec![],
-                harness: None,
-            },
-            &f.ledger,
-            &cort::handoff::Place::default(),
-        )
-        .unwrap_err();
-        assert!(message(err).starts_with(code), "{code}");
-    }
+    let err = handoff_store::snap_with(
+        f.root(),
+        SnapArgs {
+            session: "a\nb".into(),
+            items: vec![],
+            harness: None,
+        },
+        &f.ledger,
+        &cort::handoff::Place::default(),
+    )
+    .unwrap_err();
+    assert!(message(err).starts_with("handoff_control_chars"));
     let err =
         handoff_store::adopt_with(f.root(), "00112233:0", "x\ty", None, &f.ledger).unwrap_err();
     assert!(message(err).starts_with("handoff_control_chars"));
     assert_eq!(f.control.lock().unwrap().posts, posts, "no post was made");
     // Trimmed on the way in.
-    let snapped = f.snap(" integrator ", "  s1 ", &["x"]);
-    assert_eq!(snapped["role"], "integrator");
+    let snapped = f.snap("  s1 ", &["x"]);
     assert_eq!(snapped["session"], "s1");
-    assert_eq!(
-        f.list(Some("integrator"), true)["sessions"][0]["session"],
-        "s1"
-    );
+    assert_eq!(f.list(None, true)["sessions"][0]["session"], "s1");
 }
 
 #[test]
 fn a_closed_item_refusal_names_who_closed_it() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["one", "two", "three"]);
+    let snap = f.snap("s1", &["one", "two", "three"]);
     let event = snap["event"].as_str().unwrap();
     let prefix = &event[..8];
     handoff_store::adopt_with(f.root(), &format!("{prefix}:0"), "s2", None, &f.ledger).unwrap();
@@ -730,7 +710,7 @@ fn a_closed_item_refusal_names_who_closed_it() {
 #[test]
 fn an_adopt_that_lost_the_race_says_so_naming_the_winner() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish the gate"]);
+    let snap = f.snap("s1", &["finish the gate"]);
     let event = snap["event"].as_str().unwrap();
     let project = project_of(&f);
     let rival = json!({
@@ -761,7 +741,7 @@ fn an_adopt_that_lost_the_race_says_so_naming_the_winner() {
     assert_eq!(all["items"][0]["adopted_by"], "s-winner");
     assert_eq!(all["items"][0]["adopt_conflicts"][0]["session"], "s2");
     // An adopt that wins reads back as adopted (no race): the next item.
-    let snap2 = f.snap("integrator", "s5", &["next"]);
+    let snap2 = f.snap("s5", &["next"]);
     let adopted = handoff_store::adopt_with(
         f.root(),
         &format!("{}:0", &snap2["event"].as_str().unwrap()[..8]),
@@ -777,7 +757,7 @@ fn an_adopt_that_lost_the_race_says_so_naming_the_winner() {
 #[test]
 fn a_drop_that_lost_to_an_adopt_is_reported_closed() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish the gate"]);
+    let snap = f.snap("s1", &["finish the gate"]);
     let event = snap["event"].as_str().unwrap();
     let project = project_of(&f);
     let rival = json!({
@@ -811,7 +791,7 @@ fn a_drop_that_lost_to_an_adopt_is_reported_closed() {
 #[test]
 fn a_failed_reread_after_an_adopt_is_reported_as_unverified() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish the gate"]);
+    let snap = f.snap("s1", &["finish the gate"]);
     let event = snap["event"].as_str().unwrap();
     // Post 1 is the read, 2 the insert, 3 the re-read.
     f.arm(3, Action::TimeoutOnly);
@@ -832,7 +812,7 @@ fn a_failed_reread_after_an_adopt_is_reported_as_unverified() {
 #[test]
 fn a_failed_reread_after_a_drop_is_reported_as_unverified() {
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["finish"]);
+    let snap = f.snap("s1", &["finish"]);
     let event = snap["event"].as_str().unwrap();
     f.arm(3, Action::TimeoutOnly);
     let err = handoff_store::drop_with(
@@ -855,7 +835,7 @@ fn alias_remove_refuses_to_separate_a_drop_from_its_item() {
     use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
     let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["A"]);
+    let snap = f.snap("s1", &["A"]);
     let event = snap["event"].as_str().unwrap();
     handoff_store::drop_with(
         f.root(),
@@ -894,7 +874,6 @@ fn an_unreadable_read_back_is_outcome_unknown_with_the_id() {
     let err = handoff_store::snap_with(
         f.root(),
         SnapArgs {
-            role: "integrator".into(),
             session: "s1".into(),
             items: vec![item("work")],
             harness: None,
@@ -924,7 +903,7 @@ fn lean_list_never_shows_the_probe_of_an_open_snap_item() {
     probed.until = Some("2099-12-20".into());
     let mut second = item("second");
     second.probe = Some("echo SECRETPROBE2".into());
-    f.snap_items("integrator", "s1", vec![probed, second]);
+    f.snap_items("s1", vec![probed, second]);
     let list = f.list(None, false);
     // The JSON carries the probe (so the lean omission is the renderer's doing)...
     assert_eq!(
@@ -952,8 +931,8 @@ fn alias_remove_refuses_to_separate_a_sessions_events_or_an_adopt_from_its_item(
     let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     // A session whose snap stays and whose sleep moves to the other project id.
     let f = Fixture::new();
-    f.snap("integrator", "s1", &["A"]);
-    let slept = f.sleep("integrator", "s1", &[("A", "handed_over")]);
+    f.snap("s1", &["A"]);
+    let slept = f.sleep("s1", &[("A", "handed_over")]);
     let sleep_event = slept["event"].as_str().unwrap();
     f.query(&format!(
         "UPDATE project_handoffs SET project = '{old}' WHERE id = '{sleep_event}'"
@@ -966,7 +945,7 @@ fn alias_remove_refuses_to_separate_a_sessions_events_or_an_adopt_from_its_item(
 
     // An adopt in one project, the event that wrote its item in the other.
     let f = Fixture::new();
-    let snap = f.snap("integrator", "s1", &["A"]);
+    let snap = f.snap("s1", &["A"]);
     let event = snap["event"].as_str().unwrap();
     let adopted = handoff_store::adopt_with(
         f.root(),
@@ -994,7 +973,7 @@ fn alias_remove_refuses_to_separate_a_sessions_events_or_an_adopt_from_its_item(
 
     // Everything on one side separates cleanly.
     let f = Fixture::new();
-    f.snap("integrator", "s1", &["A"]);
+    f.snap("s1", &["A"]);
     f.query(&format!("UPDATE project_handoffs SET project = '{old}'"));
     alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
     alias_remove_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
@@ -1002,42 +981,15 @@ fn alias_remove_refuses_to_separate_a_sessions_events_or_an_adopt_from_its_item(
 }
 
 #[test]
-fn a_sleep_whose_lease_release_never_left_says_the_sleep_was_written() {
-    use cort::role_store::{self, Identity};
-    let f = Fixture::new();
-    let identity = Identity::new(Some("s1"), None, None).unwrap();
-    role_store::claim_with(f.root(), "integrator", &identity, None, None, &f.ledger).unwrap();
-    let before = f.control.lock().unwrap().posts;
-    // Posts: 1 read, 2 the sleep insert, 3 the release's read, 4 the release insert (refused).
-    f.arm(4, Action::NeverSent);
-    let error = handoff_store::sleep_with(
-        f.root(),
-        sleep_args(vec![]),
-        &f.ledger,
-        &cort::handoff::Place::default(),
-    )
-    .unwrap_err();
-    let text = message(error);
-    assert!(text.contains("sleep event"), "{text}");
-    assert!(text.contains("WAS written"), "{text}");
-    assert!(text.contains("Unreachable"), "{text}");
-    assert!(text.contains("cort role release integrator"), "{text}");
-    assert!(!text.contains("nothing was written"), "{text}");
-    assert_eq!(f.control.lock().unwrap().posts, before + 4, "no read-back");
-    assert_eq!(f.rows(), 1, "the sleep event landed once");
-}
-
-#[test]
 fn a_handoff_write_that_never_left_is_not_recorded_with_no_read_back() {
     let f = Fixture::new();
-    f.snap("integrator", "s0", &["seed"]);
+    f.snap("s0", &["seed"]);
     let before = f.control.lock().unwrap().posts;
     // Post 1 reads, post 2 inserts; a read-back would be post 3.
     f.arm(2, Action::NeverSent);
     let error = handoff_store::snap_with(
         f.root(),
         SnapArgs {
-            role: "integrator".into(),
             session: "s2".into(),
             items: vec![item("x")],
             harness: None,

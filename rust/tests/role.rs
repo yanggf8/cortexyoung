@@ -1,10 +1,7 @@
 //! Pure-core tests for `cort::role`: the event model, the fold (definitions, placements,
-//! leases, drift) and role resolution. No network, no disk; every instant is a chosen ns.
+//! leases, drift). No network, no disk; every instant is a chosen ns.
 
-use cort::role::{
-    self, fold, resolve_account, resolve_role, Cast, LeaseState, Resolution, RoleEvent,
-    RoleEventKind,
-};
+use cort::role::{self, fold, LeaseState, RoleEvent, RoleEventKind};
 
 const MIN: i128 = 60_000_000_000;
 const NOW: i128 = 1_700_000_000_000_000_000;
@@ -353,20 +350,6 @@ fn role_names_must_fit_the_shape() {
 }
 
 #[test]
-fn held_by_lists_the_session_leases_that_stand() {
-    let events = vec![
-        claim("a000000000000001", NOW - MIN, "dev", "s1"),
-        claim("a000000000000002", NOW - 2 * MIN, "ops", "s1"),
-        claim("a000000000000003", NOW - 3 * MIN, "web", "s2"),
-        release("a000000000000004", NOW - MIN, "web", "s2"),
-    ];
-    let cast: Cast = fold(events, NOW);
-    let held: Vec<&str> = cast.held_by("s1").iter().map(|l| l.role.as_str()).collect();
-    assert_eq!(held, ["dev", "ops"]);
-    assert!(cast.held_by("s2").is_empty());
-}
-
-#[test]
 fn define_priority_defaults_to_100_and_replaces_wholesale() {
     let mut low = define("a000000000000001", 1, "dev");
     low.priority = Some(5);
@@ -378,222 +361,6 @@ fn define_priority_defaults_to_100_and_replaces_wholesale() {
     assert_eq!(cast.definitions["dev"].priority, role::DEFAULT_PRIORITY);
     // The first-define time is the earliest define ever recorded, not the winning one's.
     assert_eq!(cast.first_defined_at["dev"], "1");
-}
-
-#[test]
-fn a_held_role_beats_a_free_assigned_one() {
-    // The session holds web live while dev sits free on this host: the held role wins, because a
-    // resume or a compaction must keep its role rather than migrate to a free placement.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "dev", "nuc"),
-            claim("a000000000000002", NOW - MIN, "web", "s9"),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Held { role: "web".into() }
-    );
-}
-
-#[test]
-fn assigned_roles_order_by_priority_then_first_define_then_name() {
-    fn prio(id: &str, at: i128, name: &str, priority: u32) -> RoleEvent {
-        let mut event = define(id, at, name);
-        event.priority = Some(priority);
-        event
-    }
-    // Priority beats name: zz wins though its name sorts last and it was defined last.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "dev", "nuc"),
-            assign("a000000000000002", 2, "zz", "nuc"),
-            define("a000000000000003", 3, "dev"),
-            prio("a000000000000004", 4, "zz", 1),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "zz".into() }
-    );
-    // A priority tie breaks by the role's FIRST define time, not the winning define's: mm was
-    // first defined at 10, bb at 20, and bb's re-define at 30 does not move it ahead of mm.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "mm", "nuc"),
-            assign("a000000000000002", 2, "bb", "nuc"),
-            define("a000000000000003", 10, "mm"),
-            define("a000000000000004", 20, "bb"),
-            define("a000000000000005", 30, "bb"),
-        ],
-        NOW,
-    );
-    assert_eq!(cast.definitions["bb"].definition_id, "a000000000000005");
-    assert_eq!(cast.first_defined_at["bb"], "20");
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "mm".into() }
-    );
-    // But the priority itself comes from the winning define: bb re-defined with priority 1
-    // beats mm's earlier first define.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "mm", "nuc"),
-            assign("a000000000000002", 2, "bb", "nuc"),
-            define("a000000000000003", 10, "mm"),
-            define("a000000000000004", 20, "bb"),
-            prio("a000000000000005", 30, "bb", 1),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "bb".into() }
-    );
-    // Name breaks a tie of priority and first-define instant.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "nn", "nuc"),
-            assign("a000000000000002", 2, "mm", "nuc"),
-            define("a000000000000003", 10, "nn"),
-            define("a000000000000004", 10, "mm"),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "mm".into() }
-    );
-    // A placement with no definition sorts after every defined one, whatever its name.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "aa", "nuc"),
-            assign("a000000000000002", 2, "zz", "nuc"),
-            prio("a000000000000003", 10, "zz", 9),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "zz".into() }
-    );
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "bb", "nuc"),
-            assign("a000000000000002", 2, "aa", "nuc"),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "aa".into() }
-    );
-}
-
-#[test]
-fn resolve_role_follows_the_wake_order() {
-    fn cast_with(events: Vec<RoleEvent>) -> Cast {
-        fold(events, NOW)
-    }
-    // Explicit beats everything, including a role this session holds.
-    let cast = cast_with(vec![claim("a000000000000001", NOW - MIN, "dev", "s1")]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s1", Some("ops")),
-        Resolution::Explicit { role: "ops".into() }
-    );
-    // A role assigned to this host with a free lease resolves as assigned.
-    let cast = cast_with(vec![
-        assign("a000000000000001", 1, "ops", "nuc"),
-        assign("a000000000000002", 2, "dev", "nuc"),
-    ]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "dev".into() }
-    );
-    // A stale assigned lease is still resolvable (a takeover waiting to happen); a live lease
-    // held by another session is not, and the session's own live role wins over every free
-    // placement.
-    let cast = cast_with(vec![
-        assign("a000000000000001", 1, "ops", "nuc"),
-        assign("a000000000000002", 2, "dev", "nuc"),
-        claim("a000000000000003", NOW - 60 * MIN, "ops", "someone"),
-        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
-        claim("a000000000000005", NOW - MIN, "web", "s9"),
-    ]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Held { role: "web".into() }
-    );
-    // Without a role of its own, the stale assigned one is the takeover waiting to happen.
-    let cast = cast_with(vec![
-        assign("a000000000000001", 1, "ops", "nuc"),
-        assign("a000000000000002", 2, "dev", "nuc"),
-        claim("a000000000000003", NOW - 60 * MIN, "ops", "someone"),
-        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
-    ]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "ops".into() }
-    );
-    let cast = cast_with(vec![
-        assign("a000000000000001", 1, "dev", "nuc"),
-        claim("a000000000000002", NOW - MIN, "dev", "elsewhere"),
-        claim("a000000000000003", NOW - MIN, "web", "s9"),
-    ]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Held { role: "web".into() }
-    );
-    // Nothing resolves: the answer names this host's assigned roles and their holders.
-    let cast = cast_with(vec![
-        assign("a000000000000001", 1, "ops", "nuc"),
-        assign("a000000000000002", 2, "dev", "mac"),
-        claim("a000000000000003", NOW - MIN, "ops", "elsewhere"),
-        claim("a000000000000004", NOW - MIN, "dev", "elsewhere"),
-    ]);
-    match resolve_role(&cast, "nuc", "s9", None) {
-        Resolution::Unknown { assigned, holders } => {
-            assert_eq!(assigned, ["ops"]);
-            assert_eq!(holders.len(), 1);
-            assert_eq!(holders[0].session, "elsewhere");
-            assert_eq!(holders[0].state, LeaseState::Live);
-        }
-        other => panic!("expected Unknown, got {other:?}"),
-    }
-    // Roles on other hosts never resolve for this one.
-    let cast = cast_with(vec![assign("a000000000000001", 1, "dev", "mac")]);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Unknown {
-            assigned: Vec::new(),
-            holders: Vec::new(),
-        }
-    );
-}
-
-#[test]
-fn account_resolution_follows_the_documented_order() {
-    assert_eq!(
-        resolve_account(Some(" explicit "), Some("env"), Some("/home/x/.claude")),
-        "explicit"
-    );
-    assert_eq!(
-        resolve_account(None, Some(" env-account "), Some("/home/x/.claude")),
-        "env-account"
-    );
-    assert_eq!(
-        resolve_account(None, Some("  "), Some("/home/me/.config/claude-here")),
-        "claude-here"
-    );
-    assert_eq!(resolve_account(None, None, Some("/")), "default");
-    assert_eq!(resolve_account(None, None, None), "default");
-    // A basename this build cannot use is skipped, not recorded.
-    assert_eq!(
-        resolve_account(None, None, Some("/home/me/\u{7}bad")),
-        "default"
-    );
 }
 
 #[test]
@@ -676,74 +443,6 @@ fn a_same_nanosecond_tie_is_broken_by_id_whatever_the_input_order() {
         let lease = &fold(events, NOW).leases["dev"];
         assert_eq!(lease.session, "sa");
     }
-}
-
-#[test]
-fn stale_after_and_priority_are_bounded() {
-    let args = |stale_after, priority| role::DefineArgs {
-        role: "dev".into(),
-        stale_after,
-        priority,
-        ..Default::default()
-    };
-    for ok in [1, 30, 1440] {
-        assert!(role::validate_define(&args(Some(ok), None)).is_ok(), "{ok}");
-    }
-    for bad in [0, 1441, u32::MAX] {
-        let error = role::validate_define(&args(Some(bad), None)).unwrap_err();
-        assert!(error.starts_with("role_stale_after_invalid"), "{error}");
-    }
-    for ok in [0, 100, 1_000_000] {
-        assert!(role::validate_define(&args(None, Some(ok))).is_ok(), "{ok}");
-    }
-    let error = role::validate_define(&args(None, Some(1_000_001))).unwrap_err();
-    assert!(error.starts_with("role_priority_invalid"), "{error}");
-}
-
-#[test]
-fn an_undefined_role_sorts_after_a_defined_one_of_any_priority() {
-    // `zzz` is defined with the largest priority and an unreadable instant; `aaa` has no card.
-    // A sentinel (u32::MAX / i128::MAX) would tie them and let the name pick `aaa`.
-    let mut worst = define("a000000000000001", 1, "zzz");
-    worst.priority = Some(u32::MAX);
-    worst.recorded_at = "not-a-number".into();
-    let cast = fold(
-        vec![
-            worst,
-            assign("a000000000000002", 2, "aaa", "nuc"),
-            assign("a000000000000003", 3, "zzz", "nuc"),
-        ],
-        NOW,
-    );
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "zzz".into() }
-    );
-}
-
-#[test]
-fn a_held_but_stale_role_is_not_resolved_as_held() {
-    // s9's own web lease went stale; the free assigned dev wins instead of Held.
-    let cast = fold(
-        vec![
-            assign("a000000000000001", 1, "dev", "nuc"),
-            claim("a000000000000002", NOW - 60 * MIN, "web", "s9"),
-        ],
-        NOW,
-    );
-    assert_eq!(cast.leases["web"].state, LeaseState::Stale);
-    assert_eq!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Assigned { role: "dev".into() }
-    );
-    let cast = fold(
-        vec![claim("a000000000000002", NOW - 60 * MIN, "web", "s9")],
-        NOW,
-    );
-    assert!(matches!(
-        resolve_role(&cast, "nuc", "s9", None),
-        Resolution::Unknown { .. }
-    ));
 }
 
 #[test]
@@ -837,14 +536,6 @@ fn a_takeover_happens_at_exactly_stale_after_and_not_one_nanosecond_before() {
     assert_eq!(early.leases["dev"].session, "s1");
 }
 
-#[test]
-fn a_host_name_past_64_characters_is_a_valid_placement_host() {
-    // A GitHub macOS runner's hostname exceeded 64 characters (CI run 48281615654).
-    assert!(cort::role::validate_host(&"m".repeat(100)).is_ok());
-    assert!(cort::role::validate_host(&"m".repeat(253)).is_ok());
-    assert!(cort::role::validate_host(&"m".repeat(254)).is_err());
-}
-
 fn undefine(id: &str, at: i128, name: &str) -> RoleEvent {
     let mut event = base(id, RoleEventKind::Undefine, at);
     event.role = Some(name.to_string());
@@ -856,7 +547,6 @@ fn an_undefine_body_parses_and_an_unknown_kind_still_reads_as_unknown() {
     let body = r#"{"id":"a000000000000009","kind":"undefine","role":"dev","session":"s1","recorded_at":"7"}"#;
     let event = role::parse_event(body).unwrap();
     assert_eq!(event.kind, RoleEventKind::Undefine);
-    assert_eq!(role::kind_name(RoleEventKind::Undefine), "undefine");
     assert_eq!(event.role.as_deref(), Some("dev"));
     let unknown = role::parse_event(
         r#"{"id":"a000000000000008","kind":"undefine-later","role":"dev","recorded_at":"7"}"#,

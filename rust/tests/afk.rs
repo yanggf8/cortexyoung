@@ -1521,13 +1521,13 @@ fn cli_afk_verbs_write_the_snapshot_and_a_failed_verb_does_not() {
 }
 
 #[test]
-fn renew_background_kick_refreshes_the_snapshot_and_stays_silent() {
+fn afk_background_kick_refreshes_the_snapshot_and_stays_silent() {
     use cort::afk_snapshot::{self, Read};
     let bin = Bin::new(true);
     bin.ok_json(&["afk", "on", "--quote", "away"]);
     let snapshot = bin.data.join("afk-snapshot.json");
     fs::remove_file(&snapshot).unwrap();
-    let out = bin.run(&["role", "renew", "--background"], true);
+    let out = bin.run(&["afk", "status", "--background"], true);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1536,18 +1536,18 @@ fn renew_background_kick_refreshes_the_snapshot_and_stays_silent() {
     );
     assert!(
         String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "background renew printed"
+        "background status printed"
     );
     match afk_snapshot::read(&bin.data, now_ns()) {
         Read::Known(s) => assert!(s.afk, "{s:?}"),
-        other => panic!("after renew --background: {other:?}"),
+        other => panic!("after afk status --background: {other:?}"),
     }
 }
 
 #[test]
-fn renew_background_with_no_readable_presence_writes_no_snapshot() {
+fn afk_background_with_no_readable_presence_writes_no_snapshot() {
     let bin = Bin::new(false);
-    let out = bin.run(&["role", "renew", "--background"], false);
+    let out = bin.run(&["afk", "status", "--background"], false);
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     assert!(
@@ -1907,12 +1907,12 @@ fn afk_status_stamps_the_snapshot_with_the_clock_before_its_read() {
 }
 
 #[test]
-fn renew_background_stamps_the_snapshot_with_the_clock_before_its_read() {
+fn afk_background_stamps_the_snapshot_with_the_clock_before_its_read() {
     let bin = Bin::new(true);
     bin.ok_json(&["afk", "on", "--quote", "away"]);
     fs::remove_file(bin.data.join("afk-snapshot.json")).unwrap();
     let released = while_locked(&bin.db_path, || {
-        bin.run(&["role", "renew", "--background"], true);
+        bin.run(&["afk", "status", "--background"], true);
     });
     assert!(known(&bin.data).read_at_ns < released);
 }

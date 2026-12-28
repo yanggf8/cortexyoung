@@ -10,7 +10,7 @@
 
 use cort::memory_store::{self, Ledger};
 use cort::remote::{SqliteTransport, Transport};
-use cort::role_store::{self, Identity};
+use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem};
 use cort::wake::{self, Source};
@@ -100,7 +100,6 @@ fn git_origin(root: &Path, name: &str) {
 struct Fixture {
     _temp: tempfile::TempDir,
     ledger: Ledger,
-    host: String,
     seed_base: PathBuf,
 }
 
@@ -124,12 +123,10 @@ impl Fixture {
             Ledger::with_transport("https://example.test", "test", Box::new(Shared(inner)))
                 .unwrap();
         role_store::who_with(temp.path(), &ledger).unwrap();
-        let host = Identity::new(Some("probe"), None, Some("a")).unwrap().host;
         let seed_base = temp.path().join("seedbase");
         Fixture {
             _temp: temp,
             ledger,
-            host,
             seed_base,
         }
     }
@@ -141,36 +138,6 @@ impl Fixture {
     fn write_seed(&self, session: &str, seed: &Seed) {
         let mut seed = seed.clone();
         seed_store::write_seed(&self.seed_base, session, &mut seed).unwrap();
-    }
-
-    fn assign_here(&self, role: &str) {
-        let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-        role_store::assign_with(
-            self.root(),
-            role,
-            &self.host,
-            &identity,
-            Some("human"),
-            None,
-            &self.ledger,
-        )
-        .unwrap();
-    }
-
-    fn claim(&self, role: &str, session: &str) {
-        self.assign_here(role);
-        let result = wake::run_with_seed_harness(
-            &self.ledger,
-            self.root(),
-            session,
-            Source::Startup,
-            Some("glm-5.3"),
-            Some(role),
-            &self.seed_base,
-            None,
-            SideReads::Provided(ScanInput::default(), BoardView::skipped()),
-        );
-        assert_eq!(result.lease, Some("claimed"), "{result:?}");
     }
 
     fn wake(
@@ -186,8 +153,6 @@ impl Fixture {
             self.root(),
             session,
             source,
-            Some("glm-5.3"),
-            None,
             &self.seed_base,
             harness,
             SideReads::Provided(scan, board),
@@ -242,7 +207,6 @@ fn plain_view(
 #[test]
 fn stamped_compact_shows_the_note_zonein_liveness_and_counts() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let out_dir = f.root().join("out");
     fs::create_dir(&out_dir).unwrap();
     // running (+N bytes): the file grew past its baseline.
@@ -409,9 +373,8 @@ fn partial_window_scan_still_finishes_seen_tasks() {
 /// board part without `new` marks; `snap: none` only without a stamp, without a note, and
 /// with a role held.
 #[test]
-fn no_stamp_compact_form_and_snap_none_rules() {
+fn no_stamp_compact_form() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // Items, note, no stamp.
     f.write_seed(
         "s1",
@@ -451,7 +414,7 @@ fn no_stamp_compact_form_and_snap_none_rules() {
     assert_eq!(counts.scan_outcome, None, "{counts:?}");
     assert_eq!(counts.finished, None, "{counts:?}");
 
-    // No items, note present: `snap: none` is suppressed (§4).
+    // No items, note present.
     f.write_seed(
         "s1",
         &Seed {
@@ -476,23 +439,6 @@ fn no_stamp_compact_form_and_snap_none_rules() {
         t.contains("during compact: unknown (no zoneout stamp)"),
         "{t}"
     );
-
-    // No items, no note, role held, no stamp: `snap: none` still prints (§4).
-    f.write_seed(
-        "s1",
-        &Seed {
-            ended: Vec::new(),
-            items: Vec::new(),
-            note: None,
-            zoned_out_at_ns: None,
-            transcript_path: None,
-            note_cleared_at_ns: None,
-        },
-    );
-    let result = f.wake("s1", Source::Compact, None, ScanInput::default(), board);
-    let t = text(&result);
-    assert!(t.contains("snap: none for this session yet"), "{t}");
-    assert!(t.contains("note: none written before this compact"), "{t}");
 }
 
 /// Resume gets the note and #19's seeded section, without the zonein view (§4); a resume
@@ -623,34 +569,6 @@ fn stamped_board_marks_new_and_the_hook_caps_at_eight_items() {
     );
 }
 
-/// `continuing (no role)` stays first, above the zonein header (§4).
-#[test]
-fn continuing_no_role_stays_above_the_zonein_header() {
-    let f = Fixture::new();
-    f.write_seed(
-        "s1",
-        &Seed {
-            ended: Vec::new(),
-            items: vec![bg_item("alpha", "background alpha: build")],
-            note: None,
-            zoned_out_at_ns: Some(stamp_ns()),
-            transcript_path: None,
-            note_cleared_at_ns: None,
-        },
-    );
-    let result = f.wake(
-        "s1",
-        Source::Compact,
-        None,
-        ScanInput::default(),
-        BoardView::skipped(),
-    );
-    let t = text(&result);
-    let continuing = t.find("continuing (no role)").expect("continuing line");
-    let header = t.find("zonein (since ").expect("zonein header");
-    assert!(continuing < header, "{t}");
-}
-
 /// Every §12.9 board degraded form, and §4's zero-counts-kept degraded zonein line, at the
 /// pure renderer (the brief's full forms are covered through the seams above). The views
 /// are name-less, so they keep the pre-#32 total shape; the named shapes are #32's own
@@ -734,8 +652,6 @@ fn board_degraded_and_full_shapes() {
         states: None,
         board: &BoardView::skipped(),
         session: "s1",
-        continuing_no_role: false,
-        show_snap_none: false,
         uncapped: false,
     });
     assert!(
@@ -986,7 +902,7 @@ impl Bin {
 /// `cort zonein` with no database configured (§12.7): the local file alone (the live scan
 /// still runs against the stored transcript path), then the roles line, exit 0.
 #[test]
-fn zonein_without_a_database_prints_local_and_roles_unavailable() {
+fn zonein_without_a_database_prints_local_and_database_unavailable() {
     let bin = Bin::new();
     bin.write_local("s1", &bin.stamped_seed());
     let out = bin.run(&["zonein", "--session", "s1", "-f", "json"]);
@@ -1014,7 +930,7 @@ fn zonein_without_a_database_prints_local_and_roles_unavailable() {
     );
     assert_eq!(
         lines.last(),
-        Some(&"roles: unavailable (not_configured)"),
+        Some(&"database: unavailable (not_configured)"),
         "{lines:?}"
     );
     assert_eq!(payload["counts"]["finished"], json!(1));
@@ -1033,32 +949,19 @@ fn zonein_without_a_database_prints_local_and_roles_unavailable() {
     );
     assert!(
         lean.trim_end()
-            .ends_with("roles: unavailable (not_configured)"),
+            .ends_with("database: unavailable (not_configured)"),
         "{lean}"
     );
 }
 
 /// `cort zonein` against the database with no seed anywhere (§6): `note: none` and the
 /// no-seed line naming the seeds directory and the other-root / already-settled
-/// possibilities, the board part still printed, no scan outcome (§12.11). Read-only: an
-/// assigned role stays unclaimed (§12.7).
+/// possibilities, the board part still printed, no scan outcome (§12.11). Read-only (§12.7).
 #[test]
-fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
+fn zonein_with_no_seed_says_so_and_writes_no_role() {
     let bin = Bin::new();
     bin.configure();
     let ledger = bin.ledger();
-    let host = Identity::new(Some("human"), None, Some("a")).unwrap().host;
-    let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-    role_store::assign_with(
-        &bin.root,
-        "dev",
-        &host,
-        &identity,
-        Some("human"),
-        None,
-        &ledger,
-    )
-    .unwrap();
     let out = bin.run(&["zonein", "--session", "s1", "-f", "json"]);
     assert_eq!(
         out.status.code(),
@@ -1105,15 +1008,10 @@ fn zonein_with_no_seed_and_an_assigned_role_claims_nothing() {
     assert!(counts.get("scan_outcome").is_none(), "{counts}");
     assert!(counts.get("note_age_s").is_none(), "{counts}");
     assert!(counts.get("finished").is_none(), "{counts}");
-    // Read-only: no lease for s1 landed.
     let project = memory_store::project(&bin.root).unwrap();
-    let events = role_store::read_events_with(&ledger, &project).unwrap();
-    let cast = cort::role::fold(events, now_ns());
-    assert!(
-        cast.leases.values().all(|lease| lease.session != "s1"),
-        "zonein must not claim: {:?}",
-        cast.leases.keys().collect::<Vec<_>>()
-    );
+    assert!(role_store::read_events_with(&ledger, &project)
+        .unwrap()
+        .is_empty());
 }
 
 /// `cort zonein` with no database and no local seed (the degraded path): the lean output
@@ -1137,7 +1035,7 @@ fn zonein_lean_no_seed_line_explains_other_root_and_settled() {
         "another project root",
         "already have been settled when the session ended",
         "compact summary in the session transcript",
-        "roles: unavailable (not_configured)",
+        "database: unavailable (not_configured)",
     ] {
         assert!(lean.contains(needle), "{lean}");
     }
@@ -1187,7 +1085,7 @@ fn zonein_lists_every_item_through_the_live_scan() {
     );
     assert!(joined.contains("open: background t9: work 9"), "{joined}");
     assert!(!joined.contains("of 10 shown"), "{joined}");
-    assert!(!joined.contains("roles: unavailable"), "{joined}");
+    assert!(!joined.contains("database: unavailable"), "{joined}");
     assert_eq!(payload["counts"]["finished"], json!(1));
     assert_eq!(payload["counts"]["open"], json!(9));
     assert_eq!(payload["counts"]["scan_outcome"], json!("ok"));
@@ -1257,7 +1155,7 @@ fn zonein_with_a_broken_database_config_prints_local_and_failed() {
     );
     assert_eq!(
         lines.last(),
-        Some(&"roles: unavailable (failed)"),
+        Some(&"database: unavailable (failed)"),
         "{lines:?}"
     );
     assert_eq!(payload["counts"]["scan_outcome"], json!("ok"));
@@ -1292,7 +1190,7 @@ fn zonein_without_a_project_prints_local_and_no_project() {
     );
     assert_eq!(
         lines.last(),
-        Some(&"roles: unavailable (no_project)"),
+        Some(&"database: unavailable (no_project)"),
         "{lines:?}"
     );
 }
@@ -1304,18 +1202,6 @@ fn zonein_runs_no_probes() {
     let bin = Bin::new();
     bin.configure();
     let ledger = bin.ledger();
-    let host = Identity::new(Some("human"), None, Some("a")).unwrap().host;
-    let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-    role_store::assign_with(
-        &bin.root,
-        "dev",
-        &host,
-        &identity,
-        Some("human"),
-        None,
-        &ledger,
-    )
-    .unwrap();
     let check_sentinel = bin.root.join("check-sentinel");
     let check_probe = format!("touch '{}'", check_sentinel.display());
     cort::wake_check_store::add_with(
@@ -1350,7 +1236,6 @@ fn zonein_runs_no_probes() {
     cort::handoff_store::snap_with(
         &bin.root,
         cort::handoff_store::SnapArgs {
-            role: "dev".into(),
             session: "s1".into(),
             items: vec![cort::handoff::HandoffItem {
                 text: "handoff probe work".into(),
@@ -1398,19 +1283,6 @@ fn zonein_runs_no_probes() {
 fn hook_wake_compact_scans_the_payload_transcript_first() {
     let bin = Bin::new();
     bin.configure();
-    let ledger = bin.ledger();
-    let host = Identity::new(Some("human"), None, Some("a")).unwrap().host;
-    let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-    role_store::assign_with(
-        &bin.root,
-        "dev",
-        &host,
-        &identity,
-        Some("human"),
-        None,
-        &ledger,
-    )
-    .unwrap();
     let stored = bin.transcript_for("b0beta", "stored.jsonl");
     let payload_path = bin.transcript_for("b0alpha", "payload.jsonl");
     let seed = Seed {
@@ -1530,7 +1402,6 @@ fn hook_wake_compact_scans_the_payload_transcript_first() {
 #[test]
 fn stamped_compact_suppresses_snap_none_without_items_or_a_note() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.write_seed(
         "s1",
         &Seed {
@@ -2042,10 +1913,10 @@ fn hook_wake_watchdog_kills_the_board_group() {
 fn hook_wake_early_error_kills_the_board_group() {
     let mut bin = Bin::new();
     bin.configure();
-    // A table of the wrong shape: provisioning leaves it, the role read then fails.
+    // A table of the wrong shape: provisioning leaves it, the handoff read then fails.
     rusqlite::Connection::open(&bin.db_path)
         .unwrap()
-        .execute_batch("CREATE TABLE project_roles (wrong TEXT)")
+        .execute_batch("CREATE TABLE project_handoffs (wrong TEXT)")
         .unwrap();
     bin.write_local("s1", &bin.stamped_seed());
     let (board_pidfile, dispatch_pidfile) = bin.hang_board();

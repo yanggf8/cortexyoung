@@ -15,7 +15,7 @@ pub const MAX_ITEMS: usize = 20;
 /// session's open background work. Wider than [`MAX_ITEMS`], which bounds what a person or an
 /// agent types, because what is cut here is lost (#41 A).
 pub const MAX_HANDOVER_ITEMS: usize = 60;
-/// The role a snap/sleep/seed event carries when the session holds no lease (#41): the
+/// The role every new snap/sleep/seed event carries (#41): the
 /// event's `role` field is never omitted, because an older cort's `check_event` refuses a
 /// snap/sleep/seed without one and the whole project's handoff read then fails. The
 /// parenthesis can never collide with a real role name (the name is `[a-z0-9-]`), and an
@@ -354,7 +354,7 @@ pub fn valid_pane(raw: &str) -> bool {
 pub struct EndedMarker {
     pub session: String,
     pub project: String,
-    /// The role the sleep carries (`(none)` when the session held none).
+    /// The role the sleep carries (`(none)` since roles were switched off).
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<String>,

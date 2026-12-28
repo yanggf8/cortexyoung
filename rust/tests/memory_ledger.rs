@@ -3256,7 +3256,6 @@ fn handoff_insert_survives_its_table_dropped_after_the_read() {
     cort::handoff_store::snap_with(
         f.root(),
         cort::handoff_store::SnapArgs {
-            role: "integrator".into(),
             session: "s1".into(),
             items: vec![cort::handoff::HandoffItem {
                 text: "later".into(),

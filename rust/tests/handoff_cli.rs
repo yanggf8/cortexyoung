@@ -169,9 +169,8 @@ fn top_level_usage_lists_the_handoff_commands() {
 #[test]
 fn snap_argument_shapes_are_refused_before_the_network() {
     let f = Fixture::new();
-    // Without --session (and without CORT_SESSION), snap/sleep refuse before config; when
-    // --session (or CORT_SESSION) is given and --role is omitted, they reach config (to resolve
-    // the held role).
+    // Without --session (and without CORT_SESSION), snap/sleep refuse before config; with
+    // either they reach config.
     for args in [
         vec!["snap"],
         vec!["snap", "--role", "integrator"],
@@ -203,11 +202,7 @@ fn snap_argument_shapes_are_refused_before_the_network() {
             .contains("not configured"),
         "{value}"
     );
-    // A blank role or session is a bounds refusal, not a clap one.
-    f.assert_refused(
-        &["snap", "--role", "  ", "--session", "s1"],
-        "handoff_role_empty",
-    );
+    // A blank session is a bounds refusal, not a clap one.
     f.assert_refused(
         &["sleep", "--role", "r", "--session", ""],
         "handoff_session_empty",
@@ -459,21 +454,14 @@ fn sleep_refuses_a_past_until_before_config() {
 }
 
 #[test]
-fn role_and_session_are_trimmed_bounded_and_clean() {
+fn a_session_is_trimmed_bounded_and_clean_and_a_role_is_ignored() {
     let f = Fixture::new();
     let long = "r".repeat(129);
-    f.assert_refused(
-        &["snap", "--role", &long, "--session", "s1"],
-        "handoff_role_too_long",
-    );
     f.assert_refused(
         &["snap", "--role", "r", "--session", &long],
         "handoff_session_too_long",
     );
-    f.assert_refused(
-        &["sleep", "--role", "a\nb", "--session", "s1"],
-        "handoff_control_chars",
-    );
+    f.assert_refused(&["sleep", "--session", "a\nb"], "handoff_control_chars");
     f.assert_refused(
         &["handoff", "adopt", "00112233:0", "--session", "a\tb"],
         "handoff_control_chars",
@@ -485,7 +473,9 @@ fn role_and_session_are_trimmed_bounded_and_clean() {
     // Surrounding blanks are trimmed, not refused: it reaches the config.
     f.assert_unconfigured(&["snap", "--role", " r ", "--session", "  s1  "]);
     // Exactly 128 bytes is fine.
-    f.assert_unconfigured(&["snap", "--role", &"r".repeat(128), "--session", "s1"]);
+    f.assert_unconfigured(&["snap", "--session", &"r".repeat(128)]);
+    // An old command that still names a role is never refused for it.
+    f.assert_unconfigured(&["snap", "--role", &long, "--session", "s1"]);
 }
 
 #[test]

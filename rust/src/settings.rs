@@ -115,14 +115,14 @@ pub enum HookEvent {
     /// Show reminders that entered their window since they were last shown in this session, from
     /// a local snapshot (`UserPromptSubmit` on Claude Code and Codex).
     Remind,
-    /// The session wake brief (roles, leases) at session start: a second `SessionStart` entry
+    /// The session wake brief at session start: a second `SessionStart` entry
     /// beside `Recall`, never merged into it (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).
     Wake,
-    /// `PreCompact` (`cort hook-snap`): carry forward active snap items for each held role
+    /// `PreCompact` (`cort hook-snap`): carry forward active snap items and seed open work
     /// (silent `{}` and exit 0 on every path).
     Snap,
-    /// `SessionEnd` (`cort hook-sleep`): write an `unhandled` sleep for unslept snap items and
-    /// release the session's leases in one pipeline (silent `{}` and exit 0 on every path).
+    /// `SessionEnd` (`cort hook-sleep`): write an `unhandled` sleep for unslept snap items, the
+    /// note and the seed (silent `{}` and exit 0 on every path).
     Sleep,
     /// `PostCompact` after a manual `/compact` (`cort hook-continue`, #40): exit 2 with a notice
     /// on stderr wakes the idle session when its note names a next step; silent exit 0 otherwise.

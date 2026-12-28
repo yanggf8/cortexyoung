@@ -449,7 +449,6 @@ fn without_a_database_the_local_file_is_written_and_lean_says_db_none() {
     assert_eq!(value["session"], "s1");
     assert_eq!(value["cleared"], false);
     assert_eq!(value["local_written"], true);
-    assert_eq!(value["roles"], json!([]));
     assert_eq!(value["db_written"], 0);
     assert!(value["db_error"].is_null(), "{value}");
     let note = &value["note"];
@@ -561,15 +560,12 @@ fn an_existing_local_file_writes_the_sessions_one_seed_event() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
-    // #41: the held roles still list, but ONE seed event is written -- the pick, never
-    // one per role.
-    assert_eq!(value["roles"], json!(["role-a", "role-b"]), "{value}");
     assert_eq!(value["db_written"], 1);
     assert!(value["db_error"].is_null());
 
     let events = bin.seed_events();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["role"], "role-a");
+    assert_eq!(events[0]["role"], "(none)");
     assert_eq!(events[0]["session"], "s1");
     assert_eq!(events[0]["items"][0]["text"], "background t1: work");
     assert_eq!(events[0]["items"][0]["id"], "t1");
@@ -618,7 +614,6 @@ fn with_no_local_file_the_database_seed_items_are_read_first() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
-    assert_eq!(value["roles"], json!(["role-a"]));
     assert_eq!(value["db_written"], 1);
 
     let local = bin
@@ -652,8 +647,6 @@ fn with_no_local_file_no_db_seed_and_no_role_the_seed_event_writes_as_none() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
-    // #41: no role held still writes the session's ONE seed event, role `(none)`.
-    assert_eq!(value["roles"], json!([]));
     assert_eq!(value["db_written"], 1);
     assert!(bin.local("s1").unwrap().items.is_empty());
     let events = bin.seed_events();
@@ -710,7 +703,6 @@ fn with_a_local_file_a_failed_database_read_fills_db_error_and_still_exits_zero(
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
-    assert!(value["roles"].is_null(), "{value}");
     assert!(
         value["db_error"].as_str().is_some_and(|s| !s.is_empty()),
         "{value}"
@@ -747,8 +739,6 @@ fn a_config_error_counts_as_a_failed_read_not_an_absent_database() {
     bin.write_local("s1", &mut local_seed(Vec::new(), Some(old_note())));
     let out = bin.run(&["zoneout", "--session", "s1", "--doing", "y"], &[]);
     assert_eq!(out.status.code(), Some(0));
-    let value = payload(&out);
-    assert!(value["roles"].is_null(), "{value}");
     assert_eq!(
         bin.local("s1").unwrap().note.unwrap().doing.as_deref(),
         Some("y")
@@ -897,7 +887,6 @@ fn a_failed_event_write_fills_db_error_appends_to_lean_and_exits_zero() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value = payload(&out);
-    assert_eq!(value["roles"], json!(["role-a", "role-b"]), "{value}");
     assert_eq!(value["db_written"], 0);
     assert!(
         value["db_error"].as_str().is_some_and(|s| !s.is_empty()),
@@ -966,7 +955,5 @@ fn no_project_counts_as_an_absent_database() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let value = payload(&out);
-    assert_eq!(value["roles"], json!([]));
     assert!(bin.local("s1").is_some());
 }

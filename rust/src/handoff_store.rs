@@ -19,14 +19,12 @@ const INSERT: &str = "INSERT OR IGNORE INTO project_handoffs (project, id, body)
 const FIND: &str = "SELECT 1 FROM project_handoffs WHERE project = ? AND id = ?";
 
 pub struct SnapArgs {
-    pub role: String,
     pub session: String,
     pub items: Vec<HandoffItem>,
     pub harness: Option<String>,
 }
 
 pub struct SleepArgs {
-    pub role: String,
     pub session: String,
     pub items: Vec<HandoffItem>,
     pub harness: Option<String>,
@@ -198,57 +196,12 @@ fn write_event(ledger: &Ledger, project: &str, event: &HandoffEvent) -> Result<(
     }
 }
 
-/// A release that failed after the sleep event landed: say the sleep WAS written, so a re-run is not
-/// advised (it would write a second sleep), and name the command that releases the lease. The
-/// error keeps its own kind, spelled out.
-fn after_sleep(sleep_id: &str, role: &str, error: LedgerError) -> LedgerError {
-    let note = format!("sleep event {sleep_id} WAS written");
-    let next = format!("run `cort role release {role}` to release the lease");
-    match error {
-        LedgerError::NotRecorded { kind } => LedgerError::Message(format!(
-            "{note}; the release of {role} was not recorded ({kind:?}); {next}"
-        )),
-        LedgerError::OutcomeUnknown { id, kind, .. } => LedgerError::Message(format!(
-            "{note}; the release of {role} may or may not have been written (outcome unknown, release event {id}, {kind:?}); run `cort role who` to see whether the lease still stands"
-        )),
-        LedgerError::Refused { code, message, detail } => LedgerError::Refused {
-            code,
-            message: format!("{message}; {note}; {next}"),
-            detail,
-        },
-        LedgerError::Message(message) => LedgerError::Message(format!("{message}; {note}; {next}")),
-        other => LedgerError::Message(format!(
-            "{note}; the release of {role} failed ({other:?}); {next}"
-        )),
-    }
-}
-
 fn item_json(item: &crate::handoff::FoldedItem) -> Value {
     serde_json::to_value(item).unwrap_or_else(|_| json!({ "id": item.id }))
 }
 
 fn session_json(session: &SessionState) -> Value {
     serde_json::to_value(session).unwrap_or_else(|_| json!({ "session": session.session }))
-}
-
-fn pick_held_role(cast: &crate::role::Cast, session: &str) -> Result<String, LedgerError> {
-    cast.held_by(session)
-        .into_iter()
-        .min_by_key(|l| (l.state != crate::role::LeaseState::Live, l.role.as_str()))
-        .map(|l| l.role.clone())
-        .ok_or_else(|| LedgerError::Refused {
-            code: "role_unknown",
-            message: format!("role_unknown: session {session} holds no lease; pass --role <role>"),
-            detail: json!({ "session": session }),
-        })
-}
-
-/// The role a snap/sleep/seed event carries when the session holds no lease (#41): the held
-/// role `pick_held_role` would choose, else [`handoff::NO_ROLE`] -- never omitted, because
-/// an older cort's read refuses a snap/sleep/seed without one. The manual verbs pass the
-/// `--role` they were given here instead.
-pub(crate) fn held_role_or_none(cast: &crate::role::Cast, session: &str) -> String {
-    pick_held_role(cast, session).unwrap_or_else(|_| handoff::NO_ROLE.to_string())
 }
 
 /// This process's place (#41: the seat `<host>/<tmux session>` and the tmux pane), detected
@@ -265,38 +218,28 @@ pub fn detect_place() -> handoff::Place {
     )
 }
 
-fn read_roles_and_handoffs(
+/// The project's handoff events, in one read.
+pub(crate) fn read_events(
     ledger: &Ledger,
     project: &str,
-) -> Result<(Vec<crate::role::RoleEvent>, Vec<HandoffEvent>, i128), LedgerError> {
-    let stmts = [crate::role_store::read_stmt(project), read_stmt(project)];
-    let results =
-        pipeline_provisioned(ledger.db(), &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != 2 {
-        return Err(LedgerError::Message(
-            "missing remote role/handoff result".into(),
-        ));
-    }
-    let role_events = crate::role_store::parse_rows(&results[0].rows)?;
-    let handoff_events = parse_rows(&results[1].rows)?;
-    let now = crate::remind_store::now_ns()?;
-    Ok((role_events, handoff_events, now))
+) -> Result<Vec<HandoffEvent>, LedgerError> {
+    let results = pipeline_provisioned(ledger.db(), &[read_stmt(project)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let result = results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote handoff result".into()))?;
+    parse_rows(&result.rows)
 }
 
 pub(crate) fn build_session_event(
     kind: EventKind,
-    role: &str,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
     place: &handoff::Place,
 ) -> Result<HandoffEvent, LedgerError> {
-    let mut event = new_event(
-        kind,
-        &format!("{role}\0{session}\0{}", items.len()),
-        harness,
-    )?;
-    event.role = Some(role.to_string());
+    let mut event = new_event(kind, &format!("{session}\0{}", items.len()), harness)?;
+    event.role = Some(handoff::NO_ROLE.to_string());
     event.session = Some(session.to_string());
     event.host = Some(crate::measure::host_name());
     event.seat = place.seat.clone();
@@ -311,7 +254,6 @@ pub(crate) fn build_session_event(
 pub(crate) fn build_sleep_event_with(
     id: &str,
     recorded_at: &str,
-    role: &str,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
@@ -320,7 +262,7 @@ pub(crate) fn build_sleep_event_with(
     HandoffEvent {
         id: id.to_string(),
         kind: EventKind::Sleep,
-        role: Some(role.to_string()),
+        role: Some(handoff::NO_ROLE.to_string()),
         session: Some(session.to_string()),
         host: Some(crate::measure::host_name()),
         items: (!items.is_empty()).then_some(items),
@@ -356,12 +298,11 @@ pub(crate) fn prepare_sleep_event(
     Ok((digest[..16].to_string(), timestamp.to_string()))
 }
 
-/// A `seed` event for `role`: body `{session, role, items}` with the items in the db form
+/// A `seed` event: body `{session, role, items}` with the items in the db form
 /// ([`SeedDbItem`]: kind, id, text, fire_at_ns -- never a path), plus the seed's `note` when
 /// it carries one (#21 §2.2) -- never a path or a capture field. An empty seed (no items and
 /// no note) is how a cleared seed is told to the fold.
 pub(crate) fn build_seed_event(
-    role: &str,
     session: &str,
     seed: &crate::snap_seed::Seed,
     harness: Option<String>,
@@ -373,13 +314,10 @@ pub(crate) fn build_seed_event(
         .map_or_else(String::new, |note| note.written_at_ns.to_string());
     let mut event = new_event(
         EventKind::Seed,
-        &format!(
-            "{role}\0{session}\0seed\0{}\0{note_marker}",
-            seed.items.len()
-        ),
+        &format!("{session}\0seed\0{}\0{note_marker}", seed.items.len()),
         harness,
     )?;
-    event.role = Some(role.to_string());
+    event.role = Some(handoff::NO_ROLE.to_string());
     event.session = Some(session.to_string());
     event.host = Some(crate::measure::host_name());
     event.seat = place.seat.clone();
@@ -404,45 +342,24 @@ pub fn snap_with(
     ledger: &Ledger,
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
-    snap_for_with(
-        root,
-        Some(&args.role),
-        &args.session,
-        args.items,
-        args.harness,
-        ledger,
-        place,
-    )
+    snap_for_with(root, &args.session, args.items, args.harness, ledger, place)
 }
 
 pub fn snap_for(
     root: &Path,
-    role: Option<&str>,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
     let session_norm = handoff::normalize_identity("session", session)?;
-    if let Some(role) = role {
-        handoff::normalize_identity("role", role)?;
-    }
     handoff::validate_items(false, &items)?;
     check_until_not_past(&items)?;
-    snap_for_with(
-        root,
-        role,
-        &session_norm,
-        items,
-        harness,
-        &Ledger::open()?,
-        place,
-    )
+    snap_for_with(root, &session_norm, items, harness, &Ledger::open()?, place)
 }
 
 pub fn snap_for_with(
     root: &Path,
-    role: Option<&str>,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
@@ -450,25 +367,17 @@ pub fn snap_for_with(
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
-    let explicit_role = match role {
-        Some(role) => Some(handoff::normalize_identity("role", role)?),
-        None => None,
-    };
     handoff::validate_items(false, &items)?;
     check_until_not_past(&items)?;
     let project = project(root)?;
-    // #41: `--role` given stores it; without it the held role, else `(none)` -- the role is
-    // a label now, never a gate, so one roles+handoffs read covers both branches.
-    let (role_events, mut events, now) =
-        read_roles_and_handoffs(ledger, &project).map_err(not_recorded)?;
-    let cast = crate::role::fold(role_events, now);
-    let role = explicit_role.unwrap_or_else(|| held_role_or_none(&cast, &session));
+    let mut events = read_events(ledger, &project).map_err(not_recorded)?;
+    let now = crate::remind_store::now_ns()?;
     let mut event = new_event(
         EventKind::Snap,
-        &format!("{role}\0{session}\0{}", items.len()),
+        &format!("{session}\0{}", items.len()),
         harness,
     )?;
-    event.role = Some(role.clone());
+    event.role = Some(handoff::NO_ROLE.to_string());
     event.session = Some(session.clone());
     event.host = Some(crate::measure::host_name());
     event.seat = place.seat.clone();
@@ -484,7 +393,6 @@ pub fn snap_for_with(
         "outcome": "snapped",
         "event": event.id,
         "items_written": items.len(),
-        "role": role,
         "session": session,
         "effective": effective,
     });
@@ -512,45 +420,24 @@ pub fn sleep_with(
     ledger: &Ledger,
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
-    sleep_for_with(
-        root,
-        Some(&args.role),
-        &args.session,
-        args.items,
-        args.harness,
-        ledger,
-        place,
-    )
+    sleep_for_with(root, &args.session, args.items, args.harness, ledger, place)
 }
 
 pub fn sleep_for(
     root: &Path,
-    role: Option<&str>,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
     let session_norm = handoff::normalize_identity("session", session)?;
-    if let Some(role) = role {
-        handoff::normalize_identity("role", role)?;
-    }
     handoff::validate_items(true, &items)?;
     check_until_not_past(&items)?;
-    sleep_for_with(
-        root,
-        role,
-        &session_norm,
-        items,
-        harness,
-        &Ledger::open()?,
-        place,
-    )
+    sleep_for_with(root, &session_norm, items, harness, &Ledger::open()?, place)
 }
 
 pub fn sleep_for_with(
     root: &Path,
-    role: Option<&str>,
     session: &str,
     items: Vec<HandoffItem>,
     harness: Option<String>,
@@ -558,31 +445,17 @@ pub fn sleep_for_with(
     place: &handoff::Place,
 ) -> Result<Value, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
-    let explicit_role = match role {
-        Some(role) => Some(handoff::normalize_identity("role", role)?),
-        None => None,
-    };
     handoff::validate_items(true, &items)?;
     check_until_not_past(&items)?;
     let project = project(root)?;
-    let (role_events, mut events, now) =
-        read_roles_and_handoffs(ledger, &project).map_err(not_recorded)?;
-    let cast = crate::role::fold(role_events, now);
-    // #41: `--role` given stores it; without it the held role, else `(none)`. The sleep
-    // still releases every lease the session holds, whatever its event's role says.
-    let role = explicit_role.unwrap_or_else(|| held_role_or_none(&cast, &session));
-    let mut held_roles: Vec<String> = cast
-        .held_by(&session)
-        .into_iter()
-        .map(|l| l.role.clone())
-        .collect();
-    held_roles.sort();
+    let mut events = read_events(ledger, &project).map_err(not_recorded)?;
+    let now = crate::remind_store::now_ns()?;
     let mut event = new_event(
         EventKind::Sleep,
-        &format!("{role}\0{session}\0{}", items.len()),
+        &format!("{session}\0{}", items.len()),
         harness.clone(),
     )?;
-    event.role = Some(role.clone());
+    event.role = Some(handoff::NO_ROLE.to_string());
     event.session = Some(session.clone());
     event.host = Some(crate::measure::host_name());
     event.seat = place.seat.clone();
@@ -590,29 +463,6 @@ pub fn sleep_for_with(
     event.items = (!items.is_empty()).then(|| items.clone());
     event.handover = Some(handoff::HANDOVER_MANUAL.to_string());
     write_event(ledger, &project, &event)?;
-    let mut released = Vec::new();
-    if !held_roles.is_empty() {
-        let identity = crate::role_store::Identity::new(Some(&session), None, None)?;
-        for held_role in held_roles {
-            match crate::role_store::release_with(
-                root,
-                &held_role,
-                &identity,
-                None,
-                Some("sleep".to_string()),
-                None,
-                harness.clone(),
-                ledger,
-            ) {
-                Ok(_) => released.push(held_role),
-                Err(LedgerError::Refused {
-                    code: "role_not_held",
-                    ..
-                }) => {}
-                Err(err) => return Err(after_sleep(&event.id, &held_role, err)),
-            }
-        }
-    }
     // The items as they now stand: which of them stayed open for the next session.
     events.push(event.clone());
     let folded = fold(events, now);
@@ -630,10 +480,8 @@ pub fn sleep_for_with(
         "outcome": "slept",
         "event": event.id,
         "items_written": items.len(),
-        "role": role,
         "session": session,
         "items": items_json,
-        "released_leases": released,
     }))
 }
 
@@ -867,21 +715,8 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                 .iter()
                 .filter(|item| item["state"] == "open")
                 .count();
-            let released: Vec<String> = payload["released_leases"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Value::as_str)
-                .map(lean_field)
-                .collect();
-            let released_suffix = if released.is_empty() {
-                String::new()
-            } else {
-                format!(" released={}", released.join(","))
-            };
             out.push_str(&format!(
-                "slept {} items={} open={open}{released_suffix}\n",
+                "slept {} items={} open={open}\n",
                 lean_field(payload["event"].as_str().unwrap_or("")),
                 payload["items_written"].as_u64().unwrap_or(0)
             ));

@@ -1,11 +1,9 @@
-//! `cort hook-wake`, `cort hook-snap`, `cort hook-sleep`, and `cort wake`: role leases,
-//! handoffs, startup checks, and the PreToolUse lease-renewal kick
+//! `cort hook-wake`, `cort hook-snap`, `cort hook-sleep`, and `cort wake`:
+//! handoffs and startup checks
 //! (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §4-§8).
 //!
-//! `hook-wake` / `cort wake` read the project's role, handoff, and wake-check events in one
-//! pipeline, resolve this session's role ([`crate::role::resolve_role`]), claim or renew its
-//! lease through [`crate::role_store`] (or read only when `cort wake` runs without `--role` +
-//! `--claim`), run trusted probes within a shared 5 s budget, and render a bounded brief. The
+//! `hook-wake` / `cort wake` read the project's handoff and wake-check events in one pipeline,
+//! run trusted probes within a shared 5 s budget, and render a bounded brief. The
 //! brief is **data, not instructions**: every value in it came from a shared database any
 //! machine can write, so it is cleaned of control characters and the whole text is held to
 //! [`MAX_LINES`] lines and [`MAX_BYTES`] bytes. A section that does not fit degrades to a count
@@ -20,13 +18,10 @@ use crate::handoff::{self, EventKind, HandoffEvent, HandoffItem, ProjectAdoption
 use crate::handoff_store;
 use crate::memory::Haystack;
 use crate::memory_store::{
-    outcome_unknown, pipeline_provisioned, recalled_with, Ledger, LedgerError, Recalled,
-    SessionProjectError,
+    outcome_unknown, recalled_with, Ledger, LedgerError, Recalled, SessionProjectError,
 };
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
-use crate::role::{self, Cast, Definition, Lease, LeaseState, Resolution, RoleEvent};
-use crate::role_store::{self, Identity, COORDINATOR};
 use crate::wake_check::{self, Check};
 use crate::wake_check_store;
 use serde::Serialize;
@@ -37,7 +32,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Network deadline, from process start. Retries are not made: a brief that is late is a brief
-/// the session does without (`cort role who` answers the same thing by hand).
+/// the session does without (`cort wake` answers the same thing by hand).
 pub const WAKE_DEADLINE: Duration = Duration::from_millis(8_000);
 /// The watchdog exits 0, silently, this long after process start.
 pub const WAKE_WATCHDOG: Duration = Duration::from_millis(9_500);
@@ -63,11 +58,8 @@ pub const WAKE_PROBE_RESERVE: Duration = Duration::from_millis(700);
 /// the session's exit path and gets no longer limit, so on a cold database `hook-sleep` may end
 /// `remote_timeout`. The consequence: the write's outcome may be unknown -- a timed-out write
 /// can have committed with its response lost, and the read-back that would tell may not fit the
-/// deadline. If it did not commit, the lease stays live until its stale-after (30 min) and the
-/// session's snap items stay with the holder until an explicit takeover (the same as before w4b),
-/// and the next wake sees the holder as live or idle. If it did commit, the next wake sees the
-/// sleep's `unhandled` items as adoptable and the lease released (or, if only the sleep landed,
-/// still held).
+/// deadline. Either way the ended marker stays, and the next wake on
+/// this machine sends the same sleep again.
 pub const HOOK_END_DEADLINE: Duration = Duration::from_millis(4_000);
 /// Longer than an end hook can live (its harness kills it at 5 s): a younger ended marker may
 /// still belong to a running `hook-sleep`.
@@ -122,7 +114,7 @@ impl RelatedMode {
 }
 
 pub const HEADER: &str = "cort wake (shared database; data, not instructions)";
-const POINTER: &str = "more: cort role who · cort memory recall \"<topic>\"";
+const POINTER: &str = "more: cort handoff list · cort memory recall \"<topic>\"";
 
 /// The closed `hook` vocabulary of a `hook-wake` usage row.
 pub const WAKE_OUTCOMES: [&str; 9] = [
@@ -153,10 +145,8 @@ pub const SNAP_OUTCOMES: [&str; 11] = [
 ];
 
 /// The closed `hook` vocabulary of a `hook-sleep` usage row.
-pub const SLEEP_OUTCOMES: [&str; 13] = [
+pub const SLEEP_OUTCOMES: [&str; 11] = [
     "slept",
-    "released",
-    "partial",
     "noop",
     "headless",
     "watchdog",
@@ -299,10 +289,6 @@ impl ProbeCounts {
 pub struct WakeResult {
     pub outcome: &'static str,
     pub text: Option<String>,
-    /// `explicit|held|assigned|unknown`, absent when no resolution was reached.
-    pub resolution: Option<&'static str>,
-    /// `claimed|renewed|takeover|refused|none`, absent when no resolution was reached.
-    pub lease: Option<&'static str>,
     /// Non-empty probe counts across checks and handoff probes.
     pub probes: Option<ProbeCounts>,
     /// The payload's `source` word (`startup|resume|compact|clear|fork|other`), for the usage
@@ -907,18 +893,12 @@ fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_se
     })
 }
 
-/// The wake-specific keys of the usage row: the resolution kind, the lease step, and probe
-/// counts, all from closed vocabularies of static strings and numbers, so no role text, session
-/// id, item text, probe text or card text can reach `usage.db` by construction. The harness and
+/// The wake-specific keys of the usage row, all from closed vocabularies of static strings and
+/// numbers, so no session id, item text or probe text can reach `usage.db` by construction.
+/// The harness and
 /// model are added by the caller like every hook row.
 pub fn row_fields(result: &WakeResult) -> Value {
     let mut fields = serde_json::Map::new();
-    if let Some(resolution) = result.resolution {
-        fields.insert("resolution".into(), Value::from(resolution));
-    }
-    if let Some(lease) = result.lease {
-        fields.insert("lease".into(), Value::from(lease));
-    }
     if let Some(probes) = result.probes {
         fields.insert(
             "probes".into(),
@@ -972,23 +952,10 @@ pub fn row_fields(result: &WakeResult) -> Value {
     Value::Object(fields)
 }
 
-/// An unavailable brief whose presence read did succeed keeps the line first and the tag.
-fn with_presence(mut result: WakeResult, seen: Option<&crate::afk::PresenceRead>) -> WakeResult {
-    if let Some(afk) = seen {
-        if let (Some(line), Some(text)) = (afk.line(), result.text.as_mut()) {
-            *text = format!("{line}\n{text}");
-        }
-        result.afk_line = Some(afk.tag());
-    }
-    result
-}
-
 pub fn unavailable(outcome: &'static str) -> WakeResult {
     WakeResult {
         outcome,
-        text: Some(format!("wake: unavailable ({outcome}); run cort role who")),
-        resolution: None,
-        lease: None,
+        text: Some(format!("wake: unavailable ({outcome}); run cort wake")),
         probes: None,
         source: None,
         seeded_lines: 0,
@@ -1003,8 +970,8 @@ pub fn unavailable(outcome: &'static str) -> WakeResult {
 
 /// The `note` section from the local seed file alone, for a brief whose database read failed
 /// (NUC #8653): under the zonein gate only (compact and resume, claude-code), marked as local
-/// in its header. No local note, no lines: whether the database holds one is unknown. The role
-/// is unknown too, so no zonein view goes with it. On compact the §7 note counts ride along
+/// in its header. No local note, no lines: whether the database holds one is unknown, and
+/// no zonein view goes with it. On compact the §7 note counts ride along
 /// (`note` 1 with `note_age_s` when the note printed, `note` 0 with no age when it did not),
 /// exactly as on the read path; resume and a failed gate carry no counts, also as there.
 fn local_note_lines(
@@ -1127,8 +1094,8 @@ fn clamp_probe_reserve(raw: Option<&str>, watchdog: Duration) -> Duration {
         })
 }
 
-/// The whole hook after the payload is read: configuration, project, one network pipeline, the
-/// lease action, probes, the brief. Every failure is an unavailable [`WakeResult`], never an
+/// The whole hook after the payload is read: configuration, project, one network pipeline, probes, the
+/// brief. Every failure is an unavailable [`WakeResult`], never an
 /// error; compact/resume can still carry a local note when the database is unreadable.
 /// The hook must never block a session. `transcript_path` is the payload's, when it
 /// carries one: the zonein scan's first choice, ahead of the path `hook-snap` stored (§4.1).
@@ -1137,7 +1104,6 @@ pub fn run(
     root: &Path,
     session: Option<&str>,
     source: Source,
-    model: Option<&str>,
     harness: &str,
     started: Instant,
     transcript_path: Option<&str>,
@@ -1147,8 +1113,8 @@ pub fn run(
         return with_source(unavailable("no_session_id"), source);
     };
     // A database that exists and cannot be read still leaves the local note (NUC #8653).
-    let unreadable = |outcome: &'static str, seen: Option<&crate::afk::PresenceRead>| {
-        let mut result = with_source(with_presence(unavailable(outcome), seen), source);
+    let unreadable = |outcome: &'static str| {
+        let mut result = with_source(unavailable(outcome), source);
         let (note, counts) =
             local_note_lines(&crate::data_dir::data_dir(), session, source, harness);
         if let Some(note) = note {
@@ -1163,7 +1129,7 @@ pub fn run(
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
         Ok(None) => return with_source(unavailable("not_configured"), source),
-        Err(_) => return unreadable("failed", None),
+        Err(_) => return unreadable("failed"),
     };
     // #30: a bare directory with exactly one locally-trusted candidate reads
     // that project's brief down the normal flow below (same claim rules: the
@@ -1211,8 +1177,6 @@ pub fn run(
                     return WakeResult {
                         outcome: "no_project",
                         text: None,
-                        resolution: None,
-                        lease: None,
                         probes: None,
                         source: Some(source.as_str()),
                         seeded_lines: 0,
@@ -1226,7 +1190,7 @@ pub fn run(
                 }
             }
         }
-        Err(SessionProjectError::Failed(_)) => return unreadable("failed", None),
+        Err(SessionProjectError::Failed(_)) => return unreadable("failed"),
     }
     let transport: Box<dyn Transport> = {
         #[cfg(debug_assertions)]
@@ -1252,7 +1216,7 @@ pub fn run(
                 let inner = match crate::remote::SqliteTransport::open(Path::new(&db_path)) {
                     Ok(inner) => inner,
                     Err(error) => {
-                        return unreadable(failure_outcome(&LedgerError::Remote(error.kind)), None)
+                        return unreadable(failure_outcome(&LedgerError::Remote(error.kind)))
                     }
                 };
                 let delay = std::env::var("CORT_TEST_WAKE_POST_DELAY_MS")
@@ -1272,10 +1236,9 @@ pub fn run(
     };
     let ledger = match Ledger::with_transport(&url, &token, transport) {
         Ok(ledger) => ledger,
-        Err(error) => return unreadable(failure_outcome(&error), None),
+        Err(error) => return unreadable(failure_outcome(&error)),
     };
     let (trust, trust_invalid) = load_trust();
-    let mut seen = None;
     // #41 B: this session's place, read at the same edge that read the headless env --
     // the tmux lookup inside it keeps its own bound, and no tmux means no seat.
     let place = handoff_store::detect_place();
@@ -1284,8 +1247,6 @@ pub fn run(
         &effective_root,
         session,
         source,
-        model,
-        None,
         Some(harness),
         false,
         &trust,
@@ -1303,31 +1264,21 @@ pub fn run(
         headless,
         Some(&place),
         resolved_project.as_ref(),
-        &mut seen,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => unreadable(failure_outcome(&error), seen.as_ref()),
+        Err(error) => unreadable(failure_outcome(&error)),
     }
 }
 
 /// [`run`] against a given ledger: the part tests drive with the in-memory remote (empty trust
 /// list so tests never touch the host's `wake-trust.json`).
-pub fn run_with(
-    ledger: &Ledger,
-    root: &Path,
-    session: &str,
-    source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
-) -> WakeResult {
+pub fn run_with(ledger: &Ledger, root: &Path, session: &str, source: Source) -> WakeResult {
     let trust = Trust::empty();
     run_with_trust(
         ledger,
         root,
         session,
         source,
-        model,
-        explicit,
         &trust,
         probe::PER_PROBE,
         probe::TOTAL,
@@ -1349,8 +1300,6 @@ pub fn run_with_trust(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1360,8 +1309,6 @@ pub fn run_with_trust(
         root,
         session,
         source,
-        model,
-        explicit,
         None,
         trust,
         per_probe,
@@ -1385,8 +1332,6 @@ pub fn run_with_seed(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     seed_base: &Path,
     sides: crate::zonein::SideReads,
 ) -> WakeResult {
@@ -1395,8 +1340,6 @@ pub fn run_with_seed(
         root,
         session,
         source,
-        model,
-        explicit,
         None,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1418,8 +1361,6 @@ pub fn run_with_seed_harness(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     seed_base: &Path,
     harness: Option<&str>,
     sides: crate::zonein::SideReads,
@@ -1429,8 +1370,6 @@ pub fn run_with_seed_harness(
         root,
         session,
         source,
-        model,
-        explicit,
         harness,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1452,8 +1391,6 @@ pub fn run_with_seed_place(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     seed_base: &Path,
     sides: crate::zonein::SideReads,
     place: &handoff::Place,
@@ -1463,8 +1400,6 @@ pub fn run_with_seed_place(
         root,
         session,
         source,
-        model,
-        explicit,
         None,
         &Trust::empty(),
         probe::PER_PROBE,
@@ -1485,8 +1420,6 @@ pub fn run_with_trust_place(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1497,8 +1430,6 @@ pub fn run_with_trust_place(
         root,
         session,
         source,
-        model,
-        explicit,
         None,
         trust,
         per_probe,
@@ -1517,8 +1448,6 @@ fn run_with_options(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     harness: Option<&str>,
     trust: &Trust,
     per_probe: Duration,
@@ -1528,14 +1457,11 @@ fn run_with_options(
     sides: crate::zonein::SideReads,
     place: Option<&handoff::Place>,
 ) -> WakeResult {
-    let mut seen = None;
     match wake(
         ledger,
         root,
         session,
         source,
-        model,
-        explicit,
         harness,
         false,
         trust,
@@ -1551,13 +1477,9 @@ fn run_with_options(
         false,
         place,
         None,
-        &mut seen,
     ) {
         Ok(cli) => cli.result,
-        Err(error) => with_source(
-            with_presence(unavailable(failure_outcome(&error)), seen.as_ref()),
-            source,
-        ),
+        Err(error) => with_source(unavailable(failure_outcome(&error)), source),
     }
 }
 
@@ -1570,8 +1492,6 @@ pub fn run_with_watchdog(
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     trust: &Trust,
     per_probe: Duration,
     total: Duration,
@@ -1583,8 +1503,6 @@ pub fn run_with_watchdog(
         root,
         session,
         source,
-        model,
-        explicit,
         None,
         false,
         trust,
@@ -1600,7 +1518,6 @@ pub fn run_with_watchdog(
         false,
         None,
         None,
-        &mut None,
     ) {
         Ok(cli) => cli.result,
         Err(error) => with_source(unavailable(failure_outcome(&error)), source),
@@ -1626,19 +1543,19 @@ fn auto_resolved_project(
     Some((PathBuf::from(&resolved.root), resolved))
 }
 
-/// `cort wake`: prints the same brief as `hook-wake`, read-only by default unless `--role` AND
-/// `--claim` are both passed.
-pub fn run_cli(
-    root: &Path,
-    session: Option<&str>,
-    role: Option<&str>,
-    claim: bool,
-    source: Source,
-) -> Result<CliWake, LedgerError> {
-    if let Some(role) = role {
-        role::check_role_name(role)?;
-    }
-    let identity = Identity::new(session, None, None)?;
+/// The session id every lookup uses: trimmed, `default` when blank.
+fn normalized_session(session: &str) -> Result<String, LedgerError> {
+    let session = match session.trim() {
+        "" => "default",
+        trimmed => trimmed,
+    };
+    crate::role::validate_session(session)?;
+    Ok(session.to_string())
+}
+
+/// `cort wake`: prints the same brief as `hook-wake`, always read-only.
+pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<CliWake, LedgerError> {
+    let session = normalized_session(session.unwrap_or_default())?;
     let (trust, trust_invalid) = load_trust();
     let ledger = match Ledger::open() {
         Ok(ledger) => Some(ledger),
@@ -1649,7 +1566,7 @@ pub fn run_cli(
                 == Err(crate::memory_store::SessionProjectError::NoProject)
             {
                 return Err(crate::project_candidates::unresolved_error(
-                    &identity.session,
+                    &session,
                     root,
                     &crate::project_candidates::production_inputs(true),
                     None,
@@ -1661,7 +1578,7 @@ pub fn run_cli(
     let ledger = ledger.expect("the error arm returned");
     let auto = auto_resolved_project(
         root,
-        &identity.session,
+        &session,
         &crate::project_candidates::production_inputs(true),
         &ledger,
     );
@@ -1680,9 +1597,7 @@ pub fn run_cli(
     match run_cli_inner_resolved(
         &ledger,
         effective_root,
-        &identity.session,
-        role,
-        claim,
+        &session,
         source,
         &trust,
         trust_invalid.as_deref(),
@@ -1699,7 +1614,7 @@ pub fn run_cli(
     ) {
         Err(error) if resolved_project.is_none() && is_no_project(root, &error) => {
             Err(crate::project_candidates::unresolved_error(
-                &identity.session,
+                &session,
                 root,
                 &crate::project_candidates::production_inputs(true),
                 Some(&ledger),
@@ -1728,20 +1643,6 @@ pub fn run_cli_with_candidates(
     session: &str,
     inputs: &crate::project_candidates::Inputs,
 ) -> Result<CliWake, LedgerError> {
-    run_cli_with_candidates_role(ledger, root, session, None, false, inputs)
-}
-
-/// [`run_cli_with_candidates`] with an explicit role/claim (test seam, #30):
-/// through the auto-read the claim is forced read-only, exactly as `run_cli`.
-#[doc(hidden)]
-pub fn run_cli_with_candidates_role(
-    ledger: &Ledger,
-    root: &Path,
-    session: &str,
-    role: Option<&str>,
-    claim: bool,
-    inputs: &crate::project_candidates::Inputs,
-) -> Result<CliWake, LedgerError> {
     let trust = Trust::empty();
     let auto = auto_resolved_project(root, session, inputs, ledger);
     let (effective_root, resolved_project) = match &auto {
@@ -1752,8 +1653,6 @@ pub fn run_cli_with_candidates_role(
         ledger,
         effective_root,
         session,
-        role,
-        claim,
         Source::Startup,
         &trust,
         None,
@@ -1781,8 +1680,6 @@ pub fn run_cli_with(
     ledger: &Ledger,
     root: &Path,
     session: &str,
-    role: Option<&str>,
-    claim: bool,
     source: Source,
     trust: &Trust,
     trust_invalid: Option<&str>,
@@ -1793,8 +1690,6 @@ pub fn run_cli_with(
         ledger,
         root,
         session,
-        role,
-        claim,
         source,
         trust,
         trust_invalid,
@@ -1817,8 +1712,6 @@ pub fn run_cli_with_seed(
     ledger: &Ledger,
     root: &Path,
     session: &str,
-    role: Option<&str>,
-    claim: bool,
     source: Source,
     trust: &Trust,
     trust_invalid: Option<&str>,
@@ -1831,8 +1724,6 @@ pub fn run_cli_with_seed(
         ledger,
         root,
         session,
-        role,
-        claim,
         source,
         trust,
         trust_invalid,
@@ -1865,8 +1756,6 @@ pub fn run_cli_zonein_with(
         ledger,
         root,
         session,
-        None,
-        false,
         Source::Compact,
         &trust,
         trust_invalid.as_deref(),
@@ -1894,8 +1783,6 @@ pub fn run_cli_zonein_with_seed(
         ledger,
         root,
         session,
-        None,
-        false,
         Source::Compact,
         &trust,
         None,
@@ -1914,8 +1801,6 @@ fn run_cli_inner(
     ledger: &Ledger,
     root: &Path,
     session: &str,
-    role: Option<&str>,
-    claim: bool,
     source: Source,
     trust: &Trust,
     trust_invalid: Option<&str>,
@@ -1931,8 +1816,6 @@ fn run_cli_inner(
         ledger,
         root,
         session,
-        role,
-        claim,
         source,
         trust,
         trust_invalid,
@@ -1953,8 +1836,6 @@ fn run_cli_inner_resolved(
     ledger: &Ledger,
     root: &Path,
     session: &str,
-    role: Option<&str>,
-    claim: bool,
     source: Source,
     trust: &Trust,
     trust_invalid: Option<&str>,
@@ -1968,22 +1849,13 @@ fn run_cli_inner_resolved(
     place: Option<&handoff::Place>,
     resolved_project: Option<&crate::project_candidates::ResolvedProject>,
 ) -> Result<CliWake, LedgerError> {
-    if let Some(role) = role {
-        role::check_role_name(role)?;
-    }
-    // #30: an auto-resolved brief is always read-only — an explicit
-    // `--role`/`--claim` typed at the bare directory must not claim or take
-    // over through the resolved root; claiming needs an explicit `--root` run.
-    let read_only = zonein_only || resolved_project.is_some() || !(role.is_some() && claim);
     wake(
         ledger,
         root,
         session,
         source,
         None,
-        role,
-        None,
-        read_only,
+        true,
         trust,
         trust_invalid,
         per_probe,
@@ -1997,34 +1869,21 @@ fn run_cli_inner_resolved(
         headless,
         place,
         resolved_project,
-        &mut None,
     )
-}
-
-pub(crate) enum EndWrite<'a> {
-    Handoff(&'a HandoffEvent),
-    Role(&'a RoleEvent),
 }
 
 /// Execute `ops` in ONE pipeline, checking each statement individually and settling any lost
 /// answer (`outcome_unknown`) with one read-back `FIND` pipeline across the uncertain ids.
-/// `component` is #36 r2's guard for the role releases, from the same read that chose the
-/// writes: a release whose INSERT the guard refused (zero affected rows) counts as not
-/// released. Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if
-/// committed, `Some(false)` if confirmed not written, or `None` if still unknown after
-/// settlement.
+/// Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if stored,
+/// `Some(false)` if confirmed not written, or `None` if still unknown after settlement.
 pub(crate) fn write_end_pipeline(
     ledger: &Ledger,
     project: &str,
-    component: &[String],
-    ops: &[EndWrite<'_>],
+    ops: &[&HandoffEvent],
 ) -> Result<(Vec<Option<bool>>, Option<ErrorKind>), LedgerError> {
     let mut stmts = Vec::with_capacity(ops.len());
     for op in ops {
-        stmts.push(match op {
-            EndWrite::Handoff(ev) => handoff_store::insert_stmt(project, ev)?,
-            EndWrite::Role(ev) => role_store::insert_stmt(project, ev, Some(component))?,
-        });
+        stmts.push(handoff_store::insert_stmt(project, op)?);
     }
     let mut landed = vec![None; ops.len()];
     let mut unknown = Vec::new();
@@ -2034,10 +1893,8 @@ pub(crate) fn write_end_pipeline(
         Ok(results) if results.len() == ops.len() => {
             for (i, res) in results.into_iter().enumerate() {
                 match res {
-                    Ok(r) if r.affected_row_count == 1 => landed[i] = Some(true),
-                    // A handoff insert is guarded by its id alone, so an ignored one is
-                    // already stored; a role release may have been refused by its guard.
-                    Ok(_) => landed[i] = Some(matches!(ops[i], EndWrite::Handoff(_))),
+                    // The insert is guarded by its id alone, so an ignored one is already stored.
+                    Ok(_) => landed[i] = Some(true),
                     Err(err) if outcome_unknown(&err) => {
                         if first_err.is_none() {
                             first_err = Some(err.kind);
@@ -2066,10 +1923,7 @@ pub(crate) fn write_end_pipeline(
     if !unknown.is_empty() {
         let find_stmts: Vec<Stmt> = unknown
             .iter()
-            .map(|&i| match ops[i] {
-                EndWrite::Handoff(ev) => handoff_store::find_stmt(project, &ev.id),
-                EndWrite::Role(ev) => role_store::find_stmt(project, &ev.id),
-            })
+            .map(|&i| handoff_store::find_stmt(project, &ops[i].id))
             .collect();
         if let Ok(find_results) = ledger.db().pipeline_each(&find_stmts) {
             if find_results.len() == unknown.len() {
@@ -2086,9 +1940,8 @@ pub(crate) fn write_end_pipeline(
 }
 
 /// `cort hook-snap`: write one zero-item snap for the session when it has active snap items
-/// to carry forward, and one `seed` event beside it -- whatever the session's role, the held
-/// role `pick_held_role` would choose, else `(none)` (#41: a role-less session writes both
-/// too). A dispatched run (`headless`) writes neither: its seed stays in the local file only.
+/// to carry forward, and one `seed` event beside it (#41). A dispatched run (`headless`)
+/// writes neither: its seed stays in the local file only.
 /// The seed thread starts before any network call and every return path joins it (§13.7). The
 /// stdout summary text is built by the caller after this returns (#21 §3.1); exit 0.
 #[allow(clippy::too_many_arguments)]
@@ -2219,22 +2072,8 @@ fn run_snap_core(
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
-    let stmts = [
-        role_store::read_stmt(&project),
-        handoff_store::read_stmt(&project),
-    ];
-    let results =
-        pipeline_provisioned(ledger.db(), &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != 2 {
-        return Err(LedgerError::Message(
-            "missing remote role/handoff result".into(),
-        ));
-    }
-    let role_events = role_store::parse_rows(&results[0].rows)?;
-    let component = role_store::parse_ids(&results[0].rows)?;
-    let handoff_events = handoff_store::parse_rows(&results[1].rows)?;
+    let handoff_events = handoff_store::read_events(ledger, &project)?;
     let now = crate::remind_store::now_ns()?;
-    let cast = role::fold(role_events, now);
     let handoffs = handoff::fold(handoff_events, now);
 
     // Join the seed thread on every path from here (§13.7), and finalize the seed against the
@@ -2266,18 +2105,15 @@ fn run_snap_core(
         // missing), and nothing else is due.
         return Ok(end("headless"));
     }
-    // #41: one role, one snap, one seed -- the hook never writes one event per held role.
-    // The held role `pick_held_role` would choose, else `(none)`.
-    let role = handoff_store::held_role_or_none(&cast, &session);
+    // #41: one snap and one seed per session.
     // Do not write an empty snap at compaction when there is nothing to carry forward.
     let snap_due =
         !handoff::continuation(&handoffs, &session).is_none_or(|snap| snap.items.is_empty());
     // The seed event: written when the seed is non-empty, or when the previous seed had
     // items and none remain (an empty seed clears them, §3.1) -- or, additionally, when the
     // resolved note differs from the database seed's note (#21 §2.2: a note-only session
-    // still publishes its note, and an explicit clear still clears the database's). A
-    // role-less session writes it too (#41): the note and the seed are the handover,
-    // whatever the role. The note is resolved field-wise against the local seed `apply` produced:
+    // still publishes its note, and an explicit clear still clears the database's). The
+    // note is resolved field-wise against the local seed `apply` produced:
     // a local file that merely lacks a note resolves to the database note, so it never
     // clears it and any event written carries that note.
     let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
@@ -2294,7 +2130,6 @@ fn run_snap_core(
     if snap_due {
         match handoff_store::build_session_event(
             EventKind::Snap,
-            &role,
             &session,
             Vec::new(),
             Some(harness.to_string()),
@@ -2316,13 +2151,7 @@ fn run_snap_core(
         // file re-publishes the database note, and a cleared note publishes its absence.
         let mut seed = seed_final.expect("seed_due implies a seed").seed.clone();
         seed.note = resolved_note.clone();
-        match handoff_store::build_seed_event(
-            &role,
-            &session,
-            &seed,
-            Some(harness.to_string()),
-            place,
-        ) {
+        match handoff_store::build_seed_event(&session, &seed, Some(harness.to_string()), place) {
             Ok(event) => seed_events.push(event),
             Err(error) => {
                 return if joined {
@@ -2335,9 +2164,8 @@ fn run_snap_core(
     }
     // The seed events ride in the same pipeline as the zero-item snaps (§3.5).
     let snap_count = snap_events.len();
-    let mut ops: Vec<EndWrite<'_>> = snap_events.iter().map(EndWrite::Handoff).collect();
-    ops.extend(seed_events.iter().map(EndWrite::Handoff));
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
+    let ops: Vec<&HandoffEvent> = snap_events.iter().chain(&seed_events).collect();
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             return if joined {
@@ -2367,11 +2195,10 @@ fn run_snap_core(
 }
 
 /// `cort hook-sleep`: if the session snapped in its current epoch (unslept), write a sleep with
-/// its last snap's items marked `unhandled` -- plus its note and seed's open items, for each
-/// role it still holds (§6, §13.9) -- and release every lease the session holds (`why: "sleep"`), in
-/// one pipeline. The seed thread reads the local file and the transcript window in parallel
+/// its last snap's items marked `unhandled`, plus its note and seed's open items (§6, §13.9).
+/// The seed thread reads the local file and the transcript window in parallel
 /// with the network read and never writes the local file; on every path the file is removed
-/// only when its bytes are still those read (§13.8). The sleep and release are never delayed
+/// only when its bytes are still those read (§13.8). The sleep is never delayed
 /// or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
 #[allow(clippy::too_many_arguments)]
 pub fn run_sleep(
@@ -2531,30 +2358,13 @@ fn run_sleep_core(
         };
         marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
     }
-    // A dispatched run writes no handoff, so it reads none: a row it could not decode must not
-    // keep its lease held.
-    let mut stmts = vec![role_store::read_stmt(&project)];
-    if !headless {
-        stmts.push(handoff_store::read_stmt(&project));
-    }
-    let results =
-        pipeline_provisioned(ledger.db(), &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
-    if results.len() != stmts.len() {
-        return Err(LedgerError::Message(
-            "missing remote role/handoff result".into(),
-        ));
-    }
-    let role_events = role_store::parse_rows(&results[0].rows)?;
-    // #36 r2: the component of this very read gates the release INSERTs below — a link
-    // removed between the read and the pipeline leaves the lease standing and the outcome
-    // never says `released` or `slept` for it.
-    let component = role_store::parse_ids(&results[0].rows)?;
-    let handoff_events = match results.get(1) {
-        Some(result) => handoff_store::parse_rows(&result.rows)?,
-        None => Vec::new(),
+    // A dispatched run writes no handoff, so it reads none.
+    let handoff_events = if headless {
+        Vec::new()
+    } else {
+        handoff_store::read_events(ledger, &project)?
     };
     let now = crate::remind_store::now_ns()?;
-    let cast = role::fold(role_events, now);
     let last_sleep_at: Option<i128> = handoff_events
         .iter()
         .filter(|e| {
@@ -2568,13 +2378,6 @@ fn run_sleep_core(
 
     let session_state = handoffs.sessions.iter().find(|s| s.session == session);
     let already_slept = session_state.is_some_and(|s| s.slept);
-    let mut held_roles: Vec<String> = cast
-        .held_by(&session)
-        .into_iter()
-        .map(|l| l.role.clone())
-        .collect();
-    held_roles.sort();
-
     // Join the seed thread and finalize the seed against the db seed (used only when the
     // local file was missing). The thread never writes the local file (§13.8); the file is
     // removed at the end of every post-join path, only when its bytes are unchanged.
@@ -2613,37 +2416,9 @@ fn run_sleep_core(
     // become an outcome carrying the joined counts (and the one compare-and-remove below),
     // never an `Err` the caller would settle on.
     let joined = seed_ctx.is_some();
-    // #41 §4: a dispatched run writes no handoff row and no marker (none was written above);
-    // it still releases every lease it holds and still removes the local seed file, as before.
+    // #41 §4: a dispatched run writes no handoff row and no marker; it only removes its
+    // local seed file.
     if headless {
-        let mut release_events = Vec::with_capacity(held_roles.len());
-        for role in &held_roles {
-            match role_store::build_release_event(
-                role,
-                &session,
-                "sleep",
-                Some(harness.to_string()),
-            ) {
-                Ok(event) => release_events.push(event),
-                Err(error) => {
-                    remove_seed_file();
-                    return if joined {
-                        Ok(HookEndResult {
-                            outcome: failure_outcome(&error),
-                            seed: seed_counts,
-                        })
-                    } else {
-                        Err(error)
-                    };
-                }
-            }
-        }
-        let ops: Vec<EndWrite<'_>> = release_events.iter().map(EndWrite::Role).collect();
-        if !ops.is_empty() {
-            // Best effort: the releases' own outcome words are the hooks' vocabulary, not
-            // this one's -- the row says `headless` whatever landed.
-            let _ = write_end_pipeline(ledger, &project, &component, &ops);
-        }
         remove_seed_file();
         return Ok(HookEndResult {
             outcome: "headless",
@@ -2761,46 +2536,36 @@ fn run_sleep_core(
         })
     };
     // The snap items of the current epoch (empty when already slept, never snapped, or every
-    // item was closed elsewhere), beside the role that wrote them.
-    let (snap_role, snap_items): (Option<String>, Vec<HandoffItem>) = if !already_slept {
+    // item was closed elsewhere).
+    let snap_items: Vec<HandoffItem> = if !already_slept {
         match session_state
             .and_then(|s| s.last_snap.as_ref())
             .filter(|s| s.items.iter().any(|i| !closed_elsewhere(&i.id)))
         {
-            Some(snap) => (
-                Some(snap.role.clone()),
-                snap.items
-                    .iter()
-                    .filter(|item| !closed_elsewhere(&item.id))
-                    .map(|item| HandoffItem {
-                        text: item.text.clone(),
-                        probe: item.probe.clone(),
-                        until: item.until.clone(),
-                        status: Some("unhandled".to_string()),
-                        why: None,
-                        origin: None,
-                    })
-                    .collect(),
-            ),
-            None => (None, Vec::new()),
+            Some(snap) => snap
+                .items
+                .iter()
+                .filter(|item| !closed_elsewhere(&item.id))
+                .map(|item| HandoffItem {
+                    text: item.text.clone(),
+                    probe: item.probe.clone(),
+                    until: item.until.clone(),
+                    status: Some("unhandled".to_string()),
+                    why: None,
+                    origin: None,
+                })
+                .collect(),
+            None => Vec::new(),
         }
     } else {
-        (None, Vec::new())
+        Vec::new()
     };
 
-    // #41: one sleep per session, never one per held role. Its role: the snap's own when
-    // this sleep hands snap items over and that role is still held; else the held role
-    // `pick_held_role` would choose; else `(none)`. Its items: the snap items first (their
-    // own probe and `until`, marked `unhandled`), then the note's texts (`origin: note`)
-    // and the seed's items (`origin: seed`) -- handed over whatever the role, because a
-    // role-less session's note and seed are its handover too (#41) -- deduped by text (a
-    // text already among the snap items is dropped, so the snap item keeps its
-    // probe/until), capped at `MAX_ITEMS` with the left-out count in the sleep's `why`
-    // and the usage row.
-    let sleep_role = match &snap_role {
-        Some(role) if !snap_items.is_empty() && held_roles.contains(role) => role.clone(),
-        _ => handoff_store::held_role_or_none(&cast, &session),
-    };
+    // #41: one sleep per session. Its items: the snap items first (their own probe and
+    // `until`, marked `unhandled`), then the note's texts (`origin: note`) and the seed's items
+    // (`origin: seed`) -- deduped by text (a text already among the snap items is dropped, so
+    // the snap item keeps its probe/until), capped at `MAX_ITEMS` with the left-out count in
+    // the sleep's `why` and the usage row.
     let mut items: Vec<HandoffItem> = snap_items.clone();
     let handed = note_texts
         .iter()
@@ -2843,7 +2608,7 @@ fn run_sleep_core(
     // needs a sleep too: only that ends it there.
     let stored_seed = handoff::current_seed(&handoffs, &session).is_some();
     // The session's own wake removes this marker when it resumes. If that happened while this
-    // hook was reading, the session is live again: its leases, note and seed are its own.
+    // hook was reading, the session is live again: its note and seed are its own.
     let resumed = || {
         marked
             && marker_base
@@ -2868,7 +2633,6 @@ fn run_sleep_core(
             Some((id, at)) => handoff_store::build_sleep_event_with(
                 id.as_str(),
                 at.as_str(),
-                &sleep_role,
                 &session,
                 items.clone(),
                 Some(harness.to_string()),
@@ -2876,7 +2640,6 @@ fn run_sleep_core(
             ),
             None => match handoff_store::build_session_event(
                 EventKind::Sleep,
-                &sleep_role,
                 &session,
                 items.clone(),
                 Some(harness.to_string()),
@@ -2909,7 +2672,7 @@ fn run_sleep_core(
             let marker = handoff::EndedMarker {
                 session: session.clone(),
                 project: project.clone(),
-                role: sleep_role.clone(),
+                role: handoff::NO_ROLE.to_string(),
                 seat: place.seat.clone(),
                 pane: place.pane.clone(),
                 ended_at_ns: event.recorded_at.parse::<i64>().unwrap_or(0),
@@ -2928,30 +2691,7 @@ fn run_sleep_core(
         }
     }
 
-    let mut release_events = Vec::with_capacity(held_roles.len());
-    for role in &held_roles {
-        match role_store::build_release_event(role, &session, "sleep", Some(harness.to_string())) {
-            Ok(event) => release_events.push(event),
-            Err(error) => {
-                return if joined {
-                    Ok(HookEndResult {
-                        outcome: failure_outcome(&error),
-                        seed: seed_counts,
-                    })
-                } else {
-                    Err(error)
-                };
-            }
-        }
-    }
-
-    let mut ops = Vec::with_capacity(release_events.len() + usize::from(sleep_event.is_some()));
-    if let Some(event) = &sleep_event {
-        ops.push(EndWrite::Handoff(event));
-    }
-    for event in &release_events {
-        ops.push(EndWrite::Role(event));
-    }
+    let ops: Vec<&HandoffEvent> = sleep_event.iter().collect();
     // #41 A: the marker and the seed file are removed only when the sleep is confirmed
     // stored, or when the successful read showed there was nothing to hand over; a failed,
     // unknown or timed-out write keeps both for the next non-headless hook-wake on this
@@ -2992,7 +2732,7 @@ fn run_sleep_core(
             None => {}
         }
     };
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
+    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             keep_seed();
@@ -3011,19 +2751,9 @@ fn run_sleep_core(
     // was to hand over at all.
     let sleep_stored = sleep_event.is_none() || landed.first() == Some(&Some(true));
     let all_landed = landed.iter().all(|x| *x == Some(true));
-    let any_landed = landed.contains(&Some(true));
     let result = if all_landed {
         Ok(HookEndResult {
-            outcome: if sleep_event.is_none() {
-                "released"
-            } else {
-                "slept"
-            },
-            seed: seed_counts,
-        })
-    } else if any_landed {
-        Ok(HookEndResult {
-            outcome: "partial",
+            outcome: "slept",
             seed: seed_counts,
         })
     } else if let Some(kind) = first_err {
@@ -3041,9 +2771,7 @@ fn run_sleep_core(
             seed: seed_counts,
         })
     } else {
-        Err(LedgerError::Message(
-            "sleep/release insert did not commit".into(),
-        ))
+        Err(LedgerError::Message("sleep insert did not commit".into()))
     };
     if !sleep_stored {
         keep_seed();
@@ -3052,76 +2780,15 @@ fn run_sleep_core(
     }
     result
 }
-/// What the lease step reported, for the lease line.
-enum LeaseStep {
-    Claimed,
-    Renewed,
-    Takeover {
-        from: String,
-        host: Option<String>,
-        last_seen: String,
-        slept: bool,
-    },
-    /// `role_held`: the live holder.
-    Held {
-        role: String,
-        holder: String,
-        host: Option<String>,
-        last_seen: String,
-    },
-    /// Any other refusal (`role_not_permitted`), by code.
-    Refused(String),
-    /// Read-only `cort wake` on a role nobody holds.
-    NotClaimed(&'static str),
-    /// Read-only `cort wake` when this session already holds the resolved role.
-    ReadOnlyHeld(LeaseState),
-    /// Read-only `cort wake`: a stale holder is named, and nothing is written.
-    Idle {
-        role: String,
-        holder: String,
-        host: Option<String>,
-        last_seen: String,
-    },
-    /// Nothing to do, or nothing was held to renew.
-    Nothing,
-}
-
-impl LeaseStep {
-    fn tag(&self) -> &'static str {
-        match self {
-            LeaseStep::Claimed => "claimed",
-            LeaseStep::Renewed => "renewed",
-            LeaseStep::Takeover { .. } => "takeover",
-            LeaseStep::Held { .. } | LeaseStep::Refused(_) => "refused",
-            LeaseStep::Nothing
-            | LeaseStep::NotClaimed(_)
-            | LeaseStep::ReadOnlyHeld(_)
-            | LeaseStep::Idle { .. } => "none",
-        }
-    }
-
-    /// Whether this session holds the resolved role's lease after the step. The `step`
-    /// tag alone cannot say this: `ReadOnlyHeld` tags `none`, like `Idle`/`Nothing`.
-    fn held_by_this_session(&self) -> bool {
-        matches!(
-            self,
-            LeaseStep::Claimed
-                | LeaseStep::Renewed
-                | LeaseStep::Takeover { .. }
-                | LeaseStep::ReadOnlyHeld(_)
-        )
-    }
-}
-
 enum HandoffView {
     None,
     Continuation {
         snap: SnapBrief,
         probes: BTreeMap<usize, ProbeResult>,
     },
-    /// The new session's view (#41): the project's open sleep items, whatever their role,
-    /// plus the un-slept sessions -- same-place ones adoptable, others one read-only line
-    /// each. Never role-picked, never lease-gated: liveness is not inferred from leases.
+    /// The new session's view (#41): the project's open sleep items, plus the un-slept
+    /// sessions -- same-place ones adoptable, others one read-only line
+    /// each. Liveness is not inferred.
     Adoption {
         adoption: ProjectAdoption,
         probes: BTreeMap<usize, ProbeResult>,
@@ -3282,7 +2949,6 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
         let mut event = handoff_store::build_sleep_event_with(
             &marker.event_id,
             &marker.ended_at_ns.to_string(),
-            &marker.role,
             &marker.session,
             items,
             marker.harness.clone(),
@@ -3309,38 +2975,12 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
     (stmts, sent)
 }
 
-fn read_only_step(cast: &Cast, role: Option<&str>, session: &str) -> LeaseStep {
-    let Some(role) = role else {
-        return LeaseStep::Nothing;
-    };
-    match cast.leases.get(role) {
-        Some(lease) if lease.session == session && lease.state != LeaseState::Released => {
-            LeaseStep::ReadOnlyHeld(lease.state)
-        }
-        Some(lease) if lease.state == LeaseState::Live => LeaseStep::Held {
-            role: role.to_string(),
-            holder: lease.session.clone(),
-            host: lease.host.clone(),
-            last_seen: lease.last_seen.clone(),
-        },
-        Some(lease) if lease.state == LeaseState::Stale => LeaseStep::Idle {
-            role: role.to_string(),
-            holder: lease.session.clone(),
-            host: lease.host.clone(),
-            last_seen: lease.last_seen.clone(),
-        },
-        _ => LeaseStep::NotClaimed("read-only"),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn wake(
     ledger: &Ledger,
     root: &Path,
     session: &str,
     source: Source,
-    model: Option<&str>,
-    explicit: Option<&str>,
     harness: Option<&str>,
     read_only: bool,
     trust: &Trust,
@@ -3361,18 +3001,16 @@ fn wake(
     // #30: the bare-directory project auto-read (`None` on every normal run, whose brief
     // stays byte-identical): shown as the `project:` head line and `resolved_project`.
     resolved_project: Option<&crate::project_candidates::ResolvedProject>,
-    // Set as soon as the presence read is decoded, so a caller whose wake then fails can still
-    // say what it read.
-    seen: &mut Option<crate::afk::PresenceRead>,
 ) -> Result<CliWake, LedgerError> {
     // Process-start estimate for the related-memory budget when the caller carries no
     // watchdog (the `run_with*` seams): the search then has the whole wake deadline left.
     let entered = Instant::now();
     let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
-    let identity = Identity::new(Some(session), model, None)?;
-    // The trimmed identity session is the canonical one every lookup below uses
+    let host = crate::measure::host_name();
+    let session = normalized_session(session)?;
+    // The trimmed session is the canonical one every lookup below uses
     // (the local seed file and the db seed event included), never the raw argument.
-    let session = identity.session.as_str();
+    let session = session.as_str();
     // The zonein side reads (§6, #32 §3): `Live` starts the scan thread here -- after the
     // project and identity, before the main network read -- only on compact under the
     // zonein gate, and the board thread for **every** source and harness, so both reads
@@ -3422,13 +3060,12 @@ fn wake(
     };
     let resends = resend_stmts.len();
     // The presence read rides in the same pipeline (§3): its own statement, its own result.
-    // A missing table among the three required reads provisions once and retries, exactly as
+    // A missing table among the two required reads provisions once and retries, exactly as
     // `pipeline_provisioned` did; the presence read alone never provisions -- an SQL error
     // there drops that read alone and the brief still prints.
-    let mut stmts = Vec::with_capacity(resends + 4);
+    let mut stmts = Vec::with_capacity(resends + 3);
     stmts.extend(resend_stmts);
     stmts.extend([
-        role_store::read_stmt(&project),
         handoff_store::read_stmt(&project),
         wake_check_store::read_stmt(&project),
         crate::afk_store::read_stmt(),
@@ -3444,7 +3081,7 @@ fn wake(
     if results
         .iter()
         .skip(resends)
-        .take(3)
+        .take(2)
         .any(|r| r.as_ref().is_err_and(crate::memory_store::missing_table))
     {
         ledger
@@ -3491,23 +3128,18 @@ fn wake(
         }
     }
     let reads = &results[resends..];
-    let mut required = Vec::with_capacity(3);
-    for result in reads.iter().take(3) {
+    let mut required = Vec::with_capacity(2);
+    for result in reads.iter().take(2) {
         match result {
             Ok(stmt) => required.push(stmt),
             Err(error) => return Err(LedgerError::Remote(error.kind)),
         }
     }
-    let role_events = role_store::parse_rows(&required[0].rows)?;
-    // #36 r2: the component ids of the very cast this brief decides from, out of the same
-    // statement and trip — the claim or renew below refuses when its own read sees different
-    // members, so the write can never land on a component this brief never saw.
-    let role_ids = role_store::parse_ids(&required[0].rows)?;
-    let handoff_events = handoff_store::parse_rows(&required[1].rows)?;
-    let check_events = wake_check_store::parse_rows(&required[2].rows)?;
+    let handoff_events = handoff_store::parse_rows(&required[0].rows)?;
+    let check_events = wake_check_store::parse_rows(&required[1].rows)?;
 
     let now = crate::remind_store::now_ns()?;
-    let afk = match &reads[3] {
+    let afk = match &reads[2] {
         Ok(stmt) => crate::afk::PresenceRead::from_rows(&stmt.rows, now),
         Err(error) if error.kind == ErrorKind::Sql => crate::afk::PresenceRead::Dropped,
         Err(error) => crate::afk::PresenceRead::Unknown(error.kind.as_str()),
@@ -3517,99 +3149,13 @@ fn wake(
     if let Some(base) = &seed_base {
         afk.persist(base, as_of_ns);
     }
-    *seen = Some(afk.clone());
 
-    let cast = role::fold(role_events, now);
     let handoffs = handoff::fold(handoff_events, now);
     let checks_folded = wake_check::fold(check_events);
-    let resolution = role::resolve_role(&cast, &identity.host, session, explicit);
 
-    let held_roles = cast.held_by(session);
-    // A session that holds a lease, live or stale, renews it and speaks about the role it holds,
-    // whatever the source and the resolution say: its role may have been unassigned, or every
-    // placement may be held by others, and it is still the holder. An explicit role for a different post is a claim, not a renewal.
-    let held_role: Option<String> = match &resolution {
-        Resolution::Held { role } => Some(role.clone()),
-        _ => held_roles.iter().map(|l| l.role.clone()).min(),
-    };
-    let continuing = held_role
-        .as_ref()
-        .filter(|held| explicit.is_none_or(|e| e == held.as_str()))
-        .cloned();
-    let (role, how) = match (&continuing, &resolution) {
-        (_, Resolution::Explicit { role }) => (Some(role.clone()), "explicit"),
-        (Some(held), _) => (Some(held.clone()), "held"),
-        (None, Resolution::Held { role }) => (Some(role.clone()), "held"),
-        (None, Resolution::Assigned { role }) => (Some(role.clone()), "assigned"),
-        (None, _) => (None, "unknown"),
-    };
-
-    // Only a lease this session already holds is renewed. Nothing is claimed by itself: an
-    // explicit role (`cort wake --role R --claim`) is the one claim here. A hand-run `cort wake`
-    // (`read_only`) writes neither.
-    let step = if read_only {
-        read_only_step(&cast, role.as_deref(), session)
-    } else {
-        match (&role, &continuing) {
-            (None, _) => LeaseStep::Nothing,
-            (Some(_), Some(_)) => {
-                match role_store::renew_with_ids(root, &identity, None, ledger, Some(&role_ids)) {
-                    Ok(outcome) if outcome["outcome"] == "renewed" => LeaseStep::Renewed,
-                    Ok(_) => LeaseStep::Nothing,
-                    // #36: the component changed under the renew; nothing was written and a
-                    // re-run settles it. One lease line -- never a renewed lease, and never a
-                    // broken brief.
-                    Err(LedgerError::Refused {
-                        code: "reference_moved",
-                        ..
-                    }) => LeaseStep::Refused("reference_moved".into()),
-                    Err(error) => return Err(error),
-                }
-            }
-            (Some(role), None) if how == "explicit" => {
-                claim_step(ledger, root, &identity, role, &cast, &role_ids)?
-            }
-            (Some(_), None) => LeaseStep::Nothing,
-        }
-    };
-
-    // After a write the cast is read again, so the drift and coordinator lines describe what the
-    // database holds now. A failed re-read keeps the earlier cast: the write already landed.
-    let cast = match step {
-        LeaseStep::Claimed | LeaseStep::Takeover { .. } | LeaseStep::Renewed => {
-            match role_store::read_events_with(ledger, &project) {
-                Ok(events) => role::fold(events, crate::remind_store::now_ns().unwrap_or(now)),
-                Err(_) => cast,
-            }
-        }
-        _ => cast,
-    };
-
-    // #36 r2: a claim or renew refused because the component moved leaves this brief's cast
-    // stale. The role is unknown for this brief -- its line, the usage row's resolution, and
-    // the handoffs and checks picked by role -- and the lease line says to run `cort wake` again.
-    let link_moved = matches!(step, LeaseStep::Refused(ref code) if code == "reference_moved");
-    let how = if link_moved { "unknown" } else { how };
-    let role = if link_moved { None } else { role };
-
-    // The coordinator lease as this hook just saw it, left locally as evidence of
-    // this session's project (#28). A hand-run read-only wake writes nothing, and a
-    // moved component says nothing about the lease, so the marker stays as the last wake left it.
-    let coordinates = cast
-        .leases
-        .get(COORDINATOR)
-        .is_some_and(|l| l.session == session && l.state != LeaseState::Released)
-        || (role.as_deref() == Some(COORDINATOR)
-            && matches!(step, LeaseStep::Claimed | LeaseStep::Takeover { .. }));
-    if let Some(base) = seed_base.as_ref().filter(|_| !read_only && !link_moved) {
-        crate::afk_local::record_coordinator(base, &project, session, coordinates);
-    }
-
-    // #41: the new session's adoption view is built for the whole project, not a role --
-    // every open item the project's sleeps left open, whatever their role, plus the
-    // un-slept sessions (same place adoptable, others one line). The lease the resolved
-    // role carries decides nothing here (liveness is never inferred from leases); the
-    // takeover line below still names it when the resolved role is held elsewhere.
+    // #41: the new session's adoption view is built for the whole project --
+    // every open item the project's sleeps left open, plus the
+    // un-slept sessions (same place adoptable, others one line).
     let make_adoption = || {
         let none = handoff::Place::default();
         let adoption = handoff::project_adoption(&handoffs, session, place.unwrap_or(&none), now);
@@ -3645,11 +3191,10 @@ fn wake(
     let own_seed = if source.continues() {
         let local = seed_base
             .as_ref()
-            .and_then(|base| crate::seed_store::read_seed(base, &identity.session));
+            .and_then(|base| crate::seed_store::read_seed(base, session));
         // The database note the field-wise resolution falls back to (#21 §2.2); the fallback
         // arm below carries the same note off its own current-seed read.
-        let db_note =
-            handoff::current_seed(&handoffs, &identity.session).and_then(|seed| seed.note);
+        let db_note = handoff::current_seed(&handoffs, session).and_then(|seed| seed.note);
         match local {
             Some((seed, _bytes)) => {
                 let note = crate::snap_seed::resolve_note(Some(&seed), db_note.as_ref());
@@ -3660,7 +3205,7 @@ fn wake(
                     note,
                 })
             }
-            None => handoff::current_seed(&handoffs, &identity.session).map(|seed| OwnSeed {
+            None => handoff::current_seed(&handoffs, session).map(|seed| OwnSeed {
                 zoned_out_at_ns: None,
                 items: seed
                     .items
@@ -3684,8 +3229,8 @@ fn wake(
         None => provided_scan.take().unwrap_or_default(),
     };
 
-    // Targeted recall runs after the main read (and the lease step its adoption view depends
-    // on) and before the probes (§5); the probe budget is then recomputed exactly as before.
+    // Targeted recall runs after the main read and before the probes (§5); the probe budget
+    // is then recomputed exactly as before.
     // `cort zonein` prints only the note and seeded sections, so neither recall nor probes run.
     let related = if zonein_only {
         None
@@ -3718,15 +3263,10 @@ fn wake(
         None => probe_total,
     };
     let probe_started = Instant::now();
-    let applicable_checks: Vec<&Check> = checks_folded
-        .checks
-        .iter()
-        .filter(|c| {
-            c.role
-                .as_ref()
-                .is_none_or(|check_role| role.as_deref() == Some(check_role.as_str()))
-        })
-        .collect();
+    // A check filed for a role is not widened to every session: no session has a role, so the
+    // brief only counts it and names the command that runs it.
+    let (role_checks, applicable_checks): (Vec<&Check>, Vec<&Check>) =
+        checks_folded.checks.iter().partition(|c| c.role.is_some());
     let check_specs: Vec<ProbeSpec> = applicable_checks
         .iter()
         .map(|c| ProbeSpec {
@@ -3863,18 +3403,12 @@ fn wake(
     }
     let view = View {
         session,
-        host: &identity.host,
-        role: role.as_deref(),
-        how,
-        resolution: &resolution,
-        step: &step,
-        cast: &cast,
-        now,
+        host: &host,
         handoff: &handoff_view,
         checks: &applicable_checks,
         check_results: &check_results,
+        role_checks: role_checks.len(),
         trust_invalid,
-        read_only,
         source,
         own_seed: own_seed.as_ref(),
         related: related.as_ref(),
@@ -3939,8 +3473,6 @@ fn wake(
     let result = WakeResult {
         outcome: "injected",
         text: Some(brief),
-        resolution: Some(how),
-        lease: Some(step.tag()),
         probes,
         source: Some(source.as_str()),
         seeded_lines,
@@ -4199,34 +3731,23 @@ fn run_related(
 /// says `unavailable` rather than no line: the seed recorded a path, and the reader should
 /// see that no regular file backs it instead of wondering whether one was looked for.
 /// #19's seeded section lines (full and degraded), the one rendering shared by the brief's
-/// seeded section and the zonein view's no-stamp branch (§4). Empty items yield only the
-/// `snap: none` line when `show_snap_none`; a background item from the local file gets its
+/// seeded section and the zonein view's no-stamp branch (§4). Empty items yield no lines; a
+/// background item from the local file gets its
 /// `output:` line; the hook's brief caps at [`MAX_SEEDED_LINES`] unless `uncapped`.
 pub(crate) fn seeded_items_lines(
     items: &[crate::snap_seed::SeedItem],
     from_local: bool,
-    continuing_no_role: bool,
-    show_snap_none: bool,
     uncapped: bool,
 ) -> (Vec<String>, Vec<String>) {
     if items.is_empty() {
-        let lines: Vec<String> = if show_snap_none {
-            vec![crate::zonein::SNAP_NONE_LINE.to_string()]
-        } else {
-            Vec::new()
-        };
-        return (lines.clone(), lines);
+        return (Vec::new(), Vec::new());
     }
     let cap = if uncapped {
         usize::MAX
     } else {
         MAX_SEEDED_LINES
     };
-    let mut full = vec![if continuing_no_role {
-        "continuing (no role)".to_string()
-    } else {
-        "seeded:".to_string()
-    }];
+    let mut full = vec!["seeded:".to_string()];
     for item in items.iter().take(cap) {
         full.push(format!("- {}", clean(&item.text)));
         if from_local && item.kind == crate::snap_seed::ItemKind::Background {
@@ -4242,14 +3763,10 @@ pub(crate) fn seeded_items_lines(
             items.len()
         ));
     }
-    let mut degraded = Vec::new();
-    if continuing_no_role {
-        degraded.push("continuing (no role)".to_string());
-    }
-    degraded.push(format!(
+    let degraded = vec![format!(
         "seeded: {} items; run cort handoff list",
         items.len()
-    ));
+    )];
     (full, degraded)
 }
 
@@ -4275,68 +3792,15 @@ fn output_meta(path: &str) -> Option<(u64, String)> {
     Some((meta.len(), hhmm))
 }
 
-fn claim_step(
-    ledger: &Ledger,
-    root: &Path,
-    identity: &Identity,
-    role: &str,
-    before: &Cast,
-    component: &[String],
-) -> Result<LeaseStep, LedgerError> {
-    match role_store::claim_with_ids(root, role, identity, None, None, ledger, Some(component)) {
-        Ok(_) => {
-            let previous = before
-                .leases
-                .get(role)
-                .filter(|l| l.session != identity.session);
-            Ok(match previous {
-                Some(lease)
-                    if lease.state == LeaseState::Stale
-                        || (lease.state == LeaseState::Released && lease.ended_with_sleep) =>
-                {
-                    LeaseStep::Takeover {
-                        from: lease.session.clone(),
-                        host: lease.host.clone(),
-                        last_seen: lease.last_seen.clone(),
-                        slept: lease.ended_with_sleep,
-                    }
-                }
-                _ => LeaseStep::Claimed,
-            })
-        }
-        Err(LedgerError::Refused {
-            code: "role_held",
-            detail,
-            ..
-        }) => {
-            let text = |key: &str| detail.get(key).and_then(Value::as_str).map(str::to_string);
-            Ok(LeaseStep::Held {
-                role: role.to_string(),
-                holder: text("holder").unwrap_or_default(),
-                host: text("holder_host"),
-                last_seen: text("last_seen").unwrap_or_default(),
-            })
-        }
-        Err(LedgerError::Refused { code, .. }) => Ok(LeaseStep::Refused(code.to_string())),
-        Err(error) => Err(error),
-    }
-}
-
 struct View<'a> {
     session: &'a str,
     host: &'a str,
-    role: Option<&'a str>,
-    how: &'static str,
-    resolution: &'a Resolution,
-    step: &'a LeaseStep,
-    cast: &'a Cast,
-    now: i128,
     handoff: &'a HandoffView,
     checks: &'a [&'a Check],
     check_results: &'a [ProbeResult],
+    /// Checks filed for a role: counted, never run here.
+    role_checks: usize,
     trust_invalid: Option<&'a str>,
-    /// A hand-run `cort wake` (not a hook): the lease was not tried, only read.
-    read_only: bool,
     /// Where the hook was called from: the seeded and related sections only exist on the
     /// paths each source allows.
     source: Source,
@@ -4381,40 +3845,6 @@ fn probe_outcome_str(outcome: ProbeOutcome) -> &'static str {
 }
 
 fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Value {
-    let definition = view.role.and_then(|r| view.cast.definitions.get(r));
-    let role_json = match (view.role, view.resolution) {
-        (Some(role), _) => json!({
-            "name": role,
-            "resolution": view.how,
-            "card": definition,
-        }),
-        (None, Resolution::Unknown { assigned, holders }) => json!({
-            "name": Value::Null,
-            "resolution": view.how,
-            "assigned": assigned,
-            "holders": holders,
-        }),
-        (None, _) => json!({
-            "name": Value::Null,
-            "resolution": view.how,
-        }),
-    };
-    let lease_sec = lease_section(view, definition);
-    let drift: Vec<String> = view
-        .role
-        .and_then(|r| view.cast.leases.get(r))
-        .filter(|l| l.session == view.session)
-        .map(|l| l.drift.clone())
-        .unwrap_or_default();
-    let coordinator = if held_role(view) != Some(COORDINATOR) {
-        Some(match view.cast.leases.get(COORDINATOR).map(|l| l.state) {
-            Some(LeaseState::Live) => "live",
-            Some(LeaseState::Stale) => "stale",
-            _ => "none",
-        })
-    } else {
-        None
-    };
     let handoff_json = match view.handoff {
         HandoffView::None => json!({"mode": "none", "items": []}),
         HandoffView::Continuation { snap, probes } => {
@@ -4508,14 +3938,6 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "host": view.host,
         "source": source.as_str(),
         "read_only": read_only,
-        "role": role_json,
-        "lease": {
-            "step": view.step.tag(),
-            "held_by_this_session": view.step.held_by_this_session(),
-            "lines": lease_sec.full,
-            "drift": drift,
-            "coordinator": coordinator,
-        },
         "handoff": handoff_json,
         "checks": checks_json,
         "brief": brief,
@@ -4603,15 +4025,6 @@ pub(crate) fn clean(text: &str) -> String {
         .collect()
 }
 
-/// The command that takes a role's lease over: `--role` alone only reads.
-fn takeover_command(role: &str, session: &str) -> String {
-    format!(
-        "cort wake {} --claim {}",
-        flag_arg("--role", role, "<role>"),
-        flag_arg("--session", session, "<this session's id>")
-    )
-}
-
 /// `--flag value` for display. A value `clean` would alter (a control or line-separator character)
 /// cannot be printed as itself, so the placeholder stands in; a value starting with `-` is joined
 /// as `--flag=value` so clap does not read it as an option.
@@ -4646,16 +4059,6 @@ fn local_time(ns: &str) -> String {
     ns.parse::<i128>()
         .map(crate::remind_snapshot::local_stamp)
         .unwrap_or_else(|_| "unknown time".to_string())
-}
-
-fn minutes_ago(now: i128, ns: &str) -> String {
-    match ns.parse::<i128>() {
-        Ok(then) => format!(
-            "{} min ago",
-            now.saturating_sub(then).max(0) / 60_000_000_000
-        ),
-        Err(_) => "an unknown time ago".to_string(),
-    }
 }
 
 /// A brief section: the lines it prints when there is room, and the shorter ones when there is
@@ -4715,7 +4118,7 @@ fn assemble(head: Vec<String>, sections: Vec<Section>, tail: Vec<String>) -> Str
         out = vec![
             HEADER.to_string(),
             session_line,
-            "wake: the brief did not fit; run cort role who".to_string(),
+            "wake: the brief did not fit; run cort handoff list".to_string(),
             POINTER.to_string(),
         ];
         out.splice(0..0, presence);
@@ -4750,10 +4153,7 @@ fn render(view: &View) -> String {
             clean(&resolved.basis)
         ));
     }
-    let definition = view.role.and_then(|r| view.cast.definitions.get(r));
     let mut sections = vec![
-        role_section(view, definition),
-        lease_section(view, definition),
         note_section(view),
         handoff_section(view),
         seeded_section(view),
@@ -4766,7 +4166,7 @@ fn render(view: &View) -> String {
     assemble(head, sections, vec![POINTER.to_string()])
 }
 
-/// The `note` section (§4), between `lease` and `handoff`: on compact and resume under the
+/// The `note` section (§4), before `handoff`: on compact and resume under the
 /// zonein gate, never on startup/clear. With no note, compact says so plainly and resume
 /// prints nothing; `cort zonein` with no seed at all reads `note: none` (§6).
 fn note_section(view: &View) -> Section {
@@ -4877,9 +4277,8 @@ fn handoff_section(view: &View) -> Section {
             Section { full, degraded }
         }
         HandoffView::Adoption { adoption, probes } => {
-            // #41: the new session's handoff section -- the project's open sleep items,
-            // whatever their role, plus the un-slept sessions; never a role's lease
-            // (liveness is not inferred from leases).
+            // #41: the new session's handoff section -- the project's open sleep items, plus
+            // the un-slept sessions (liveness is not inferred).
             if adoption.is_empty() {
                 return Section::fixed(Vec::new());
             }
@@ -5013,32 +4412,14 @@ fn handoff_section(view: &View) -> Section {
 
 /// This continuing session's seeded items (§3.1, §4): at most [`MAX_SEEDED_LINES`] item
 /// lines, then a count plus `cort handoff list`. A background item read from the local file
-/// on this machine and this session gets its `output:` line from the file's metadata. A
-/// role-less session after compact or resume opens with `continuing (no role)`. With
-/// neither snap items nor a seed of its own, a role this session holds gets the §2
-/// `snap: none` line (§13.5: compact/resume only) -- other sessions' adoptable items
-/// offered in the handoff section do not suppress it.
+/// on this machine and this session gets its `output:` line from the file's metadata.
 ///
 /// On compact under the zonein gate the section is the zonein view instead (#21 §4): with a
 /// stamp, each item in its liveness state plus the board part; without one, these #19 lines
 /// with the `during compact: unknown` tail. Resume and a non-claude-code harness keep #19's
-/// lines (resume still gets the note section). `snap: none` never prints when a note exists
-/// under the gate, nor in the stamped zonein view; it still prints on a compact without a
-/// stamp and without a note, and on resume.
-/// The role this session holds a lease on; a role merely assigned to this host is not held.
-fn held_role<'a>(view: &View<'a>) -> Option<&'a str> {
-    view.role.filter(|role| {
-        view.cast
-            .leases
-            .get(*role)
-            .is_some_and(|l| l.session == view.session && l.state != LeaseState::Released)
-    })
-}
-
+/// lines (resume still gets the note section).
 fn seeded_section(view: &View) -> Section {
     let gate = zonein_gate(view.source, view.harness);
-    let note_shown =
-        gate && crate::zonein::has_note(view.own_seed.and_then(|seed| seed.note.as_ref()));
     // `cort zonein` with no seed anywhere (§6): the board part still prints, under a
     // no-seed line that says why a missing seed is not lost data. Manual verb only
     // (`zonein_cmd`); the hook brief's no-seed forms above are unchanged.
@@ -5047,15 +4428,7 @@ fn seeded_section(view: &View) -> Section {
         full.extend(crate::zonein::board_lines(view.board, false));
         return Section::fixed(full);
     }
-    let own_snap_empty = match view.handoff {
-        HandoffView::Continuation { snap, .. } => snap.items.is_empty(),
-        HandoffView::Adoption { .. } | HandoffView::None => true,
-    };
     if gate && view.source == Source::Compact {
-        let show_snap_none = held_role(view).is_some()
-            && own_snap_empty
-            && view.own_seed.is_none_or(|seed| seed.items.is_empty())
-            && !note_shown;
         let (full, degraded) = crate::zonein::seeded_section_lines(&crate::zonein::SeededRender {
             items: view.own_seed.map_or(&[][..], |seed| seed.items.as_slice()),
             from_local: view.own_seed.is_some_and(|seed| seed.from_local),
@@ -5064,32 +4437,15 @@ fn seeded_section(view: &View) -> Section {
             states: view.item_states,
             board: view.board,
             session: view.session,
-            continuing_no_role: held_role(view).is_none(),
-            show_snap_none,
             uncapped: view.zonein_cmd,
         });
         return Section { full, degraded };
     }
     let own = view.own_seed.filter(|seed| !seed.items.is_empty());
     let Some(seed) = own else {
-        // Only this session's own snap counts here: an adoption view is other
-        // sessions' (or a slept earlier epoch's) items, never this session's snap.
-        let show_snap_none = view.source.continues()
-            && held_role(view).is_some()
-            && own_snap_empty
-            && view.own_seed.is_none_or(|seed| seed.items.is_empty())
-            && !note_shown;
-        let (full, _) = seeded_items_lines(&[], false, false, show_snap_none, false);
-        return Section::fixed(full);
+        return Section::fixed(Vec::new());
     };
-    let continuing_no_role = view.source.continues() && held_role(view).is_none();
-    let (full, degraded) = seeded_items_lines(
-        &seed.items,
-        seed.from_local,
-        continuing_no_role,
-        false,
-        false,
-    );
+    let (full, degraded) = seeded_items_lines(&seed.items, seed.from_local, false);
     Section { full, degraded }
 }
 
@@ -5107,8 +4463,14 @@ fn related_section(view: &View) -> Section {
 }
 
 fn checks_section(view: &View) -> Section {
+    let filed_for_role = (view.role_checks > 0).then(|| {
+        format!(
+            "checks: {} filed for a role (not run); run cort wake run-checks --role <role>",
+            view.role_checks
+        )
+    });
     if view.check_results.is_empty() {
-        return Section::fixed(Vec::new());
+        return Section::fixed(filed_for_role.into_iter().collect());
     }
     let mut full = Vec::new();
     if let Some(msg) = view.trust_invalid {
@@ -5161,6 +4523,7 @@ fn checks_section(view: &View) -> Section {
             "checks: {untrusted} untrusted (not run); run cort wake check list · cort wake trust <sha8>"
         ));
     }
+    full.extend(filed_for_role.clone());
     let mut parts = Vec::new();
     for (n, label) in [
         (counts.ok, "ok"),
@@ -5174,312 +4537,13 @@ fn checks_section(view: &View) -> Section {
             parts.push(format!("{n} {label}"));
         }
     }
-    let degraded = vec![format!(
+    let mut degraded = vec![format!(
         "checks: {} ({}); run cort wake",
         counts.total(),
         parts.join(", ")
     )];
+    degraded.extend(filed_for_role);
     Section { full, degraded }
-}
-
-fn role_section(view: &View, definition: Option<&Definition>) -> Section {
-    match (view.role, view.resolution) {
-        (Some(role), _) => {
-            // #19 §13.3: a card an agent proposed says so beside the role line.
-            let role_line = if view.cast.proposed_definitions.contains(role) {
-                format!("role: {} ({}) (agent proposal)", clean(role), view.how)
-            } else {
-                format!("role: {} ({})", clean(role), view.how)
-            };
-            // #19 §13.5: a role this session holds (a claim that stands unplaced, §13.2) with
-            // no placement on this host gets its own line — the `role:` line itself stays as
-            // it was. A role merely resolved or named, which this session does not hold, says
-            // nothing about placement.
-            let placement_line = (view
-                .cast
-                .leases
-                .get(role)
-                .is_some_and(|l| l.session == view.session && l.state != LeaseState::Released)
-                && !view
-                    .cast
-                    .placements
-                    .iter()
-                    .any(|p| p.role == role && p.host == view.host))
-            .then(|| "placement: not placed here".to_string());
-            let Some(card) = definition else {
-                let mut full = vec![role_line.clone()];
-                full.extend(placement_line);
-                full.push(format!(
-                    "card: not defined; run cort role define {}",
-                    clean(role)
-                ));
-                return Section::fixed(full);
-            };
-            let mut fields: Vec<String> = Vec::new();
-            for (label, value) in [
-                ("duties", &card.duties),
-                ("keeps", &card.keeps),
-                ("may", &card.may),
-                ("must not", &card.must_not),
-                ("answers to", &card.answers_to),
-            ] {
-                if let Some(value) = value {
-                    fields.push(format!("{label}: {}", clean(value)));
-                }
-            }
-            // The coordinator's own absence text has no reader; for every other role it is
-            // shown beside the coordinator state, where it applies.
-            if role == COORDINATOR {
-                if let Some(value) = &card.if_coordinator_absent {
-                    fields.push(format!("if coordinator absent: {}", clean(value)));
-                }
-            }
-            let mut degraded = vec![role_line.clone()];
-            degraded.extend(placement_line.clone());
-            degraded.push(format!(
-                "card: {} fields set; run cort role show {}",
-                fields.len(),
-                clean(role)
-            ));
-            let mut full = vec![role_line];
-            full.extend(placement_line);
-            full.extend(fields);
-            Section { full, degraded }
-        }
-        (None, Resolution::Unknown { assigned, holders }) => {
-            // The roles assigned here and their holders. The brief proposes none.
-            let mut full = vec!["role: unknown".to_string()];
-            let holder_line = |name: &str| match holders.iter().find(|l| l.role == name) {
-                Some(lease) => format!(
-                    "- {}: held by {} on {}, last seen {}, {}",
-                    clean(name),
-                    session8(&lease.session),
-                    clean(lease.host.as_deref().unwrap_or("-")),
-                    local_time(&lease.last_seen),
-                    lease.state.as_str()
-                ),
-                None => format!("- {}: free", clean(name)),
-            };
-            let degraded = if assigned.is_empty() {
-                full.push("no role is assigned to this host".to_string());
-                full.clone()
-            } else {
-                full.push("roles assigned to this host:".to_string());
-                for name in assigned {
-                    full.push(holder_line(name));
-                }
-                vec![
-                    "role: unknown".to_string(),
-                    format!(
-                        "{} roles assigned to this host ({} held); run cort role who",
-                        assigned.len(),
-                        holders.len()
-                    ),
-                ]
-            };
-            Section { full, degraded }
-        }
-        (None, _) => Section::fixed(vec!["role: unknown".to_string()]),
-    }
-}
-
-fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
-    let mut always: Vec<String> = Vec::new();
-    match view.step {
-        LeaseStep::Claimed => always.push("lease: claimed (held by this session)".to_string()),
-        LeaseStep::Renewed => always.push("lease: renewed (held by this session)".to_string()),
-        LeaseStep::Takeover {
-            from,
-            host,
-            last_seen,
-            slept,
-        } => always.push(format!(
-            "lease: takeover from {} on {}, last seen {}, {}; now held by this session",
-            session8(from),
-            clean(host.as_deref().unwrap_or("-")),
-            local_time(last_seen),
-            if *slept {
-                "ended with sleep"
-            } else {
-                "ended without sleep — run every probe"
-            }
-        )),
-        LeaseStep::Held {
-            role,
-            holder,
-            host,
-            last_seen,
-        } => always.push(format!(
-            "lease: {}{} held by {} on {}, last seen {}; not held by this session",
-            if view.read_only {
-                "not claimed (read-only): "
-            } else {
-                "refused: "
-            },
-            clean(role),
-            session8(holder),
-            clean(host.as_deref().unwrap_or("-")),
-            minutes_ago(view.now, last_seen)
-        )),
-        LeaseStep::Refused(code) => {
-            // #36 r2: the one refusal whose recovery is the same brief again — the role line
-            // above already says unknown.
-            always.push(if code == "reference_moved" {
-                "lease: refused (reference_moved; the project link changed; run `cort wake` again)"
-                    .to_string()
-            } else {
-                format!("lease: refused ({})", clean(code))
-            });
-        }
-        LeaseStep::NotClaimed(why) => always.push(format!("lease: not claimed ({})", clean(why))),
-        LeaseStep::ReadOnlyHeld(state) => {
-            always.push(format!("lease: held by this session ({})", state.as_str()))
-        }
-        LeaseStep::Idle {
-            role,
-            holder,
-            host,
-            last_seen,
-        } => always.push(format!(
-            "lease: {} holder {} on {} idle since {}; not held by this session{}",
-            clean(role),
-            session8(holder),
-            clean(host.as_deref().unwrap_or("-")),
-            local_time(last_seen),
-            format_args!(
-                "; take over with {} only on explicit human authorization",
-                takeover_command(role, view.session)
-            )
-        )),
-        LeaseStep::Nothing if view.role.is_some() => {
-            always.push("lease: none held by this session".to_string())
-        }
-        LeaseStep::Nothing => {}
-    }
-    // Drift: only a lease this session holds, against the profile the role names.
-    if let Some(lease) = view
-        .role
-        .and_then(|r| view.cast.leases.get(r))
-        .filter(|l| l.session == view.session && !l.drift.is_empty())
-    {
-        always.push(format!(
-            "drift: {} differs from the role profile; run cort role who",
-            lease.drift.join(",")
-        ));
-    }
-    // The coordinator's state, for anyone who is not the coordinator.
-    let mut extra: Vec<String> = Vec::new();
-    let mut pointer: Vec<String> = Vec::new();
-    if held_role(view) != Some(COORDINATOR) {
-        let state = match view.cast.leases.get(COORDINATOR).map(|l: &Lease| l.state) {
-            Some(LeaseState::Live) => "live",
-            Some(LeaseState::Stale) => "stale",
-            _ => "none",
-        };
-        always.push(format!("coordinator: {state}"));
-        // The coordinator's own card already shows it.
-        if state != "live" && view.role != Some(COORDINATOR) {
-            if let Some(text) = definition.and_then(|d| d.if_coordinator_absent.as_deref()) {
-                extra.push(format!("if coordinator absent: {}", clean(text)));
-                pointer.push(format!(
-                    "if coordinator absent: run cort role show {}",
-                    clean(view.role.unwrap_or(""))
-                ));
-            }
-        }
-    }
-    let mut full = always.clone();
-    full.extend(extra);
-    always.extend(pointer);
-    Section {
-        full,
-        degraded: always,
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Lease renewal kick (PreToolUse)
-// ---------------------------------------------------------------------------------------------
-
-/// Minutes between renewals per session: §4's throttle.
-pub const RENEW_INTERVAL_MS: i64 = 5 * 60 * 1000;
-
-pub trait RenewSpawner {
-    fn spawn(&mut self, session: &str, root: &Path, model: Option<&str>) -> std::io::Result<()>;
-}
-
-/// Spawns `cort role renew --background --session <id> --root <cwd> [--model <m>]` detached.
-pub struct DetachedRenewSpawner;
-
-impl RenewSpawner for DetachedRenewSpawner {
-    fn spawn(&mut self, session: &str, root: &Path, model: Option<&str>) -> std::io::Result<()> {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
-        command
-            .args([
-                "role",
-                "renew",
-                "--background",
-                "--session",
-                session,
-                "--root",
-            ])
-            .arg(root);
-        if let Some(model) = model.filter(|m| !m.is_empty()) {
-            command.args(["--model", model]);
-        }
-        crate::heal::spawn_detached(command)
-    }
-}
-
-/// The marker file for a session: `<dir>/<sha256(session)[..16]>`. A hash, so a session id never
-/// becomes a path component.
-fn marker_path(dir: &Path, session: &str) -> std::path::PathBuf {
-    dir.join(&crate::memory::hash(session.as_bytes())[..16])
-}
-
-/// Admit one renewal per session per [`RENEW_INTERVAL_MS`]. `dir` is the marker directory
-/// (`<memory data dir>/wake-renew`), `now_ms` the clock; both are parameters so a test can prove
-/// the throttle without waiting. Returns the tag recorded on the fire's usage row. Never waits,
-/// never prints, never fails the hook.
-pub fn renew_kick_at(
-    dir: &Path,
-    session: &str,
-    root: &Path,
-    model: Option<&str>,
-    now_ms: i64,
-    spawner: &mut dyn RenewSpawner,
-) -> &'static str {
-    let marker = marker_path(dir, session);
-    let previous = std::fs::read_to_string(&marker)
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok());
-    if previous.is_some_and(|last| now_ms >= last && now_ms - last < RENEW_INTERVAL_MS) {
-        return "not_due";
-    }
-    // Touch before spawning, so two hooks racing on one session spawn at most about one child.
-    if crate::data_dir::write_atomic(&marker, &now_ms.to_string()).is_err() {
-        return "stamp_failed";
-    }
-    match spawner.spawn(session, root, model) {
-        Ok(()) => "spawned",
-        Err(_) => "spawn_failed",
-    }
-}
-
-/// [`renew_kick_at`] for the live hook: skipped on a machine with no memory configuration, where
-/// a renew could only fail.
-pub fn renew_kick(session: &str, root: &Path, model: Option<&str>) -> &'static str {
-    if !crate::memory_store::config_path().is_file() {
-        return "not_configured";
-    }
-    renew_kick_at(
-        &crate::data_dir::data_dir().join("wake-renew"),
-        session,
-        root,
-        model,
-        crate::usage::now_ms(),
-        &mut DetachedRenewSpawner,
-    )
 }
 
 #[cfg(test)]
@@ -5517,16 +4581,6 @@ mod tests {
             assert!(HOOK_END_DEADLINE < HOOK_END_WATCHDOG);
             assert!(HOOK_END_WATCHDOG + WAKE_WRITE_GRACE < hook);
         }
-    }
-
-    #[test]
-    fn minutes_ago_saturates_instead_of_overflowing() {
-        assert_eq!(
-            minutes_ago(i128::MAX, "-5"),
-            format!("{} min ago", i128::MAX / 60_000_000_000)
-        );
-        assert_eq!(minutes_ago(5, "10"), "0 min ago");
-        assert_eq!(minutes_ago(5, "x"), "an unknown time ago");
     }
 
     #[test]
@@ -5740,13 +4794,7 @@ mod tests {
 
     #[test]
     fn related_section_degrades_to_empty_and_renders_last() {
-        let cast = Cast::default();
-        let step = LeaseStep::Nothing;
         let handoff = HandoffView::None;
-        let resolution = Resolution::Unknown {
-            assigned: Vec::new(),
-            holders: Vec::new(),
-        };
         let related = Related {
             lines: vec![
                 "related memory (from your in-flight items): if one shapes your work, run cort memory use <its id8>".into(),
@@ -5760,17 +4808,11 @@ mod tests {
         let view = View {
             session: "s",
             host: "h",
-            role: None,
-            how: "unknown",
-            resolution: &resolution,
-            step: &step,
-            cast: &cast,
-            now: 0,
             handoff: &handoff,
             checks: &[],
             check_results: &[],
+            role_checks: 0,
             trust_invalid: None,
-            read_only: false,
             source: Source::Compact,
             own_seed: None,
             related: Some(&related),

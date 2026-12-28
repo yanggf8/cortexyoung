@@ -27,10 +27,6 @@ pub const SCAN_READ_BOUND: Duration = Duration::from_millis(1_500);
 /// partial window's parse finishes before the join gives up.
 pub const SCAN_JOIN_BOUND: Duration = Duration::from_millis(2_500);
 
-/// #19's `snap: none` line, named once: the brief and the zonein renderer suppress it under
-/// the same words (§4).
-pub const SNAP_NONE_LINE: &str = "snap: none for this session yet; run cort snap --item \"<text>\" for work the transcript cannot show";
-
 /// The manual `cort zonein` no-seed line: one bare line used to cover a seed that never
 /// existed, one belonging to another project root, and one already settled (removed) when
 /// the session ended, so it read as lost data. It names the seeds directory it looked
@@ -892,11 +888,6 @@ pub struct SeededRender<'a> {
     pub states: Option<&'a [ItemState]>,
     pub board: &'a BoardView,
     pub session: &'a str,
-    /// The session holds no role: #19's line stays first (§4).
-    pub continuing_no_role: bool,
-    /// Whether the no-stamp form may print `snap: none` (role held, no note; §4) -- the
-    /// caller computes it, since role and note live outside this renderer.
-    pub show_snap_none: bool,
     /// `cort zonein` lists every item; the hook's brief caps at 8 (§4, §12.7).
     pub uncapped: bool,
 }
@@ -926,9 +917,6 @@ pub fn seeded_section_lines(render: &SeededRender) -> (Vec<String>, Vec<String>)
         };
         let states: &[ItemState] = &computed;
         let mut full = Vec::new();
-        if render.continuing_no_role {
-            full.push("continuing (no role)".to_string());
-        }
         if render.items.is_empty() {
             full.push(format!(
                 "zonein (since {}): no open background work at zoneout",
@@ -953,26 +941,17 @@ pub fn seeded_section_lines(render: &SeededRender) -> (Vec<String>, Vec<String>)
         }
         full.extend(board_lines(render.board, true));
         let (finished, running, quiet, open, wakeups) = counts_from_states(states);
-        let mut degraded = Vec::new();
-        if render.continuing_no_role {
-            degraded.push("continuing (no role)".to_string());
-        }
-        degraded.push(format!(
+        let degraded = vec![format!(
             "zonein: finished {finished}, running {running}, quiet {quiet}, open {open}, wake-ups {wakeups}; {}; {}",
             board_segment(render.board, true),
             zonein_command(render.session)
-        ));
+        )];
         (full, degraded)
     } else {
         // No stamp: #19's seeded lines (the one rendering in `wake`, reused here), then the
         // unknown-during-compact line, then the board part (§4).
-        let (mut full, mut degraded) = crate::wake::seeded_items_lines(
-            render.items,
-            render.from_local,
-            render.continuing_no_role,
-            render.show_snap_none,
-            render.uncapped,
-        );
+        let (mut full, mut degraded) =
+            crate::wake::seeded_items_lines(render.items, render.from_local, render.uncapped);
         full.push("during compact: unknown (no zoneout stamp)".to_string());
         degraded.push("during compact: unknown (no zoneout stamp)".to_string());
         full.extend(board_lines(render.board, false));
@@ -2188,10 +2167,10 @@ impl Outcome {
 }
 
 /// Run `cort zonein` (§6, §12.7): the same read `cort wake` does, reduced to the note and
-/// seeded sections, read-only (it never claims, renews or releases a lease and never runs
-/// probes -- `wake`'s zonein-only mode). When the database is absent or the read fails it
-/// prints from the local file alone, then `roles: unavailable (<failure_outcome word>)`,
-/// role unknown, and still exits 0 through its caller. The board runs on degraded paths
+/// seeded sections, read-only (it never runs probes -- `wake`'s zonein-only mode). When the
+/// database is absent or the read fails it
+/// prints from the local file alone, then `database: unavailable (<failure_outcome word>)`,
+/// and still exits 0 through its caller. The board runs on degraded paths
 /// too, under the same identity; a headless run (`CORT_WAKE_CLAIM=0` or an `sdk-*`
 /// entrypoint) reads no board on any path (#32 review).
 pub fn run(input: &Input) -> Result<Outcome, String> {
@@ -2259,9 +2238,8 @@ pub fn run(input: &Input) -> Result<Outcome, String> {
     }
 }
 
-/// The database-absent/failed rendering (§12.7): the local file alone, role unknown (so
-/// neither `continuing (no role)` nor `snap: none` prints), the scan still run against the
-/// stored transcript path when a stamp is present, then the one `roles:` line. The board
+/// The database-absent/failed rendering (§12.7): the local file alone, the scan still run against the
+/// stored transcript path when a stamp is present, then the one `database:` line. The board
 /// uses the same identity as everywhere else (#32 §3); the project id is resolved locally
 /// from the root (`session_project_ids`) whenever that works, so the foreign-project
 /// conflict still applies when only the database is missing. When the project truly is
@@ -2278,13 +2256,13 @@ fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome
     };
     let base = crate::data_dir::data_dir();
     let local = crate::seed_store::read_seed(&base, &session).map(|(seed, _bytes)| seed);
-    let roles_line = format!("roles: unavailable ({word})");
+    let database_line = format!("database: unavailable ({word})");
     match local {
         None => {
             let board = board_of(None);
             let mut lines = vec!["note: none".to_string(), no_seed_line(Some(&base))];
             lines.extend(board_lines(&board, false));
-            lines.push(roles_line);
+            lines.push(database_line);
             Outcome {
                 session,
                 lines,
@@ -2334,13 +2312,11 @@ fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome
                 states: states.as_deref(),
                 board: &board,
                 session: &session,
-                continuing_no_role: false,
-                show_snap_none: false,
                 uncapped: true,
             });
             let mut lines = note_full;
             lines.extend(seeded_full);
-            lines.push(roles_line);
+            lines.push(database_line);
             Outcome {
                 session,
                 lines,
@@ -2365,7 +2341,7 @@ enum SquadAnswer {
 
 /// The squad call (#38, claudecat #47): `claudecat fleet whoami --as ./<tmux session> --json`
 /// -- read-only. Squads, captains, a host's coordinator and the steward are claudecat's to
-/// decide; cort only shows what it answers and keeps no role meaning of its own.
+/// decide; cort only shows what it answers.
 fn squad_command(session: &str) -> Command {
     let mut command = Command::new("claudecat");
     command.args(["fleet", "whoami", "--as", &format!("./{session}"), "--json"]);

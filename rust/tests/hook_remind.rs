@@ -1492,62 +1492,6 @@ fn hook_remind_a_dispatched_run_never_spawns_and_records_headless() {
     );
 }
 
-#[test]
-fn renew_background_kick_records_and_clears_the_held_coordinator() {
-    let root = temp();
-    let repo = git_repo(root.path());
-    let data = root.path().join("data");
-    fs::create_dir_all(&data).unwrap();
-    fs::write(
-        data.join("turso-memory.json"),
-        json!({"url":"https://example.test","token":"test"}).to_string(),
-    )
-    .unwrap();
-    let ledger = cort::memory_store::Ledger::with_transport(
-        "https://example.test",
-        "test",
-        Box::new(cort::remote::SqliteTransport::open(&root.path().join("presence.db")).unwrap()),
-    )
-    .unwrap();
-    cort::role_store::define_with(
-        &repo,
-        cort::role::DefineArgs {
-            role: "coordinator".into(),
-            ..Default::default()
-        },
-        None,
-        &ledger,
-    )
-    .unwrap();
-    let identity = cort::role_store::Identity::new(Some("s1"), None, None).unwrap();
-    cort::role_store::claim_with(&repo, "coordinator", &identity, None, None, &ledger).unwrap();
-    let project = cort::memory_store::session_project_ids(&repo).unwrap().0;
-    let renew = [
-        "role",
-        "renew",
-        "--background",
-        "--session",
-        "s1",
-        "--root",
-        repo.to_str().unwrap(),
-    ];
-    run_seam(root.path(), &renew, "");
-    assert!(afk_local::holds_coordinator(&data, &project, "s1"));
-    cort::role_store::release_with(
-        &repo,
-        "coordinator",
-        &identity,
-        None,
-        None,
-        None,
-        None,
-        &ledger,
-    )
-    .unwrap();
-    run_seam(root.path(), &renew, "");
-    assert!(!afk_local::holds_coordinator(&data, &project, "s1"));
-}
-
 fn traces(root: &Path) -> Vec<PathBuf> {
     fs::read_dir(root.join("data/hook-inflight"))
         .map(|dir| dir.map(|entry| entry.unwrap().path()).collect())

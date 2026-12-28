@@ -6,7 +6,7 @@
 use cort::handoff::{self, EventKind, HandoffEvent};
 use cort::memory_store::{self, Ledger};
 use cort::remote::{RemoteError, SqliteTransport, Transport};
-use cort::role_store::{self, Identity};
+use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem, MAX_SEED_BYTES};
 use cort::wake::{self, SeedOpts, Source};
@@ -683,7 +683,7 @@ impl Fixture {
         )
         .unwrap();
         role_store::who_with(temp.path(), &ledger).unwrap();
-        let host = Identity::new(Some("probe"), None, Some("a")).unwrap().host;
+        let host = cort::measure::host_name();
         let seed_base = temp.path().join("seedbase");
         Fixture {
             _temp: temp,
@@ -722,6 +722,27 @@ impl Fixture {
         ));
     }
 
+    /// A live lease as an older cort wrote it.
+    fn old_lease(&self, session: &str) {
+        let project = memory_store::project(self.root()).unwrap();
+        let body = json!({
+            "id": "bbbb000000000001", "kind": "claim", "role": "ops", "session": session,
+            "host": self.host, "model": "glm-5.3", "account": "a",
+            "recorded_at": now_ns().to_string(),
+        });
+        self.sql(&format!(
+            "INSERT INTO project_roles VALUES ('{project}', 'bbbb000000000001', '{body}')"
+        ));
+    }
+
+    /// Nothing renewed, released or added a role row beside [`Fixture::old_lease`]'s.
+    fn assert_only_the_old_lease(&self, session: &str) {
+        assert_eq!(self.sql("SELECT id FROM project_roles").len(), 1);
+        let who = role_store::who_with(self.root(), &self.ledger).unwrap();
+        assert_eq!(who["holders"][0]["session"], session, "{who}");
+        assert_eq!(who["holders"][0]["state"], "live", "{who}");
+    }
+
     fn events(&self) -> Vec<HandoffEvent> {
         cort::handoff_store::read_events_with(
             &self.ledger,
@@ -730,38 +751,10 @@ impl Fixture {
         .unwrap()
     }
 
-    fn assign_here(&self, role: &str) {
-        let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-        role_store::assign_with(
-            self.root(),
-            role,
-            &self.host,
-            &identity,
-            Some("human"),
-            None,
-            &self.ledger,
-        )
-        .unwrap();
-    }
-
-    /// Claim `role` for `session` through a startup wake (the way a real session does).
-    fn claim(&self, role: &str, session: &str) {
-        self.assign_here(role);
-        wake::run_with(
-            &self.ledger,
-            self.root(),
-            session,
-            Source::Startup,
-            Some("glm-5.3"),
-            Some(role),
-        );
-    }
-
-    fn snap(&self, role: &str, session: &str, texts: &[&str]) {
+    fn snap(&self, session: &str, texts: &[&str]) {
         cort::handoff_store::snap_with(
             self.root(),
             cort::handoff_store::SnapArgs {
-                role: role.into(),
                 session: session.into(),
                 items: texts
                     .iter()
@@ -809,7 +802,6 @@ impl Fixture {
 #[test]
 fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // A db seed from another machine must NOT leak in when the local file is present.
     f.insert_handoff(
         "aaaa000000000001",
@@ -884,7 +876,6 @@ fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() 
 #[test]
 fn hook_snap_without_local_file_uses_the_db_seed_as_previous() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.insert_handoff(
         "aaaa000000000001",
         &json!({
@@ -922,7 +913,6 @@ fn hook_snap_without_local_file_restores_the_database_note_into_the_local_seed()
     // `db_seed` carries the note (#21 §2.2): with no local file the window is applied to the
     // database seed, and `apply` keeps its note in the local file the main thread writes.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let db_note = sample_note(500);
     f.insert_handoff(
         "aaaa000000000001",
@@ -991,7 +981,6 @@ fn hook_snap_role_less_writes_its_seed_event_and_the_local_file() {
 #[test]
 fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -1035,7 +1024,6 @@ fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
 #[test]
 fn hook_snap_writes_no_seed_event_when_seed_and_previous_are_both_empty() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let res = wake::run_snap_with_seed(
         &f.ledger,
         f.root(),
@@ -1059,7 +1047,6 @@ fn hook_snap_writes_no_seed_event_when_seed_and_previous_are_both_empty() {
 #[test]
 fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -1108,7 +1095,6 @@ fn mtime_ns(path: &Path) -> i64 {
 #[test]
 fn hook_snap_spawn_thread_stamps_the_local_file_it_writes() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let out_file = f.root().join("worker.out");
     fs::write(&out_file, "hello").unwrap();
     let out_dir = f.root().join("worker-dir");
@@ -1191,7 +1177,6 @@ fn hook_snap_spawn_thread_stamps_the_local_file_it_writes() {
 #[test]
 fn hook_snap_finalize_stamps_the_local_file_it_writes() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // No local file: the main thread's `finalize_seed` builds the seed from the window and
     // writes the file, so it is that writer that must stamp.
     let out_file = f.root().join("fresh.out");
@@ -1235,7 +1220,6 @@ fn hook_snap_finalize_stamps_the_local_file_it_writes() {
 #[test]
 fn hook_snap_note_only_seed_writes_its_event() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // No items at all, only a note: the resolved note differs from the (absent) database
     // note, so the seed event is due and carries the note.
     let note = sample_note(1_000);
@@ -1280,7 +1264,6 @@ fn hook_snap_note_only_seed_writes_its_event() {
 #[test]
 fn hook_snap_cleared_note_writes_the_clearing_event() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // The database seed carries a note (and an item) from an earlier compact.
     let db_note = sample_note(500);
     f.insert_handoff(
@@ -1352,7 +1335,6 @@ fn hook_snap_cleared_note_writes_the_clearing_event() {
 #[test]
 fn hook_snap_noteless_local_file_neither_clears_nor_drops_the_database_note() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let db_note = sample_note(500);
     f.insert_handoff(
         "aaaa000000000001",
@@ -1417,13 +1399,11 @@ fn hook_snap_noteless_local_file_neither_clears_nor_drops_the_database_note() {
 #[test]
 fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // The snap item that equals a seed item (below) keeps its probe/until: the seed copy is
     // dropped by text, so the handed-over item must be the snap's, probe and all.
     cort::handoff_store::snap_with(
         f.root(),
         cort::handoff_store::SnapArgs {
-            role: "dev".into(),
             session: "s1".into(),
             items: vec![
                 cort::handoff::HandoffItem {
@@ -1514,20 +1494,12 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
     assert!(seeded_only.probe.is_none() && seeded_only.until.is_none());
     // The local file was removed (bytes unchanged).
     assert!(f.local_seed("s1").is_none());
-    // The lease was released in the same pipeline.
-    assert!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
 fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["snap one", "snap two"]);
+    f.snap("s1", &["snap one", "snap two"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -1567,13 +1539,10 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
 }
 
 #[test]
-fn hook_sleep_hands_everything_over_in_its_one_sleep_whatever_the_snaps_role() {
+fn hook_sleep_hands_everything_over_in_its_one_sleep() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    // A snap on a role this session does not hold (lost or never taken): its items still
-    // hand over (#41: one sleep, and the snap's own role only names the sleep when that
-    // role is still held), beside the seed, which is no longer a role's to gate.
-    f.snap("ops", "s1", &["ops snap work"]);
+    // The snap's items and the seed's go into one sleep (#41).
+    f.snap("s1", &["ops snap work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -1602,7 +1571,7 @@ fn hook_sleep_hands_everything_over_in_its_one_sleep_whatever_the_snaps_role() {
         .filter(|e| e.kind == EventKind::Sleep)
         .collect();
     assert_eq!(sleeps.len(), 1, "{sleeps:?}");
-    assert_eq!(sleeps[0].role.as_deref(), Some("dev"));
+    assert_eq!(sleeps[0].role.as_deref(), Some(cort::handoff::NO_ROLE));
     let items = sleeps[0].items.as_ref().unwrap();
     assert_eq!(items[0].text, "ops snap work");
     assert_eq!(items[0].origin, None);
@@ -1613,7 +1582,6 @@ fn hook_sleep_hands_everything_over_in_its_one_sleep_whatever_the_snaps_role() {
 #[test]
 fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // A local file whose carried item the window keeps, plus a new start: the computed seed
     // differs from the bytes read, so if the thread wrote the file it would survive the
     // compare-before-remove -- it must not write (§13.8).
@@ -1710,9 +1678,8 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
 }
 
 #[test]
-fn hook_sleep_without_seed_keeps_the_existing_sleep_and_release() {
+fn hook_sleep_with_nothing_to_hand_over_writes_nothing() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let res = wake::run_sleep_with_seed(
         &f.ledger,
         f.root(),
@@ -1725,18 +1692,12 @@ fn hook_sleep_without_seed_keeps_the_existing_sleep_and_release() {
         &cort::handoff::Place::default(),
     )
     .unwrap();
-    assert_eq!(res.outcome, "released");
+    assert_eq!(res.outcome, "noop");
     assert!(f
         .events()
         .iter()
         .find(|e| e.kind == EventKind::Sleep)
         .is_none());
-    assert!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1748,8 +1709,7 @@ fn alias_remove_refuses_to_separate_a_sessions_seed_from_its_snap() {
     use cort::memory_store::{alias_add_with, alias_remove_with, AliasFrom};
     let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["A"]);
+    f.snap("s1", &["A"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2508,7 +2468,6 @@ fn fail_writes_ledger(f: &Fixture) -> Ledger {
 #[test]
 fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2551,8 +2510,7 @@ fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
 #[test]
 fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes_once() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["snap work"]);
+    f.snap("s1", &["snap work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2583,24 +2541,17 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
     assert!(!counts.seed_join_timed_out);
     assert_eq!(counts.row_fields()["seeded"], 1);
     assert_eq!(counts.row_fields()["seed_read_gave_up"], 0);
-    // #41 A: the refused write landed nothing, so the lease is still held, no sleep stands,
+    // #41 A: the refused write landed nothing, so no sleep stands,
     // and both the ended marker and the local seed file stay -- the next non-headless
     // hook-wake on this machine for this project re-sends the sleep from them.
     assert!(f.local_seed("s1").is_some(), "the local file stays");
     let marker = seed_store::read_ended_marker(&f.seed_base, "s1").expect("the marker stays");
     assert_eq!(marker.session, "s1");
     assert_eq!(marker.project, memory_store::project(f.root()).unwrap());
-    assert_eq!(marker.role, "dev");
+    assert_eq!(marker.role, cort::handoff::NO_ROLE);
     assert_eq!(marker.event_id.len(), 16);
     assert!(marker.ended_at_ns > 0);
     assert!(f.events().iter().all(|e| e.kind != EventKind::Sleep));
-    assert_eq!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 /// The two join-timeout tests serialize on this lock: the delay env var is process-global,
@@ -2623,10 +2574,10 @@ fn with_seed_delay(session: &str, ms: u64, run: impl FnOnce()) {
 }
 
 #[test]
-fn hook_sleep_join_timeout_hands_over_the_stored_seed_and_releases() {
+fn hook_sleep_join_timeout_hands_over_the_stored_seed() {
     let f = Fixture::new();
-    f.claim("dev", "s-timeout");
-    f.snap("dev", "s-timeout", &["snap only work"]);
+    f.old_lease("s-timeout");
+    f.snap("s-timeout", &["snap only work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2682,22 +2633,15 @@ fn hook_sleep_join_timeout_hands_over_the_stored_seed_and_releases() {
         .map(|i| i.text.as_str())
         .collect();
     assert_eq!(texts, ["snap only work", "background t1: seeded"]);
-    assert!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "the release landed"
-    );
     // The thread never read the local file, so no bytes were compared and nothing removed.
     assert!(f.local_seed("s-timeout").is_some());
+    f.assert_only_the_old_lease("s-timeout");
 }
 
 #[test]
 fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     let f = Fixture::new();
-    f.claim("dev", "s-timeout");
-    f.snap("dev", "s-timeout", &["snap work"]);
+    f.snap("s-timeout", &["snap work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2741,8 +2685,7 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
 #[test]
 fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_items() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["snap work"]);
+    f.snap("s1", &["snap work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2769,14 +2712,7 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
     // The same session id resumes (a fresh claim on the startup wake) and accumulates seed
     // items again -- one whose text the first sleep already handed over, one new. Its snap
     // items do not come back (snap behaviour unchanged by the sleep).
-    wake::run_with(
-        &f.ledger,
-        f.root(),
-        "s1",
-        Source::Startup,
-        Some("glm-5.3"),
-        None,
-    );
+    wake::run_with(&f.ledger, f.root(), "s1", Source::Startup);
     let mut resumed = Seed {
         ended: Vec::new(),
         note: None,
@@ -2848,18 +2784,11 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         .map(|i| i.text.as_str())
         .collect();
     assert_eq!(superseded, ["background t1: handed"]);
-    assert!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
 fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -2900,8 +2829,7 @@ fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
 #[test]
 fn hook_snap_and_seed_event_ride_in_one_pipeline() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["snap work"]);
+    f.snap("s1", &["snap work"]);
     let mut prev = Seed {
         ended: Vec::new(),
         note: None,
@@ -3046,8 +2974,7 @@ fn db_note_event(f: &Fixture, session: &str, note: &Note) {
 #[test]
 fn hook_sleep_hands_over_note_texts_between_snap_and_seed_items_deduped() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["next: run the gate", "snap only"]);
+    f.snap("s1", &["next: run the gate", "snap only"]);
     write_local_seed(
         &f,
         "s1",
@@ -3081,23 +3008,10 @@ fn hook_sleep_hands_over_note_texts_between_snap_and_seed_items_deduped() {
 }
 
 #[test]
-fn hook_sleep_writes_one_sleep_whatever_the_roles_and_a_roleless_session_hands_over_too() {
+fn hook_sleep_writes_one_sleep_with_or_without_an_old_lease() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    // Startup retains an existing lease instead of claiming a second role. Insert a
-    // historical second lease directly: #41 writes ONE sleep for the session, never one
-    // per held role.
-    f.assign_here("ops");
-    let project = memory_store::project(f.root()).unwrap();
-    let body = json!({
-        "id": "bbbb000000000001", "kind": "claim", "role": "ops", "session": "s1",
-        "host": f.host, "model": "glm-5.3", "account": "a",
-        "recorded_at": now_ns().to_string(),
-    });
-    f.sql(&format!(
-        "INSERT INTO project_roles VALUES ('{project}', 'bbbb000000000001', '{}')",
-        body.to_string().replace('\'', "''")
-    ));
+    // A lease an older cort wrote: the session still writes ONE sleep, and the lease stays.
+    f.old_lease("s1");
     write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
     let all = sleeps(&f);
@@ -3110,15 +3024,15 @@ fn hook_sleep_writes_one_sleep_whatever_the_roles_and_a_roleless_session_hands_o
     assert_eq!(all.len(), 2);
     assert_eq!(texts_of(&all[1]), NOTE_TEXTS);
     assert_eq!(all[1].role.as_deref(), Some(cort::handoff::NO_ROLE));
+    f.assert_only_the_old_lease("s1");
 }
 
 #[test]
 fn hook_sleep_hands_a_full_snap_the_note_and_the_seed_over_whole() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let snaps: Vec<String> = (0..20).map(|n| format!("snap {n}")).collect();
     let snaps: Vec<&str> = snaps.iter().map(String::as_str).collect();
-    f.snap("dev", "s1", &snaps);
+    f.snap("s1", &snaps);
     let seeded = (0..5)
         .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}")))
         .collect();
@@ -3134,7 +3048,6 @@ fn hook_sleep_hands_a_full_snap_the_note_and_the_seed_over_whole() {
 #[test]
 fn hook_sleep_every_prefixed_note_text_fits_the_handoff_item_bound() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // The longest text `cort zoneout` accepts, ASCII and three-byte, under every prefix.
     let ascii = "a".repeat(cort::zoneout::MAX_TEXT_BYTES);
     let chinese = format!("{}a", "測".repeat(cort::zoneout::MAX_TEXT_BYTES / 3));
@@ -3157,7 +3070,6 @@ fn hook_sleep_every_prefixed_note_text_fits_the_handoff_item_bound() {
     }
     // A note with only `doing`: that one text is the handover, and it fits too.
     let f = Fixture::new();
-    f.claim("dev", "s2");
     let note = Note {
         doing: Some(ascii),
         next: None,
@@ -3180,17 +3092,9 @@ fn hook_sleep_every_prefixed_note_text_fits_the_handoff_item_bound() {
 #[test]
 fn hook_sleep_of_a_resumed_session_hands_over_the_whole_note_again() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     write_local_seed(&f, "s1", Some(sample_note(5)), Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
-    wake::run_with(
-        &f.ledger,
-        f.root(),
-        "s1",
-        Source::Startup,
-        Some("glm-5.3"),
-        None,
-    );
+    wake::run_with(&f.ledger, f.root(), "s1", Source::Startup);
     let mut note = sample_note(6);
     note.next = Some("write the report".into());
     write_local_seed(&f, "s1", Some(note), Vec::new());
@@ -3226,14 +3130,12 @@ fn hook_sleep_of_a_resumed_session_hands_over_the_whole_note_again() {
 fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_cleared_one() {
     // No local file at all.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     db_note_event(&f, "s1", &sample_note(5));
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
     assert_eq!(texts_of(&sleeps(&f)[0]), NOTE_TEXTS);
 
     // A local file that merely lacks the note.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     db_note_event(&f, "s1", &sample_note(5));
     write_local_seed(&f, "s1", None, Vec::new());
     assert_eq!(sleep_now(&f, "s1").outcome, "slept");
@@ -3241,7 +3143,6 @@ fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_c
 
     // An explicit clear hides the database note.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     db_note_event(&f, "s1", &sample_note(5));
     let mut cleared = Seed {
         note_cleared_at_ns: Some(9),
@@ -3256,7 +3157,6 @@ fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_c
 #[test]
 fn hook_sleep_join_timeout_still_resolves_the_note_from_the_local_file() {
     let f = Fixture::new();
-    f.claim("dev", "s-timeout");
     db_note_event(&f, "s-timeout", &sample_note(5));
     let local = Note {
         doing: Some("the local one".into()),
@@ -3471,7 +3371,7 @@ fn binary_hook_wake_adds_nothing_without_a_local_note_or_without_a_database() {
     // Not configured is an absent database, not a failed read.
     assert_eq!(
         wake_context(&bin, "claude-code", "compact", &[]),
-        "wake: unavailable (not_configured); run cort role who"
+        "wake: unavailable (not_configured); run cort wake"
     );
     let rows = bin.rows("hook-wake");
     assert!(
@@ -3531,7 +3431,7 @@ fn binary_hook_wake_prints_the_local_note_when_the_config_is_unreadable() {
     // the absent-config (`not_configured`) case.
     fs::create_dir_all(&bin.data).unwrap();
     fs::write(bin.data.join("turso-memory.json"), "not json").unwrap();
-    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort role who");
+    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort wake");
 }
 
 #[test]
@@ -3545,7 +3445,7 @@ fn binary_hook_wake_prints_the_local_note_when_project_resolution_fails() {
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str("\n[broken\n");
     fs::write(&config, text).unwrap();
-    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort role who");
+    assert_unreadable_note(&bin, "wake: unavailable (failed); run cort wake");
 }
 
 #[test]
@@ -3556,7 +3456,7 @@ fn binary_hook_wake_prints_the_local_note_when_the_ledger_cannot_be_built() {
     bin.configure("http://127.0.0.1:1");
     assert_unreadable_note(
         &bin,
-        "wake: unavailable (remote_unreachable); run cort role who",
+        "wake: unavailable (remote_unreachable); run cort wake",
     );
 }
 // ---------------------------------------------------------------------------------------------
@@ -3584,7 +3484,6 @@ fn text(result: &wake::WakeResult) -> &str {
 #[test]
 fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
     let f = Fixture::new();
-    f.claim("dev", "s-worker");
     let note = sample_note(5);
     let items = vec![bg_item("t1", "background t1: carried")];
     write_local_seed(&f, "s-worker", Some(note), items);
@@ -3621,8 +3520,6 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         f.root(),
         "s-next",
         Source::Startup,
-        Some("glm-5.3"),
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3640,7 +3537,7 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         .find(|e| e.kind == EventKind::Sleep)
         .expect("the re-sent sleep");
     assert_eq!(sleep.id, marker.event_id);
-    assert_eq!(sleep.role.as_deref(), Some("dev"));
+    assert_eq!(sleep.role.as_deref(), Some(cort::handoff::NO_ROLE));
     assert_eq!(sleep.session.as_deref(), Some("s-worker"));
     let texts: Vec<&str> = sleep
         .items
@@ -3683,8 +3580,6 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
         f.root(),
         "s-next-2",
         Source::Startup,
-        Some("glm-5.3"),
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3702,7 +3597,6 @@ fn an_unstored_sleep_keeps_the_marker_and_the_next_wake_stores_it_once() {
 #[test]
 fn a_resumed_sessions_own_marker_is_deleted_and_its_seed_kept() {
     let f = Fixture::new();
-    f.claim("dev", "s-worker");
     let note = sample_note(5);
     let items = vec![bg_item("t1", "background t1: carried")];
     write_local_seed(&f, "s-worker", Some(note), items);
@@ -3730,8 +3624,6 @@ fn a_resumed_sessions_own_marker_is_deleted_and_its_seed_kept() {
         f.root(),
         "s-worker",
         Source::Startup,
-        Some("glm-5.3"),
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3757,8 +3649,6 @@ fn next_wake(f: &Fixture, session: &str) -> String {
         f.root(),
         session,
         Source::Startup,
-        None,
-        None,
         &f.seed_base,
         skipped_sides(),
     ))
@@ -3814,8 +3704,7 @@ fn open_texts(f: &Fixture) -> Vec<String> {
 #[test]
 fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
     let f = Fixture::new();
-    f.claim("dev", "s-worker");
-    f.snap("dev", "s-worker", &["snapped work"]);
+    f.snap("s-worker", &["snapped work"]);
     write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
     let ledger = fail_writes_ledger(&f);
     wake::run_sleep_with_seed(
@@ -3836,8 +3725,6 @@ fn a_re_sent_sleep_keeps_the_ended_sessions_snap_items_open() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -3880,8 +3767,6 @@ fn a_re_sent_sleep_is_capped_like_every_other() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -4035,8 +3920,6 @@ fn items_older_than_the_window_are_counted_when_nothing_else_is_shown() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -4120,7 +4003,7 @@ fn an_unanswered_or_refused_sleep_is_recovered_exactly_once() {
         Fault::LostUnanswered,
     ] {
         let f = Fixture::new();
-        f.snap("dev", "s-worker", &["snapped work"]);
+        f.snap("s-worker", &["snapped work"]);
         write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
         let outcome = end_with(&f, &faulty_ledger(&f, fault), "s-worker", None);
         assert!(!outcome.contains("slept"), "{outcome}");
@@ -4241,8 +4124,7 @@ fn an_unreadable_local_file_is_kept_with_its_marker() {
 fn a_note_unreadable_at_the_end_is_handed_over_when_it_reads_again() {
     let cases = [(false, true), (true, true), (true, false)].map(|(fails, recovers_first)| {
         let f = Fixture::new();
-        f.claim("dev", "s-worker");
-        f.snap("dev", "s-worker", &["snap work"]);
+        f.snap("s-worker", &["snap work"]);
         write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
         let path = seed_store::seed_path(&f.seed_base, "s-worker");
         let note = fs::read_to_string(&path).unwrap();
@@ -4296,8 +4178,7 @@ fn a_note_unreadable_at_the_end_is_handed_over_when_it_reads_again() {
 #[test]
 fn an_unread_file_whose_marker_cannot_be_updated_stores_no_sleep() {
     let f = Fixture::new();
-    f.claim("dev", "s-worker");
-    f.snap("dev", "s-worker", &["snap work"]);
+    f.snap("s-worker", &["snap work"]);
     write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
     let path = seed_store::seed_path(&f.seed_base, "s-worker");
     fs::write(&path, "{ damaged").unwrap();
@@ -4327,9 +4208,6 @@ fn a_damaged_marker_is_never_sent() {
     .unwrap();
     fs::copy(&path, seed_store::ended_dir(&f.seed_base).join("copy.json")).unwrap();
     assert_eq!(seed_store::ended_markers(&f.seed_base).len(), 1);
-    let mut no_role = good.clone();
-    no_role.role = " ".into();
-    no_role.event = None;
     let mut no_id = good.clone();
     no_id.event_id = String::new();
     let mut bad_event = good.clone();
@@ -4337,7 +4215,7 @@ fn a_damaged_marker_is_never_sent() {
     let mut upper = good.clone();
     upper.event_id = "ABCDEF0123456789".into();
     upper.event.as_mut().unwrap().id = upper.event_id.clone();
-    for bad in [no_role, no_id, bad_event, upper] {
+    for bad in [no_id, bad_event, upper] {
         seed_store::write_ended_marker(&f.seed_base, &bad).unwrap();
         next_wake(&f, "s-next");
         assert!(f.events().is_empty(), "{bad:?}");
@@ -4376,7 +4254,6 @@ fn a_manual_sleep_does_not_close_the_earlier_note() {
     cort::handoff_store::sleep_with(
         f.root(),
         cort::handoff_store::SleepArgs {
-            role: "dev".into(),
             session: "s-worker".into(),
             items: vec![cort::handoff::HandoffItem {
                 text: "unrelated".into(),
@@ -4576,8 +4453,6 @@ fn ended_sessions_are_capped_with_a_count() {
         f.root(),
         "s-next",
         Source::Startup,
-        None,
-        None,
         &f.seed_base,
         skipped_sides(),
         &handoff::Place {
@@ -4682,7 +4557,6 @@ impl Transport for ResumesDuringRead {
 #[test]
 fn an_end_still_running_when_its_session_resumes_leaves_it_alone() {
     let f = Fixture::new();
-    f.claim("dev", "s-worker");
     write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
     let ledger = Ledger::with_transport(
         "https://example.test",
@@ -4697,14 +4571,6 @@ fn an_end_still_running_when_its_session_resumes_leaves_it_alone() {
     assert!(sleeps(&f).is_empty());
     assert!(f.local_seed("s-worker").is_some());
     assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
-    assert_eq!(
-        role_store::who_with(f.root(), &f.ledger).unwrap()["holders"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "the lease stays with the live session"
-    );
 }
 
 /// A marker past the seed lifetime is dropped, not sent.

@@ -217,7 +217,7 @@ fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
     // refusing; the candidate detail it used to carry is asserted through
     // `resolve`/`unresolved_error` in the tests below.
     let w = World::new();
-    let recorded_at = w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
+    w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
     let before = w.role_rows();
 
     let cli = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
@@ -243,8 +243,8 @@ fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
         )),
         "{text}"
     );
-    assert!(text.contains("role: coordinator (held)"), "{text}");
-    assert!(text.contains("lease: held by this session"), "{text}");
+    assert!(!text.contains("role:"), "{text}");
+    assert!(!text.contains("lease:"), "{text}");
     assert_eq!(w.role_rows(), before, "auto-read wrote to the ledger");
 
     // The resolution underneath still carries the candidate detail.
@@ -264,11 +264,6 @@ fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
         .expect("the database basis stands");
     assert!(db_basis.trusted);
     assert_eq!(a.root.as_deref(), Some(w.repo_a.to_string_lossy().as_ref()));
-    let coordinator = a.coordinator.as_ref().expect("the snapshot stands");
-    assert_eq!(coordinator.host.as_deref(), Some("nuc-host"));
-    assert_eq!(coordinator.state, "live");
-    assert_eq!(coordinator.last_seen, recorded_at);
-    assert!(coordinator.held_by_this_session);
 }
 
 #[test]
@@ -391,37 +386,22 @@ fn claudecat_cache_absent_malformed_or_stale_is_invisible_not_an_error() {
 }
 
 #[test]
-fn a_tmux_matched_claudecat_row_and_a_fresh_afk_record_are_trusted() {
+fn a_tmux_matched_claudecat_row_is_trusted() {
     let w = World::new();
     let now_s = (now_ns() / 1_000_000_000) as i64;
     w.write_claudecat(now_s, vec![w.fleet_row("bsrthink", "codex", &w.repo_a)]);
-    // A fresh afk-coordinator record for the same session and project.
-    let coord_dir = w.data.join("afk-coordinator");
-    fs::create_dir_all(&coord_dir).unwrap();
-    let key: String = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(w.project_a().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            .chars()
-            .take(16)
-            .collect()
-    };
-    fs::write(coord_dir.join(key), "sess-1").unwrap();
-
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("bsrthink:codex".into());
     let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
-    for source in ["claudecat_tmux", "afk_coordinator"] {
-        assert!(
-            a.bases.iter().any(|b| b.source == source && b.trusted),
-            "{source} basis stands: {:?}",
-            a.bases
-        );
-    }
+    assert!(
+        a.bases
+            .iter()
+            .any(|b| b.source == "claudecat_tmux" && b.trusted),
+        "{:?}",
+        a.bases
+    );
     // #30: the hook auto-reads this locally-trusted unique instead of the old
     // one candidate line naming `--root`.
     let resolved = resolution
@@ -433,46 +413,6 @@ fn a_tmux_matched_claudecat_row_and_a_fresh_afk_record_are_trusted() {
         "{}",
         resolved.basis
     );
-}
-
-#[test]
-fn a_fresh_afk_record_matches_through_every_claudecat_row_not_only_the_reduced_ones() {
-    let w = World::new();
-    let now_s = (now_ns() / 1_000_000_000) as i64;
-    w.write_claudecat(
-        now_s,
-        vec![
-            w.fleet_row("bsrthink", "codex", &w.repo_a),
-            w.fleet_row("other", "win", &w.repo_b),
-        ],
-    );
-    let coord_dir = w.data.join("afk-coordinator");
-    fs::create_dir_all(&coord_dir).unwrap();
-    let key: String = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(w.project_a().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            .chars()
-            .take(16)
-            .collect()
-    };
-    fs::write(coord_dir.join(key), "sess-1").unwrap();
-
-    // No tmux pane and two registered projects: no claudecat basis at all, but
-    // the session-specific afk record alone still trusts alpha.
-    let resolution = project_candidates::resolve("sess-1", &w.inputs(), &[], "unchecked", 0);
-    let a = resolution.trusted_unique().expect("one trusted candidate");
-    assert_eq!(a.project_id, w.project_a());
-    assert!(
-        a.bases
-            .iter()
-            .any(|b| b.source == "afk_coordinator" && b.trusted),
-        "{:?}",
-        a.bases
-    );
-    assert!(resolution.local_trusted_unique_project().is_some());
 }
 
 #[test]
@@ -749,45 +689,7 @@ fn the_issue_row_shape_bsrthink_null_window_tilde_dir_auto_reads_at_a_bare_direc
         )),
         "{text}"
     );
-    assert!(text.contains("coordinator:"), "{text}");
     assert_eq!(w.role_rows(), before, "the auto-read wrote to the ledger");
-}
-
-#[test]
-fn an_explicit_claim_at_a_bare_directory_stays_read_only_through_the_auto_read() {
-    let w = World::new();
-    w.write_claudecat(
-        w.started_s,
-        vec![w.fleet_row_dir("bsrthink", None, &w.repo_a.to_string_lossy())],
-    );
-    let mut inputs = w.inputs();
-    inputs.tmux_target = Some("bsrthink:codex".into());
-    let before = w.role_rows();
-
-    let cli = cort::wake::run_cli_with_candidates_role(
-        &w.ledger,
-        &w.bare,
-        "sess-1",
-        Some("coordinator"),
-        true,
-        &inputs,
-    )
-    .expect("the auto-read brief prints");
-    assert_eq!(cli.json["read_only"], true);
-    assert_eq!(
-        cli.json["resolved_project"]["root"],
-        w.repo_a.display().to_string()
-    );
-    let text = cli.result.text.as_deref().unwrap();
-    assert!(
-        text.contains(&format!("project: {} (via ", w.repo_a.display())),
-        "{text}"
-    );
-    assert!(
-        text.contains("lease: not claimed (read-only)"),
-        "an explicit --claim through the auto-read must read as not claimed: {text}"
-    );
-    assert_eq!(w.role_rows(), before, "the forced read-only wrote a lease");
 }
 
 #[test]
@@ -818,8 +720,6 @@ fn a_normal_brief_carries_no_resolved_project() {
         &w.ledger,
         &w.repo_a,
         "sess-1",
-        None,
-        false,
         cort::wake::Source::Startup,
         &trust,
         None,

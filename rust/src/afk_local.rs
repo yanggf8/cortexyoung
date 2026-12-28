@@ -1,7 +1,7 @@
 //! This machine's side of coming back (§4): what the prompt hook knows without a network read.
 //! The open-question counts a session-start recall saw, the one `maybe-back` spawn per AFK
-//! period (and the one `back-dot` spawn for an explicit `.` return, §4/#27), which session
-//! holds each project's `coordinator` lease, and the one ask per period and session. All of
+//! period (and the one `back-dot` spawn for an explicit `.` return, §4/#27), the 5-minute
+//! snapshot refresh, and the one ask per period and session. All of
 //! it is a trigger or a hint; the shared database stays the truth. Every failure is silent
 //! and leaves the hook quiet. The hook writes nothing itself: a detached child does the one
 //! write — a `maybe_back` for ordinary text, a guarded `back` only for the explicit `.`.
@@ -100,25 +100,55 @@ fn may_be_back_line(here: Option<usize>, all: Option<usize>) -> String {
     )
 }
 
-// ---- the coordinator ----
+// ---- the snapshot refresh kick (PreToolUse) ----
 
-fn coordinator_path(dir: &Path, project: &str) -> PathBuf {
-    dir.join("afk-coordinator").join(key(project))
-}
+/// Between refreshes per session.
+pub const REFRESH_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
-pub fn holds_coordinator(dir: &Path, project: &str, session: &str) -> bool {
-    std::fs::read_to_string(coordinator_path(dir, project)).is_ok_and(|s| s == session)
-}
-
-/// What a lease read or write just showed about `session`: record it as the project's holder,
-/// or forget it. Another session's record is not this session's to remove.
-pub fn record_coordinator(dir: &Path, project: &str, session: &str, holds: bool) {
-    let path = coordinator_path(dir, project);
-    if holds {
-        let _ = crate::data_dir::write_atomic(&path, session);
-    } else if holds_coordinator(dir, project, session) {
-        let _ = std::fs::remove_file(path);
+/// Admit one refresh per session per [`REFRESH_INTERVAL_MS`]. `dir` is the marker directory
+/// (`<memory data dir>/afk-refresh`), `now_ms` the clock, `spawn` starts the child: parameters,
+/// so a test can prove the throttle without waiting. Returns the tag recorded on the fire's
+/// usage row. Never waits, never prints, never fails the hook.
+pub fn refresh_kick_at(
+    dir: &Path,
+    session: &str,
+    now_ms: i64,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> &'static str {
+    // A hash, so a session id never becomes a path component.
+    let marker = dir.join(key(session));
+    let previous = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    if previous.is_some_and(|last| now_ms >= last && now_ms - last < REFRESH_INTERVAL_MS) {
+        return "not_due";
     }
+    // Touch before spawning, so two hooks racing on one session spawn at most about one child.
+    if crate::data_dir::write_atomic(&marker, &now_ms.to_string()).is_err() {
+        return "stamp_failed";
+    }
+    match spawn() {
+        Ok(()) => "spawned",
+        Err(_) => "spawn_failed",
+    }
+}
+
+/// [`refresh_kick_at`] for the live hook, spawning `cort afk status --background` detached:
+/// skipped on a machine with no memory configuration, where the read could only fail.
+pub fn refresh_kick(session: &str) -> &'static str {
+    if !crate::memory_store::config_path().is_file() {
+        return "not_configured";
+    }
+    refresh_kick_at(
+        &crate::data_dir::data_dir().join("afk-refresh"),
+        session,
+        crate::usage::now_ms(),
+        || {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.args(["afk", "status", "--background"]);
+            crate::heal::spawn_detached(command)
+        },
+    )
 }
 
 fn asked_path(dir: &Path, away_id: &str, session: &str) -> PathBuf {

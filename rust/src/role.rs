@@ -1,4 +1,5 @@
-//! Pure core of `cort role`: the role event model, the fold into a cast, and role resolution.
+//! Pure core of `cort role who` and `cort role show`: the role event model and the fold into a
+//! cast. No version of cort writes these events any more; the old ones stay readable.
 //! Nothing here touches the network or the disk.
 //!
 //! The model follows `remind.rs`: an append-only event table read leniently (a kind this version
@@ -13,20 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Minutes a lease stays live without a claim or a renew: `--stale-after`'s default.
 pub const DEFAULT_STALE_AFTER_MINUTES: u32 = 30;
 
-/// `--stale-after` bounds, in minutes: a lease that is stale at once, or never, is not a lease.
-pub const MIN_STALE_AFTER_MINUTES: u32 = 1;
-pub const MAX_STALE_AFTER_MINUTES: u32 = 1440;
-
-/// `--priority` upper bound; the lower bound is 0.
-pub const MAX_PRIORITY: u32 = 1_000_000;
-
 /// The `--as` value that marks an event written by an agent-run accept line (#19 §2): a
 /// proposal, never human authority.
 pub const AGENT_PROPOSAL: &str = "agent-proposal";
-
-/// The role name the coordinator lease and its authority belong to. Lived in `role_store` before
-/// the proposal needed it in the pure core; `role_store` re-exports this one constant.
-pub const COORDINATOR: &str = "coordinator";
 
 /// Whether the event was written by an agent-run accept line (`--as agent-proposal`).
 pub fn is_agent_proposal(event: &RoleEvent) -> bool {
@@ -37,12 +27,6 @@ pub fn is_agent_proposal(event: &RoleEvent) -> bool {
 pub const DEFAULT_PRIORITY: u32 = 100;
 
 const NS_PER_MINUTE: i128 = 60_000_000_000;
-const MAX_TEXT: usize = 600;
-const MAX_NOTE: usize = 300;
-/// A DNS name is at most 253 characters; macOS allows hostnames past Linux's 64 (a GitHub macOS
-/// runner's exceeded 64 in CI run 48281615654), and a host must be able to place its own role.
-const MAX_HOST: usize = 253;
-const MAX_IDENTITY: usize = 200;
 const MAX_SESSION: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,20 +45,6 @@ pub enum RoleEventKind {
     /// no definition, no placement and no lease, so a newer cort's rows cannot break this one.
     #[serde(other)]
     Unknown,
-}
-
-/// The kind as it is spelled in a stored body.
-pub fn kind_name(kind: RoleEventKind) -> &'static str {
-    match kind {
-        RoleEventKind::Define => "define",
-        RoleEventKind::Assign => "assign",
-        RoleEventKind::Unassign => "unassign",
-        RoleEventKind::Claim => "claim",
-        RoleEventKind::Renew => "renew",
-        RoleEventKind::Release => "release",
-        RoleEventKind::Undefine => "undefine",
-        RoleEventKind::Unknown => "unknown",
-    }
 }
 
 /// One stored role event body. `session` is the session the event speaks about: the claimant on a
@@ -212,130 +182,12 @@ fn check(what: &str, value: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// `cort role define`'s arguments, validated before any network round trip.
-#[derive(Clone, Debug, Default)]
-pub struct DefineArgs {
-    pub role: String,
-    pub duties: Option<String>,
-    pub keeps: Option<String>,
-    pub may: Option<String>,
-    pub must_not: Option<String>,
-    pub answers_to: Option<String>,
-    pub if_coordinator_absent: Option<String>,
-    pub deputy: bool,
-    pub model: Option<String>,
-    pub account: Option<String>,
-    pub host_kind: Option<String>,
-    pub stale_after: Option<u32>,
-    pub priority: Option<u32>,
-    pub quote: Option<String>,
-    /// `--as human|agent-proposal` (#19 §13.4); clap validates the value, the store records it.
-    pub as_human: Option<String>,
-}
-
-/// Bounds for `define`: the role name (and `--answers-to`, which names a role), card text and
-/// `--quote` at 600 characters, `--model`/`--account` at 200, control characters refused.
-pub fn validate_define(args: &DefineArgs) -> Result<(), String> {
-    check_role_name(&args.role)?;
-    if let Some(minutes) = args.stale_after {
-        if !(MIN_STALE_AFTER_MINUTES..=MAX_STALE_AFTER_MINUTES).contains(&minutes) {
-            return Err(format!(
-                "role_stale_after_invalid: {minutes} (accepted: {MIN_STALE_AFTER_MINUTES}..={MAX_STALE_AFTER_MINUTES} minutes)"
-            ));
-        }
-    }
-    if let Some(priority) = args.priority {
-        if priority > MAX_PRIORITY {
-            return Err(format!(
-                "role_priority_invalid: {priority} (accepted: 0..={MAX_PRIORITY})"
-            ));
-        }
-    }
-    if let Some(role) = &args.answers_to {
-        check_role_name(role)?;
-    }
-    for (what, value) in [
-        ("duties", &args.duties),
-        ("keeps", &args.keeps),
-        ("may", &args.may),
-        ("must_not", &args.must_not),
-        ("if_coordinator_absent", &args.if_coordinator_absent),
-        ("host_kind", &args.host_kind),
-        ("quote", &args.quote),
-        ("model", &args.model),
-        ("account", &args.account),
-    ] {
-        if let Some(value) = value {
-            check(
-                what,
-                value,
-                if what == "model" || what == "account" {
-                    MAX_IDENTITY
-                } else {
-                    MAX_TEXT
-                },
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// A placement host: 1-253 characters, no control characters.
-pub fn validate_host(host: &str) -> Result<(), String> {
-    if host.is_empty() {
-        return Err("role_host_invalid: host is empty".into());
-    }
-    check("host", host, MAX_HOST)
-}
-
 /// A session id: 1-128 characters, no control characters.
 pub fn validate_session(session: &str) -> Result<(), String> {
     if session.is_empty() {
         return Err("role_session_invalid: session is empty".into());
     }
     check("session", session, MAX_SESSION)
-}
-
-/// `--model` and `--account` values on claim and renew: at most 200 characters, no control
-/// characters.
-pub fn validate_identity_field(what: &str, value: &str) -> Result<(), String> {
-    check(what, value, MAX_IDENTITY)
-}
-
-/// A release's `--why`: at most 300 characters, no control characters.
-pub fn validate_why(why: &str) -> Result<(), String> {
-    check("why", why, MAX_NOTE)
-}
-
-/// The account of a session identity, from the parts §4 names: `--account`, else `CORT_ACCOUNT`,
-/// else the last path component of `CLAUDE_CONFIG_DIR`, else `default`. The environment values are
-/// passed in so this stays pure; a basename this build cannot use falls back to `default` rather
-/// than refusing, because the account is advisory identity, never authority.
-pub fn resolve_account(
-    account: Option<&str>,
-    env_account: Option<&str>,
-    config_dir: Option<&str>,
-) -> String {
-    fn given(value: Option<&str>) -> Option<&str> {
-        value
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && validate_identity_field("account", v).is_ok())
-    }
-    if let Some(account) = given(account) {
-        return account.to_string();
-    }
-    if let Some(account) = given(env_account) {
-        return account.to_string();
-    }
-    config_dir
-        .and_then(|dir| {
-            std::path::Path::new(dir)
-                .file_name()
-                .and_then(|n| n.to_str())
-        })
-        .and_then(|base| given(Some(base)))
-        .unwrap_or("default")
-        .to_string()
 }
 
 /// One role's card, from the latest `define` (a field not given is absent, not inherited).
@@ -448,17 +300,6 @@ pub struct Cast {
     /// the fold's guard let stand. A later assign without it, or an unassign, clears the entry.
     #[serde(skip)]
     pub proposed_placements: BTreeSet<Placement>,
-}
-
-impl Cast {
-    /// The leases a session holds (live or stale, not released), by role name. §5's "the role this
-    /// session holds" and §4's renew both read this.
-    pub fn held_by(&self, session: &str) -> Vec<&Lease> {
-        self.leases
-            .values()
-            .filter(|l| l.session == session && l.state != LeaseState::Released)
-            .collect()
-    }
 }
 
 fn ns(event: &RoleEvent) -> i128 {
@@ -782,86 +623,4 @@ fn profile_drift(seen: &RoleEvent, definition: Option<&Definition>) -> Vec<Strin
         }
     }
     drift
-}
-
-/// What `cort wake` (§7) resolves this session's role to, in its order: an explicit `--role` over
-/// a role this session already holds live (a `resume`/`compact` must keep its role) over a role
-/// assigned to this host whose lease is free or stale — ordered by the definition's priority
-/// (lower first), then the role's **first** define time, then name, with a placement for a role
-/// with no definition sorting last by name — over `unknown`, which carries the roles assigned to
-/// this host and their holders so the brief can name them. Never database order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Explicit {
-        role: String,
-    },
-    Assigned {
-        role: String,
-    },
-    Held {
-        role: String,
-    },
-    Unknown {
-        assigned: Vec<String>,
-        holders: Vec<Lease>,
-    },
-}
-
-pub fn resolve_role(cast: &Cast, host: &str, session: &str, explicit: Option<&str>) -> Resolution {
-    if let Some(role) = explicit {
-        return Resolution::Explicit {
-            role: role.to_string(),
-        };
-    }
-    // A session that already holds a live role keeps it: resume and compaction must not migrate
-    // the session to a free placement mid-flight.
-    if let Some(held) = cast
-        .leases
-        .values()
-        .filter(|l| l.session == session && l.state == LeaseState::Live)
-        .min_by_key(|l| l.role.as_str())
-    {
-        return Resolution::Held {
-            role: held.role.clone(),
-        };
-    }
-    let assigned: Vec<&Placement> = cast.placements.iter().filter(|p| p.host == host).collect();
-    let open: Vec<&&Placement> = assigned
-        .iter()
-        .filter(|p| {
-            cast.leases
-                .get(p.role.as_str())
-                .is_none_or(|l| l.state != LeaseState::Live)
-        })
-        .collect();
-    // Priority from the winning define (a placement with no definition sorts as the worst), then
-    // the first define ever recorded for the role, then the name — never database order.
-    // `None` sorts after every `Some`, so an undefined role cannot collide with any priority.
-    let rank = |p: &&Placement| {
-        (
-            cast.definitions
-                .get(&p.role)
-                .map(|d| d.priority)
-                .map_or((1u8, 0u32), |priority| (0u8, priority)),
-            cast.first_defined_at
-                .get(&p.role)
-                .and_then(|t| t.parse::<i128>().ok())
-                .map_or((1u8, 0i128), |t| (0u8, t)),
-            p.role.clone(),
-        )
-    };
-    if let Some(pick) = open.iter().min_by_key(|p| rank(p)) {
-        return Resolution::Assigned {
-            role: pick.role.clone(),
-        };
-    }
-    Resolution::Unknown {
-        assigned: assigned.iter().map(|p| p.role.clone()).collect(),
-        holders: assigned
-            .iter()
-            .filter_map(|p| cast.leases.get(p.role.as_str()))
-            .filter(|l| l.state != LeaseState::Released)
-            .cloned()
-            .collect(),
-    }
 }

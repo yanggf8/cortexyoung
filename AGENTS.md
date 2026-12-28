@@ -291,36 +291,35 @@ the memory data directory only -- and leaves the marker alone when the payload n
 transcript file.
 
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
-(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it renews a
-role lease this session already holds, claims none, and prints a brief of at most 60 lines and 6000 bytes under its
+(`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it prints a brief of at most 60 lines and 6000 bytes under its
 own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
-probe group before exit). Since 2026-12-28
-(board #11407) no session claims a role by itself and the brief proposes none (no `proposal:`, no
-`accept:`): only `cort wake --role R --claim` and `cort role claim` still do. A dispatched run (an
+probe group before exit). Roles are read-only since
+2026-12-29 (board #11407): `cort role who|show` read the old `project_roles` rows, every other role verb
+and `cort wake --role/--claim` answer `role_disabled` and write nothing, and no hook, brief or handoff
+needs a role (only a hand-run `cort wake` at a bare directory still searches the old rows, #28); the
+brief counts a startup check filed for a role and does not run it; `project_roles` stays provisioned and is never deleted. A dispatched run (an
 `sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`, set it in dispatch wrappers) has, since #41, two end hooks
-that write no handoff row: they still release a lease and maintain the seed file. First-prompt rule (#26):
+that write no handoff row and only maintain the seed file. First-prompt rule (#26):
 on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the
-brief's actual facts — what loaded and what is not yet done (lease held by this session or
-not, handoffs awaiting check) — never claiming a load the hook did not deliver or that
+brief's actual facts — what loaded and what is not yet done
+(handoffs awaiting check) — never claiming a load the hook did not deliver or that
 reported unreadable/no project; a concrete task instead recalls its topic first. The cort
-skill carries the full protocol. Since #41 the handoff needs no role: every snap/sleep/seed
-event carries the held role or the constant `(none)` (never omitted — an older cort refuses a
+skill carries the full protocol. Every snap/sleep/seed
+event carries the constant role `(none)` (never omitted — an older cort refuses a
 role-less snap/sleep/seed row), and the seat `<host>/<tmux session>` plus the pane
 (`$TMUX_PANE` as `%`+digits) when the writer is in tmux (absent otherwise), so a later brief
 can tell "same place" (same seat AND pane) from "not closed". `Snap` (`PreCompact`,
 `hook-snap`, 5 s) carries active snap items forward in ONE zero-item snap for the session
-(whatever the role) and writes ONE `seed` event beside it — even when there are no snap items
+and writes ONE `seed` event beside it — even when there are no snap items
 to carry, whenever the seed is non-empty, clears a previous one, or the resolved note differs
-from the database seed's (so a note-only session writes one: a role-less session's note and
-seed are its handover too) — while a dispatched run writes neither. `Sleep` (`SessionEnd`,
+from the database seed's (so a note-only session writes one) — while a dispatched run writes neither. `Sleep` (`SessionEnd`,
 `hook-sleep`, 5 s) writes the session's ONE `unhandled` sleep for unslept snapped items,
 then the note's `next`/`promised`/`waiting` texts (`doing` only when the note has nothing
 else), then the seed's open items — each marked with `origin: note|seed`, so a newer sleep of
 the same session supersedes its own older sleeps' still-open `origin` items (`superseded`, not
 open), and an `origin` item whose identical text of this session was dropped, or adopted by another
 session, is left out; a re-end with no new note hands the still-open note texts over again (only
-`cort zoneout --clear` ends them), and one with nothing left to hand over writes an empty sleep so the older items are superseded (an earlier background item counts as left until the transcript shows it ended) — and releases the session's
-leases in one pipeline (writing no empty sleep when a session has no snap items, note texts or seed
+`cort zoneout --clear` ends them), and one with nothing left to hand over writes an empty sleep so the older items are superseded (an earlier background item counts as left until the transcript shows it ended) (writing no empty sleep when a session has no snap items, note texts or seed
 items, and no open `origin` items); a non-headless run writes an `ended/<sha256(session)>.json`
 marker under the memory data directory before any network call, carrying the exact event id
 and `recorded_at` the sleep will use, so a failed read, a failed or unknown write, a timeout or
@@ -348,7 +347,7 @@ or session. The summary reads only the local file, so a note that lives only in 
 it; the brief after compact shows that note instead.
 On compact the brief carries the note back. Under the zonein gate -- claude-code, or no harness for a
 hand-run `cort wake --source compact` or `cort zonein`, never Codex or Kimi -- a `note` section sits
-between `lease` and `handoff` on compact and resume (with no note, compact
+before `handoff` on compact and resume (with no note, compact
 says `note: none written before this compact` and resume nothing), and on compact only, with a zoneout
 stamp, the `seeded` section becomes a `zonein` view: each item once
 as `finished <status>`, `running (...)`, `quiet since <HH:MM>` with its `check: tail` line, or `open`
@@ -435,7 +434,7 @@ statement in the same pipeline -- dropped alone on its SQL error, an undecodable
 printing `supervisor: unknown (<reason>)` instead -- and the wake brief keeps it first under its caps.
 Every successful presence read and every successful `cort afk` verb refreshes the local
 `afk-snapshot.json` (session-start recall, wake, `cort afk on|off|status`, and the 5-minute
-`role renew --background` kick); it is a local trigger only, never the truth, and every reader that
+`cort afk status --background` kick); it is a local trigger only, never the truth, and every reader that
 prints the state reads the database.
 While that snapshot says AFK, `hook-remind` (Claude Code and Codex) treats a prompt that is not on the
 machine-sent list (`afk::WAKE_PREFIXES`, `afk::MACHINE_PREFIXES`) as a possible return: once per AFK
@@ -459,28 +458,24 @@ in the shared database; display-only until `Sleep` hands it over; details in `do
 A session started in a bare directory (no origin, no `CORT_MEMORY_PROJECT`) resolves no project
 (#28): `hook-wake`/`hook-recall` record each payload session's resolved project in a local
 `session-projects/` registry, and at a bare directory `cort wake` lists candidate projects from
-that registry (validated against the root's current origin, ≤30d), the shared database's role
-leases naming the session, fresh `afk-coordinator/` records, claudecat's `fleet-sessions.json`
+that registry (validated against the root's current origin, ≤30d), the shared database's old role
+rows naming the session, claudecat's `fleet-sessions.json`
 cache read-if-present (tmux-pane match or sole project for the host), and the local index
-registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis and the
-coordinator snapshot. Since #30 (issue: a tmux session launched from $HOME registered with a
+registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis. Since #30 (issue: a tmux session launched from $HOME registered with a
 literal `~/` dir and a NULL window), claudecat dirs expand a leading `~/` (or bare `~`)
 against `$HOME` before the existence/origin checks (no home: such rows do not resolve), and
 its tmux match prefers an exact session+window row, else same-session rows whose window cell
 is unspecified (NULL or empty) only when they resolve to exactly one distinct project
 (`claudecat_session`); a named window is never a wildcard. Exactly one trusted project with a
-local root then auto-reads: a hand-run `cort wake` prints that project's brief read-only — an
-explicit `--role`/`--claim` typed at the bare directory is forced read-only, session identity
-and lease limits preserved — with a `project: <root> (via <basis>)` line and an additive
-`resolved_project` JSON field, while `hook-wake` proceeds down its normal flow for that root
-(which claims nothing). `ambiguous`,
+local root then auto-reads: a hand-run `cort wake` prints that project's brief read-only, with a `project: <root> (via <basis>)` line and an additive
+`resolved_project` JSON field, while `hook-wake` proceeds down its normal flow for that root. `ambiguous`,
 `conflict`, `untrusted` and `none` keep today's behaviour verbatim: the CLI exits
 `project_unresolved` with read-only `cort wake --root <root>` suggestions and the hook stays
 silent.
 Claude Code gets all of them; **Codex gets `Wake` only and Kimi none**, because the repo
 wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no `PreCompact` or
 `SessionEnd` payload from Codex, and Kimi discards `SessionStart` output). `PreToolUse` also kicks a
-detached `cort role renew --background` at most once per 5 minutes per session. Details: `docs/memory.md`
+detached `cort afk status --background` at most once per 5 minutes per session. Details: `docs/memory.md`
 "Session wake".
 
 **Both staleness checks are one-sided, and they lean opposite ways.** The head comparison

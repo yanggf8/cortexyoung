@@ -2,36 +2,34 @@
 //!
 //! When `hook-wake` or `cort wake` runs in a directory with no git origin and no
 //! `CORT_MEMORY_PROJECT`, there is no project to read — but the session may still be
-//! recognizably attached to one. This module gathers candidates from five sources,
+//! recognizably attached to one. This module gathers candidates from four sources,
 //! strongest first: it merges by project, marks each basis trusted or not, and
 //! reports `unique`, `ambiguous`, `conflict` or `untrusted`. Nothing here writes to
 //! the shared database. Since #30 exactly one trusted project with a local root
 //! (`unique`) is auto-read by the caller — a hand-run `cort wake` read-only, the
-//! hook under its normal claim rules — while every other status keeps the
+//! hook as its normal brief — while every other status keeps the
 //! read-only suggestion (`cort wake --root <root>`) refusal.
 //!
 //! Sources: (a) a local session→project registry this binary writes whenever a hook
 //! resolves a project for a payload session, validated against the root's current
-//! origin before it is trusted; (b) a shared-database read of `project_roles` for
-//! leases/events naming this session; (c) `afk-coordinator/` forward records matched
-//! through (d)'s resolved projects; (d) claudecat's own `fleet-sessions.json` cache
+//! origin before it is trusted; (b) a shared-database read of the old `project_roles` rows
+//! for leases/events naming this session (nothing writes new ones);
+//! (c) claudecat's own `fleet-sessions.json` cache
 //! (read-if-present only — absence is a silent no-op, and cort never reads
-//! claudecat's database); (e) this machine's local index registry, untrusted.
+//! claudecat's database); (d) this machine's local index registry, untrusted.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::memory_store::LedgerError;
 
 pub const REGISTRY_MAX_AGE_NS: i128 = 30 * 86_400_000_000_000;
-pub const AFK_MAX_AGE_S: i64 = 7 * 86_400;
 pub const CLAUDECAT_MAX_AGE_S: i64 = 7 * 86_400;
 
-const LOCAL_TRUSTED_SOURCES: [&str; 5] = [
+const LOCAL_TRUSTED_SOURCES: [&str; 4] = [
     "session_registry",
-    "afk_coordinator",
     "claudecat_tmux",
     "claudecat_session",
     "claudecat_unique_host",
@@ -46,20 +44,11 @@ pub struct Basis {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CoordinatorSnap {
-    pub host: Option<String>,
-    pub state: String,
-    pub last_seen: String,
-    pub held_by_this_session: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
     pub project_id: String,
     pub root: Option<String>,
     pub name: Option<String>,
     pub bases: Vec<Basis>,
-    pub coordinator: Option<CoordinatorSnap>,
 }
 
 impl Candidate {
@@ -94,15 +83,6 @@ impl Candidate {
         if let Some(name) = &self.name {
             out["name"] = json!(name);
         }
-        out["coordinator"] = match &self.coordinator {
-            Some(c) => json!({
-                "host": c.host,
-                "state": c.state,
-                "last_seen": c.last_seen,
-                "held_by_this_session": c.held_by_this_session,
-            }),
-            None => Value::Null,
-        };
         out
     }
 }
@@ -111,7 +91,6 @@ fn basis_label(b: &Basis) -> String {
     let label = match b.source.as_str() {
         "session_registry" => "session registry (validated)",
         "database_session" => "shared database: this session appears in the project's roles",
-        "afk_coordinator" => "afk-coordinator record (fresh)",
         "claudecat_tmux" => "claudecat session registration matched by tmux pane",
         "claudecat_session" => {
             "claudecat session registration (no window specified) matched by tmux session"
@@ -274,7 +253,6 @@ struct Raw {
     root: Option<String>,
     name: Option<String>,
     basis: Basis,
-    coordinator: Option<CoordinatorSnap>,
 }
 
 fn registry_raw(inputs: &Inputs, session: &str) -> Option<Raw> {
@@ -321,7 +299,6 @@ fn registry_raw(inputs: &Inputs, session: &str) -> Option<Raw> {
             age_s,
             note,
         },
-        coordinator: None,
     })
 }
 
@@ -483,7 +460,6 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
                     age_s: None,
                     note: None,
                 },
-                coordinator: None,
             })
             .collect();
         if !exact.is_empty() {
@@ -516,7 +492,6 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
                     age_s: None,
                     note: None,
                 },
-                coordinator: None,
             }];
         }
         // The pane resolved but no row names it (or the unspecified rows name
@@ -542,68 +517,9 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
                 age_s: None,
                 note: None,
             },
-            coordinator: None,
         }];
     }
     Vec::new()
-}
-
-// ---- (c) afk-coordinator forward records -----------------------------------------
-
-fn afk_raws(inputs: &Inputs, session: &str, known: &[(String, Option<String>)]) -> Vec<Raw> {
-    let dir = inputs.data_dir.join("afk-coordinator");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(content) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        if content.trim() != session.trim() {
-            continue;
-        }
-        let Some(stem) = entry
-            .path()
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        // The filename is hash(project)[..16]: match it against the projects (d)
-        // resolved, the only forward direction available.
-        let Some((project_id, root)) = known
-            .iter()
-            .find(|(id, _)| crate::memory::hash(id.as_bytes())[..16] == stem)
-        else {
-            continue;
-        };
-        let age_s = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .map(|modified| {
-                let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64);
-                match (secs(SystemTime::now()), secs(modified)) {
-                    (Ok(now), Ok(at)) => (now - at).max(0),
-                    _ => i64::MAX,
-                }
-            });
-        let fresh = age_s.is_some_and(|a| a <= AFK_MAX_AGE_S);
-        out.push(Raw {
-            project_id: project_id.clone(),
-            root: root.clone(),
-            name: None,
-            basis: Basis {
-                source: "afk_coordinator".into(),
-                trusted: fresh,
-                age_s,
-                note: (!fresh).then(|| "stale: coordinator record older than 7 days".to_string()),
-            },
-            coordinator: None,
-        });
-    }
-    out
 }
 
 // ---- (e) the local index registry -------------------------------------------------
@@ -624,7 +540,6 @@ fn index_raws(inputs: &Inputs) -> (Vec<Raw>, Vec<String>) {
                     age_s: None,
                     note: Some("indexed on this machine, not linked to this session".into()),
                 },
-                coordinator: None,
             }),
             Err(_) => unresolved_roots.push(path.clone()),
         }
@@ -677,7 +592,7 @@ impl Resolution {
     }
 
     /// The trusted-unique candidate when its trust comes from a local source
-    /// (registry, fresh afk record, or claudecat): the hook's auto-read gate,
+    /// (registry or claudecat): the hook's auto-read gate,
     /// which never does the shared-database full-table read.
     pub fn local_trusted_unique(&self) -> Option<&Candidate> {
         let candidate = self.trusted_unique()?;
@@ -728,7 +643,7 @@ impl Resolution {
 pub fn resolve(
     session: &str,
     inputs: &Inputs,
-    db: &[crate::role_store::SessionMatch],
+    db: &[String],
     database: &str,
     unreadable_components: usize,
 ) -> Resolution {
@@ -738,7 +653,7 @@ pub fn resolve(
     }
     for m in db {
         raws.push(Raw {
-            project_id: m.project.clone(),
+            project_id: m.clone(),
             root: None,
             name: None,
             basis: Basis {
@@ -747,23 +662,9 @@ pub fn resolve(
                 age_s: None,
                 note: None,
             },
-            coordinator: m.coordinator.clone().map(|c| CoordinatorSnap {
-                host: c.host,
-                state: c.state,
-                last_seen: c.last_seen,
-                held_by_this_session: c.held_by_this_session,
-            }),
         });
     }
     let claudecat = claudecat_raws(inputs);
-    // afk records match against every project the cache resolves, not only the
-    // rows the tmux/unique-host reduction kept: the record itself is
-    // session-specific, so several registered projects do not dilute it.
-    let known: Vec<(String, Option<String>)> = claudecat_rows(inputs)
-        .iter()
-        .map(|r| (r.project_id.clone(), Some(r.dir.clone())))
-        .collect();
-    raws.extend(afk_raws(inputs, session, &known));
     raws.extend(claudecat);
     let (index_raws, indexed_roots) = index_raws(inputs);
     raws.extend(index_raws);
@@ -777,16 +678,12 @@ pub fn resolve(
                 root: None,
                 name: None,
                 bases: Vec::new(),
-                coordinator: None,
             });
         if entry.root.is_none() {
             entry.root = raw.root.clone();
         }
         if entry.name.is_none() {
             entry.name = raw.name.clone();
-        }
-        if entry.coordinator.is_none() {
-            entry.coordinator = raw.coordinator.clone();
         }
         entry.bases.push(raw.basis);
     }
@@ -910,7 +807,7 @@ pub fn unresolved_error(
 }
 
 /// Local-only resolution for `hook-wake`'s no-project arm: no database read, no
-/// index registry — registry, afk records and claudecat only.
+/// index registry — registry and claudecat only.
 pub fn resolve_local_hook(session: &str, inputs: &Inputs) -> Resolution {
     let mut local = inputs.clone();
     local.indexed = Vec::new();

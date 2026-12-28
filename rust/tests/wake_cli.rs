@@ -171,12 +171,6 @@ fn top_level_usage_lists_wake() {
 #[test]
 fn bare_wake_validates_args_before_config_and_records_safe_usage_row() {
     let f = Fixture::new();
-    // Invalid --role is refused before config.
-    let (output, value) = f.run(&["wake", "--role", "Bad Role"]);
-    assert!(!output.status.success());
-    let message = value["detail"]["message"].as_str().unwrap();
-    assert!(message.starts_with("role_name_invalid"), "{value}");
-
     // Valid bare `cort wake` variants reach config (both json and lean).
     f.assert_unconfigured(&["wake"]);
     f.assert_unconfigured(&["wake", "-f", "lean"]);
@@ -184,19 +178,19 @@ fn bare_wake_validates_args_before_config_and_records_safe_usage_row() {
         "wake",
         "--session",
         "SECRET-CLI-SESSION",
-        "--role",
-        "secret-role",
         "--source",
         "compact",
     ]);
-    f.assert_unconfigured(&[
-        "wake",
-        "--session",
-        "SECRET-CLI-SESSION",
-        "--role",
-        "secret-role",
-        "--claim",
-    ]);
+    // A role is refused as switched off, before config, and never recorded.
+    for args in [
+        &["wake", "--role", "secret-role"][..],
+        &["wake", "--role", "secret-role", "--claim"],
+    ] {
+        let (output, value) = f.run(args);
+        assert!(!output.status.success());
+        let message = value["detail"]["message"].as_str().unwrap();
+        assert!(message.starts_with("role_disabled"), "{value}");
+    }
     let db = String::from_utf8_lossy(&fs::read(f.cache.join("usage.db")).unwrap()).into_owned();
     assert!(db.contains("\"verb\":\"brief\""), "{db}");
     for secret in ["SECRET-CLI-SESSION", "secret-role"] {

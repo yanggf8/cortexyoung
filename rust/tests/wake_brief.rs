@@ -8,7 +8,7 @@
 use cort::handoff;
 use cort::memory_store::{self, Ledger};
 use cort::remote::{SqliteTransport, Transport};
-use cort::role_store::{self, Identity};
+use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Seed, SeedItem};
 use cort::wake::{self, Source};
@@ -51,7 +51,6 @@ struct Fixture {
     _temp: tempfile::TempDir,
     ledger: Ledger,
     inner: Arc<SqliteTransport>,
-    host: String,
     seed_base: PathBuf,
 }
 
@@ -98,13 +97,11 @@ impl Fixture {
         )
         .unwrap();
         role_store::who_with(temp.path(), &ledger).unwrap();
-        let host = Identity::new(Some("probe"), None, Some("a")).unwrap().host;
         let seed_base = temp.path().join("seedbase");
         Fixture {
             _temp: temp,
             ledger,
             inner,
-            host,
             seed_base,
         }
     }
@@ -137,50 +134,21 @@ impl Fixture {
         ));
     }
 
-    fn assign_here(&self, role: &str) {
-        let identity = Identity::new(Some("human"), None, Some("a")).unwrap();
-        role_store::assign_with(
-            self.root(),
-            role,
-            &self.host,
-            &identity,
-            Some("human"),
-            None,
-            &self.ledger,
-        )
-        .unwrap();
-    }
-
-    /// Claim `role` for `session` through a startup hook wake.
-    fn claim(&self, role: &str, session: &str) {
-        self.assign_here(role);
-        let result = self.wake_seed(session, Source::Startup, Some(role));
-        assert_eq!(result.lease, Some("claimed"), "{result:?}");
-    }
-
-    fn wake_seed(
-        &self,
-        session: &str,
-        source: Source,
-        explicit: Option<&str>,
-    ) -> cort::wake::WakeResult {
+    fn wake_seed(&self, session: &str, source: Source) -> cort::wake::WakeResult {
         wake::run_with_seed(
             &self.ledger,
             self.root(),
             session,
             source,
-            Some("glm-5.3"),
-            explicit,
             &self.seed_base,
             skipped_sides(),
         )
     }
 
-    fn snap(&self, role: &str, session: &str, texts: &[&str]) {
+    fn snap(&self, session: &str, texts: &[&str]) {
         cort::handoff_store::snap_with(
             self.root(),
             cort::handoff_store::SnapArgs {
-                role: role.into(),
                 session: session.into(),
                 items: texts
                     .iter()
@@ -242,7 +210,6 @@ fn text(result: &cort::wake::WakeResult) -> &str {
 #[test]
 fn local_seed_is_read_first_and_its_output_line_comes_from_metadata_only() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // The output file's content must never be read: it is unreadable (mode 000) while its
     // metadata still stats, so a content read would fail where a stat succeeds.
     let out_path = f.root().join("task-output.log");
@@ -268,7 +235,7 @@ fn local_seed_is_read_first_and_its_output_line_comes_from_metadata_only() {
         &[("dbt", "background dbt: from db")],
     );
 
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     assert!(t.contains("- background t1: local work"), "{t}");
     assert!(
@@ -306,7 +273,6 @@ fn local_seed_is_read_first_and_its_output_line_comes_from_metadata_only() {
 #[test]
 fn db_seed_event_is_the_fallback_only_when_the_local_file_is_missing() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.insert_seed_event(
         "aaaa000000000002",
         "dev",
@@ -314,7 +280,7 @@ fn db_seed_event_is_the_fallback_only_when_the_local_file_is_missing() {
         &[("dbt", "background dbt: from the event")],
     );
     for source in [Source::Compact, Source::Resume] {
-        let result = f.wake_seed("s1", source, None);
+        let result = f.wake_seed("s1", source);
         let t = text(&result);
         assert!(t.contains("- background dbt: from the event"), "{t}");
         assert!(
@@ -327,12 +293,11 @@ fn db_seed_event_is_the_fallback_only_when_the_local_file_is_missing() {
 #[test]
 fn seeded_lines_stop_at_eight_then_a_count_and_handoff_list() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let items: Vec<SeedItem> = (0..10)
         .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: job{n}")))
         .collect();
     f.write_local_seed("s1", items);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     for n in 0..8 {
         assert!(t.contains(&format!("job{n}")), "job{n} shown: {t}");
@@ -349,28 +314,13 @@ fn seeded_lines_stop_at_eight_then_a_count_and_handoff_list() {
 }
 
 #[test]
-fn a_worker_after_compact_continues_with_no_role_then_its_seeded_items() {
+fn a_worker_after_compact_reads_its_seeded_items() {
     let f = Fixture::new();
     f.write_local_seed("worker1", vec![bg_item("bt", "background bt: worker job")]);
-    let result = f.wake_seed("worker1", Source::Compact, None);
+    let result = f.wake_seed("worker1", Source::Compact);
     let t = text(&result);
-    assert!(
-        t.contains("continuing (no role)\n- background bt: worker job"),
-        "{t}"
-    );
-}
-
-#[test]
-fn a_role_with_no_snap_and_no_seed_says_snap_none_on_compact() {
-    let f = Fixture::new();
-    f.claim("dev", "s1");
-    let result = f.wake_seed("s1", Source::Compact, None);
-    let t = text(&result);
-    assert!(
-        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
-        "{t}"
-    );
-    assert!(!t.contains("related memory"), "{t}");
+    assert!(t.contains("- background bt: worker job"), "{t}");
+    assert!(!t.contains("role"), "{t}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -380,7 +330,6 @@ fn a_role_with_no_snap_and_no_seed_says_snap_none_on_compact() {
 #[test]
 fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
     let f = Fixture::new();
-    f.assign_here("dev");
     // A holder on this same seat and pane (its events carry both, #41 B), with a snap and
     // a seed of its own -- it never slept, so a same-place reader reads it as ended and
     // shows the note and seed read-only beside its adoptable snap items.
@@ -417,8 +366,6 @@ fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
         f.root(),
         "obs1",
         Source::Startup,
-        Some("glm-5.3"),
-        Some("dev"),
         &f.seed_base,
         skipped_sides(),
         &place,
@@ -457,8 +404,6 @@ fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
         f.root(),
         "obs1",
         Source::Startup,
-        Some("glm-5.3"),
-        Some("dev"),
         &f.seed_base,
         skipped_sides(),
         &place,
@@ -481,7 +426,6 @@ fn a_same_place_unslept_holders_seed_is_read_only_and_gone_once_it_sleeps() {
 #[test]
 fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     for n in 1..=7 {
         f.entry(
             &format!("dw{n:02}"),
@@ -489,8 +433,8 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
             &format!("deploywidget {} TAILMARKER{n}", "x".repeat(150)),
         );
     }
-    f.snap("dev", "s1", &["deploywidget"]);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     let section = t
         .split("related memory (from your in-flight items):")
@@ -530,7 +474,6 @@ fn related_line_marks_a_long_quiet_expired_hit_without_excluding_it() {
     // activity is the last activity). Its related line carries ` [stale]` and still
     // shows; the fresh hit for the same words carries no mark.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let now = now_ns();
     let day = 86_400_000_000_000i128;
     f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)");
@@ -550,8 +493,8 @@ fn related_line_marks_a_long_quiet_expired_hit_without_excluding_it() {
                 "source_sha256":"","unsourced":true,"recorded_at":recorded.to_string()}),
         );
     }
-    f.snap("dev", "s1", &["deploywidget"]);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     let stale_line = t
         .lines()
@@ -572,7 +515,6 @@ fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
     // but the line keeps ` <id8> [stale]` — the suffix length is reserved before the cut
     // (the waiting suffix's precedent), never spent past the cap.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let now = now_ns();
     let day = 86_400_000_000_000i128;
     f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)");
@@ -588,8 +530,8 @@ fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
             "source":"s","source_line":1,"source_sha256":"","unsourced":true,
             "recorded_at":(now - 70 * day).to_string()}),
     );
-    f.snap("dev", "s1", &["deploywidget"]);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     let section = t
         .split("related memory (from your in-flight items):")
@@ -608,10 +550,8 @@ fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
 #[test]
 fn related_query_skips_a_bare_background_item_and_prefers_snap_over_seed() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.entry("fb01", "fallback-key", "real fallback words here explained");
     f.snap(
-        "dev",
         "s1",
         &["background b1: real fallback words here", "background b2"],
     );
@@ -620,7 +560,7 @@ fn related_query_skips_a_bare_background_item_and_prefers_snap_over_seed() {
         vec![bg_item("st", "background st: seedonly words here")],
     );
     f.add_check();
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     assert!(
         t.contains("- fallback-key: real fallback words here explained (unsourced)"),
@@ -633,14 +573,13 @@ fn related_query_skips_a_bare_background_item_and_prefers_snap_over_seed() {
     // The section is last: after the checks section, before the pointer tail.
     let checks_at = t.find("checks:").expect("the checks section");
     let related_at = t.find("related memory").expect("the related section");
-    let pointer_at = t.find("\nmore: cort role who").expect("the pointer");
+    let pointer_at = t.find("\nmore: cort handoff list").expect("the pointer");
     assert!(checks_at < related_at && related_at < pointer_at, "{t}");
 }
 
 #[test]
 fn related_query_falls_back_to_the_newest_usable_seed_item() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.write_local_seed(
         "s1",
         vec![
@@ -648,7 +587,7 @@ fn related_query_falls_back_to_the_newest_usable_seed_item() {
             bg_item("t2", "background t2"),
         ],
     );
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     // The newest seeded item is bare (empty after stripping), so the query is the one
     // before it; with no matching entry the section says so, naming the query.
@@ -673,7 +612,6 @@ fn wake_related_memory_stays_project_only_when_only_a_global_matches() {
     // `recalled_with`, which never merges globals — a topic matching only a global lesson
     // still answers `none` here, while explicit recall over the same words finds it.
     let f = Fixture::new();
-    f.claim("dev", "s1");
     let global = memory_store::record_optional_with_scope(
         f.root(),
         "globkey",
@@ -686,7 +624,7 @@ fn wake_related_memory_stays_project_only_when_only_a_global_matches() {
     )
     .unwrap();
     f.write_local_seed("s1", vec![bg_item("t1", "background t1: globtopic work")]);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     assert!(
         t.contains("related memory: none for \"globtopic work\""),
@@ -705,11 +643,9 @@ fn wake_related_memory_stays_project_only_when_only_a_global_matches() {
 #[test]
 fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
     let f = Fixture::new();
-    f.assign_here("dev");
     cort::handoff_store::sleep_with(
         f.root(),
         cort::handoff_store::SleepArgs {
-            role: "dev".into(),
             session: "old1".into(),
             items: vec![
                 handoff::HandoffItem {
@@ -735,7 +671,7 @@ fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
         &cort::handoff::Place::default(),
     )
     .unwrap();
-    let result = f.wake_seed("obs1", Source::Startup, None);
+    let result = f.wake_seed("obs1", Source::Startup);
     let t = text(&result);
     assert!(
         t.contains("related memory: none for \"newest beta words\""),
@@ -746,14 +682,13 @@ fn related_query_on_startup_comes_from_the_items_offered_for_adoption() {
 #[test]
 fn a_suspect_screen_ends_the_hook_section_but_the_cli_escalates_to_the_whole_read() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // A blank-id row trips the integrity screen; the whole read accepts it (#13.10's shape,
     // as in memory_search's suspect fixture).
     f.entry("   ", "spaced", "deploy under a blank id");
     f.entry("s1000001", "deploy-plan", "deploy plan on nuc");
-    f.snap("dev", "s1", &["deploy plan"]);
+    f.snap("s1", &["deploy plan"]);
 
-    let hooked = f.wake_seed("s1", Source::Compact, None);
+    let hooked = f.wake_seed("s1", Source::Compact);
     let t = text(&hooked);
     assert!(
         t.contains("\nrelated memory: unavailable (suspect)\n"),
@@ -766,8 +701,6 @@ fn a_suspect_screen_ends_the_hook_section_but_the_cli_escalates_to_the_whole_rea
         &f.ledger,
         f.root(),
         "s1",
-        None,
-        false,
         Source::Compact,
         &cort::probe::Trust::empty(),
         None,
@@ -789,9 +722,8 @@ fn a_suspect_screen_ends_the_hook_section_but_the_cli_escalates_to_the_whole_rea
 #[test]
 fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.entry("e1000001", "deploy-plan", "deploy plan on nuc");
-    f.snap("dev", "s1", &["deploy plan"]);
+    f.snap("s1", &["deploy plan"]);
     // Refuse only the search's posts (they name project_memory); the main read, the renew
     // and the re-read still land.
     struct Flaky {
@@ -825,8 +757,6 @@ fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
         f.root(),
         "s1",
         Source::Compact,
-        Some("glm-5.3"),
-        None,
         &f.seed_base,
         skipped_sides(),
     );
@@ -843,8 +773,7 @@ fn a_related_search_error_is_one_line_and_never_replaces_the_brief() {
 #[test]
 fn related_search_is_skipped_when_the_wake_budget_is_spent() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    f.snap("dev", "s1", &["budget query words"]);
+    f.snap("s1", &["budget query words"]);
     // A 1.2 s watchdog leaves far less than the 3500 ms the search needs: skipped, with
     // the recall command naming the query, and no search spent.
     let result = wake::run_with_watchdog(
@@ -852,8 +781,6 @@ fn related_search_is_skipped_when_the_wake_budget_is_spent() {
         f.root(),
         "s1",
         Source::Compact,
-        Some("glm-5.3"),
-        None,
         &cort::probe::Trust::empty(),
         Duration::from_secs(2),
         Duration::from_secs(5),
@@ -878,39 +805,31 @@ fn related_search_is_skipped_when_the_wake_budget_is_spent() {
 #[test]
 fn fork_and_other_sources_keep_their_row_word() {
     let f = Fixture::new();
-    f.assign_here("dev");
-    let forked = f.wake_seed("fork1", Source::Fork, None);
+    let forked = f.wake_seed("fork1", Source::Fork);
     assert_eq!(forked.source, Some("fork"));
     assert_eq!(wake::row_fields(&forked)["source"], "fork");
 
     let g = Fixture::new();
-    g.assign_here("dev");
-    let other = g.wake_seed("oth1", Source::Other, None);
+    let other = g.wake_seed("oth1", Source::Other);
     assert_eq!(wake::row_fields(&other)["source"], "other");
 }
 
 #[test]
 fn an_empty_local_seed_file_is_authoritative_over_the_db_seed_event() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.insert_seed_event(
         "aaaa000000000004",
         "dev",
         "s1",
         &[("dbt", "background dbt: from db")],
     );
-    // A present file with no items: no fallback to the event, and (no snap either) the
-    // §2 snap: none line for a role this session holds.
+    // A present file with no items: no fallback to the event.
     f.write_local_seed("s1", Vec::new());
-    let result = f.wake_seed("s1", Source::Compact, None);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     assert!(
         !t.contains("from db"),
         "the empty file wins over the event: {t}"
-    );
-    assert!(
-        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
-        "{t}"
     );
     assert_eq!(result.seeded_lines, 0);
 }
@@ -918,12 +837,11 @@ fn an_empty_local_seed_file_is_authoritative_over_the_db_seed_event() {
 #[test]
 fn a_trimmed_session_reads_its_local_seed_file() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.write_local_seed(
         "s1",
         vec![bg_item("t1", "background t1: trimmed local work")],
     );
-    let result = f.wake_seed("  s1  ", Source::Compact, None);
+    let result = f.wake_seed("  s1  ", Source::Compact);
     let t = text(&result);
     assert!(t.contains("- background t1: trimmed local work"), "{t}");
 }
@@ -931,14 +849,13 @@ fn a_trimmed_session_reads_its_local_seed_file() {
 #[test]
 fn a_trimmed_session_finds_its_db_seed_event_when_no_local_file_exists() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.insert_seed_event(
         "aaaa000000000005",
         "dev",
         "s1",
         &[("dbt", "background dbt: from the event")],
     );
-    let result = f.wake_seed("  s1  ", Source::Compact, None);
+    let result = f.wake_seed("  s1  ", Source::Compact);
     let t = text(&result);
     assert!(
         t.contains("- background dbt: from the event"),
@@ -947,15 +864,12 @@ fn a_trimmed_session_finds_its_db_seed_event_when_no_local_file_exists() {
 }
 
 #[test]
-fn snap_none_shows_on_resume_even_when_other_sessions_items_are_adoptable() {
+fn other_sessions_adoptable_items_are_offered_on_resume() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
-    // Another session's handed-over items stand open for adoption; s1 itself has
-    // neither a snap nor a seed, so the snap: none line still shows on resume.
+    // Another session's handed-over items stand open for adoption.
     cort::handoff_store::sleep_with(
         f.root(),
         cort::handoff_store::SleepArgs {
-            role: "dev".into(),
             session: "old1".into(),
             items: vec![handoff::HandoffItem {
                 text: "adoptable work left behind".into(),
@@ -971,15 +885,11 @@ fn snap_none_shows_on_resume_even_when_other_sessions_items_are_adoptable() {
         &cort::handoff::Place::default(),
     )
     .unwrap();
-    let result = f.wake_seed("s1", Source::Resume, None);
+    let result = f.wake_seed("s1", Source::Resume);
     let t = text(&result);
     assert!(
         t.contains("adoptable work left behind"),
         "the adoptable items are still offered: {t}"
-    );
-    assert!(
-        t.contains("snap: none for this session yet; run cort snap --item \"<text>\""),
-        "s1 has no snap and no seed of its own: {t}"
     );
 }
 
@@ -987,12 +897,10 @@ fn snap_none_shows_on_resume_even_when_other_sessions_items_are_adoptable() {
 fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
     for source in [Source::Startup, Source::Clear, Source::Fork, Source::Other] {
         let f = Fixture::new();
-        f.assign_here("dev");
         f.entry("hb01", "offered-key", "newest beta words explained");
         cort::handoff_store::sleep_with(
             f.root(),
             cort::handoff_store::SleepArgs {
-                role: "dev".into(),
                 session: "old1".into(),
                 items: vec![handoff::HandoffItem {
                     text: "newest beta words".into(),
@@ -1008,7 +916,7 @@ fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
             &cort::handoff::Place::default(),
         )
         .unwrap();
-        let result = f.wake_seed("obs1", source, None);
+        let result = f.wake_seed("obs1", source);
         let t = text(&result);
         assert!(
             t.contains("related memory (from items offered to you):"),
@@ -1031,7 +939,6 @@ fn related_header_names_the_items_offered_on_startup_clear_fork_and_other() {
 #[test]
 fn a_first_hit_alone_over_the_related_cap_is_cut_instead_of_reported_none() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     // The key alone blows the 1200-byte section budget; the hit is real, so its line
     // is cut at a UTF-8 boundary to fit rather than reporting `none`.
     f.entry(
@@ -1039,8 +946,8 @@ fn a_first_hit_alone_over_the_related_cap_is_cut_instead_of_reported_none() {
         &format!("longkey-{}", "k".repeat(1400)),
         "deploywidget claim words",
     );
-    f.snap("dev", "s1", &["deploywidget"]);
-    let result = f.wake_seed("s1", Source::Compact, None);
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     let section = t
         .split("related memory (from your in-flight items):")
@@ -1063,14 +970,9 @@ fn a_first_hit_alone_over_the_related_cap_is_cut_instead_of_reported_none() {
 #[test]
 fn related_query_skips_a_bare_wake_up_item_for_the_next_snap_item() {
     let f = Fixture::new();
-    f.claim("dev", "s1");
     f.entry("fb02", "fallback-key", "real fallback words here explained");
-    f.snap(
-        "dev",
-        "s1",
-        &["real fallback words here", "wake-up at 09:30"],
-    );
-    let result = f.wake_seed("s1", Source::Compact, None);
+    f.snap("s1", &["real fallback words here", "wake-up at 09:30"]);
+    let result = f.wake_seed("s1", Source::Compact);
     let t = text(&result);
     assert!(
         t.contains("- fallback-key: real fallback words here explained (unsourced)"),
@@ -1080,38 +982,26 @@ fn related_query_skips_a_bare_wake_up_item_for_the_next_snap_item() {
 }
 
 /// The fit test (#21 §4): pressure enough that the note, the handoff and the seeded
-/// sections all degrade, with a card big enough that the role section's full form is the
-/// only thing standing between it and its degraded line. Every section is asserted by a
+/// sections all degrade. Every section is asserted by a
 /// line only its degraded or its full form can produce, and the brief never falls to
 /// `wake: the brief did not fit`.
 #[test]
 fn brief_at_the_cap_keeps_every_sections_degraded_line() {
     let f = Fixture::new();
-    // A card at the 600-character field bound: the role section's full form (four long
-    // field lines) is ~2.5 KB, so under the pressure below it still fits whole -- its
-    // degraded `card: N fields set` line must not appear -- while the lease section keeps
-    // its full `if coordinator absent: <text>` line instead of the degraded pointer.
-    let field = |marker: &str| format!("{marker} {}", "x".repeat(600 - marker.len() - 1));
-    f.define("dev", |a| {
-        a.duties = Some(field("duties-marker"));
-        a.keeps = Some(field("keeps-marker"));
-        a.may = Some(field("may-marker"));
-        a.must_not = Some(field("mustnot-marker"));
-        a.answers_to = Some("coordinator".into());
-        a.if_coordinator_absent = Some(field("absent-marker"));
-    });
-    f.claim("dev", "s1");
     // Twenty snap items at the 300-character bound: the continuation's full form alone
     // overflows the brief, so it must degrade to its one-line count.
     let snap_texts: Vec<String> = (0..20)
         .map(|i| format!("snap work item {i} {}", "s".repeat(280)))
         .collect();
     let snap_refs: Vec<&str> = snap_texts.iter().map(String::as_str).collect();
-    f.snap("dev", "s1", &snap_refs);
+    f.snap("s1", &snap_refs);
     f.add_check();
     let mut items = Vec::new();
+    // Long output paths: each item's `check: tail` line carries one.
+    let deep = f.root().join("d".repeat(200)).join("e".repeat(200));
+    fs::create_dir_all(&deep).unwrap();
     for i in 0..8 {
-        let path = f.root().join(format!("fitout{i}.log"));
+        let path = deep.join(format!("fitout{i}.log"));
         fs::write(&path, "x").unwrap();
         let mtime = fs::metadata(&path)
             .unwrap()
@@ -1132,13 +1022,12 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
     }
     let mut seed = Seed {
         items,
-        // Twelve promised texts at ~300 bytes: the note's full form overflows what the
-        // role and lease sections already spent, so it degrades to its first text plus
-        // count.
+        // Twenty-four promised texts at ~300 bytes: the note's full form alone overflows the
+        // brief, so it degrades to its first text plus count.
         note: Some(cort::snap_seed::Note {
             doing: Some("doing the fit work".into()),
             next: Some("next the fit work".into()),
-            promised: (0..12)
+            promised: (0..24)
                 .map(|i| format!("promised {i} {}", "p".repeat(290)))
                 .collect(),
             waiting: vec!["w1".into(), "w2".into()],
@@ -1182,8 +1071,6 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
         f.root(),
         "s1",
         Source::Compact,
-        Some("glm-5.3"),
-        None,
         &f.seed_base,
         cort::zonein::SideReads::Provided(cort::zonein::ScanInput::default(), board),
     );
@@ -1191,21 +1078,11 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
     assert!(!t.contains("wake: the brief did not fit"), "{t}");
     assert!(t.lines().count() <= 60, "{} lines:\n{t}", t.lines().count());
     assert!(t.len() <= 6000, "{} bytes", t.len());
-    // Every section by a line only one of its forms can produce. Role and lease keep
-    // their full forms (a field line; the absent text itself), and their degraded-only
-    // lines are absent.
-    assert!(t.contains("duties: duties-marker "), "{t}");
-    assert!(!t.contains("card: 5 fields set"), "{t}");
-    assert!(!t.contains("fields set; run cort role show"), "{t}");
-    assert!(t.contains("if coordinator absent: absent-marker "), "{t}");
-    assert!(
-        !t.contains("if coordinator absent: run cort role show"),
-        "{t}"
-    );
-    // Note degraded: first text with its (+15 more; …) parenthesis (16 texts in all);
+    // Every section by a line only one of its forms can produce.
+    // Note degraded: first text with its (+27 more; …) parenthesis (28 texts in all);
     // the full form's `note (written …):` header is gone.
     assert!(
-        t.contains("note: doing: doing the fit work (+15 more; cort zonein --session s1)"),
+        t.contains("note: doing: doing the fit work (+27 more; cort zonein --session s1)"),
         "{t}"
     );
     assert!(!t.contains("note (written "), "{t}");
@@ -1234,15 +1111,6 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
 }
 
 impl Fixture {
-    fn define(&self, role: &str, edit: impl FnOnce(&mut cort::role::DefineArgs)) {
-        let mut args = cort::role::DefineArgs {
-            role: role.into(),
-            ..Default::default()
-        };
-        edit(&mut args);
-        role_store::define_with(self.root(), args, None, &self.ledger).unwrap();
-    }
-
     /// One untrusted check, so the brief carries a checks section for the related
     /// section's ordering assertion.
     fn add_check(&self) {

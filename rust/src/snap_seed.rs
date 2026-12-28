@@ -144,7 +144,7 @@ pub fn resolve_note(local: Option<&Seed>, db_note: Option<&Note>) -> Option<Note
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seed {
     pub items: Vec<SeedItem>,
-    /// The agent's note (#21 §2.2), local file first; for a held role it also rides in the
+    /// The agent's note (#21 §2.2), local file first; it also rides in the
     /// `seed` event body. Absent in every file an older cort wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<Note>,
