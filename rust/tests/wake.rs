@@ -1059,6 +1059,17 @@ fn a_non_coordinator_sees_the_coordinator_state_and_the_absence_text_when_it_is_
     assert!(t.contains("\ncoordinator: live\n"), "{t}");
     assert!(!t.contains("if coordinator absent"), "{t}");
 
+    // Assigned here but held by nobody: the state is said, the card's own text only once.
+    let f = Fixture::new();
+    f.define("coordinator", |a| {
+        a.if_coordinator_absent = Some("keep going".into());
+    });
+    f.assign_here("coordinator");
+    let unheld = f.wake("session-b", Source::Startup, None);
+    let t = text(&unheld);
+    assert!(t.contains("\ncoordinator: none\n"), "{t}");
+    assert_eq!(t.matches("keep going").count(), 1, "{t}");
+
     // The coordinator itself gets no coordinator line.
     let f = Fixture::new();
     f.assign_here("coordinator");

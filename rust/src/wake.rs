@@ -4378,7 +4378,7 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         .filter(|l| l.session == view.session)
         .map(|l| l.drift.clone())
         .unwrap_or_default();
-    let coordinator = if view.role != Some(COORDINATOR) {
+    let coordinator = if held_role(view) != Some(COORDINATOR) {
         Some(match view.cast.leases.get(COORDINATOR).map(|l| l.state) {
             Some(LeaseState::Live) => "live",
             Some(LeaseState::Stale) => "stale",
@@ -5349,7 +5349,8 @@ fn lease_section(view: &View, definition: Option<&Definition>) -> Section {
             _ => "none",
         };
         always.push(format!("coordinator: {state}"));
-        if state != "live" {
+        // The coordinator's own card already shows it.
+        if state != "live" && view.role != Some(COORDINATOR) {
             if let Some(text) = definition.and_then(|d| d.if_coordinator_absent.as_deref()) {
                 extra.push(format!("if coordinator absent: {}", clean(text)));
                 pointer.push(format!(
