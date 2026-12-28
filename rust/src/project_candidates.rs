@@ -193,7 +193,10 @@ fn run_tmux_display(pane: &str) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    // The tests' stub `tmux` went unanswered in 500 ms on a busy MacBook (2026-12-28), so a debug
+    // build waits longer; a release build, the one hooks run, keeps the 500 ms.
+    let limit = if cfg!(debug_assertions) { 5000 } else { 500 };
+    let deadline = std::time::Instant::now() + Duration::from_millis(limit);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,

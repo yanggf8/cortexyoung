@@ -3820,6 +3820,26 @@ mod search {
     }
 
     #[test]
+    fn record_lean_is_one_line_naming_what_it_replaced() {
+        let line = |payload| memory_store::render_record_lean("recorded", &payload);
+        assert_eq!(
+            line(json!({"id":"aaaaaaaa1111","key":"deployed version"})),
+            "recorded aaaaaaaa deployed version\n"
+        );
+        assert_eq!(
+            line(json!({"id":"aaaaaaaa1111","key":"a\nb","supersedes":"bbbbbbbb2222"})),
+            "recorded aaaaaaaa a b (supersedes bbbbbbbb)\n"
+        );
+        assert_eq!(
+            line(
+                json!({"id":"aaaaaaaa1111","key":"k","supersedes":"bbbbbbbb2222",
+                        "resolves":["bbbbbbbb2222","cccccccc3333"]})
+            ),
+            "recorded aaaaaaaa k (supersedes bbbbbbbb,cccccccc)\n"
+        );
+    }
+
+    #[test]
     fn recall_lean_from_real_answers() {
         let f = fixture();
         let one = |query: &str, also: &[String]| {

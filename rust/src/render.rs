@@ -310,30 +310,31 @@ pub fn render(command: Option<&str>, format: Format, payload: &Value) -> String 
     }
 }
 
-/// Where a rendered error goes. JSON errors print to stdout exactly as they always did; a lean
-/// error is exactly one `error: <code> ...` line for **stderr**, and nothing at all reaches
-/// stdout -- a `| tail -1` caller piping lean output saw only the last line of pretty JSON
-/// (`}`) and read every failure as success (issue #12).
+/// Where a rendered error goes. Either way **stderr** gets exactly one `error: <code> ...` line.
+/// A lean error is that line alone, nothing on stdout (issue #12). A JSON error is the pretty
+/// envelope on stdout as it always was, and the line after it: `2>&1 | tail -1` showed only the
+/// envelope's last `}`, and agents pipe most writes that way, so a refusal read as success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorOutput {
-    Stdout(String),
+    Both { stdout: String, stderr: String },
     Stderr(String),
 }
 
-/// Errors render as pretty JSON on stdout in the JSON format, and as one `error:` line on
-/// stderr in the lean format. Exit code 1 either way.
+/// Exit code 1 in both formats.
 pub fn render_error(format: Format, err: &CortError) -> ErrorOutput {
+    // The 300-character cap counts the whole line, `error: ` prefix included; capping
+    // only the part after it shipped 308-character lines.
+    let line: String = format!("error: {}", error_line(err))
+        .chars()
+        .take(300)
+        .collect();
+    let stderr = format!("{line}\n");
     match format {
-        Format::Json => ErrorOutput::Stdout(pretty(&err.to_json())),
-        Format::Lean => {
-            // The 300-character cap counts the whole line, `error: ` prefix included; capping
-            // only the part after it shipped 308-character lines.
-            let line: String = format!("error: {}", error_line(err))
-                .chars()
-                .take(300)
-                .collect();
-            ErrorOutput::Stderr(format!("{line}\n"))
-        }
+        Format::Json => ErrorOutput::Both {
+            stdout: pretty(&err.to_json()),
+            stderr,
+        },
+        Format::Lean => ErrorOutput::Stderr(stderr),
     }
 }
 

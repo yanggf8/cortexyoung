@@ -7044,6 +7044,29 @@ impl Globalized {
     }
 }
 
+/// `-f lean` for `record` and `resolve`, one line: `recorded <id8> <key>`, then
+/// ` (supersedes <id8>,...)` when it replaced something.
+pub fn render_record_lean(verb: &str, payload: &Value) -> String {
+    use crate::memory_tiers::lean_field;
+    let id8 = |id: &str| lean_field(&id.chars().take(8).collect::<String>());
+    let text = |name: &str| payload[name].as_str().unwrap_or("");
+    // A resolution of a conflict lists every id under `resolves`; a replacement names one.
+    let replaced: Vec<String> = match payload["resolves"].as_array() {
+        Some(ids) if !ids.is_empty() => ids.iter().filter_map(Value::as_str).map(id8).collect(),
+        _ => payload["supersedes"]
+            .as_str()
+            .map(id8)
+            .into_iter()
+            .collect(),
+    };
+    let mut line = format!("{verb} {} {}", id8(text("id")), lean_field(text("key")));
+    if !replaced.is_empty() {
+        line.push_str(&format!(" (supersedes {})", replaced.join(",")));
+    }
+    line.push('\n');
+    line
+}
+
 /// `--lean` for `globalize`, one line (§3): `globalized <new-id8> from <origin-id8>`.
 pub fn render_globalize_lean(payload: &Value) -> String {
     let id8 = |value: &Value| -> String {

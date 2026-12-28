@@ -217,15 +217,18 @@ fn unknown_commands_and_json_format_fall_through_to_the_json_contract() {
 }
 
 /// Error envelope to_json field names (spec §4.1). Since issue #12 the two formats differ by
-/// stream: JSON prints the pretty envelope on stdout; lean prints exactly one `error:` line on
+/// stream: JSON prints the pretty envelope on stdout and the same `error:` line lean prints on
 /// stderr, so a `| tail -1` caller can no longer read a failure as success. (Intended contract
 /// change: this test used to assert lean == json.)
 #[test]
 fn error_envelope_to_json_uses_error_not_code() {
     let err = CortError::new("unknown_format", json!({ "hint": "--format json|lean" }));
     let out = match render_error(Format::Json, &err) {
-        ErrorOutput::Stdout(text) => text,
-        other => panic!("a json error prints to stdout, got {other:?}"),
+        ErrorOutput::Both { stdout, stderr } => {
+            assert_eq!(stderr, "error: unknown_format hint='--format json|lean'\n");
+            stdout
+        }
+        other => panic!("a json error prints to both streams, got {other:?}"),
     };
     let parsed: Value = serde_json::from_str(out.trim_end()).unwrap();
     assert_eq!(parsed, err.to_json());

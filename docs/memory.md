@@ -154,6 +154,10 @@ is `<file>:<line>` at the line the cited text sits on now; match is `all`, the t
 held, or `q0,q1` for the queries that found it. The claim is whole and last. `when_used` ends the
 answer. Tags, parent, children and hashes are in the JSON only, which stays the default.
 
+`record` and `resolve` under `-f lean` print one line, `recorded <id8> <key>` (`resolved ...`), then
+` (supersedes <id8>,...)` when something was replaced. A JSON error, from any command, is followed by
+the one-line `error: <code> ...` on stderr, so `2>&1 | tail -1` shows a refusal instead of `}`.
+
 Every memory verb that has `--lean` also takes `-f json|lean` (`--format`), as the other command
 groups do; giving both is refused.
 

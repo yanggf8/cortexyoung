@@ -1277,6 +1277,9 @@ enum MemoryAction {
         /// that let it happen twice>. Rule: <the transferable imperative>.`
         #[arg(long, default_value = "project", value_parser = ["project", "global"])]
         scope: String,
+        /// Lean prints one line: the verb, the new id's first 8 characters, the key.
+        #[command(flatten)]
+        lean: LeanArg,
     },
     /// Lift an active project entry to a global lesson: a copy under the global namespace
     /// with its origin stamped, the origin entry untouched.
@@ -1315,6 +1318,9 @@ enum MemoryAction {
         /// namespace); resolution adjudicates inside the named scope only.
         #[arg(long, default_value = "project", value_parser = ["project", "global"])]
         scope: String,
+        /// Lean prints one line: the verb, the new id's first 8 characters, the key.
+        #[command(flatten)]
+        lean: LeanArg,
     },
     Recall {
         query: String,
@@ -4846,6 +4852,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             replace,
             scope,
             tag,
+            lean,
         } => {
             // The waiting date's shape is answerable from the arguments alone (#29).
             cort::memory_store::check_waiting_until(waiting_until.as_deref())
@@ -4857,7 +4864,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
                 usage.project_id = Some(cort::memory_store::global_project().to_string());
             }
-            if tag.is_empty() {
+            let payload = if tag.is_empty() {
                 // Byte-identical to before 2b: no switch check, no tags, no `tags_set`.
                 cort::memory::entry_view(
                     &cort::memory_store::record_optional_scoped(
@@ -4922,7 +4929,11 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 let mut payload = cort::memory::entry_view(&recorded.entry);
                 payload["tags_set"] = json!(recorded.tags_set);
                 payload
+            };
+            if lean.on() {
+                return Ok(record_lean("recorded", &payload));
             }
+            payload
         }
         MemoryAction::Resolve {
             root,
@@ -4932,13 +4943,14 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             line,
             supersedes,
             scope,
+            lean,
         } => {
             let scope = record_scope(&scope);
             if scope == cort::memory_store::RecordScope::Global {
                 usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
                 usage.project_id = Some(cort::memory_store::global_project().to_string());
             }
-            cort::memory::entry_view(
+            let payload = cort::memory::entry_view(
                 &cort::memory_store::resolve_optional_scoped(
                     &root,
                     &key,
@@ -4948,7 +4960,11 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     scope,
                 )
                 .map_err(memory_ledger_error)?,
-            )
+            );
+            if lean.on() {
+                return Ok(record_lean("resolved", &payload));
+            }
+            payload
         }
         MemoryAction::Globalize {
             id,
@@ -5430,6 +5446,15 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         format: Format::Json,
         payload: value,
     })
+}
+
+/// `record`/`resolve` under `-f lean`: the one line instead of the entry.
+fn record_lean(verb: &str, payload: &Value) -> Emit {
+    Emit {
+        render_command: Some("memory-list-lean"),
+        format: Format::Lean,
+        payload: json!({"lean": cort::memory_store::render_record_lean(verb, payload)}),
+    }
 }
 
 /// The `--scope` of `record`/`resolve` (#20 §2): clap's `value_parser` admits only these two
@@ -8002,15 +8027,16 @@ fn main() {
                 }
             }
             let format = peek_format(&args);
-            // A lean error is one line on stderr and nothing on stdout: the JSON error kept
-            // printing pretty JSON, so a `--format lean` caller piping through `tail` saw only
-            // `}` and read the failure as success (issue #12).
+            // Both formats end in one `error:` line on stderr, printed last, so it is what a
+            // caller piping `2>&1 | tail -1` sees (see `ErrorOutput`).
             let rendered = match render_error(format, &err) {
-                ErrorOutput::Stdout(text) => {
+                ErrorOutput::Both { stdout, stderr } => {
                     if !background_quiet {
-                        write_stdout(&text);
+                        write_stdout(&stdout);
+                        eprint!("{stderr}");
                     }
-                    text.len()
+                    // `bytes_out` stays the envelope alone, comparable with the rows before the line.
+                    stdout.len()
                 }
                 ErrorOutput::Stderr(line) => {
                     if !background_quiet {
