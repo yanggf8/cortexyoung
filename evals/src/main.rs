@@ -9,6 +9,7 @@
 //!   cort-evals demand        [--claude-dir DIR] [--codex-dir DIR] [--exclude a,b]
 //!                            [--show] [--out FILE]
 //!   cort-evals capture-gap   [--claude-dir DIR] [--project NAME] [--since RFC3339] [--until RFC3339] [--out FILE] [--show]
+//!   cort-evals hook-timeouts --since RFC3339 [--until RFC3339] [--claude-dir DIR] [--usage-db FILE]
 //!   cort-evals recall-hits   [--dir DIR] [--project NAME] [--days N] [--ledger FILE]
 //!   cort-evals recall-sql    --project NAME --memory-project ID --url URL --token-file FILE [--dir DIR] [--days N]
 //!                            (creates any of the five memory tables that are missing (CREATE TABLE
@@ -143,7 +144,7 @@ const RECALL_HITS_FLAGS: &[&str] = &["--dir", "--project", "--days", "--ledger"]
 const USAGE_RECALL_HITS: &str = "usage: cort-evals recall-hits [--dir DIR] [--project NAME] [--days N] [--ledger FILE]  (hit-count distribution of real `cort memory recall` results in Claude Code transcripts; read-only. --ledger FILE, the JSON of `cort memory list`, replays each recall's query against that ledger snapshot; the ledger belongs to one project, so --ledger without --project mixes projects. A command holding a `--keys` call is left out and its `--keys` calls are counted in `skipped_keys`)";
 
 const USAGE_TOP: &str =
-    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|strength-replay|ci-triage|gate> [options]";
+    "usage: cort-evals <run-agents|verify-impact|summarize|demand|capture-gap|hook-timeouts|recall-hits|recall-sql|memory-uptake|recall-exp|cost-audit|cost-collect|cost-trial|gate-audit|strength-replay|ci-triage|gate> [options]";
 const USAGE_RUN_AGENTS: &str = "usage: cort-evals run-agents --venue DIR [--tasks FILE] [--only ID[,ID...]] [--arms a,b] [--max-turns N] [--config-dir DIR] [--cache-dir DIR] [--jail-dir DIR] [--jail] [--out DIR] [--concurrency N] [--delay-secs N]";
 const USAGE_VERIFY_IMPACT: &str =
     "usage: cort-evals verify-impact --repo DIR --symbols A,B [--depth N]";
@@ -919,6 +920,57 @@ fn capture_gap_main(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const HOOK_TIMEOUTS_FLAGS: &[&str] = &["--since", "--until", "--claude-dir", "--usage-db"];
+const USAGE_HOOK_TIMEOUTS: &str = "usage: cort-evals hook-timeouts --since RFC3339 [--until RFC3339] [--claude-dir DIR] [--usage-db FILE]  (this machine's Claude Code hook runs that hit their time limit, per event and hook, beside the successes, from the transcripts; plus `cort hook-remind`'s own rows in usage.db: outcomes, and the phase each killed run was in. Read-only; --until defaults to now)";
+
+fn hook_timeouts_main(argv: &[String]) -> Result<(), String> {
+    guard_options(argv, HOOK_TIMEOUTS_FLAGS, USAGE_HOOK_TIMEOUTS)?;
+    for (i, arg) in argv.iter().enumerate() {
+        if HOOK_TIMEOUTS_FLAGS.contains(&arg.as_str())
+            && argv
+                .get(i + 1)
+                .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+        {
+            return Err(format!("{arg} needs a value"));
+        }
+    }
+    if !has(argv, "--since") {
+        return Err(format!("--since is required\n{USAGE_HOOK_TIMEOUTS}"));
+    }
+    let dir = if has(argv, "--claude-dir") {
+        at(argv, "--claude-dir", "")
+    } else {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or("HOME is unset: pass --claude-dir explicitly")?;
+        format!("{home}/.claude/projects")
+    };
+    let usage_db = if has(argv, "--usage-db") {
+        std::path::PathBuf::from(at(argv, "--usage-db", ""))
+    } else {
+        cort::usage::usage_db_path().ok_or("no usage.db path: pass --usage-db explicitly")?
+    };
+    let until = has(argv, "--until").then(|| at(argv, "--until", ""));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock error: {e}"))?
+        .as_millis() as i64;
+    let mut report = cort_evals::hook_timeouts::scan(
+        Path::new(&dir),
+        &usage_db,
+        &at(argv, "--since", ""),
+        until.as_deref(),
+        now_ms,
+    )?;
+    stamp_machine(&mut report);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 fn recall_hits_main(argv: &[String]) -> Result<(), String> {
     guard_options(argv, RECALL_HITS_FLAGS, USAGE_RECALL_HITS)?;
     for (i, arg) in argv.iter().enumerate() {
@@ -1326,6 +1378,7 @@ fn main() {
         Some("summarize") => summarize_main(&argv[1..]),
         Some("demand") => demand_main(&argv[1..]),
         Some("capture-gap") => capture_gap_main(&argv[1..]),
+        Some("hook-timeouts") => hook_timeouts_main(&argv[1..]),
         Some("recall-hits") => recall_hits_main(&argv[1..]),
         Some("recall-sql") => recall_sql_main(&argv[1..]),
         Some("memory-uptake") => uptake_main(&argv[1..]),
@@ -1352,6 +1405,7 @@ fn main() {
                 println!("  {USAGE_SUMMARIZE}");
                 println!("  {USAGE_DEMAND}");
                 println!("  {USAGE_CAPTURE_GAP}");
+                println!("  {USAGE_HOOK_TIMEOUTS}");
                 println!("  {USAGE_RECALL_HITS}");
                 println!("  {USAGE_UPTAKE}");
                 println!("  {USAGE_RECALL_EXP}");
@@ -1644,6 +1698,7 @@ mod whitelist_coverage {
                         .chain(SUMMARIZE_FLAGS.iter())
                         .chain(DEMAND_FLAGS.iter())
                         .chain(CAPTURE_GAP_FLAGS.iter())
+                        .chain(HOOK_TIMEOUTS_FLAGS.iter())
                         .chain(RECALL_HITS_FLAGS.iter())
                         .chain(RECALL_SQL_FLAGS.iter())
                         .chain(UPTAKE_FLAGS.iter())
