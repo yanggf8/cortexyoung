@@ -86,7 +86,7 @@ fn usage_value() -> Value {
             "sleep": "cort sleep [--role R] [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends and releases every lease it holds; --session defaults to CORT_SESSION and --role to the role this session holds; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across a role's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--role R [--claim]] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief — read-only unless --role and --claim are both given — and manages startup checks; cort wake --help lists each verb)",
-            "remind": "cort remind <add|list|show|defer|close|edit|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
+            "remind": "cort remind <add|list|show|defer|close|edit|wake|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "afk": "cort afk <on|off|status> [options]  (whether the supervisor is away, one fleet-wide record in the memory database, not per project; cort afk --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
@@ -140,7 +140,7 @@ fn remind_usage_value() -> Value {
         RemindArgs::command(),
         "cort remind",
         &format!(
-            "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>; done needs --note \"<result>\" and may add --memory <key> to record that note as the result memory superseding <key>'s sole active entry (without --memory the close lists keyword-overlap memory candidates); add --supersedes <id> files the new reminder and closes <id> as superseded by it. Length limits are counted in characters: --text {} characters, --blocks {} characters, --note {} characters. --dry-run on add, defer, close, edit and note rm runs every check and writes nothing.",
+            "Commands read the project at --root (default: the cwd). Ids accept a unique lowercase hex prefix of at least 8 characters. --on is YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM; without an offset it means this machine's local zone, --lead defaults to 1 for a date and 0 for a time, and add and defer always print the offset used (utc_offset). duplicate needs --of <id>; superseded needs --by <newer id>; done needs --note \"<result>\" and may add --memory <key> to record that note as the result memory superseding <key>'s sole active entry (without --memory the close lists keyword-overlap memory candidates); add --supersedes <id> files the new reminder and closes <id> as superseded by it. Length limits are counted in characters: --text {} characters, --blocks {} characters, --note {} characters. --wake (add) and wake --to take <host>/<window>, letters, digits and . _ - only, at most 128 characters: claudecat's patrol wakes that window when the reminder is due; cort stores it and never checks that the window exists. --dry-run on add, defer, close, edit, wake and note rm runs every check and writes nothing.",
             cort::remind::TEXT_LIMIT_CHARS,
             cort::remind::BLOCKS_LIMIT_CHARS,
             cort::remind::NOTE_LIMIT_CHARS,
@@ -1795,6 +1795,9 @@ enum RemindAction {
         /// File this reminder and close that one as superseded by it, in one write.
         #[arg(long, value_name = "ID")]
         supersedes: Option<String>,
+        /// The window to wake when it is due, `<host>/<window>`; see `wake`.
+        #[arg(long, value_name = "HOST/WINDOW")]
+        wake: Option<String>,
         /// Run every check (including the similar/exists read) and write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1889,6 +1892,27 @@ enum RemindAction {
         /// Why the text changed; becomes the reminder's latest note.
         #[arg(long)]
         note: Option<String>,
+        /// Run every check and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Set or remove the window claudecat's patrol wakes when the reminder is due. Refused on a
+    /// closed reminder.
+    #[command(group = clap::ArgGroup::new("target").required(true).args(["to", "none"]))]
+    Wake {
+        id: String,
+        /// `<host>/<window>`, as claudecat registers it, e.g. `NUC11i5/persona`.
+        #[arg(long, value_name = "HOST/WINDOW")]
+        to: Option<String>,
+        /// Wake no window.
+        #[arg(long)]
+        none: bool,
         /// Run every check and write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -5735,6 +5759,13 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             dry_run,
             ..
         } => ("edit", harness, root, format, *dry_run),
+        RemindAction::Wake {
+            harness,
+            root,
+            format,
+            dry_run,
+            ..
+        } => ("wake", harness, root, format, *dry_run),
         RemindAction::Note { action } => match action {
             NoteAction::Rm {
                 harness,
@@ -5763,6 +5794,7 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             blocks,
             force,
             supersedes,
+            wake,
             dry_run,
             harness,
             root,
@@ -5773,6 +5805,9 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             cort::remind::validate_add(&text, blocks.as_deref(), lead)
                 .map_err(remind_validation_error)?;
             cort::remind::parse_on(&on).map_err(memory_error)?;
+            if let Some(wake) = &wake {
+                cort::remind::validate_wake(wake).map_err(memory_error)?;
+            }
             let args = AddArgs {
                 text,
                 on,
@@ -5781,6 +5816,7 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 harness,
                 force,
                 supersedes,
+                wake,
                 dry_run,
             };
             (
@@ -5905,6 +5941,24 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             (
                 "remind-edit",
                 remind_store::edit(&root, &id, &text, note, harness, dry_run)
+                    .map_err(remind_error)?,
+            )
+        }
+        RemindAction::Wake {
+            id,
+            to,
+            none: _,
+            dry_run,
+            harness,
+            root,
+            format: _,
+        } => {
+            if let Some(to) = &to {
+                cort::remind::validate_wake(to).map_err(memory_error)?;
+            }
+            (
+                "remind-wake",
+                remind_store::wake(&root, &id, to.as_deref(), harness, dry_run)
                     .map_err(remind_error)?,
             )
         }

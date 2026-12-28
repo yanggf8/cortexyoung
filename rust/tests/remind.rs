@@ -1113,3 +1113,80 @@ fn note_retract_matches_by_event_id_across_reminders_and_ignores_a_wrong_positio
     );
     assert_eq!(a2.latest_note.as_deref(), Some("a2 only note"));
 }
+
+/// The window to wake: the add's, then the newest `wake` before the close. Setting it moves
+/// neither the due instant nor the text, and a defer keeps it.
+#[test]
+fn wake_follows_the_newest_wake_event_before_the_close() {
+    let wake = |id: &str, to: Option<&str>, at: i128| {
+        let mut e = ev(id, EventKind::Wake, Some("a"), at);
+        e.wake = to.map(str::to_string);
+        e
+    };
+    let mut first = add("a", "check the poll", "2026-11-21", DUE, 1);
+    assert_eq!(one(vec![first.clone()], 0).wake, None);
+    first.wake = Some("NUC11i5/persona".into());
+    let later = defer("d", "a", "2026-11-22", DUE + DAY, 2);
+    let r = one(vec![first.clone(), later.clone()], 0);
+    assert_eq!(r.wake.as_deref(), Some("NUC11i5/persona"));
+    assert_eq!(r.effective.due_at, DUE + DAY);
+    let moved = wake("w1", Some("gpu/cortgpu"), 3);
+    let r = one(vec![first.clone(), later.clone(), moved.clone()], 0);
+    assert_eq!(r.wake.as_deref(), Some("gpu/cortgpu"));
+    assert_eq!(
+        (r.effective.due_at, r.text.as_str()),
+        (DUE + DAY, "check the poll")
+    );
+    let cleared = wake("w2", None, 4);
+    let r = one(vec![first.clone(), moved.clone(), cleared], 0);
+    assert_eq!(r.wake, None);
+    // After the close, and a value no cort would have written: neither changes anything.
+    let shut = close("c", "a", "moot", 5);
+    let r = one(vec![first.clone(), shut, wake("w3", Some("x/y"), 6)], 0);
+    assert_eq!(r.wake.as_deref(), Some("NUC11i5/persona"));
+    let r = one(vec![first.clone(), wake("w4", Some("x/y; rm"), 6)], 0);
+    assert_eq!(r.wake.as_deref(), Some("NUC11i5/persona"));
+    first.wake = Some("no slash".into());
+    assert_eq!(one(vec![first], 0).wake, None);
+}
+
+#[test]
+fn a_window_to_wake_is_host_slash_window() {
+    let long = format!("h/{}", "w".repeat(126));
+    for ok in ["NUC11i5/persona", "MacBook-Pro.local/a_b-1", long.as_str()] {
+        assert_eq!(validate_wake(ok), Ok(()), "{ok}");
+    }
+    let over = format!("h/{}", "w".repeat(127));
+    for bad in [
+        "",
+        "/",
+        "a/",
+        "/b",
+        "a",
+        "a/b/c",
+        "a /b",
+        "a/b\n",
+        "a/$(x)",
+        "機/b",
+        over.as_str(),
+    ] {
+        let err = validate_wake(bad).unwrap_err();
+        assert!(err.starts_with("remind_wake_invalid"), "{bad:?}: {err}");
+    }
+}
+
+/// A `wake` body has the shape an older cort reads as an unknown kind (an id, `kind` and
+/// `reminder`), so it cannot break that machine's read; `wake` on an add is an extra field.
+#[test]
+fn a_wake_event_round_trips_and_a_wrong_type_reads_as_absent() {
+    let mut e = ev("w", EventKind::Wake, Some("a"), 7);
+    e.wake = Some("h/w".into());
+    let body = serde_json::to_string(&e).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"id":"w","kind":"wake","reminder":"a","wake":"h/w","recorded_at":"7"})
+    );
+    assert_eq!(parse_event(&body).unwrap(), e);
+    let odd = r#"{"id":"w","kind":"wake","reminder":"a","wake":5,"recorded_at":"7"}"#;
+    assert_eq!(parse_event(odd).unwrap().wake, None);
+}

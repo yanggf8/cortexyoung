@@ -112,7 +112,7 @@ impl Fixture {
 }
 
 #[test]
-fn remind_help_lists_four_verbs() {
+fn remind_help_lists_every_verb() {
     let f = Fixture::new();
     for args in [
         vec!["remind", "--help"],
@@ -131,7 +131,7 @@ fn remind_help_lists_four_verbs() {
         verbs.sort();
         assert_eq!(
             verbs,
-            ["add", "close", "defer", "edit", "list", "note", "note rm", "show"],
+            ["add", "close", "defer", "edit", "list", "note", "note rm", "show", "wake"],
             "{args:?}"
         );
         let add = value["commands"]["add"].as_str().unwrap();
@@ -142,6 +142,7 @@ fn remind_help_lists_four_verbs() {
             "--blocks",
             "--force",
             "--supersedes",
+            "--wake",
             "--dry-run",
             "--harness",
             "--root",
@@ -955,6 +956,7 @@ fn lean_errors_cover_every_remind_subcommand() {
     for args in [
         vec!["remind", "show", "0011223344556677"],
         vec!["remind", "edit", "0011223344556677", "--text", "new"],
+        vec!["remind", "wake", "0011223344556677", "--to", "h/zebra"],
         vec!["remind", "note", "rm", "0011223344556677", "1"],
     ] {
         f.assert_unconfigured(&args);
@@ -970,6 +972,7 @@ fn usage_row_names_show_edit_note_rm_and_dry_run() {
     for args in [
         vec!["remind", "show", "0011223344556677"],
         vec!["remind", "edit", "0011223344556677", "--text", "zebra-new"],
+        vec!["remind", "wake", "0011223344556677", "--to", "h/zebra"],
         vec!["remind", "note", "rm", "0011223344556677", "1"],
         vec![
             "remind",
@@ -996,7 +999,7 @@ fn usage_row_names_show_edit_note_rm_and_dry_run() {
     }
     let db = fs::read(f.cache.join("usage.db")).unwrap();
     let bytes = String::from_utf8_lossy(&db);
-    for verb in ["show", "edit", "note-rm"] {
+    for verb in ["show", "edit", "wake", "note-rm"] {
         assert!(
             bytes.contains(&format!("\"verb\":\"{verb}\"")),
             "{verb} not recorded: {bytes}"
@@ -1007,4 +1010,35 @@ fn usage_row_names_show_edit_note_rm_and_dry_run() {
         "dry_run not tagged: {bytes}"
     );
     assert!(!bytes.contains("zebra"), "zebra leaked into usage.db");
+}
+
+/// `wake` needs exactly one of `--to` and `--none`, and a malformed window is refused before the
+/// memory config is read, on `wake` and on `add` alike.
+#[test]
+fn wake_arguments_are_checked_before_the_network() {
+    let f = Fixture::new();
+    let id = "0011223344556677";
+    for args in [
+        vec!["remind", "wake", id],
+        vec!["remind", "wake", id, "--to", "h/w", "--none"],
+        vec!["remind", "wake", id, "--to", "no-slash"],
+        vec![
+            "remind",
+            "add",
+            "--on",
+            "2099-12-01",
+            "--text",
+            "t",
+            "--wake",
+            "a/b/c",
+        ],
+    ] {
+        let (output, value) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        let said = value.to_string();
+        assert!(!said.contains("not configured"), "{args:?}: {said}");
+        if args.len() > 4 && !args.contains(&"--none") {
+            assert!(said.contains("remind_wake_invalid"), "{args:?}: {said}");
+        }
+    }
 }

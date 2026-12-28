@@ -838,9 +838,10 @@ cort remind show <id>                   # an alias of list <id> (its usage row's
 cort remind list --closed | --all | --match nuc
 cort remind defer <id> --on 2026-11-28 [--note "..."]
 cort remind edit <id> --text "corrected wording" [--note "why"]
+cort remind wake <id> --to NUC11i5/persona | --none   # the window to wake when it is due
 cort remind note rm <id> <n>            # retract note n (1-based, as list <id> numbers it)
 cort remind close <id> --reason done|moot|duplicate|superseded [--of <id>] [--by <newer id>] [--note "..."] [--memory <key>]
-cort remind <verb> ... --dry-run        # add, defer, close, edit and note rm: every check, nothing written
+cort remind <verb> ... --dry-run        # add, defer, close, edit, wake and note rm: every check, nothing written
 ```
 
 Every subcommand honours `--format lean`, errors included (one `error:` line on stderr). Length
@@ -861,6 +862,13 @@ written through the same checked-write path as questions (`outcome_unknown` on a
   zone. `add` and `defer` always print `utc_offset`: on a machine set to UTC a bare date is 08:00 in
   Taiwan, so check it and, when it is wrong, `defer <id> --on YYYY-MM-DD±HH:MM` to the same day with
   the right offset. A date whose day has already ended is refused (`remind_date_past`).
+- **Window to wake** (claudecat #48). `add --wake <host>/<window>` or `wake <id> --to ...` names the
+  window claudecat's patrol is to wake when the reminder is due (its half ships separately);
+  `wake <id> --none` removes it. A `defer`
+  keeps it, setting it changes no date, and one filed with `--supersedes` does not inherit it. cort
+  only stores it: `list -f json` carries `wake` while one is set (lean does not show it), and
+  nothing checks that the window is registered. The change is its own event kind, which an older
+  cort skips; such a machine still lists the reminder, without `wake`.
 - **Times of day** (2026-11-24). `YYYY-MM-DDTHH:MM` is that time in the writing machine's zone and
   `YYYY-MM-DDTHH:MM±HH:MM` fixes the offset; 00:00 to 23:59. The event keeps the date in `on` and
   adds the time as `at` (`"21:27"`); `due_at` is the exact instant. A local time that a clock change
