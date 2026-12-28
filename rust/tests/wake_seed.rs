@@ -4039,6 +4039,8 @@ enum Fault {
     LandsUnanswered,
     /// Each write statement alone answers with an SQL error.
     StatementFails,
+    /// The insert never commits and its answer is lost; the read-back finds nothing.
+    LostUnanswered,
 }
 
 struct Faulty {
@@ -4063,6 +4065,11 @@ impl Transport for Faulty {
                     self.inner.post(url, body, headers)?;
                     self.lost.store(true, Ordering::SeqCst);
                 }
+                let gone = SqliteTransport::new().unwrap();
+                gone.fail_next_status(502);
+                gone.post(url, body, headers)
+            }
+            Fault::LostUnanswered if writes => {
                 let gone = SqliteTransport::new().unwrap();
                 gone.fail_next_status(502);
                 gone.post(url, body, headers)
@@ -4092,7 +4099,11 @@ fn faulty_ledger(f: &Fixture, fault: Fault) -> Ledger {
 /// Whatever became of the write, the next wake leaves exactly one open copy of each text.
 #[test]
 fn an_unanswered_or_refused_sleep_is_recovered_exactly_once() {
-    for fault in [Fault::LandsUnanswered, Fault::StatementFails] {
+    for fault in [
+        Fault::LandsUnanswered,
+        Fault::StatementFails,
+        Fault::LostUnanswered,
+    ] {
         let f = Fixture::new();
         f.snap("dev", "s-worker", &["snapped work"]);
         write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
@@ -4120,24 +4131,93 @@ fn an_unanswered_or_refused_sleep_is_recovered_exactly_once() {
     }
 }
 
-/// The finished sleep is what is sent again, so work only the transcript showed survives
-/// a failed write although no local seed file ever held it.
+/// Work only the transcript showed survives a failed write, whether another session's wake
+/// sends the finished sleep again or the session itself resumes.
 #[test]
-fn a_re_send_carries_what_only_the_finished_sleep_knew() {
+fn work_only_the_transcript_showed_survives_a_failed_write() {
+    for resumes in [false, true] {
+        let f = Fixture::new();
+        let transcript = f.write_transcript("t.jsonl", &bg_pair("u1", "t1", "fresh job"));
+        end_with(
+            &f,
+            &fail_writes_ledger(&f),
+            "s-worker",
+            Some(transcript.as_path()),
+        );
+        age_marker(&f, "s-worker");
+        if resumes {
+            next_wake(&f, "s-worker");
+            assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+            end_session(&f, "s-worker");
+        } else {
+            next_wake(&f, "s-next");
+        }
+        assert_eq!(
+            open_texts(&f),
+            ["background t1: fresh job"],
+            "resumes: {resumes}"
+        );
+    }
+}
+
+/// An end that could not read replaces nothing it does not know: the earlier background task
+/// and the new one are both open, once.
+#[test]
+fn a_local_only_end_keeps_the_background_work_handed_over_earlier() {
     let f = Fixture::new();
-    let project = memory_store::project(f.root()).unwrap();
+    write_local_seed(
+        &f,
+        "s-worker",
+        None,
+        vec![bg_item("t1", "background t1: one")],
+    );
+    end_session(&f, "s-worker");
+    let local = resent_sleep(
+        "2222000000000002",
+        "s-worker",
+        now_ns(),
+        json!([{"text": "background t2: two", "status": "unhandled", "origin": "seed"}]),
+    );
+    f.insert_handoff(&local.id, &serde_json::to_value(&local).unwrap());
+    assert_eq!(open_texts(&f), ["background t1: one", "background t2: two"]);
+}
+
+/// A local file that lacks a task the database seed holds does not end that task.
+#[test]
+fn an_end_hands_over_a_task_only_the_database_seed_holds() {
+    let f = Fixture::new();
     f.insert_handoff(
         "1111000000000001",
         &json!({"id": "1111000000000001", "kind": "seed", "role": "dev", "session": "s-worker",
                 "items": [{"kind": "background", "id": "t1", "text": "background t1: only there"}],
                 "recorded_at": (now_ns() - 60_000_000_000).to_string()}),
     );
-    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
-    assert!(f.local_seed("s-worker").is_none());
-    age_marker(&f, "s-worker");
-    next_wake(&f, "s-next");
-    assert_eq!(open_texts(&f), ["background t1: only there"]);
-    let _ = project;
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_session(&f, "s-worker");
+    assert!(open_texts(&f).contains(&"background t1: only there".to_string()));
+}
+
+/// A local file that does not parse is neither removed nor replaced, and keeps its marker.
+#[test]
+fn an_unreadable_local_file_is_kept_with_its_marker() {
+    for fails in [false, true] {
+        let f = Fixture::new();
+        write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+        let path = seed_store::seed_path(&f.seed_base, "s-worker");
+        fs::write(&path, "{ damaged").unwrap();
+        let broken = fail_writes_ledger(&f);
+        end_with(
+            &f,
+            if fails { &broken } else { &f.ledger },
+            "s-worker",
+            None,
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+        assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some());
+        age_marker(&f, "s-worker");
+        next_wake(&f, "s-next");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+    }
 }
 
 /// A damaged marker never reaches the shared database, where one bad row would fail the
@@ -4164,7 +4244,10 @@ fn a_damaged_marker_is_never_sent() {
     no_id.event_id = String::new();
     let mut bad_event = good.clone();
     bad_event.event.as_mut().unwrap().role = None;
-    for bad in [no_role, no_id, bad_event] {
+    let mut upper = good.clone();
+    upper.event_id = "ABCDEF0123456789".into();
+    upper.event.as_mut().unwrap().id = upper.event_id.clone();
+    for bad in [no_role, no_id, bad_event, upper] {
         seed_store::write_ended_marker(&f.seed_base, &bad).unwrap();
         next_wake(&f, "s-next");
         assert!(f.events().is_empty(), "{bad:?}");

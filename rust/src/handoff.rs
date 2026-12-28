@@ -172,7 +172,7 @@ pub struct HandoffEvent {
     /// How an automatic sleep was built (#41): [`HANDOVER_FULL`] when `hook-sleep` had read the
     /// database, so its items are the session's whole handover; [`HANDOVER_LOCAL`] when a later
     /// `hook-wake` rebuilt it from an ended marker and the seed file alone. Absent on a manual
-    /// `cort sleep` and on every old row, which say nothing about the note or the seed.
+    /// old row; [`HANDOVER_MANUAL`] on a `cort sleep`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
     /// On a [`HANDOVER_LOCAL`] sleep: the note was explicitly cleared, so the database's copy
@@ -382,6 +382,9 @@ pub const ORIGIN_SEED: &str = "seed";
 pub const HANDOVER_FULL: &str = "full";
 /// `HandoffEvent::handover`: rebuilt from local files alone.
 pub const HANDOVER_LOCAL: &str = "local";
+/// `HandoffEvent::handover`: typed by a person or an agent with `cort sleep`. It says nothing
+/// about the note or the background work, so it ends neither.
+pub const HANDOVER_MANUAL: &str = "manual";
 
 /// Whether an item is settled for its own session's next sleep: dropped, or adopted by
 /// another session. A session that took its own item back after a resume still has it to do.
@@ -948,6 +951,8 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
     let mut candidates: Vec<Candidate> = Vec::new();
     // Per local-only sleep: the origins of the items the fold hands over beside it.
     let mut local_origins: HashMap<String, Vec<String>> = HashMap::new();
+    // And the background texts among them.
+    let mut local_seed_texts: HashMap<String, Vec<String>> = HashMap::new();
     let mut sessions: Vec<SessionState> = Vec::new();
     for (session, a) in &acc {
         let mut effective: Option<EffectiveSnap> = None;
@@ -1021,6 +1026,13 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                             .into_iter()
                             .map(|text| (text, ORIGIN_NOTE))
                             .chain(seed.items.iter().map(|i| (i.text.clone(), ORIGIN_SEED)));
+                        if !has_note && seed.note.is_some() {
+                            // Recorded even when every text is already among the snap items.
+                            local_origins
+                                .entry(event.id.clone())
+                                .or_default()
+                                .push(ORIGIN_NOTE.to_string());
+                        }
                         for (index, (text, origin)) in texts.enumerate() {
                             if (origin == ORIGIN_NOTE && has_note)
                                 || kept.contains(&text)
@@ -1028,10 +1040,12 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                             {
                                 continue;
                             }
-                            local_origins
-                                .entry(event.id.clone())
-                                .or_default()
-                                .push(origin.to_string());
+                            if origin == ORIGIN_SEED {
+                                local_seed_texts
+                                    .entry(event.id.clone())
+                                    .or_default()
+                                    .push(text.clone());
+                            }
                             kept.push(text.clone());
                             candidates.push(Candidate {
                                 id: item_id(&seed.event, index),
@@ -1055,7 +1069,9 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                     }
                 }
                 slept = true;
-                current_seed = None;
+                if event.handover.as_deref() != Some(HANDOVER_MANUAL) {
+                    current_seed = None;
+                }
                 effective = None;
                 // Every sleep's items count: the sleep is that epoch's final word.
                 for (index, item) in own.iter().enumerate() {
@@ -1250,16 +1266,32 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
         let at = ns(&item.recorded_at);
         let superseded = sleeps.iter().any(|sleep| {
             (ns(&sleep.recorded_at), sleep.id.as_str()) > (at, producer)
-                && (sleep.handover.as_deref() == Some(HANDOVER_FULL)
-                    || (origin == ORIGIN_NOTE && sleep.note_cleared == Some(true))
-                    || sleep
-                        .items
-                        .iter()
-                        .flatten()
-                        .any(|own| own.origin == item.origin)
-                    || local_origins
-                        .get(&sleep.id)
-                        .is_some_and(|origins| origins.iter().any(|o| o == origin)))
+                && match sleep.handover.as_deref() {
+                    Some(HANDOVER_FULL) => true,
+                    // It knows the background work of one local file, not what an earlier end
+                    // handed over: only its own copy of a text replaces an older one.
+                    Some(HANDOVER_LOCAL) if origin == ORIGIN_SEED => {
+                        sleep
+                            .items
+                            .iter()
+                            .flatten()
+                            .any(|own| own.text == item.text)
+                            || local_seed_texts
+                                .get(&sleep.id)
+                                .is_some_and(|texts| texts.contains(&item.text))
+                    }
+                    _ => {
+                        (origin == ORIGIN_NOTE && sleep.note_cleared == Some(true))
+                            || sleep
+                                .items
+                                .iter()
+                                .flatten()
+                                .any(|own| own.origin == item.origin)
+                            || local_origins
+                                .get(&sleep.id)
+                                .is_some_and(|origins| origins.iter().any(|o| o == origin))
+                    }
+                }
         });
         let from_resent = sleeps
             .iter()

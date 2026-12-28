@@ -1700,8 +1700,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   without a new note hands its still-open note texts over again; only `cort zoneout --clear` ends
   them. A re-end with nothing to hand over but still-open `origin` items writes an empty sleep so
   the fold supersedes them (#41 D:
-  only a `full` sleep supersedes every origin, a manual `cort sleep` closes no note, and only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
-  are). An earlier background item is handed over again until the transcript shows it ended. The sleep holds at most 60 items (`cort snap`/`cort sleep` still take 20); the number left out goes into the sleep's `why`
+  only a `full` sleep supersedes every origin, a manual `cort sleep` (`handover: "manual"`) closes no note and does not end the session's seed, a `local` sleep replaces only its own copy of a background item, and only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
+  are). A background item from an earlier end or from the database seed is handed over again until the transcript shows it ended (a scheduled wake-up is not). After a failed write the local seed file is rewritten with what the transcript added, and a seed file that does not read is neither replaced nor removed. The sleep holds at most 60 items (`cort snap`/`cort sleep` still take 20); the number left out goes into the sleep's `why`
   (`<n> items left out: cap 60`) and into the usage row. The marker and the local seed file
   are removed only when the sleep is confirmed stored, or when the successful read showed
   there was nothing to hand over; a failed, unknown or timed-out write keeps both, and the

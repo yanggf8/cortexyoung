@@ -588,6 +588,7 @@ pub fn sleep_for_with(
     event.seat = place.seat.clone();
     event.pane = place.pane.clone();
     event.items = (!items.is_empty()).then(|| items.clone());
+    event.handover = Some(handoff::HANDOVER_MANUAL.to_string());
     write_event(ledger, &project, &event)?;
     let mut released = Vec::new();
     if !held_roles.is_empty() {

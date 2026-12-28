@@ -812,7 +812,10 @@ fn settle_seed_error(
             counts.seed_dropped_size = seed.cap_bytes(crate::snap_seed::MAX_SEED_BYTES);
             counts.seed_read_gave_up = *gave_up;
             counts.seed_no_transcript = *no_transcript;
-            let _ = crate::seed_store::write_seed_capped(&opts.base_dir, session, &seed);
+            // A file that is there but did not read may still be repaired: never replaced.
+            if !crate::seed_store::seed_file_exists(&opts.base_dir, session) {
+                let _ = crate::seed_store::write_seed_capped(&opts.base_dir, session, &seed);
+            }
         }
         SeedMsg::Local { bytes, .. } if remove => {
             crate::seed_store::remove_if_unchanged(&opts.base_dir, session, bytes);
@@ -2656,7 +2659,11 @@ fn run_sleep_core(
     let cast = role::fold(role_events, now);
     let last_sleep_at: Option<i128> = handoff_events
         .iter()
-        .filter(|e| e.kind == EventKind::Sleep && e.session.as_deref() == Some(session.as_str()))
+        .filter(|e| {
+            e.kind == EventKind::Sleep
+                && e.session.as_deref() == Some(session.as_str())
+                && e.handover.as_deref() != Some(handoff::HANDOVER_MANUAL)
+        })
         .filter_map(|e| e.recorded_at.parse().ok())
         .max();
     let handoffs = handoff::fold(handoff_events, now);
@@ -2808,7 +2815,13 @@ fn run_sleep_core(
                 .and_then(|rest| rest.split([':', ' ']).next())
                 .is_some_and(|id| f.finished.iter().any(|done| done == id))
         };
-        for text in still_open(handoff::ORIGIN_SEED) {
+        // The database may hold a task the local file never got; a wake-up died with its epoch.
+        let stored = db_seed(&handoffs, &session).unwrap_or_default().items;
+        let earlier = still_open(handoff::ORIGIN_SEED)
+            .into_iter()
+            .chain(stored.into_iter().map(|item| item.text))
+            .filter(|text| text.starts_with("background "));
+        for text in earlier {
             if !ended(&text) && !seed_texts.contains(&text) {
                 seed_texts.push(text);
             }
@@ -3029,6 +3042,16 @@ fn run_sleep_core(
     // machine for the same project to re-send.
     let remove_local = || {
         remove_seed_file();
+        // A local file that did not read may hold a note nobody has seen: keep its marker.
+        let unread = seed_final
+            .as_ref()
+            .is_some_and(|f| !f.timed_out && f.expected_bytes.is_none())
+            && marker_base
+                .as_ref()
+                .is_some_and(|base| crate::seed_store::seed_file_exists(base, &session));
+        if unread {
+            return;
+        }
         if let (Some(base), Some((event_id, _))) = (&marker_base, &prepared) {
             let _ = crate::seed_store::remove_ended_marker_of(base, &session, event_id);
         }
@@ -3041,9 +3064,29 @@ fn run_sleep_core(
         });
     }
 
+    // On a failure the seed as the transcript completed it goes to the local file too: a resume
+    // drops the marker, and may never see those lines again.
+    let keep_seed = || {
+        let (Some(base), Some(f)) = (&marker_base, &seed_final) else {
+            return;
+        };
+        if f.timed_out || resumed() {
+            return;
+        }
+        match &f.expected_bytes {
+            Some(bytes) => {
+                crate::seed_store::replace_seed_if_unchanged(base, &session, bytes, &f.seed)
+            }
+            None if !crate::seed_store::seed_file_exists(base, &session) => {
+                let _ = crate::seed_store::write_seed_capped(base, &session, &f.seed);
+            }
+            None => {}
+        }
+    };
     let (landed, first_err) = match write_end_pipeline(ledger, &project, &component, &ops) {
         Ok(pair) => pair,
         Err(error) => {
+            keep_seed();
             return if seed_ctx.is_some() {
                 Ok(HookEndResult {
                     outcome: failure_outcome(&error),
@@ -3093,7 +3136,9 @@ fn run_sleep_core(
             "sleep/release insert did not commit".into(),
         ))
     };
-    if sleep_stored && !resumed() {
+    if !sleep_stored {
+        keep_seed();
+    } else if !resumed() {
         remove_local();
     }
     result
@@ -3220,7 +3265,12 @@ fn resend_stmt(project: &str, marker: &handoff::EndedMarker, event: &HandoffEven
     let sound = read.kind == EventKind::Sleep
         && read.id == marker.event_id
         && read.id.len() == 16
-        && read.id.bytes().all(|b| b.is_ascii_hexdigit())
+        && read
+            .id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        // `event_body` would store these in place of the items.
+        && event.seed_items.is_none()
         && read.session.as_deref() == Some(marker.session.as_str())
         && read.recorded_at.parse::<i64>().is_ok_and(|at| at > 0);
     if !sound {
@@ -3502,15 +3552,17 @@ fn wake(
         );
         if stored {
             if let Some(base) = &seed_base {
-                // Only the bytes that were sent: the session may have been resumed meanwhile.
-                if let Some(bytes) = bytes {
-                    let _ = crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);
+                // Only while the marker is still this end's, and only the bytes read for it: a
+                // resumed session has removed the marker and may have written a new note.
+                let owned = crate::seed_store::read_ended_marker(base, &marker.session)
+                    .is_some_and(|now| now.event_id == marker.event_id);
+                if owned {
+                    if let Some(bytes) = bytes {
+                        let _ =
+                            crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);
+                    }
+                    let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
                 }
-                let _ = crate::seed_store::remove_ended_marker_of(
-                    base,
-                    &marker.session,
-                    &marker.event_id,
-                );
             }
         }
     }
@@ -4056,8 +4108,7 @@ fn related_query(source: Source, view: &HandoffView, own_seed: Option<&OwnSeed>)
     } else if let HandoffView::Adoption { adoption, .. } = view {
         // The sleeps are newest first already, this seat's before the rest; within one sleep
         // the newest item is the last.
-        for sleep in adoption
-            .items
+        for sleep in adoption.items[..adoption.items.len().min(handoff::MAX_BRIEF_ITEMS)]
             .chunk_by(|a, b| a.session == b.session && a.recorded_at == b.recorded_at)
         {
             candidates.extend(sleep.iter().rev().map(|item| item.text.as_str()));

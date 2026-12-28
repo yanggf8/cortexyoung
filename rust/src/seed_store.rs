@@ -278,9 +278,11 @@ pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
     markers
 }
 
-/// Whether the session has a local seed file at all, readable or not.
+/// Whether the session has a local seed file at all, readable or not: only a confirmed
+/// absence is `false`.
 pub fn seed_file_exists(base: &Path, session: &str) -> bool {
-    fs::symlink_metadata(seed_path(base, session)).is_ok()
+    fs::symlink_metadata(seed_path(base, session))
+        .map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true)
 }
 
 /// Rewrite the session's local seed only when its bytes are still `expected`.
