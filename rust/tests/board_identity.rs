@@ -1826,10 +1826,12 @@ fn the_squad_line_shows_claudecats_answer_and_survives_its_failure() {
     )
     .unwrap();
     let squad_args = bin._temp.path().join("claudecat-args");
+    let squad_cwd = bin._temp.path().join("claudecat-cwd");
     let run = |extra: &[(&str, &str)]| {
         let mut env: Vec<(&str, &str)> = vec![
             ("FAKE_CLAUDECAT_JSON", answer.to_str().unwrap()),
             ("FAKE_CLAUDECAT_ARGFILE", squad_args.to_str().unwrap()),
+            ("FAKE_CLAUDECAT_CWDFILE", squad_cwd.to_str().unwrap()),
         ];
         env.extend_from_slice(extra);
         let payload = json!({
@@ -1841,7 +1843,7 @@ fn the_squad_line_shows_claudecats_answer_and_survives_its_failure() {
             &["hook-wake", "--harness", "claude-code"],
             &env,
             &payload,
-            bin.root.clone(),
+            bin._temp.path().to_path_buf(),
         ))
     };
     let brief = run(&[]);
@@ -1863,6 +1865,11 @@ fn the_squad_line_shows_claudecats_answer_and_survives_its_failure() {
     );
     let calls = fs::read_to_string(&squad_args).unwrap();
     assert_eq!(calls, "fleet\nwhoami\n--as\n./cortred\n--json\n\n");
+    // claudecat works out the squad from the project directory, wherever the hook ran.
+    assert_eq!(
+        fs::canonicalize(fs::read_to_string(&squad_cwd).unwrap()).unwrap(),
+        fs::canonicalize(&bin.root).unwrap()
+    );
     // A failing claudecat (no answer, exit 3) is one line, and the board still reads.
     let broken = bin._temp.path().join("whoami-broken.json");
     fs::write(&broken, "connection failed").unwrap();

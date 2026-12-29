@@ -177,6 +177,12 @@ fn claudecat() {
             let _ = file.write_all(format!("{}\n\n", args.join("\n")).as_bytes());
         }
     }
+    if let (Some(path), Ok(dir)) = (
+        std::env::var_os("FAKE_CLAUDECAT_CWDFILE"),
+        std::env::current_dir(),
+    ) {
+        let _ = std::fs::write(path, dir.to_string_lossy().as_bytes());
+    }
     let whoami = args.len() == 5
         && args[0] == "fleet"
         && args[1] == "whoami"

@@ -3124,6 +3124,7 @@ fn wake(
                 crate::zonein::BoardCall::start(
                     watchdog.map(|(started, limit)| started + WAKE_DEADLINE.min(limit)),
                     Some(project.clone()),
+                    root,
                 )
             });
             (
@@ -4094,8 +4095,6 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
             "squad": squad.squad,
             "is_captain": squad.is_captain,
             "captain": holder(&squad.captain),
-            "host_coordinator": holder(&squad.host_coordinator),
-            "steward": holder(&squad.steward),
         });
     }
     if let Some(resolved) = view.resolved_project {

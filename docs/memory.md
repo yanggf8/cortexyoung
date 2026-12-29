@@ -1338,20 +1338,21 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   (exit 3) or `bad answer` -- never zero, never "none". The degraded one-line form is
   ` · dispatches 1 accepted by you, 2 open` (or ` · dispatches unknown (<reason>)`) after
   the board segment.
-  **Squad line** (#38, 2026-12-24; claudecat #47: squads, captains, a host's coordinator and the
-  steward are claudecat's to decide, cort only shows them). Beside the two board calls, under the
+  **Squad line** (#38, 2026-12-24; claudecat #47 and #51: squads and captains are claudecat's to
+  decide, cort only shows them). Beside the two board calls, under the
   same deadline and killed with them, the run asks `claudecat fleet whoami --as ./<tmux
-  session> --json` (read-only) and prints its answer as the section's first line: `squad:
+  session> --json` (read-only, run in the project's root, because claudecat works out the squad of a session it has
+  no row for from that directory) and prints its answer as the section's first line: `squad:
   tools · 隊長（監督指定） NUC11i5/persona`, ` (this session)` after the captain when it is
-  this session, then the host coordinator and the steward when claudecat names them (a holder
-  with no label gets `隊長`, `同機協調員` or `總管`). A session claudecat knows with no squad
-  prints `squad: none`; one it has no row for, `squad: none (not registered in claudecat)` (claudecat answers that
+  this session (a captain with no label gets `隊長`), or `squad: tools · 沒有人在帶` when nobody
+  leads. A session with no row is a member of its project's squad and reads the same; with no
+  squad the line is `squad: none` (claudecat answers a session it has no row for and no squad
   with its JSON and exit 1, so an answer carrying `known` is read whatever the exit code);
   outside tmux or on any failure, one line `squad: 讀不到 (<reason>)` -- `no tmux session`,
   `claudecat missing`, `timeout`, `exit <n>` or `bad answer` -- and the rest of the brief
   stands. cort keeps no captain or squad data of its own. `-f json` adds a
-  `squad` object (`outcome`, `reason`, `squad`, `is_captain`, `captain`, `host_coordinator`,
-  `steward`, each holder `label`/`host`/`session`); a headless run makes no call and prints no
+  `squad` object (`outcome`, `reason`, `squad`, `is_captain`, `captain` with
+  `label`/`host`/`session`); a headless run makes no call and prints no
   line. On a compact under the zonein gate the board part
   sits inside the zonein view; everywhere else it is its own section after the seeded one, its
   degraded form the one-line segment. `cort zonein` uses the same identity, and its degraded

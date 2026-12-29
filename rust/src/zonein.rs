@@ -1437,7 +1437,12 @@ impl BoardCall {
     /// its view without spawning `aib` (#32 §2, §3). With names resolved, both children
     /// run at the same time under the same absolute deadline -- the dispatch call never
     /// extends the brief's budget (#32 part 2 §2).
-    pub(crate) fn start(wake_deadline: Option<Instant>, project_id: Option<String>) -> BoardCall {
+    pub(crate) fn start(
+        wake_deadline: Option<Instant>,
+        project_id: Option<String>,
+        root: &Path,
+    ) -> BoardCall {
+        let root = root.to_path_buf();
         let started = Instant::now();
         let time_left = wake_deadline.map_or(BOARD_MANUAL_CAP + BOARD_FINISH_RESERVE, |deadline| {
             deadline.saturating_duration_since(started)
@@ -1479,7 +1484,7 @@ impl BoardCall {
                         let deadline = started + bound;
                         std::thread::spawn(move || {
                             let run = run_board_until(
-                                &mut squad_command(&session),
+                                &mut squad_command(&session, &root),
                                 &theirs_squad,
                                 deadline,
                             );
@@ -2249,7 +2254,7 @@ fn degraded(session: String, word: &str, root: &Path, headless: bool) -> Outcome
     let project_id = crate::memory_store::session_project_ids(root)
         .ok()
         .map(|(project_id, _)| project_id);
-    let call = (!headless).then(|| BoardCall::start(None, project_id));
+    let call = (!headless).then(|| BoardCall::start(None, project_id, root));
     let board_of = |stamp: Option<i64>| match &call {
         Some(call) => call.join(stamp),
         None => BoardView::skipped(),
@@ -2340,11 +2345,16 @@ enum SquadAnswer {
 }
 
 /// The squad call (#38, claudecat #47): `claudecat fleet whoami --as ./<tmux session> --json`
-/// -- read-only. Squads, captains, a host's coordinator and the steward are claudecat's to
-/// decide; cort only shows what it answers.
-fn squad_command(session: &str) -> Command {
+/// -- read-only. Squads and captains are claudecat's to decide; cort only shows what it answers.
+/// It runs in the project's root: claudecat works out the squad of a session it has no row for
+/// from the directory it is asked in (claudecat #51).
+fn squad_command(session: &str, root: &Path) -> Command {
     let mut command = Command::new("claudecat");
     command.args(["fleet", "whoami", "--as", &format!("./{session}"), "--json"]);
+    // A directory that is not there would fail the spawn and read as a missing claudecat.
+    if root.is_dir() {
+        command.current_dir(root);
+    }
     command
 }
 
@@ -2358,7 +2368,8 @@ pub struct SquadHolder {
 }
 
 /// This session's squad as claudecat answered it (#38). `outcome`: `skipped` (no call),
-/// `ok`, `unknown` (claudecat has no row for this session) or `unreadable` (`reason` says why).
+/// `ok`, `unknown` (claudecat names no squad and has no row for this session) or `unreadable`
+/// (`reason` says why).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SquadView {
     pub outcome: &'static str,
@@ -2366,8 +2377,6 @@ pub struct SquadView {
     pub squad: Option<String>,
     pub is_captain: bool,
     pub captain: Option<SquadHolder>,
-    pub host_coordinator: Option<SquadHolder>,
-    pub steward: Option<SquadHolder>,
 }
 
 impl SquadView {
@@ -2378,8 +2387,6 @@ impl SquadView {
             squad: None,
             is_captain: false,
             captain: None,
-            host_coordinator: None,
-            steward: None,
         }
     }
 
@@ -2440,7 +2447,14 @@ pub fn squad_view(run: &BoardRun) -> SquadView {
             format!("exit {code}")
         });
     };
-    if answer.get("known").and_then(Value::as_bool) != Some(true) {
+    let squad = answer
+        .get("squad")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    // No row is not no squad: a session is a member of the squad its project belongs to,
+    // registered or not (claudecat #51).
+    if squad.is_none() && answer.get("known").and_then(Value::as_bool) != Some(true) {
         return SquadView {
             outcome: "unknown",
             ..SquadView::skipped()
@@ -2449,15 +2463,9 @@ pub fn squad_view(run: &BoardRun) -> SquadView {
     SquadView {
         outcome: "ok",
         reason: None,
-        squad: answer
-            .get("squad")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string),
+        squad,
         is_captain: answer.get("is_captain").and_then(Value::as_bool) == Some(true),
         captain: holder(answer.get("captain")),
-        host_coordinator: holder(answer.get("host_coordinator")),
-        steward: holder(answer.get("steward")),
     }
 }
 
@@ -2479,14 +2487,13 @@ fn holder_text(holder: &SquadHolder, default_label: &str) -> String {
 }
 
 /// The squad line (#38): `squad: tools · 隊長（監督指定） NUC11i5/persona` (the captain's own
-/// session adds ` (this session)`), then the host's coordinator and the steward when claudecat
-/// names them. A session claudecat knows with no squad reads `squad: none`; one it has no row
-/// for `squad: none (not registered in claudecat)`; any failure `squad: 讀不到 (<reason>)`,
-/// never a missing line. No call, no line.
+/// session adds ` (this session)`), or `squad: tools · 沒有人在帶` when the squad has no captain.
+/// No squad reads `squad: none`; any failure `squad: 讀不到 (<reason>)`, never a missing line.
+/// No call, no line.
 pub fn squad_line(view: &SquadView) -> Option<String> {
     match view.outcome {
         "skipped" => None,
-        "unknown" => Some("squad: none (not registered in claudecat)".to_string()),
+        "unknown" => Some("squad: none".to_string()),
         "ok" => {
             let mut parts = vec![view
                 .squad
@@ -2498,12 +2505,8 @@ pub fn squad_line(view: &SquadView) -> Option<String> {
                     text.push_str(" (this session)");
                 }
                 parts.push(text);
-            }
-            if let Some(coordinator) = &view.host_coordinator {
-                parts.push(holder_text(coordinator, "同機協調員"));
-            }
-            if let Some(steward) = &view.steward {
-                parts.push(holder_text(steward, "總管"));
+            } else if view.squad.is_some() {
+                parts.push("沒有人在帶".to_string());
             }
             Some(format!("squad: {}", parts.join(" · ")))
         }
@@ -2733,14 +2736,13 @@ mod squad_tests {
     }
 
     #[test]
-    fn a_known_session_names_its_squad_and_each_holder_claudecat_gives() {
+    fn a_known_session_names_its_squad_and_its_captain() {
         let answer = r#"{"known":true,"squad":"tools","is_captain":true,
             "captain":{"label":"隊長（監督指定）","host":"NUC11i5","session":"persona"},
-            "host_coordinator":{"label":"同機協調員","host":"NUC11i5","session":"bsrnuc"},
-            "steward":"總管 cortred"}"#;
+            "host_coordinator":null,"steward":null}"#;
         assert_eq!(
             line(&ran(0, answer)).unwrap(),
-            "squad: tools · 隊長（監督指定） NUC11i5/persona (this session) · 同機協調員 NUC11i5/bsrnuc · 總管 cortred"
+            "squad: tools · 隊長（監督指定） NUC11i5/persona (this session)"
         );
         assert_eq!(
             line(&ran(0, r#"{"known":true,"squad":null,"captain":null}"#)).unwrap(),
@@ -2758,12 +2760,27 @@ mod squad_tests {
     }
 
     #[test]
+    fn a_session_without_a_row_is_a_member_of_its_projects_squad() {
+        let answer = r#"{"known":false,"squad":"tools","squad_source":"project",
+            "is_captain":false,"captain":null}"#;
+        let view = squad_view(&ran(0, answer));
+        assert_eq!((view.outcome, view.squad.as_deref()), ("ok", Some("tools")));
+        assert_eq!(squad_line(&view).unwrap(), "squad: tools · 沒有人在帶");
+        let led = r#"{"known":false,"squad":"tools","squad_source":"project",
+            "captain":{"label":"代理隊長","host":"i5940R3070","session":"llm4cc"}}"#;
+        assert_eq!(
+            line(&ran(0, led)).unwrap(),
+            "squad: tools · 代理隊長 i5940R3070/llm4cc"
+        );
+    }
+
+    #[test]
     fn an_unknown_session_and_every_failure_are_one_line() {
         // claudecat exits 1 for a session it does not know, with its JSON on stdout.
         for code in [0, 1] {
             assert_eq!(
                 line(&ran(code, r#"{"known":false,"squad":null}"#)).unwrap(),
-                "squad: none (not registered in claudecat)"
+                "squad: none"
             );
         }
         for (run, reason) in [
