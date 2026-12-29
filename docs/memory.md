@@ -1134,7 +1134,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     data dir: the directory is mode 0700, the file 0600, a symlink or a non-regular file at the
     target is refused, and writes go to a temp file then a rename. The file holds at most 64 KiB;
     past that the oldest items drop first and the drop is counted (`seed_dropped_size`). Every
-    write also removes seed files more than 7 days old and `.tmp` leftovers more than 60 s old.
+    write also removes seed files more than 7 days old and `.tmp` leftovers more than 60 s old, except
+    a seed file whose session has an ended marker (below) that can still be re-sent (#46).
     The local file may hold a background task's output path; that path never leaves the machine.
     `hook-sleep` reads it, and once the handover is stored removes it only when the bytes are still
     the ones it read, so a later write is never lost; an end that could not hand over keeps it and

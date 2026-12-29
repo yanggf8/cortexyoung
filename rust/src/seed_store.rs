@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The transcript window: the last 16 MiB (§3.3).
 pub const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
-/// Seed files older than this are removed by every write (§3.1).
+/// Seed files older than this are removed by every write (§3.1), except one a live ended marker
+/// still needs (#46).
 pub const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A `.tmp` leftover is removed by a write only once it is older than this: a younger temp
 /// file may belong to a live writer on this machine that has not renamed it yet, while a
@@ -80,6 +81,11 @@ pub fn read_seed(base: &Path, session: &str) -> Option<(Seed, Vec<u8>)> {
 /// a younger one may be a live writer's temp and survives. Errors are ignored, as the
 /// reminder snapshot's pruning ignores them.
 pub(crate) fn sweep(dir: &Path) {
+    sweep_except(dir, |_| false);
+}
+
+/// [`sweep`], leaving an old `.json` file whose name `needed` says something still waits for.
+fn sweep_except(dir: &Path, needed: impl Fn(&str) -> bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -101,7 +107,7 @@ pub(crate) fn sweep(dir: &Path) {
             .and_then(|modified| now.duration_since(modified).ok());
         let old_tmp = is_tmp && age.is_some_and(|age| age > TMP_MAX_AGE);
         let old = is_seed && age.is_some_and(|age| age > SEED_MAX_AGE);
-        if (old_tmp || old) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if (old_tmp || (old && !needed(name))) && entry.file_type().is_ok_and(|t| t.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -110,7 +116,8 @@ pub(crate) fn sweep(dir: &Path) {
 /// Write `seed` to the session's local file, capping it at [`MAX_SEED_BYTES`] first (the
 /// oldest items drop first). Returns how many items the cap dropped. Refuses a symlink or a
 /// non-regular file at the target, writes a temp file (0600) and renames it over the target,
-/// and runs the [`sweep`] every write runs.
+/// and runs the [`sweep`] every write runs, which leaves a seed file its session's live ended
+/// marker still needs for the re-send (#46).
 pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, String> {
     let dropped = seed.cap_bytes(MAX_SEED_BYTES);
     write_seed_capped(base, session, seed)?;
@@ -121,9 +128,23 @@ pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, 
 pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), String> {
     let dir = seed_dir(base);
     private_dir(&dir)?;
-    sweep(&dir);
+    sweep_except(&dir, |name| marker_needs_seed(base, name));
+
     let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
     replace_file(&dir, &seed_path(base, session), &body)
+}
+
+/// Whether the seed file called `name` still has a marker that can be re-sent: a session's marker
+/// has its seed file's name (a note-only one has another, and needs no seed file). A marker that
+/// is there but cannot be read now may read later, so it counts until it is pruned itself.
+fn marker_needs_seed(base: &Path, name: &str) -> bool {
+    let path = ended_dir(base).join(name);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).is_ok_and(|marker| {
+            marker_is_fresh(&marker, crate::remind_store::now_ns().unwrap_or(0))
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 /// Create `dir` as a 0700 directory, refusing a symlink in its place.
@@ -252,6 +273,11 @@ fn read_marker_at(base: &Path, path: &Path) -> Option<crate::handoff::EndedMarke
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+/// Whether `marker` is young enough to be re-sent.
+fn marker_is_fresh(marker: &crate::handoff::EndedMarker, now: i128) -> bool {
+    now - i128::from(marker.ended_at_ns) <= SEED_MAX_AGE.as_nanos() as i128
+}
+
 /// Whether `marker` is still the one on disk.
 pub fn marker_stands(base: &Path, marker: &crate::handoff::EndedMarker) -> bool {
     read_marker_at(base, &marker_path(base, marker))
@@ -291,7 +317,7 @@ pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
     // Writes prune by age; a machine where no session ended for a week has only this.
     let now = crate::remind_store::now_ns().unwrap_or(0);
     markers.retain(|marker| {
-        let fresh = now - i128::from(marker.ended_at_ns) <= SEED_MAX_AGE.as_nanos() as i128;
+        let fresh = marker_is_fresh(marker, now);
         if !fresh {
             remove_marker(base, marker);
         }

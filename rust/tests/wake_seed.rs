@@ -5143,3 +5143,79 @@ fn binary_a_wake_after_a_move_never_reads_the_project_at_the_old_root() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].project, other);
 }
+
+/// #46: the end hook got no further than the marker, so the note is only in the seed file, which
+/// then turns 7 days old. Another session's write leaves it for the re-send; with the marker
+/// expired or gone it is swept as before.
+#[test]
+fn binary_a_seed_file_a_live_marker_needs_outlasts_the_sweep() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let day = 86_400_000_000_000i64;
+    let age = |session: &str| {
+        fs::File::options()
+            .write(true)
+            .open(seed_store::seed_path(&bin.data, session))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86_400))
+            .unwrap();
+    };
+    for (session, ended_ago) in [("s-live", 10_000_000_000), ("s-expired", 8 * day)] {
+        let mut seed = Seed {
+            note: Some(sample_note(5)),
+            project: Some(memory_store::project(&bin.root).unwrap()),
+            ..Seed::default()
+        };
+        bin_seed(&bin, session, &mut seed);
+        let ended = json!({"session_id": session, "cwd": bin.root}).to_string();
+        bin.run("hook-sleep", &ended, &[]);
+        let mut marker = seed_store::read_ended_marker(&bin.data, session).unwrap();
+        marker.event = None;
+        marker.ended_at_ns -= ended_ago;
+        seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+    }
+    for session in ["s-unmarked", "s-damaged", "s-unreadable"] {
+        bin_seed(&bin, session, &mut Seed::default());
+    }
+    fs::write(seed_store::ended_path(&bin.data, "s-damaged"), "{").unwrap();
+    // A directory in the marker's place gives a read error that is not "missing".
+    let unreadable = seed_store::ended_path(&bin.data, "s-unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    for session in [
+        "s-live",
+        "s-expired",
+        "s-unmarked",
+        "s-damaged",
+        "s-unreadable",
+    ] {
+        age(session);
+    }
+
+    bin_seed(&bin, "s-writer", &mut Seed::default());
+    assert!(seed_store::seed_file_exists(&bin.data, "s-live"));
+    assert!(!seed_store::seed_file_exists(&bin.data, "s-expired"));
+    assert!(!seed_store::seed_file_exists(&bin.data, "s-unmarked"));
+    assert!(!seed_store::seed_file_exists(&bin.data, "s-damaged"));
+    assert!(seed_store::seed_file_exists(&bin.data, "s-unreadable"));
+    fs::remove_dir(&unreadable).unwrap();
+
+    let db = bin.root.parent().unwrap().join("seam.db");
+    let start = json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
+    let out = bin.run(
+        "hook-wake",
+        &start,
+        &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+    );
+    let brief = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        brief.contains("next: run the gate (from s-live/"),
+        "{brief}"
+    );
+    assert!(seed_store::ended_markers(&bin.data).is_empty());
+
+    // Once the marker is gone, whatever is left there ages out like any other.
+    bin_seed(&bin, "s-live", &mut Seed::default());
+    age("s-live");
+    bin_seed(&bin, "s-writer", &mut Seed::default());
+    assert!(!seed_store::seed_file_exists(&bin.data, "s-live"));
+}
