@@ -432,8 +432,8 @@ fn write_events(
     }
     // The `hook-snap`/`hook-sleep` write shape, shared: one pipeline, each statement checked,
     // a lost answer settled by one read-back across the uncertain ids.
-    let ops: Vec<&HandoffEvent> = events.iter().collect();
-    let (landed, first_error) = match crate::wake::write_end_pipeline(ledger, project, &ops) {
+    let ops: Vec<(&str, &HandoffEvent)> = events.iter().map(|event| (project, event)).collect();
+    let (landed, first_error) = match crate::wake::write_end_pipeline(ledger, &ops) {
         Ok(pair) => pair,
         Err(error) => return (0, Some(ledger_error_text(&error))),
     };

@@ -880,16 +880,87 @@ fn finalize_seed(
     }
 }
 
-/// A `cort zoneout --clear` clears the note of the project it was run for, not another one's: a
-/// seed written to `project` does not carry a clear made elsewhere.
-fn without_clear_elsewhere(
-    mut seed: crate::snap_seed::Seed,
-    project: &str,
-) -> crate::snap_seed::Seed {
+/// What of a session's local seed belongs to `project`, where its end or compaction writes: all of
+/// it but a note, or the clear of one, made for another project (#44). [`note_elsewhere`] hands
+/// that over; the local file keeps it.
+fn for_project(seed: &crate::snap_seed::Seed, project: &str) -> crate::snap_seed::Seed {
+    let mut seed = seed.clone();
     if seed.project.as_deref().is_some_and(|own| own != project) {
+        seed.note = None;
         seed.note_cleared_at_ns = None;
     }
     seed
+}
+
+/// The end of a session's note in the project it was written for, when `main` -- the marker of the
+/// end itself -- is another project's (#44): a marker of its own, with a finished sleep of the
+/// note's texts, or of its clear, and nothing else. The sleep is a `local` one, so what only that
+/// project's ledger holds stays open beside it. Its id follows from `main`'s: built again for the
+/// same end, it is the same event.
+fn note_elsewhere(
+    seed: &crate::snap_seed::Seed,
+    main: &handoff::EndedMarker,
+) -> Option<handoff::EndedMarker> {
+    let project = seed.project.clone().filter(|own| *own != main.project)?;
+    let cleared = seed.note.is_none() && seed.note_cleared_at_ns.is_some();
+    if seed.note.is_none() && !cleared {
+        return None;
+    }
+    let mut items: Vec<HandoffItem> = Vec::new();
+    for text in seed.note.iter().flat_map(|note| note.handover_texts()) {
+        if items.iter().any(|handed| handed.text == text) {
+            continue;
+        }
+        items.push(HandoffItem {
+            text,
+            probe: None,
+            until: None,
+            status: Some("unhandled".to_string()),
+            why: None,
+            origin: Some(handoff::ORIGIN_NOTE.to_string()),
+        });
+    }
+    let id = crate::memory::hash(format!("note\0{}\0{project}", main.event_id).as_bytes());
+    let event_id = id[..16].to_string();
+    let mut event = handoff_store::build_sleep_event_with(
+        &event_id,
+        &main.ended_at_ns.to_string(),
+        &main.session,
+        items,
+        main.harness.clone(),
+        &handoff::Place {
+            seat: main.seat.clone(),
+            pane: main.pane.clone(),
+        },
+    );
+    event.handover = Some(handoff::HANDOVER_LOCAL.to_string());
+    event.note_cleared = cleared.then_some(true);
+    event.note_only = Some(true);
+    Some(handoff::EndedMarker {
+        project,
+        event_id,
+        event: Some(event),
+        seed_unread: false,
+        seed_versions: None,
+        note_only: true,
+        ..main.clone()
+    })
+}
+
+/// The session is live again: its end markers stand down, its seed file is its own. A note-only
+/// marker goes only while the seed file still holds that project's note or clear; the end took the
+/// file with it otherwise, and the marker is then the only copy.
+fn stand_down(base: &Path, session: &str) {
+    let _ = crate::seed_store::remove_ended_marker(base, session);
+    let held = crate::seed_store::read_seed(base, session)
+        .map(|(seed, _)| seed)
+        .filter(|seed| seed.note.is_some() || seed.note_cleared_at_ns.is_some())
+        .and_then(|seed| seed.project);
+    for marker in crate::seed_store::ended_markers(base) {
+        if marker.note_only && marker.session == session && held.as_ref() == Some(&marker.project) {
+            crate::seed_store::remove_marker(base, &marker);
+        }
+    }
 }
 
 /// The db seed of `session` as a [`crate::snap_seed::Seed`], from the fold: its newest `seed`
@@ -1136,7 +1207,7 @@ pub fn run(
     if !headless {
         let id = handoff::normalize_identity("session", session)
             .unwrap_or_else(|_| session.trim().to_string());
-        let _ = crate::seed_store::remove_ended_marker(&crate::data_dir::data_dir(), &id);
+        stand_down(&crate::data_dir::data_dir(), &id);
     }
     // A database that exists and cannot be read still leaves the local note (NUC #8653).
     let unreadable = |outcome: &'static str| {
@@ -1903,17 +1974,16 @@ fn run_cli_inner_resolved(
     )
 }
 
-/// Execute `ops` in ONE pipeline, checking each statement individually and settling any lost
+/// Execute `ops`, each with its project, in ONE pipeline, checking each statement individually and settling any lost
 /// answer (`outcome_unknown`) with one read-back `FIND` pipeline across the uncertain ids.
 /// Returns `(landed, first_remote_err)` where `landed[i]` is `Some(true)` if stored,
 /// `Some(false)` if confirmed not written, or `None` if still unknown after settlement.
 pub(crate) fn write_end_pipeline(
     ledger: &Ledger,
-    project: &str,
-    ops: &[&HandoffEvent],
+    ops: &[(&str, &HandoffEvent)],
 ) -> Result<(Vec<Option<bool>>, Option<ErrorKind>), LedgerError> {
     let mut stmts = Vec::with_capacity(ops.len());
-    for op in ops {
+    for (project, op) in ops {
         stmts.push(handoff_store::insert_stmt(project, op)?);
     }
     let mut landed = vec![None; ops.len()];
@@ -1954,7 +2024,7 @@ pub(crate) fn write_end_pipeline(
     if !unknown.is_empty() {
         let find_stmts: Vec<Stmt> = unknown
             .iter()
-            .map(|&i| handoff_store::find_stmt(project, &ops[i].id))
+            .map(|&i| handoff_store::find_stmt(ops[i].0, &ops[i].1.id))
             .collect();
         if let Ok(find_results) = ledger.db().pipeline_each(&find_stmts) {
             if find_results.len() == unknown.len() {
@@ -2131,10 +2201,7 @@ fn run_snap_core(
             true,
         )
     });
-    let seed_final = seed_final.map(|f| SeedFinal {
-        seed: without_clear_elsewhere(f.seed, &project),
-        ..f
-    });
+
     let seed_counts = seed_final.as_ref().map(|f| f.counts.clone());
     let end = |outcome: &'static str| HookEndResult {
         outcome,
@@ -2165,9 +2232,9 @@ fn run_snap_core(
     // a local file that merely lacks a note resolves to the database note, so it never
     // clears it and any event written carries that note.
     let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
-    let resolved_note = seed_final
-        .as_ref()
-        .and_then(|f| crate::snap_seed::resolve_note(Some(&f.seed), db_note.as_ref()));
+    let resolved_note = seed_final.as_ref().and_then(|f| {
+        crate::snap_seed::resolve_note(Some(&for_project(&f.seed, &project)), db_note.as_ref())
+    });
     let seed_due = seed_final.as_ref().is_some_and(|f| {
         !f.timed_out && (!f.seed.items.is_empty() || f.prev_items > 0 || resolved_note != db_note)
     });
@@ -2212,8 +2279,12 @@ fn run_snap_core(
     }
     // The seed events ride in the same pipeline as the zero-item snaps (§3.5).
     let snap_count = snap_events.len();
-    let ops: Vec<&HandoffEvent> = snap_events.iter().chain(&seed_events).collect();
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+    let ops: Vec<(&str, &HandoffEvent)> = snap_events
+        .iter()
+        .chain(&seed_events)
+        .map(|event| (project.as_str(), event))
+        .collect();
+    let (landed, first_err) = match write_end_pipeline(ledger, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             return if joined {
@@ -2317,6 +2388,7 @@ pub fn run_sleep(
         harness,
         Some((&rx, &opts, started)),
         headless,
+        local.as_ref(),
         place,
     ) {
         Ok(result) => result,
@@ -2349,6 +2421,7 @@ pub fn run_sleep_with(
         harness,
         None,
         headless,
+        None,
         place,
     )
 }
@@ -2367,7 +2440,7 @@ pub fn run_sleep_with_seed(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    let (rx, _) = spawn_seed(session, opts, started, false);
+    let (rx, local) = spawn_seed(session, opts, started, false);
     run_sleep_core(
         ledger,
         &crate::memory_store::project(root).map_err(LedgerError::Message)?,
@@ -2376,6 +2449,7 @@ pub fn run_sleep_with_seed(
         harness,
         Some((&rx, opts, started)),
         headless,
+        local.as_ref(),
         place,
     )
 }
@@ -2389,6 +2463,7 @@ fn run_sleep_core(
     harness: &str,
     seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
     headless: bool,
+    local: Option<&crate::snap_seed::Seed>,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
@@ -2404,6 +2479,8 @@ fn run_sleep_core(
         handoff_store::prepare_sleep_event(&session, Some(harness.to_string())).ok()
     };
     let mut marked = false;
+    let mut note_marker: Option<handoff::EndedMarker> = None;
+    let mut note_saved = false;
     if let (Some((event_id, recorded_at)), Some(base)) = (&prepared, &marker_base) {
         let marker = handoff::EndedMarker {
             session: session.clone(),
@@ -2417,15 +2494,41 @@ fn run_sleep_core(
             event: None,
             seed_unread: false,
             seed_versions: None,
+            note_only: false,
         };
         marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
+        // #44: a note made for another project ends there, under a marker of its own.
+        note_marker = local.and_then(|seed| note_elsewhere(seed, &marker));
+        if let Some(note) = &note_marker {
+            note_saved = crate::seed_store::write_ended_marker(base, note).is_ok();
+        }
     }
     // A dispatched run writes no handoff, so it reads none.
-    let handoff_events = if headless {
+    let mut handoff_events = if headless {
         Vec::new()
     } else {
         handoff_store::read_events(ledger, &project)?
     };
+    // An earlier end elsewhere may have left this project's note in a marker of its own (#44) that
+    // nobody has sent yet. It is part of this project's history from here on, in its own place in
+    // time, and is written with this end.
+    let pending_note = marker_base.as_ref().filter(|_| !headless).and_then(|base| {
+        crate::seed_store::ended_markers(base)
+            .into_iter()
+            .find(|m| {
+                m.note_only
+                    && m.session == session
+                    && m.project == project
+                    && m.event
+                        .as_ref()
+                        .is_some_and(|event| resend_stmt(&project, m, event).is_some())
+            })
+    });
+    if let Some(event) = pending_note.as_ref().and_then(|m| m.event.as_ref()) {
+        if handoff_events.iter().all(|stored| stored.id != event.id) {
+            handoff_events.push(event.clone());
+        }
+    }
     let now = crate::remind_store::now_ns()?;
     let last_sleep_at: Option<i128> = handoff_events
         .iter()
@@ -2452,16 +2555,13 @@ fn run_sleep_core(
             false,
         )
     });
-    let seed_final = seed_final.map(|f| SeedFinal {
-        seed: without_clear_elsewhere(f.seed, &project),
-        ..f
-    });
+
     let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
     // With no answer from the seed thread the local file is read here, once: every decision
     // below about its note, its items and whether it read at all uses this one copy.
     let (local_now, bytes_now) = seed_ctx
         .and_then(|(_, opts, _)| crate::seed_store::read_seed(&opts.base_dir, &session))
-        .map(|(seed, bytes)| (without_clear_elsewhere(seed, &project), bytes))
+        .map(|(seed, bytes)| (for_project(&seed, &project), bytes))
         .unzip();
     // The local file is there but did not read: it may hold a note nobody has seen, so its
     // marker stays whatever this end stores.
@@ -2499,12 +2599,12 @@ fn run_sleep_core(
     let resolved_note: Option<crate::snap_seed::Note> =
         seed_ctx.zip(seed_final.as_ref()).and_then(|(_, f)| {
             let local = if f.timed_out {
-                local_now.as_ref()
+                local_now.clone()
             } else {
-                Some(&f.seed)
+                Some(for_project(&f.seed, &project))
             };
             let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
-            crate::snap_seed::resolve_note(local, db_note.as_ref())
+            crate::snap_seed::resolve_note(local.as_ref(), db_note.as_ref())
         });
     // What this session's earlier sleep handed over and nobody has settled. A resume that
     // wrote no new note, or whose seed could not be read, hands the same texts over again:
@@ -2751,6 +2851,7 @@ fn run_sleep_core(
             let seed_versions: Vec<String> = consumed
                 .iter()
                 .chain(&left)
+                .filter(|_| note_marker.is_none() || note_saved)
                 .map(|bytes| crate::memory::hash(bytes))
                 .collect();
             let marker = handoff::EndedMarker {
@@ -2765,6 +2866,7 @@ fn run_sleep_core(
                 event: Some(event.clone()),
                 seed_unread,
                 seed_versions: Some(seed_versions),
+                note_only: false,
             };
             let saved = crate::seed_store::write_ended_marker(base, &marker).is_ok();
             // Without that marker nothing would say the stored sleep lacks the unread file's
@@ -2776,7 +2878,17 @@ fn run_sleep_core(
         }
     }
 
-    let ops: Vec<&HandoffEvent> = sleep_event.iter().collect();
+    // The sleep first, then the note's end in its own project, then one an earlier end left.
+    let ops: Vec<(&str, &HandoffEvent)> = sleep_event
+        .iter()
+        .map(|event| (project.as_str(), event))
+        .chain(
+            note_marker
+                .iter()
+                .chain(&pending_note)
+                .filter_map(|note| Some((note.project.as_str(), note.event.as_ref()?))),
+        )
+        .collect();
     // #41 A: the marker and the seed file are removed only when the sleep is confirmed
     // stored, or when the successful read showed there was nothing to hand over; a failed,
     // unknown or timed-out write keeps both for the next non-headless hook-wake on this
@@ -2817,7 +2929,7 @@ fn run_sleep_core(
             None => {}
         }
     };
-    let (landed, first_err) = match write_end_pipeline(ledger, &project, &ops) {
+    let (landed, first_err) = match write_end_pipeline(ledger, &ops) {
         Ok(pair) => pair,
         Err(error) => {
             keep_seed();
@@ -2858,10 +2970,23 @@ fn run_sleep_core(
     } else {
         Err(LedgerError::Message("sleep insert did not commit".into()))
     };
+    let notes = note_marker.iter().chain(&pending_note);
+    for (note, stored) in notes.zip(landed.iter().skip(sleep_event.iter().len())) {
+        if let (Some(true), Some(base)) = (stored, &marker_base) {
+            crate::seed_store::remove_marker(base, note);
+        }
+    }
+    let note_stored =
+        note_marker.is_none() || landed.get(sleep_event.iter().len()) == Some(&Some(true));
     if !sleep_stored {
         keep_seed();
     } else if !resumed() {
-        remove_local();
+        if note_stored || note_saved {
+            remove_local();
+        } else if let (Some(base), Some((event_id, _))) = (&marker_base, &prepared) {
+            // Only the seed file still holds the note: it stays for a resume.
+            crate::seed_store::remove_ended_marker_of(base, &session, event_id);
+        }
     }
     result
 }
@@ -2965,10 +3090,11 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
     let mut stmts = Vec::new();
     let mut sent = Vec::new();
     let now = crate::remind_store::now_ns().unwrap_or(0);
+    // A resumed session's own end markers stand down; its seed file stays live. A note-only one
+    // that is left is the only copy of that note, and is sent like any other.
+    stand_down(base, session);
     for marker in crate::seed_store::ended_markers(base) {
-        if marker.session == session {
-            // A resumed session's own end marker stands down; its seed file stays live.
-            let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
+        if marker.session == session && !marker.note_only {
             continue;
         }
         // The session's own `hook-sleep` may still be writing it: its process cannot outlive
@@ -2986,6 +3112,8 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
             // `hook-sleep` had finished it: replay it as it is.
             if let Some(stmt) = resend_stmt(project, &marker, event) {
                 stmts.push(stmt);
+                // A note-only marker says nothing about the seed file.
+                let bytes = bytes.filter(|_| !marker.note_only);
                 sent.push((marker, bytes));
             }
             continue;
@@ -3003,7 +3131,14 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
             }
             continue;
         };
-        let seed = without_clear_elsewhere(seed, project);
+        if let Some(note) = note_elsewhere(&seed, &marker) {
+            // This sleep takes the seed file with it, so the other project's note must be safe
+            // first; the next wake there sends it.
+            if crate::seed_store::write_ended_marker(base, &note).is_err() {
+                continue;
+            }
+        }
+        let seed = for_project(&seed, project);
         let mut items: Vec<HandoffItem> = Vec::new();
         let note_texts = seed
             .note
@@ -3197,8 +3332,7 @@ fn wake(
             if let Some(base) = &seed_base {
                 // Only while the marker is still this end's, and only the bytes read for it: a
                 // resumed session has removed the marker and may have written a new note.
-                let owned = crate::seed_store::read_ended_marker(base, &marker.session)
-                    .is_some_and(|now| now.event_id == marker.event_id);
+                let owned = crate::seed_store::marker_stands(base, marker);
                 if owned && marker.seed_unread {
                     // The stored sleep never saw the local file. A marker without an event
                     // hands that file over by itself, once it reads.
@@ -3219,7 +3353,7 @@ fn wake(
                         let _ =
                             crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);
                     }
-                    let _ = crate::seed_store::remove_ended_marker(base, &marker.session);
+                    let _ = crate::seed_store::remove_marker(base, marker);
                 }
             }
         }

@@ -4535,51 +4535,72 @@ fn binary_hook_sleep_keeps_the_note_unless_the_run_was_dispatched() {
     }
 }
 
-/// A session does not have to stand in its project when it compacts or ends: its note
-/// names the project it was written for, and the next session there gets it.
+/// A session does not have to stand in its project when it compacts or ends, and may even stand
+/// in another one (#44): its note names the project it was written for, and only the next session
+/// there gets it. The background work of an end in another project stays with that one.
 #[test]
-fn binary_an_end_outside_any_project_hands_the_note_to_the_sessions_project() {
-    let bin = Bin::new();
-    bin.configure("https://127.0.0.1:1");
-    let bare = bin.root.parent().unwrap().join("bare");
-    fs::create_dir(&bare).unwrap();
-    let project = memory_store::project(&bin.root).unwrap();
-    // The session has since been seen in another project: the note is still this one's.
-    let other = bin.root.parent().unwrap().join("other");
-    fs::create_dir(&other).unwrap();
-    git_origin(&other, "other");
-    let other_id = memory_store::project(&other).unwrap();
-    cort::project_candidates::record_session_project(&bin.data, "s-end", &other_id, &other);
-    let mut seed = Seed {
-        note: Some(sample_note(5)),
-        project: Some(project.clone()),
-        ..Seed::default()
-    };
-    bin_seed(&bin, "s-end", &mut seed);
-    let payload = json!({"session_id": "s-end", "cwd": bare}).to_string();
-    for hook in ["hook-snap", "hook-sleep"] {
-        assert_eq!(bin.run(hook, &payload, &[]).status.code(), Some(0));
-        let row = bin.rows(hook).pop().unwrap();
-        assert!(
-            row["hook"].as_str().unwrap().starts_with("remote_"),
-            "{hook} looked for the database: {row}"
-        );
-    }
-    let mut marker = seed_store::read_ended_marker(&bin.data, "s-end").expect("a marker");
-    assert_eq!(marker.project, project);
-    marker.ended_at_ns -= 10_000_000_000;
-    seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+fn binary_an_end_elsewhere_hands_the_note_to_the_project_it_was_written_for() {
+    for in_another in [false, true] {
+        let bin = Bin::new();
+        bin.configure("https://127.0.0.1:1");
+        let bare = bin.root.parent().unwrap().join("bare");
+        fs::create_dir(&bare).unwrap();
+        let project = memory_store::project(&bin.root).unwrap();
+        // The session has since been seen in another project: the note is still this one's.
+        let other = bin.root.parent().unwrap().join("other");
+        fs::create_dir(&other).unwrap();
+        git_origin(&other, "other");
+        let other_id = memory_store::project(&other).unwrap();
+        cort::project_candidates::record_session_project(&bin.data, "s-end", &other_id, &other);
+        let mut seed = Seed {
+            items: vec![bg_item("t1", "background t1: carried")],
+            note: Some(sample_note(5)),
+            project: Some(project.clone()),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let ended_in = if in_another { &other } else { &bare };
+        let payload = json!({"session_id": "s-end", "cwd": ended_in}).to_string();
+        for hook in ["hook-snap", "hook-sleep"] {
+            assert_eq!(bin.run(hook, &payload, &[]).status.code(), Some(0));
+            let row = bin.rows(hook).pop().unwrap();
+            assert!(
+                row["hook"].as_str().unwrap().starts_with("remote_"),
+                "{hook} looked for the database: {row}"
+            );
+        }
+        let mut marker = seed_store::read_ended_marker(&bin.data, "s-end").expect("a marker");
+        let ended_for = if in_another { &other_id } else { &project };
+        assert_eq!(&marker.project, ended_for);
+        marker.ended_at_ns -= 10_000_000_000;
+        seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+        for mut note in seed_store::ended_markers(&bin.data) {
+            if note.note_only {
+                assert_eq!(note.project, project);
+                note.ended_at_ns -= 10_000_000_000;
+                seed_store::write_ended_marker(&bin.data, &note).unwrap();
+            }
+        }
 
-    let db = bin.root.parent().unwrap().join("seam.db");
-    let next = json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
-    let out = bin.run(
-        "hook-wake",
-        &next,
-        &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
-    );
-    let brief = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(brief.contains("next: run the gate (from s-end/"), "{brief}");
-    assert!(seed_store::read_seed(&bin.data, "s-end").is_none());
+        let db = bin.root.parent().unwrap().join("seam.db");
+        let wake_in = |session: &str, root: &Path| {
+            let start = json!({"session_id": session, "source": "startup", "cwd": root});
+            let out = bin.run(
+                "hook-wake",
+                &start.to_string(),
+                &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let brief = wake_in("s-other", &other);
+        assert!(!brief.contains("run the gate"), "{brief}");
+        assert_eq!(brief.contains("background t1: carried"), in_another);
+        let brief = wake_in("s-next", &bin.root);
+        assert!(brief.contains("next: run the gate (from s-end/"), "{brief}");
+        assert_eq!(brief.contains("background t1: carried"), !in_another);
+        assert!(seed_store::read_seed(&bin.data, "s-end").is_none());
+        assert!(seed_store::ended_markers(&bin.data).is_empty());
+    }
 }
 
 /// A note whose project is unknown stays on this machine, whatever the session's record says: the
@@ -4893,9 +4914,177 @@ fn a_re_sent_sleep_carries_no_clear_from_another_project() {
             event: None,
             seed_unread: false,
             seed_versions: None,
+            note_only: false,
         };
         seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
         next_wake(&f, "s-next");
         assert_eq!(sleeps(&f)[0].note_cleared, cleared, "{own}");
+    }
+}
+
+/// The sleeps of `project`, folded with everything else its ledger holds.
+fn folded_in(f: &Fixture, project: &str) -> handoff::Handoffs {
+    let events = f
+        .sql(&format!(
+            "SELECT body FROM project_handoffs WHERE project = '{project}'"
+        ))
+        .iter()
+        .map(|row| handoff::parse_event(row[0]["value"].as_str().unwrap()).unwrap())
+        .collect();
+    handoff::fold(events, i128::from(i64::MAX))
+}
+
+fn open_in(f: &Fixture, project: &str) -> Vec<String> {
+    folded_in(f, project)
+        .items
+        .into_iter()
+        .filter(|item| item.state == handoff::ItemState::Open && item.from_sleep)
+        .map(|item| item.text)
+        .collect()
+}
+
+/// #44: an end in another project than the note's writes both: the note there, the snap items and
+/// the background work here. A clear made there ends the note there, and only there.
+#[test]
+fn an_end_in_another_project_splits_the_note_from_the_work() {
+    for cleared in [false, true] {
+        let f = Fixture::new();
+        let stored = json!({
+            "id": "aaaa000000000001", "kind": "seed", "role": "(none)", "session": "s1",
+            "note": sample_note(500),
+            // Published by a compaction there; the end hands it over where the session ended.
+            "items": [{"kind": "background", "id": "t1", "text": "background t1: carried"}],
+            "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+        });
+        f.sql(&format!(
+            "INSERT INTO project_handoffs VALUES ('elsewhere', 'aaaa000000000001', '{}')",
+            stored.to_string().replace('\'', "''")
+        ));
+        f.snap("s1", &["snapped here"]);
+        let mut seed = Seed {
+            items: vec![bg_item("t1", "background t1: carried")],
+            note: (!cleared).then(|| Note {
+                promised: vec!["the same".to_string(), "the same".to_string()],
+                ..sample_note(500)
+            }),
+            note_cleared_at_ns: cleared.then_some(600),
+            project: Some("elsewhere".to_string()),
+            ..Seed::default()
+        };
+        seed_store::write_seed(&f.seed_base, "s1", &mut seed).unwrap();
+        // Compaction publishes the work here and leaves the note where it is.
+        wake::run_snap_with_seed(
+            &f.ledger,
+            f.root(),
+            "s1",
+            "claude-code",
+            &f.opts(None, None),
+            Instant::now(),
+            false,
+            &cort::handoff::Place::default(),
+        )
+        .unwrap();
+        let here = memory_store::project(f.root()).unwrap();
+        let published = handoff::current_seed(&folded_in(&f, &here), "s1").unwrap();
+        assert_eq!((published.items.len(), published.note), (1, None));
+        assert_eq!(f.local_seed("s1").unwrap().note, seed.note);
+
+        assert_eq!(end_session(&f, "s1").outcome, "slept");
+        assert_eq!(
+            open_in(&f, &here),
+            ["snapped here", "background t1: carried"]
+        );
+        let mut expected: Vec<String> = seed.note.iter().flat_map(|n| n.handover_texts()).collect();
+        expected.dedup();
+        assert_eq!(open_in(&f, "elsewhere"), expected);
+        assert!(handoff::current_seed(&folded_in(&f, "elsewhere"), "s1").is_none());
+        assert!(f.local_seed("s1").is_none());
+        assert!(seed_store::ended_markers(&f.seed_base).is_empty());
+    }
+}
+
+/// A resume stands the note's own marker down while the seed file still holds the note, and
+/// leaves it when it is the only copy.
+#[test]
+fn a_resume_keeps_a_notes_own_marker_only_when_it_is_the_only_copy() {
+    for file_left in [true, false] {
+        let f = Fixture::new();
+        let mut seed = Seed {
+            note: Some(sample_note(500)),
+            project: Some("elsewhere".to_string()),
+            ..Seed::default()
+        };
+        seed_store::write_seed(&f.seed_base, "s1", &mut seed).unwrap();
+        end_with(&f, &fail_writes_ledger(&f), "s1", None);
+        assert_eq!(seed_store::ended_markers(&f.seed_base).len(), 2);
+        if !file_left {
+            let (_, bytes) = seed_store::read_seed(&f.seed_base, "s1").unwrap();
+            assert!(seed_store::remove_if_unchanged(&f.seed_base, "s1", &bytes));
+        }
+        next_wake(&f, "s1");
+        let left = seed_store::ended_markers(&f.seed_base);
+        assert_eq!(left.len(), usize::from(!file_left));
+        assert!(left.iter().all(|marker| marker.note_only));
+    }
+}
+
+/// That only copy is not lost when the session next ends in the note's project, with no wake there
+/// in between: it is stored with the newer end, in its own place in time. So it never displaces a
+/// note handed over after it, and the work the first end gave another project is not repeated.
+#[test]
+fn an_end_in_the_notes_project_takes_in_the_note_an_earlier_end_left() {
+    for newer_note in [false, true] {
+        let f = Fixture::new();
+        let here = memory_store::project(f.root()).unwrap();
+        let at = now_ns() - 60_000_000_000;
+        f.insert_handoff(
+            "1111000000000001",
+            &json!({
+                "id": "1111000000000001", "kind": "seed", "role": "(none)", "session": "s1",
+                "items": [{"kind": "background", "id": "t1", "text": "background t1: elsewhere"}],
+                "recorded_at": (at - 1_000).to_string(),
+            }),
+        );
+        if newer_note {
+            let mut later = resent_sleep(
+                "3333000000000003",
+                "s1",
+                at + 1_000,
+                json!([{"text": "next: newer", "status": "unhandled", "origin": "note"}]),
+            );
+            later.handover = Some(handoff::HANDOVER_FULL.to_string());
+            f.insert_handoff(&later.id, &serde_json::to_value(&later).unwrap());
+        }
+        let mut event = resent_sleep(
+            "2222000000000002",
+            "s1",
+            at,
+            json!([{"text": "next: run the gate", "status": "unhandled", "origin": "note"}]),
+        );
+        event.note_only = Some(true);
+        let marker = handoff::EndedMarker {
+            session: "s1".to_string(),
+            project: here.clone(),
+            role: handoff::NO_ROLE.to_string(),
+            seat: None,
+            pane: None,
+            ended_at_ns: i64::try_from(at).unwrap(),
+            harness: None,
+            event_id: event.id.clone(),
+            event: Some(event),
+            seed_unread: false,
+            seed_versions: None,
+            note_only: true,
+        };
+        seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+        f.snap("s1", &["another item"]);
+        end_session(&f, "s1");
+        let note = if newer_note {
+            "next: newer"
+        } else {
+            "next: run the gate"
+        };
+        assert_eq!(open_in(&f, &here), ["another item", note]);
+        assert!(seed_store::ended_markers(&f.seed_base).is_empty());
     }
 }

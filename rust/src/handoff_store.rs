@@ -129,6 +129,7 @@ pub(crate) fn new_event(
         pane: None,
         handover: None,
         note_cleared: None,
+        note_only: None,
     })
 }
 
@@ -278,6 +279,7 @@ pub(crate) fn build_sleep_event_with(
         pane: place.pane.clone(),
         handover: None,
         note_cleared: None,
+        note_only: None,
     }
 }
 

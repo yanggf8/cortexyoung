@@ -216,6 +216,15 @@ pub fn ended_path(base: &Path, session: &str) -> PathBuf {
     ended_dir(base).join(format!("{}.json", crate::memory::hash(session.as_bytes())))
 }
 
+/// Where `marker` lies: its session's own path, or, for a note-only one, a path per project.
+fn marker_path(base: &Path, marker: &crate::handoff::EndedMarker) -> PathBuf {
+    if !marker.note_only {
+        return ended_path(base, &marker.session);
+    }
+    let name = format!("{}\0{}", marker.session, marker.project);
+    ended_dir(base).join(format!("{}.json", crate::memory::hash(name.as_bytes())))
+}
+
 /// Write the ended marker for its own session (0700 directory, 0600 temp+rename, refusing
 /// a symlinked directory or a symlink at the target, pruning as every seed write does).
 pub fn write_ended_marker(base: &Path, marker: &crate::handoff::EndedMarker) -> Result<(), String> {
@@ -223,21 +232,35 @@ pub fn write_ended_marker(base: &Path, marker: &crate::handoff::EndedMarker) -> 
     private_dir(&dir)?;
     sweep(&dir);
     let body = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
-    replace_file(&dir, &ended_path(base, &marker.session), &body)
+    replace_file(&dir, &marker_path(base, marker), &body)
 }
 
 /// Read the session's ended marker: `None` when missing, a symlink, not a regular file, or
 /// undecodable -- all read as "no marker".
 pub fn read_ended_marker(base: &Path, session: &str) -> Option<crate::handoff::EndedMarker> {
+    read_marker_at(base, &ended_path(base, session))
+}
+
+fn read_marker_at(base: &Path, path: &Path) -> Option<crate::handoff::EndedMarker> {
     if fs::symlink_metadata(ended_dir(base)).is_ok_and(|m| m.file_type().is_symlink()) {
         return None;
     }
-    let path = ended_path(base, session);
-    let meta = fs::symlink_metadata(&path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
-    serde_json::from_slice(&fs::read(&path).ok()?).ok()
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Whether `marker` is still the one on disk.
+pub fn marker_stands(base: &Path, marker: &crate::handoff::EndedMarker) -> bool {
+    read_marker_at(base, &marker_path(base, marker))
+        .is_some_and(|now| now.event_id == marker.event_id)
+}
+
+/// Remove `marker` while it is still the one on disk.
+pub fn remove_marker(base: &Path, marker: &crate::handoff::EndedMarker) -> bool {
+    marker_stands(base, marker) && fs::remove_file(marker_path(base, marker)).is_ok()
 }
 
 /// The largest marker read: far above a full handover, so only a damaged file is refused.
@@ -262,7 +285,7 @@ pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
         .filter_map(|entry| {
             let marker: crate::handoff::EndedMarker =
                 serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
-            (entry.path() == ended_path(base, &marker.session)).then_some(marker)
+            (entry.path() == marker_path(base, &marker)).then_some(marker)
         })
         .collect();
     // Writes prune by age; a machine where no session ended for a week has only this.
@@ -270,7 +293,7 @@ pub fn ended_markers(base: &Path) -> Vec<crate::handoff::EndedMarker> {
     markers.retain(|marker| {
         let fresh = now - i128::from(marker.ended_at_ns) <= SEED_MAX_AGE.as_nanos() as i128;
         if !fresh {
-            remove_ended_marker_of(base, &marker.session, &marker.event_id);
+            remove_marker(base, marker);
         }
         fresh
     });

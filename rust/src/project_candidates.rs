@@ -828,7 +828,8 @@ pub fn resolve_local_hook(session: &str, inputs: &Inputs) -> Resolution {
     resolve(session, &local, &[], "unchecked", 0)
 }
 
-/// The project a session's end or compaction writes to: the one `root` is in, or, when `root` has
+/// The project a session's end or compaction writes to (a note of another project goes there on its
+/// own, #44): the one `root` is in, or, when `root` has
 /// none, the one the session's note was written for, or, with no note, [`recorded_project`], else
 /// the one its last note had. `local` is the seed file as the hook read it, so the text sent and
 /// its destination come from one copy. A note whose project is unknown, or a seed file that does

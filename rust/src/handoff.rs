@@ -179,6 +179,11 @@ pub struct HandoffEvent {
     /// must not come back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_cleared: Option<bool>,
+    /// On a [`HANDOVER_LOCAL`] sleep: it ends only the session's note here, because the session
+    /// ended in another project and handed its background work over there (#44). The background
+    /// work this project's seed still names is not handed over a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_only: Option<bool>,
 }
 
 /// A known kind carries the fields its fold needs. A row without them is an error like any
@@ -294,6 +299,7 @@ pub fn parse_event(body: &str) -> Result<HandoffEvent, String> {
         pane: text("pane"),
         handover: None,
         note_cleared: None,
+        note_only: None,
     })
 }
 
@@ -381,6 +387,11 @@ pub struct EndedMarker {
     /// wrote, whose re-send leaves the file alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_versions: Option<Vec<String>>,
+    /// `event` is only the session's note (or its clear), for the project the note was written
+    /// for while the session ended in another one (#44). Such a marker lies beside the session's
+    /// own, one per project, and never touches the seed file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note_only: bool,
 }
 
 /// `HandoffItem::origin` of a text taken from the session's note.
@@ -1045,6 +1056,7 @@ pub fn fold(events: Vec<HandoffEvent>, now_ns: i128) -> Handoffs {
                         }
                         for (index, (text, origin)) in texts.enumerate() {
                             if (origin == ORIGIN_NOTE && has_note)
+                                || (origin == ORIGIN_SEED && event.note_only == Some(true))
                                 || kept.contains(&text)
                                 || own.iter().any(|i| i.text == text)
                             {

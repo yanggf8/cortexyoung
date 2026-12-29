@@ -1061,6 +1061,14 @@ note they use the recorded one, else the one the last note had. A record counts 
 brief to read, never where text is written. A note whose project is unknown, or was written by an
 older cort, is not sent: it stays in the local seed file until the 7-day cleanup, where a resume in
 a project, or `cort zonein`, finds it (the end of a dispatched run removes it).
+A session can also end in another project than its note's (#44). Its snap items and background work
+are handed over where it ended; the note, or its `--clear`, goes to the project it was written for,
+as a second sleep that carries nothing else (`handover: "local"`, `note_only`); background work that
+project's seed still names is not handed over again there. It is sent in the same pipeline
+and has an ended marker of its own (`note_only`), so a failed write is sent again by the next session in the note's project,
+or stored with the same session's next end there, in its own place in time. The two outcomes are separate: once the
+main sleep is stored the seed file goes, as long as the note's marker was written or its sleep stored.
+A resume removes that marker only while the seed file still holds the note. Compaction in another project publishes no note there.
 At a bare directory, `cort wake` gathers candidate projects — never choosing one, never writing
 across projects — from, strongest first: that registry record (≤30 days,
 root exists, and the root's current origin still digests to the recorded id; otherwise stale or
@@ -1550,7 +1558,7 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   harness, and the event id and `recorded_at` the sleep will use, so the sleep is built with
   exactly them — before any network call: a failed read, a failed or unknown write, a timeout
   or a watchdog exit can then never lose the session's end handover. It then writes the
-  session's ONE sleep when there are snap items, note texts or seed items (even with no snap
+  session's ONE sleep in this project (a note made for another project ends there on its own, #44, above) when there are snap items, note texts or seed items (even with no snap
   at all), marking them `unhandled` (a note or seed item whose text equals a snap item's is
   dropped, and the snap item keeps its probe and `until`): snap items first, then the note's
   `next`, `promised` and `waiting` texts (`doing` only when the note has nothing else), then
@@ -1561,8 +1569,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   the fold supersedes them (#41 D:
   only a `full` sleep supersedes every origin, a manual `cort sleep` (`handover: "manual"`) closes no note and does not end the session's seed, a `local` sleep replaces only its own copy of a background item, and only `origin` items are ever superseded — snap items, manual `--item`s and old rows never
   are). A background item from an earlier end or from the database seed is handed over again until the transcript shows it ended, at this end or at an earlier compaction (`hook-snap` keeps the last 200 ended task ids in the local seed file, #43; a scheduled wake-up is not handed over again). After a failed write the local seed file is rewritten with what the transcript added, and a seed file that does not read is neither replaced nor removed: its marker says `seed_unread`, and once that end's sleep is stored a new marker takes its place, so a later wake hands the file over when it reads again (#42). The sleep holds at most 60 items (`cort snap`/`cort sleep` still take 20); the number left out goes into the sleep's `why`
-  (`<n> items left out: cap 60`) and into the usage row. The marker and the local seed file
-  are removed only when the sleep is confirmed stored, or when the successful read showed
+  (`<n> items left out: cap 60`) and into the usage row. The marker (this one, not a `note_only` one: see
+  #44 above) and the local seed file are removed only when the sleep is confirmed stored, or when the successful read showed
   there was nothing to hand over; a failed, unknown or timed-out write keeps both, and the
   next non-headless `hook-wake` on that machine for the same project re-sends the sleep as
   `INSERT OR IGNORE` with the marker's own event id, rebuilt from the marker plus the seed
