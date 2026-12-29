@@ -2658,6 +2658,241 @@ fn hook_sleep_join_timeout_hands_over_the_stored_seed() {
     f.assert_only_the_old_lease("s-timeout");
 }
 
+/// #47: while the end hook waits for the transcript, `cort zoneout` writes the note anew. Made for
+/// another project, it goes there and the note read first still ends here, whether the transcript
+/// answers in time and whether the write lands or is left to the markers; made for the same
+/// project, it replaces the first.
+#[test]
+fn hook_sleep_join_timeout_sends_a_rewritten_note_to_its_own_project() {
+    for (rewritten_for, writes, delay) in [
+        (Some("elsewhere"), true, 4_000),
+        (Some("elsewhere"), false, 4_000),
+        (Some("elsewhere"), true, 1_000),
+        (None, true, 4_000),
+        (None, true, 1_000),
+    ] {
+        let case = format!("{rewritten_for:?}, writes {writes}, {delay} ms");
+        let f = Fixture::new();
+        let here = memory_store::project(f.root()).unwrap();
+        let note_for = |project: &str, next: &str| Seed {
+            note: Some(Note {
+                doing: None,
+                next: Some(next.into()),
+                promised: Vec::new(),
+                waiting: Vec::new(),
+                written_at_ns: i64::try_from(now_ns()).unwrap(),
+            }),
+            project: Some(project.to_string()),
+            ..Seed::default()
+        };
+        let mut first = note_for(&here, "first note");
+        let mut second = Seed::default();
+        seed_store::write_seed(&f.seed_base, "s-timeout", &mut first).unwrap();
+        let refusing = fail_writes_ledger(&f);
+        let ledger = if writes { &f.ledger } else { &refusing };
+        with_seed_delay("s-timeout", delay, || {
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // Its own marker says the hook has read the file.
+                    while seed_store::read_ended_marker(&f.seed_base, "s-timeout").is_none() {
+                        assert!(started.elapsed() < Duration::from_secs(2), "no marker");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    second = note_for(rewritten_for.unwrap_or(&here), "second note");
+                    seed_store::write_seed(&f.seed_base, "s-timeout", &mut second).unwrap();
+                });
+                let res = wake::run_sleep_with_seed(
+                    ledger,
+                    f.root(),
+                    "s-timeout",
+                    None,
+                    "claude-code",
+                    &f.opts(None, None),
+                    started,
+                    false,
+                    &cort::handoff::Place::default(),
+                )
+                .unwrap();
+                let timed_out = res.seed.unwrap().seed_join_timed_out;
+                assert_eq!(timed_out, delay == 4_000, "{case}");
+                assert_eq!(res.outcome == "slept", writes, "{case}");
+            });
+        });
+        // Where each note ends: in the database, or in the marker that is sent again.
+        let markers = seed_store::ended_markers(&f.seed_base);
+        assert_eq!(markers.is_empty(), writes, "{case}");
+        let sleeps = |project: &str| -> Vec<HandoffEvent> {
+            let events: Vec<HandoffEvent> = if writes {
+                cort::handoff_store::read_events_with(&f.ledger, project).unwrap()
+            } else {
+                markers
+                    .iter()
+                    .filter(|marker| marker.project == project)
+                    .filter_map(|marker| marker.event.clone())
+                    .collect()
+            };
+            events
+                .into_iter()
+                .filter(|event| event.kind == EventKind::Sleep)
+                .collect()
+        };
+        let texts = |project: &str| -> Vec<String> {
+            sleeps(project)
+                .into_iter()
+                .flat_map(|event| event.items.unwrap_or_default())
+                .map(|item| item.text)
+                .collect()
+        };
+        if rewritten_for.is_some() {
+            assert_eq!(texts(&here), ["next: first note"], "{case}");
+            assert_eq!(texts("elsewhere"), ["next: second note"], "{case}");
+        } else {
+            assert_eq!(texts(&here), ["next: second note"], "{case}");
+        }
+        // `cort zoneout` also wrote it to its project's ledger: the sleep ends that seed.
+        let note = second.note.clone().unwrap();
+        let at = i128::from(note.written_at_ns);
+        let written = seed_event_with_note("z1", "(none)", "s-timeout", at, &[], Some(&note));
+        let mut events = sleeps(rewritten_for.unwrap_or(&here));
+        events.push(written);
+        let folded = handoff::fold(events, now_ns());
+        assert!(
+            handoff::current_seed(&folded, "s-timeout").is_none(),
+            "{case}"
+        );
+        // Both notes are stored: the file goes, or a resume would show the new one as unsent.
+        let left = f.local_seed("s-timeout");
+        assert_eq!(left, (!writes).then_some(second), "{case}");
+    }
+}
+
+/// #47: the note is the session's first, written while its end hook runs. The sleep does not carry
+/// it, so it is not newer than it either, and a marker is left to hand it over.
+#[test]
+fn hook_sleep_join_timeout_leaves_a_note_that_appeared_meanwhile_to_a_marker() {
+    let f = Fixture::new();
+    f.snap("s-timeout", &["snap work"]);
+    let mut note = Seed {
+        project: Some(memory_store::project(f.root()).unwrap()),
+        ..Seed::default()
+    };
+    with_seed_delay("s-timeout", 1_000, || {
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while seed_store::read_ended_marker(&f.seed_base, "s-timeout").is_none() {
+                    assert!(started.elapsed() < Duration::from_secs(2), "no marker");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                note.note = Some(sample_note(i64::try_from(now_ns()).unwrap()));
+                seed_store::write_seed(&f.seed_base, "s-timeout", &mut note).unwrap();
+            });
+            let res = wake::run_sleep_with_seed(
+                &f.ledger,
+                f.root(),
+                "s-timeout",
+                None,
+                "claude-code",
+                &f.opts(None, None),
+                started,
+                false,
+                &cort::handoff::Place::default(),
+            );
+            assert_eq!(res.unwrap().outcome, "slept");
+        });
+    });
+    let written = i128::from(note.note.as_ref().unwrap().written_at_ns);
+    let sleep = f
+        .events()
+        .into_iter()
+        .find(|event| event.kind == EventKind::Sleep)
+        .unwrap();
+    assert!(sleep.recorded_at.parse::<i128>().unwrap() < written);
+    assert_eq!(f.local_seed("s-timeout"), Some(note));
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-timeout").is_some());
+}
+
+/// #47: a dispatched run hands nothing over, so its end leaves a note written since it read the file.
+#[test]
+fn hook_sleep_join_timeout_of_a_dispatched_run_keeps_a_rewritten_note() {
+    let f = Fixture::new();
+    let mut first = Seed {
+        note: Some(sample_note(5)),
+        project: Some(memory_store::project(f.root()).unwrap()),
+        ..Seed::default()
+    };
+    let mut second = Seed {
+        project: Some("elsewhere".into()),
+        ..first.clone()
+    };
+    seed_store::write_seed(&f.seed_base, "s-timeout", &mut first).unwrap();
+    with_seed_delay("s-timeout", 1_000, || {
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                seed_store::write_seed(&f.seed_base, "s-timeout", &mut second).unwrap();
+            });
+            let res = wake::run_sleep_with_seed(
+                &f.ledger,
+                f.root(),
+                "s-timeout",
+                None,
+                "claude-code",
+                &f.opts(None, None),
+                started,
+                true,
+                &cort::handoff::Place::default(),
+            );
+            assert_eq!(res.unwrap().outcome, "headless");
+        });
+    });
+    assert_eq!(f.local_seed("s-timeout"), Some(second));
+}
+
+/// #47: a session that resumed while its end hook waited keeps the note it wrote since.
+#[test]
+fn hook_sleep_join_timeout_leaves_a_resumed_sessions_rewritten_note_alone() {
+    let f = Fixture::new();
+    let mut first = Seed {
+        note: Some(sample_note(5)),
+        project: Some(memory_store::project(f.root()).unwrap()),
+        ..Seed::default()
+    };
+    let mut second = Seed {
+        project: Some("elsewhere".into()),
+        ..first.clone()
+    };
+    seed_store::write_seed(&f.seed_base, "s-timeout", &mut first).unwrap();
+    with_seed_delay("s-timeout", 4_000, || {
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !seed_store::remove_ended_marker(&f.seed_base, "s-timeout") {
+                    assert!(started.elapsed() < Duration::from_secs(2), "no marker");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                seed_store::write_seed(&f.seed_base, "s-timeout", &mut second).unwrap();
+            });
+            let res = wake::run_sleep_with_seed(
+                &f.ledger,
+                f.root(),
+                "s-timeout",
+                None,
+                "claude-code",
+                &f.opts(None, None),
+                started,
+                false,
+                &cort::handoff::Place::default(),
+            );
+            assert_eq!(res.unwrap().outcome, "noop");
+        });
+    });
+    assert!(seed_store::ended_markers(&f.seed_base).is_empty());
+    assert_eq!(f.local_seed("s-timeout"), Some(second));
+}
+
 #[test]
 fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
     let f = Fixture::new();
@@ -4915,6 +5150,7 @@ fn a_re_sent_sleep_carries_no_clear_from_another_project() {
             seed_unread: false,
             seed_versions: None,
             note_only: false,
+            first_note: None,
         };
         seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
         next_wake(&f, "s-next");
@@ -5075,6 +5311,7 @@ fn an_end_in_the_notes_project_takes_in_the_note_an_earlier_end_left() {
             seed_unread: false,
             seed_versions: None,
             note_only: true,
+            first_note: None,
         };
         seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
         f.snap("s1", &["another item"]);
@@ -5218,4 +5455,157 @@ fn binary_a_seed_file_a_live_marker_needs_outlasts_the_sweep() {
     age("s-live");
     bin_seed(&bin, "s-writer", &mut Seed::default());
     assert!(!seed_store::seed_file_exists(&bin.data, "s-live"));
+}
+
+/// #47: the end hook got no further than its first marker, and the note was then written anew for
+/// another project. The re-send ends the first note here and leaves the new one to its project.
+#[test]
+fn binary_a_re_sent_end_keeps_the_note_read_first_beside_a_rewritten_one() {
+    for elsewhere_first in [false, true] {
+        let bin = Bin::new();
+        bin.configure("https://127.0.0.1:1");
+        let mut seed = Seed {
+            note: Some(sample_note(5)),
+            project: Some(if elsewhere_first {
+                "elsewhere".to_string()
+            } else {
+                memory_store::project(&bin.root).unwrap()
+            }),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let ended = json!({"session_id": "s-end", "cwd": bin.root}).to_string();
+        bin.run("hook-sleep", &ended, &[]);
+        // Made for another project from the start, the first note has a marker there already.
+        let first_sent = seed_store::ended_markers(&bin.data)
+            .into_iter()
+            .find(|marker| marker.note_only);
+        assert_eq!(first_sent.is_some(), elsewhere_first);
+        let mut marker = seed_store::read_ended_marker(&bin.data, "s-end").unwrap();
+        assert!(marker.event.is_none(), "the read failed");
+        marker.ended_at_ns -= 10_000_000_000;
+        seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+        let note = seed.note.as_mut().unwrap();
+        note.next = Some("the new one".into());
+        // Stamped before the end began, though it reached the file after.
+        note.written_at_ns = 6;
+        seed.project = Some("elsewhere".into());
+        bin_seed(&bin, "s-end", &mut seed);
+
+        let db = bin.root.parent().unwrap().join("seam.db");
+        let start =
+            json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
+        let out = bin.run(
+            "hook-wake",
+            &start,
+            &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+        );
+        let brief = String::from_utf8_lossy(&out.stdout).into_owned();
+        let here = brief.contains("next: run the gate (from s-end/");
+        assert_eq!(here, !elsewhere_first, "{brief}");
+        assert!(!brief.contains("the new one"), "{brief}");
+        let left = seed_store::ended_markers(&bin.data);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].project, "elsewhere");
+        // The first may have been stored there meanwhile: the new one must not pass for it, nor be
+        // the older of the two.
+        if let Some(first) = &first_sent {
+            assert!(left[0].ended_at_ns > first.ended_at_ns);
+        }
+
+        assert_ne!(
+            Some(&left[0].event_id),
+            first_sent.as_ref().map(|m| &m.event_id)
+        );
+        let items = left[0].event.clone().unwrap().items.unwrap();
+        assert_eq!(items[0].text, "next: the new one");
+    }
+}
+
+/// #47: a note written anew while its project could not be told is nobody's to send: the end hands
+/// over the note it read first, now or by the re-send, and the file stays.
+#[test]
+fn binary_a_rewritten_note_of_unknown_project_stays_in_the_file() {
+    for noted_first in [true, false] {
+        let bin = Bin::new();
+        bin.configure("https://127.0.0.1:1");
+        let mut seed = Seed {
+            note: noted_first.then(|| sample_note(5)),
+            project: noted_first.then(|| memory_store::project(&bin.root).unwrap()),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let ended = json!({"session_id": "s-end", "cwd": bin.root}).to_string();
+        bin.run("hook-sleep", &ended, &[]);
+        let mut marker = seed_store::read_ended_marker(&bin.data, "s-end").unwrap();
+        marker.ended_at_ns -= 10_000_000_000;
+        seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+        seed.note = Some(Note {
+            next: Some("the new one".into()),
+            ..sample_note(i64::try_from(now_ns()).unwrap())
+        });
+        seed.project = None;
+        bin_seed(&bin, "s-end", &mut seed);
+
+        let db = bin.root.parent().unwrap().join("seam.db");
+        let start =
+            json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
+        let out = bin.run(
+            "hook-wake",
+            &start,
+            &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+        );
+        let brief = String::from_utf8_lossy(&out.stdout).into_owned();
+        let first = brief.contains("next: run the gate (from s-end/");
+        assert_eq!(first, noted_first, "{brief}");
+        assert!(!brief.contains("the new one"), "{brief}");
+        let kept = seed_store::read_seed(&bin.data, "s-end").map(|(seed, _)| seed);
+        assert_eq!(kept, Some(seed));
+    }
+}
+
+/// #47: the hook died between its own marker and the one of the note's project, and the note was
+/// then written anew for a third. The re-send leaves a marker for each.
+#[test]
+fn binary_a_re_sent_end_marks_both_foreign_notes() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let mut seed = Seed {
+        note: Some(sample_note(5)),
+        project: Some("second".into()),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-end", &mut seed);
+    let ended = json!({"session_id": "s-end", "cwd": bin.root}).to_string();
+    bin.run("hook-sleep", &ended, &[]);
+    let mut first_id = None;
+    for mut marker in seed_store::ended_markers(&bin.data) {
+        if marker.note_only {
+            first_id = Some(marker.event_id.clone());
+            assert!(seed_store::remove_marker(&bin.data, &marker));
+        } else {
+            marker.ended_at_ns -= 10_000_000_000;
+            seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+        }
+    }
+    seed.note.as_mut().unwrap().next = Some("the new one".into());
+    seed.project = Some("third".into());
+    bin_seed(&bin, "s-end", &mut seed);
+
+    let db = bin.root.parent().unwrap().join("seam.db");
+    let start = json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
+    bin.run(
+        "hook-wake",
+        &start,
+        &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+    );
+    let left = seed_store::ended_markers(&bin.data);
+    let text = |project: &str| {
+        let marker = left.iter().find(|m| m.project == project).unwrap();
+        let items = marker.event.clone().unwrap().items.unwrap();
+        (Some(marker.event_id.clone()), items[0].text.clone())
+    };
+    assert_eq!(left.len(), 2);
+    assert_eq!(text("second"), (first_id, "next: run the gate".to_string()));
+    assert_eq!(text("third").1, "next: the new one");
 }

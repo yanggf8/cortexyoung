@@ -392,6 +392,10 @@ pub struct EndedMarker {
     /// own, one per project, and never touches the seed file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note_only: bool,
+    /// The note (or its clear) the hook read first, with its project, until `event` is there
+    /// (#47): the seed file may hold another by the time a re-send reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_note: Option<crate::snap_seed::Seed>,
 }
 
 /// `HandoffItem::origin` of a text taken from the session's note.

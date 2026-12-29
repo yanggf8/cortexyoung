@@ -1069,6 +1069,7 @@ and has an ended marker of its own (`note_only`), so a failed write is sent agai
 or stored with the same session's next end there, in its own place in time. The two outcomes are separate: once the
 main sleep is stored the seed file goes, as long as the note's marker was written or its sleep stored.
 A resume removes that marker only while the seed file still holds the note. Compaction in another project publishes no note there.
+A note written anew for another project while the end hook runs goes to that project the same way if the hook sees it (it looks once, after the transcript and the database read), and by the re-send if the hook got no further than its marker; the note the hook read first still ends in its own, and the first marker carries it (#47).
 At a bare directory, `cort wake` gathers candidate projects — never choosing one, never writing
 across projects — from, strongest first: that registry record (≤30 days,
 root exists, and the root's current origin still digests to the recorded id; otherwise stale or

@@ -892,11 +892,69 @@ fn for_project(seed: &crate::snap_seed::Seed, project: &str) -> crate::snap_seed
     seed
 }
 
+/// When the seed's note was written, or cleared.
+fn note_written_at(seed: &crate::snap_seed::Seed) -> i64 {
+    seed.note
+        .as_ref()
+        .map(|note| note.written_at_ns)
+        .or(seed.note_cleared_at_ns)
+        .unwrap_or(0)
+}
+
+/// The time of an end that hands over `seed`'s note: `ended_at`, or now when the note was written
+/// since. The note has a `seed` event in the ledger as old as itself, and the sleep that hands it
+/// over must be the newer one, or the session would show as not closed.
+fn end_time(ended_at: i64, seed: &crate::snap_seed::Seed) -> i64 {
+    let written = note_written_at(seed);
+    if written > ended_at {
+        now_ns_i64().max(written)
+    } else {
+        ended_at
+    }
+}
+
+/// Whether the seed's note is a new one -- not `first`'s, or written since `ended_at` -- whose project
+/// could not be told: it is nobody's to send, and stays in the seed file.
+fn note_unplaced(
+    seed: &crate::snap_seed::Seed,
+    first: Option<&crate::snap_seed::Seed>,
+    ended_at: i64,
+) -> bool {
+    seed.project.is_none()
+        && (seed.note.is_some() || seed.note_cleared_at_ns.is_some())
+        && (note_written_at(seed) > ended_at
+            || first.is_some_and(|first| {
+                first.note != seed.note || first.note_cleared_at_ns != seed.note_cleared_at_ns
+            }))
+}
+
+/// [`for_project`], but when the seed's note has become another project's since `first` was read,
+/// or nobody's, the note read then still ends here (#47).
+fn note_here(
+    seed: &crate::snap_seed::Seed,
+    first: Option<&crate::snap_seed::Seed>,
+    ended_at: i64,
+    project: &str,
+) -> crate::snap_seed::Seed {
+    let mut own = for_project(seed, project);
+    let moved = own.note != seed.note
+        || own.note_cleared_at_ns != seed.note_cleared_at_ns
+        || note_unplaced(seed, first, ended_at);
+    if moved {
+        let first = first
+            .map(|first| for_project(first, project))
+            .unwrap_or_default();
+        own.note = first.note;
+        own.note_cleared_at_ns = first.note_cleared_at_ns;
+    }
+    own
+}
+
 /// The end of a session's note in the project it was written for, when `main` -- the marker of the
 /// end itself -- is another project's (#44): a marker of its own, with a finished sleep of the
 /// note's texts, or of its clear, and nothing else. The sleep is a `local` one, so what only that
 /// project's ledger holds stays open beside it. Its id follows from `main`'s: built again for the
-/// same end, it is the same event.
+/// same end and note, it is the same event.
 fn note_elsewhere(
     seed: &crate::snap_seed::Seed,
     main: &handoff::EndedMarker,
@@ -920,11 +978,29 @@ fn note_elsewhere(
             origin: Some(handoff::ORIGIN_NOTE.to_string()),
         });
     }
-    let id = crate::memory::hash(format!("note\0{}\0{project}", main.event_id).as_bytes());
+    let written = note_written_at(seed);
+    // A note written anew since the end began must be newer than what it replaced: than the first
+    // note's sleep, which may be stored, and than its own `seed` event in the project's ledger.
+    let rewritten = main.first_note.as_ref().is_some_and(|first| {
+        first.note != seed.note || first.note_cleared_at_ns != seed.note_cleared_at_ns
+    });
+    let ended_at_ns = if rewritten {
+        now_ns_i64().max(written).max(main.ended_at_ns + 1)
+    } else {
+        end_time(main.ended_at_ns, seed)
+    };
+    // Each note is an event of its own: one it replaced may have been sent already. The marker of
+    // an older cort has no first note, and may have sent this same one under the plain id.
+    let version = if main.first_note.is_some() || written > main.ended_at_ns {
+        format!("\0{written}")
+    } else {
+        String::new()
+    };
+    let id = crate::memory::hash(format!("note\0{}\0{project}{version}", main.event_id).as_bytes());
     let event_id = id[..16].to_string();
     let mut event = handoff_store::build_sleep_event_with(
         &event_id,
-        &main.ended_at_ns.to_string(),
+        &ended_at_ns.to_string(),
         &main.session,
         items,
         main.harness.clone(),
@@ -943,6 +1019,8 @@ fn note_elsewhere(
         seed_unread: false,
         seed_versions: None,
         note_only: true,
+        ended_at_ns,
+        first_note: None,
         ..main.clone()
     })
 }
@@ -2479,8 +2557,10 @@ fn run_sleep_core(
         handoff_store::prepare_sleep_event(&session, Some(harness.to_string())).ok()
     };
     let mut marked = false;
-    let mut note_marker: Option<handoff::EndedMarker> = None;
-    let mut note_saved = false;
+    let mut main_marker: Option<handoff::EndedMarker> = None;
+    // #44: notes made for another project end there, each under a marker of its own; with whether
+    // that marker was written.
+    let mut note_markers: Vec<(handoff::EndedMarker, bool)> = Vec::new();
     if let (Some((event_id, recorded_at)), Some(base)) = (&prepared, &marker_base) {
         let marker = handoff::EndedMarker {
             session: session.clone(),
@@ -2495,13 +2575,21 @@ fn run_sleep_core(
             seed_unread: false,
             seed_versions: None,
             note_only: false,
+            first_note: local
+                .filter(|seed| seed.note.is_some() || seed.note_cleared_at_ns.is_some())
+                .map(|seed| crate::snap_seed::Seed {
+                    note: seed.note.clone(),
+                    note_cleared_at_ns: seed.note_cleared_at_ns,
+                    project: seed.project.clone(),
+                    ..crate::snap_seed::Seed::default()
+                }),
         };
         marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
-        // #44: a note made for another project ends there, under a marker of its own.
-        note_marker = local.and_then(|seed| note_elsewhere(seed, &marker));
-        if let Some(note) = &note_marker {
-            note_saved = crate::seed_store::write_ended_marker(base, note).is_ok();
+        if let Some(note) = local.and_then(|seed| note_elsewhere(seed, &marker)) {
+            let saved = crate::seed_store::write_ended_marker(base, &note).is_ok();
+            note_markers.push((note, saved));
         }
+        main_marker = Some(marker);
     }
     // A dispatched run writes no handoff, so it reads none.
     let mut handoff_events = if headless {
@@ -2559,9 +2647,54 @@ fn run_sleep_core(
     let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
     // With no answer from the seed thread the local file is read here, once: every decision
     // below about its note, its items and whether it read at all uses this one copy.
-    let (local_now, bytes_now) = seed_ctx
-        .and_then(|(_, opts, _)| crate::seed_store::read_seed(&opts.base_dir, &session))
-        .map(|(seed, bytes)| (for_project(&seed, &project), bytes))
+    let reread =
+        seed_ctx.and_then(|(_, opts, _)| crate::seed_store::read_seed(&opts.base_dir, &session));
+    // #47: the note may have been written anew, for another project, since this hook first read
+    // the file. It goes there, and the note read first still ends here.
+    let timed_out = seed_final.as_ref().is_some_and(|f| f.timed_out);
+    let ended_at = main_marker.as_ref().map_or(i64::MAX, |m| m.ended_at_ns);
+    let unplaced = reread
+        .as_ref()
+        .is_some_and(|(seed, _)| note_unplaced(seed, local, ended_at));
+
+    // A dispatched run hands nothing over, so it accounts only for the file it read.
+    let rewritten = reread
+        .as_ref()
+        .filter(|_| !headless && !unplaced)
+        .filter(|(seed, _)| {
+            local.map_or(timed_out, |first| {
+                (&first.project, &first.note, first.note_cleared_at_ns)
+                    != (&seed.project, &seed.note, seed.note_cleared_at_ns)
+            })
+        });
+    // What the file held when it was last read, for the comparison before it is removed.
+    let expected_bytes = rewritten.map(|(_, bytes)| bytes.clone()).or(expected_bytes);
+    let moved_note = rewritten
+        .zip(main_marker.as_ref())
+        .and_then(|((seed, _), main)| Some((note_elsewhere(seed, main)?, main)));
+    if let (Some((note, main)), Some(base)) = (moved_note, &marker_base) {
+        // A session that resumed keeps its note, and may have ended again and left that very marker
+        // itself: asked before the write. Asked after it too: a resume later than that finds the
+        // marker and removes it. If the answer is no, or cannot be read, this end stops here and
+        // whatever files there are stay for the next wake.
+        let stands = || !marked || crate::seed_store::marker_stands(base, main);
+        let before = stands();
+        let saved = before && crate::seed_store::write_ended_marker(base, &note).is_ok();
+        if !before || !stands() {
+            if saved {
+                crate::seed_store::remove_marker(base, &note);
+            }
+            return Ok(HookEndResult {
+                outcome: "noop",
+                seed: seed_final.as_ref().map(|f| f.counts.clone()),
+            });
+        }
+        // The same project's marker lies at the same path: the newer note replaces the older.
+        note_markers.retain(|(earlier, _)| earlier.project != note.project);
+        note_markers.push((note, saved));
+    }
+    let (local_now, bytes_now) = reread
+        .map(|(seed, bytes)| (note_here(&seed, local, ended_at, &project), bytes))
         .unzip();
     // The local file is there but did not read: it may hold a note nobody has seen, so its
     // marker stays whatever this end stores.
@@ -2601,7 +2734,13 @@ fn run_sleep_core(
             let local = if f.timed_out {
                 local_now.clone()
             } else {
-                Some(for_project(&f.seed, &project))
+                let mut seed = for_project(&f.seed, &project);
+                // The transcript's answer carries the note as it was before it was read.
+                if let Some(now) = local_now.as_ref().filter(|_| local.is_some()) {
+                    seed.note = now.note.clone();
+                    seed.note_cleared_at_ns = now.note_cleared_at_ns;
+                }
+                Some(seed)
             };
             let db_note = handoff::current_seed(&handoffs, &session).and_then(|seed| seed.note);
             crate::snap_seed::resolve_note(local.as_ref(), db_note.as_ref())
@@ -2797,11 +2936,17 @@ fn run_sleep_core(
     let mut sleep_event: Option<HandoffEvent> = None;
     if !items.is_empty() || open_origin_items || stored_seed {
         let mut event = match &prepared {
-            // The marker's id and `recorded_at`, exactly (#41 A), so a re-send never
-            // duplicates an unknown write that did land.
+            // The marker's id, exactly (#41 A), so a re-send never duplicates an unknown write
+            // that did land; and its `recorded_at`, unless the note is newer (#47).
             Some((id, at)) => handoff_store::build_sleep_event_with(
                 id.as_str(),
-                at.as_str(),
+                &local_now
+                    .as_ref()
+                    // With no file at first and the transcript's answer in time, the file is left
+                    // to a marker of its own (`seed_unread`): its note is not in this sleep.
+                    .filter(|_| local.is_some() || timed_out)
+                    .zip(at.parse().ok())
+                    .map_or_else(|| at.clone(), |(seed, at)| end_time(at, seed).to_string()),
                 &session,
                 items.clone(),
                 Some(harness.to_string()),
@@ -2851,7 +2996,7 @@ fn run_sleep_core(
             let seed_versions: Vec<String> = consumed
                 .iter()
                 .chain(&left)
-                .filter(|_| note_marker.is_none() || note_saved)
+                .filter(|_| !unplaced && note_markers.iter().all(|(_, saved)| *saved))
                 .map(|bytes| crate::memory::hash(bytes))
                 .collect();
             let marker = handoff::EndedMarker {
@@ -2867,6 +3012,7 @@ fn run_sleep_core(
                 seed_unread,
                 seed_versions: Some(seed_versions),
                 note_only: false,
+                first_note: None,
             };
             let saved = crate::seed_store::write_ended_marker(base, &marker).is_ok();
             // Without that marker nothing would say the stored sleep lacks the unread file's
@@ -2883,8 +3029,9 @@ fn run_sleep_core(
         .iter()
         .map(|event| (project.as_str(), event))
         .chain(
-            note_marker
+            note_markers
                 .iter()
+                .map(|(note, _)| note)
                 .chain(&pending_note)
                 .filter_map(|note| Some((note.project.as_str(), note.event.as_ref()?))),
         )
@@ -2970,18 +3117,22 @@ fn run_sleep_core(
     } else {
         Err(LedgerError::Message("sleep insert did not commit".into()))
     };
-    let notes = note_marker.iter().chain(&pending_note);
+    let notes = note_markers
+        .iter()
+        .map(|(note, _)| note)
+        .chain(&pending_note);
     for (note, stored) in notes.zip(landed.iter().skip(sleep_event.iter().len())) {
         if let (Some(true), Some(base)) = (stored, &marker_base) {
             crate::seed_store::remove_marker(base, note);
         }
     }
-    let note_stored =
-        note_marker.is_none() || landed.get(sleep_event.iter().len()) == Some(&Some(true));
+    let notes_safe = note_markers.iter().enumerate().all(|(i, (_, saved))| {
+        *saved || landed.get(sleep_event.iter().len() + i) == Some(&Some(true))
+    });
     if !sleep_stored {
         keep_seed();
     } else if !resumed() {
-        if note_stored || note_saved {
+        if notes_safe {
             remove_local();
         } else if let (Some(base), Some((event_id, _))) = (&marker_base, &prepared) {
             // Only the seed file still holds the note: it stays for a resume.
@@ -3073,6 +3224,7 @@ fn unread_seed_marker(sent: &handoff::EndedMarker) -> Option<handoff::EndedMarke
         event: None,
         seed_unread: false,
         seed_versions: None,
+        first_note: None,
         ..sent.clone()
     })
 }
@@ -3131,14 +3283,27 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
             }
             continue;
         };
-        if let Some(note) = note_elsewhere(&seed, &marker) {
-            // This sleep takes the seed file with it, so the other project's note must be safe
-            // first; the next wake there sends it.
-            if crate::seed_store::write_ended_marker(base, &note).is_err() {
-                continue;
-            }
+        // This sleep takes the seed file and its marker with it, so another project's note must be
+        // safe first; the next wake there sends it. The one read first may have no marker yet, when
+        // the hook died before writing it: it is the same event as then, so it is stored once.
+        let first = marker.first_note.as_ref();
+        let first_elsewhere = first
+            .filter(|first| first.project != seed.project)
+            .and_then(|first| note_elsewhere(first, &marker));
+        let elsewhere = first_elsewhere
+            .into_iter()
+            .chain(note_elsewhere(&seed, &marker));
+        if elsewhere
+            .map(|note| crate::seed_store::write_ended_marker(base, &note))
+            .any(|saved| saved.is_err())
+        {
+            continue;
         }
-        let seed = for_project(&seed, project);
+
+        // A note nobody can place stays in the file.
+        let bytes = bytes.filter(|_| !note_unplaced(&seed, first, marker.ended_at_ns));
+        let seed = note_here(&seed, first, marker.ended_at_ns, project);
+
         let mut items: Vec<HandoffItem> = Vec::new();
         let note_texts = seed
             .note
@@ -3170,7 +3335,7 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
         items.truncate(handoff::MAX_HANDOVER_ITEMS);
         let mut event = handoff_store::build_sleep_event_with(
             &marker.event_id,
-            &marker.ended_at_ns.to_string(),
+            &end_time(marker.ended_at_ns, &seed).to_string(),
             &marker.session,
             items,
             marker.harness.clone(),
