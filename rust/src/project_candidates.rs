@@ -276,31 +276,32 @@ fn registry_raw(value: &Value, now_ns: i128) -> Option<Raw> {
     let age_s = resolved_at_ns
         .map(|at| i64::try_from((now_ns - at).max(0) / 1_000_000_000).unwrap_or(i64::MAX));
     let stale = resolved_at_ns.is_none_or(|at| now_ns - at > REGISTRY_MAX_AGE_NS);
-    let root_path = root.as_deref().map(Path::new);
-    let (trusted, note) = if stale {
-        (
-            false,
-            Some("stale: registry record older than 30 days".to_string()),
-        )
+    // What the recorded root is now: `None` when it is gone, an error when it has no origin.
+    let now_id = root
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.exists())
+        .map(crate::memory_store::project_from_git_origin);
+    let still_there = matches!(&now_id, Some(Ok(id)) if *id == project_id);
+    let problem = if stale {
+        Some("stale: registry record older than 30 days")
+    } else if still_there {
+        None
     } else {
-        match root_path {
-            Some(p) if p.exists() => match crate::memory_store::project_from_git_origin(p) {
-                Ok(now_id) if now_id == project_id => (true, None),
-                Ok(_) => (
-                    false,
-                    Some("conflict: the root's origin no longer matches the record".to_string()),
-                ),
-                Err(_) => (
-                    false,
-                    Some("conflict: the root's origin cannot be read".to_string()),
-                ),
-            },
-            _ => (
-                false,
-                Some("stale: the recorded root no longer exists".to_string()),
-            ),
-        }
+        Some(match now_id {
+            Some(Ok(_)) => "conflict: the root's origin no longer matches the record",
+            Some(Err(_)) => "conflict: the root's origin cannot be read",
+            None => "stale: the recorded root no longer exists",
+        })
     };
+    // A root that is no longer this project's is only named, never offered (#45): the merge would
+    // hand it to a candidate another source trusts, and a brief would read the wrong project.
+    let note = problem.map(|problem| match &root {
+        Some(root) if !still_there => format!("{problem} ({root})"),
+        _ => problem.to_string(),
+    });
+    let trusted = problem.is_none();
+    let root = root.filter(|_| still_there);
     Some(Raw {
         project_id,
         root,

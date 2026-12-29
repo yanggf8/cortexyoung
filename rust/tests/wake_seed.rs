@@ -5088,3 +5088,58 @@ fn an_end_in_the_notes_project_takes_in_the_note_an_earlier_end_left() {
         assert!(seed_store::ended_markers(&f.seed_base).is_empty());
     }
 }
+
+/// #45: the session's recorded root now holds another project, and claudecat knows where its own
+/// moved to. The wake reads the moved one, and sends nothing for the project at the old root.
+#[test]
+fn binary_a_wake_after_a_move_never_reads_the_project_at_the_old_root() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let base = bin.root.parent().unwrap();
+    let (bare, cache, old) = (base.join("bare"), base.join("claudecat"), base.join("old"));
+    for dir in [&bare, &cache, &old] {
+        fs::create_dir(dir).unwrap();
+    }
+    git_origin(&old, "other");
+    let project = memory_store::project(&bin.root).unwrap();
+    let other = memory_store::project(&old).unwrap();
+    cort::project_candidates::record_session_project(&bin.data, "s-1", &project, &old);
+    // One session of each project ended here with its database out of reach.
+    for (session, root) in [("s-old", &old), ("s-own", &bin.root)] {
+        let mut seed = Seed {
+            items: vec![bg_item("t1", &format!("background t1: of {session}"))],
+            ..Seed::default()
+        };
+        bin_seed(&bin, session, &mut seed);
+        let ended = json!({"session_id": session, "cwd": root}).to_string();
+        bin.run("hook-sleep", &ended, &[]);
+        let mut marker = seed_store::read_ended_marker(&bin.data, session).unwrap();
+        marker.ended_at_ns -= 10_000_000_000;
+        seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+    }
+    let mut row = vec![json!(""); 18];
+    row[0] = json!(cort::measure::host_name());
+    row[1] = json!("tmux");
+    row[3] = json!(bin.root);
+    fs::write(
+        cache.join("fleet-sessions.json"),
+        json!({"fetched_at": now_ns() / 1_000_000_000, "rows": [row]}).to_string(),
+    )
+    .unwrap();
+    let db = base.join("seam.db");
+    let start = json!({"session_id": "s-1", "source": "startup", "cwd": bare}).to_string();
+    let out = bin.run(
+        "hook-wake",
+        &start,
+        &[
+            ("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap()),
+            ("CLAUDECAT_DATA_DIR", cache.to_str().unwrap()),
+        ],
+    );
+    let brief = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(brief.contains("background t1: of s-own"), "{brief}");
+    assert!(!brief.contains("s-old"), "{brief}");
+    let left = seed_store::ended_markers(&bin.data);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].project, other);
+}

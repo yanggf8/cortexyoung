@@ -1072,7 +1072,8 @@ A resume removes that marker only while the seed file still holds the note. Comp
 At a bare directory, `cort wake` gathers candidate projects — never choosing one, never writing
 across projects — from, strongest first: that registry record (≤30 days,
 root exists, and the root's current origin still digests to the recorded id; otherwise stale or
-conflict and untrusted); the shared database, where this session appears in a project's old role
+conflict and untrusted, and a root that is no longer that project's is named in the note only, never
+taken as the candidate's root, #45); the shared database, where this session appears in a project's old role
 rows (nothing adds new ones; one full-table read grouped by project, undecodable components isolated; an
 unreachable or unconfigured database is reported as `database: "unchecked"` and the local
 sources still speak); claudecat's `fleet-sessions.json` cache,

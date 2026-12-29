@@ -351,6 +351,46 @@ fn a_stale_or_moved_registry_record_is_never_trusted() {
     );
 }
 
+/// #45: alpha moved, and its recorded root now holds beta. A source that knows alpha's new root
+/// gives the candidate that root; with none, the candidate has no root and nothing is read.
+#[test]
+fn a_recorded_root_that_became_another_project_is_never_the_candidates_root() {
+    let w = World::new();
+    let project_a = w.project_a();
+    project_candidates::record_session_project(&w.data, "sess-1", &project_a, &w.repo_a);
+    let moved = w.base.join("alpha-moved");
+    fs::rename(&w.repo_a, &moved).unwrap();
+    fs::rename(&w.repo_b, &w.repo_a).unwrap();
+    let mut inputs = w.inputs();
+
+    let resolution = project_candidates::resolve(
+        "sess-1",
+        &inputs,
+        std::slice::from_ref(&project_a),
+        "checked",
+        0,
+    );
+    let alpha = resolution.trusted_unique().expect("the database names it");
+    assert_eq!(alpha.root, None);
+    let note = alpha.bases[0].note.as_deref().unwrap();
+    assert!(note.contains(w.repo_a.to_str().unwrap()), "{note}");
+    assert!(resolution.trusted_unique_project().is_none());
+    assert!(resolution.suggested_commands().is_empty());
+
+    w.write_claudecat(
+        w.started_s,
+        vec![w.fleet_row_dir("s", None, &moved.to_string_lossy())],
+    );
+    inputs.tmux_target = Some("s:codex".into());
+    let resolution = project_candidates::resolve_local_hook("sess-1", &inputs);
+    let resolved = resolution.local_trusted_unique_project().unwrap();
+    assert_eq!(resolved.root, moved.to_string_lossy());
+    assert_eq!(
+        memory_store::project_from_git_origin(Path::new(&resolved.root)).unwrap(),
+        project_a
+    );
+}
+
 #[test]
 fn claudecat_cache_absent_malformed_or_stale_is_invisible_not_an_error() {
     let w = World::new();
