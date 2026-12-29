@@ -164,6 +164,11 @@ pub struct Seed {
     /// handed over again. Local only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<String>,
+    /// The project id the note was written for (`cort zoneout`): a session's directory changes
+    /// while it runs, its note's project does not. Absent when it was unknown, and in every file
+    /// an older cort wrote. Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// What one [`apply`] did. Returned, never stored (§13.6); t3 copies the numbers into the usage
@@ -620,6 +625,7 @@ pub fn apply(prev: &Seed, window: &Window, now_ns: i64) -> (Seed, Counts) {
             transcript_path: prev.transcript_path.clone(),
             note_cleared_at_ns: prev.note_cleared_at_ns,
             ended: ended_ids(&prev.ended, window),
+            project: prev.project.clone(),
         },
         counts,
     )

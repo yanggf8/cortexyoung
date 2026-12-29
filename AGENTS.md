@@ -334,7 +334,9 @@ the session's snap items open beside it, hands over the note and background item
 held, and lets it supersede only origins it carries. A marker younger than 6 s is left alone (its
 hook may still run), one that does not read as a sound sleep is never sent, and it is removed only
 while it names the event that was stored; a `hook-sleep` whose marker is gone stops, because its session
-has resumed. An end with nothing to hand over still writes an empty sleep when the database holds a
+has resumed. `Snap`, `Sleep` and `cort zoneout` in a directory with no project write to the
+project the note was written for, kept in the local seed file (with no note, the one the local registry
+names for that session: `project_candidates::handover_project`), and a note of unknown project stays local. An end with nothing to hand over still writes an empty sleep when the database holds a
 seed for the session. A manual `cort sleep` (`handover: "manual"`) closes no note and no seed, a `local` sleep replaces only
 its own copy of a background item, and a seed file that does not read is kept with its marker (`seed_unread`, #42: once that end's sleep is
 stored, a new marker hands the file over by itself when it reads again); the marker of the

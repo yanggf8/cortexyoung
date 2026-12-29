@@ -53,6 +53,7 @@ fn seed_event(id: &str, role: &str, session: &str, at: i128, items: &[SeedItem])
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: items.to_vec(),
     };
     let items = seed
@@ -360,6 +361,7 @@ fn seed_file_modes_symlink_refusal_and_round_trip() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     seed.items[0].output_path = Some("/tmp/out-1".into());
@@ -449,6 +451,7 @@ fn seed_file_write_cleans_tmp_leftovers_and_old_seed_files_and_caps_at_64_kib() 
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: (0..300)
             .map(|n| {
                 bg_item(
@@ -492,6 +495,7 @@ fn seed_file_write_cap_never_drops_the_note() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: (0..300)
             .map(|n| {
                 bg_item(
@@ -522,6 +526,7 @@ fn remove_if_unchanged_keeps_a_newer_file() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: one")],
     };
     seed_store::write_seed(base.path(), "s1", &mut seed).unwrap();
@@ -533,6 +538,7 @@ fn remove_if_unchanged_keeps_a_newer_file() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t2", "background t2: two")],
     };
     seed_store::write_seed(base.path(), "s1", &mut newer).unwrap();
@@ -731,7 +737,8 @@ impl Fixture {
             "recorded_at": now_ns().to_string(),
         });
         self.sql(&format!(
-            "INSERT INTO project_roles VALUES ('{project}', 'bbbb000000000001', '{body}')"
+            "INSERT INTO project_roles VALUES ('{project}', 'bbbb000000000001', '{}')",
+            body.to_string().replace('\'', "''")
         ));
     }
 
@@ -818,6 +825,7 @@ fn hook_snap_with_local_file_applies_window_and_writes_event_in_snap_pipeline() 
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("local1", "background local1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -940,6 +948,8 @@ fn hook_snap_without_local_file_restores_the_database_note_into_the_local_seed()
         .local_seed("s1")
         .expect("main thread wrote the local file");
     assert_eq!(local.note, Some(db_note));
+    // The note is that project's, on whichever machine it is restored.
+    assert_eq!(local.project, memory_store::project(f.root()).ok());
     assert_eq!(
         local
             .items
@@ -987,6 +997,7 @@ fn hook_snap_empty_seed_is_written_to_clear_a_previous_one() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("task1", "background task1: doomed")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1053,6 +1064,7 @@ fn hook_snap_no_transcript_carries_previous_seed_and_counts_it() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("task1", "background task1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1284,6 +1296,7 @@ fn hook_snap_cleared_note_writes_the_clearing_event() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: Some(900),
+        project: None,
         ended: Vec::new(),
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1435,6 +1448,7 @@ fn hook_sleep_hands_over_seed_items_deduped_by_text_beside_snap_items() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![
             bg_item("t1", "background t1: shared"),
             bg_item("t2", "background t2: seeded"),
@@ -1506,6 +1520,7 @@ fn hook_sleep_caps_at_max_items_snap_first_and_counts_the_left_out() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: (0..65)
             .map(|n| bg_item(&format!("t{n}"), &format!("background t{n}: seeded {n}")))
             .collect(),
@@ -1549,6 +1564,7 @@ fn hook_sleep_hands_everything_over_in_its_one_sleep() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1591,6 +1607,7 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t0", "background t0: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1640,6 +1657,7 @@ fn hook_sleep_never_writes_the_local_file_and_removes_it_on_noop_too() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t9", "background t9: worker")],
     };
     seed_store::write_seed(&f.seed_base, "s-none", &mut prev).unwrap();
@@ -1716,6 +1734,7 @@ fn alias_remove_refuses_to_separate_a_sessions_seed_from_its_snap() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -1885,7 +1904,7 @@ fn binary_hook_snap_joins_the_seed_thread_on_an_early_return_and_counts_the_give
     let local = seed_store::read_seed(&bin.data, "s-bin").expect("local seed");
     assert_eq!(local.0.items.len(), 1);
 
-    // hook-sleep on the same unconfigured machine still removes the local file (§13.8).
+    // hook-sleep on the same unconfigured machine keeps the local file for a resume.
     let payload = json!({
         "hook_event_name": "SessionEnd", "session_id": "s-bin",
         "transcript_path": transcript, "cwd": bin.root,
@@ -1902,10 +1921,7 @@ fn binary_hook_snap_joins_the_seed_thread_on_an_early_return_and_counts_the_give
         sleep_rows[0].get("summary_bytes").is_none(),
         "{sleep_rows:?}"
     );
-    assert!(
-        seed_store::read_seed(&bin.data, "s-bin").is_none(),
-        "removed on every path"
-    );
+    assert!(seed_store::read_seed(&bin.data, "s-bin").is_some());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2373,6 +2389,7 @@ fn symlinked_seeds_directory_is_refused_by_read_seed_and_remove_if_unchanged() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: work")],
     };
     let bytes = serde_json::to_vec(&seed).unwrap();
@@ -2474,6 +2491,7 @@ fn hook_snap_write_failure_after_the_join_reports_the_joined_counts_once() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -2517,6 +2535,7 @@ fn hook_sleep_write_failure_after_the_join_reports_the_joined_counts_and_removes
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -2584,6 +2603,7 @@ fn hook_sleep_join_timeout_hands_over_the_stored_seed() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
@@ -2648,6 +2668,7 @@ fn hook_snap_join_timeout_still_snaps_without_a_seed_event() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: seeded")],
     };
     seed_store::write_seed(&f.seed_base, "s-timeout", &mut prev).unwrap();
@@ -2692,6 +2713,7 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: handed")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -2719,6 +2741,7 @@ fn hook_sleep_after_a_resumed_already_slept_session_hands_over_only_new_seed_ite
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![
             bg_item("t1", "background t1: handed"),
             bg_item("t2", "background t2: resumed fresh"),
@@ -2795,6 +2818,7 @@ fn hook_snap_uses_the_normalized_session_for_every_seed_file_path() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -2836,6 +2860,7 @@ fn hook_snap_and_seed_event_ride_in_one_pipeline() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![bg_item("t1", "background t1: carried")],
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut prev).unwrap();
@@ -3146,6 +3171,7 @@ fn hook_sleep_takes_the_database_note_only_when_the_local_file_neither_has_nor_c
     db_note_event(&f, "s1", &sample_note(5));
     let mut cleared = Seed {
         note_cleared_at_ns: Some(9),
+        project: None,
         ..Seed::default()
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut cleared).unwrap();
@@ -3798,6 +3824,7 @@ fn a_resume_that_writes_no_note_hands_the_earlier_one_over_again() {
 
     let mut cleared = Seed {
         note_cleared_at_ns: Some(9),
+        project: None,
         ..Seed::default()
     };
     seed_store::write_seed(&f.seed_base, "s-worker", &mut cleared).unwrap();
@@ -4508,6 +4535,199 @@ fn binary_hook_sleep_keeps_the_note_unless_the_run_was_dispatched() {
     }
 }
 
+/// A session does not have to stand in its project when it compacts or ends: its note
+/// names the project it was written for, and the next session there gets it.
+#[test]
+fn binary_an_end_outside_any_project_hands_the_note_to_the_sessions_project() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let bare = bin.root.parent().unwrap().join("bare");
+    fs::create_dir(&bare).unwrap();
+    let project = memory_store::project(&bin.root).unwrap();
+    // The session has since been seen in another project: the note is still this one's.
+    let other = bin.root.parent().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    git_origin(&other, "other");
+    let other_id = memory_store::project(&other).unwrap();
+    cort::project_candidates::record_session_project(&bin.data, "s-end", &other_id, &other);
+    let mut seed = Seed {
+        note: Some(sample_note(5)),
+        project: Some(project.clone()),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-end", &mut seed);
+    let payload = json!({"session_id": "s-end", "cwd": bare}).to_string();
+    for hook in ["hook-snap", "hook-sleep"] {
+        assert_eq!(bin.run(hook, &payload, &[]).status.code(), Some(0));
+        let row = bin.rows(hook).pop().unwrap();
+        assert!(
+            row["hook"].as_str().unwrap().starts_with("remote_"),
+            "{hook} looked for the database: {row}"
+        );
+    }
+    let mut marker = seed_store::read_ended_marker(&bin.data, "s-end").expect("a marker");
+    assert_eq!(marker.project, project);
+    marker.ended_at_ns -= 10_000_000_000;
+    seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+
+    let db = bin.root.parent().unwrap().join("seam.db");
+    let next = json!({"session_id": "s-next", "source": "startup", "cwd": bin.root}).to_string();
+    let out = bin.run(
+        "hook-wake",
+        &next,
+        &[("CORT_TEST_WAKE_SQLITE_DB", db.to_str().unwrap())],
+    );
+    let brief = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(brief.contains("next: run the gate (from s-end/"), "{brief}");
+    assert!(seed_store::read_seed(&bin.data, "s-end").is_none());
+}
+
+/// A note whose project is unknown stays on this machine, whatever the session's record says: the
+/// note may be older than the record. A dispatched run keeps nothing.
+#[test]
+fn binary_an_end_with_a_note_of_unknown_project_keeps_it_local() {
+    for (envs, kept) in [(vec![], true), (vec![("CORT_WAKE_CLAIM", "0")], false)] {
+        let bin = Bin::new();
+        bin.configure("https://127.0.0.1:1");
+        let bare = bin.root.parent().unwrap().join("bare");
+        fs::create_dir(&bare).unwrap();
+        let project = memory_store::project(&bin.root).unwrap();
+        cort::project_candidates::record_session_project(&bin.data, "s-end", &project, &bin.root);
+        let mut seed = Seed {
+            note: Some(sample_note(5)),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let payload = json!({"session_id": "s-end", "cwd": bare}).to_string();
+        bin.run("hook-sleep", &payload, &envs);
+        assert_eq!(bin.rows("hook-sleep")[0]["hook"], "no_project");
+        let note = seed_store::read_seed(&bin.data, "s-end").and_then(|(seed, _)| seed.note);
+        assert_eq!(note, kept.then(|| sample_note(5)), "{envs:?}");
+        assert!(seed_store::read_ended_marker(&bin.data, "s-end").is_none());
+    }
+}
+
+/// Background work with no note goes to the project recorded for the session, but only by a
+/// record that names the session and whose root still has that project.
+#[test]
+fn binary_an_end_without_a_note_uses_only_a_sound_record() {
+    for case in ["sound", "cleared elsewhere", "older cort", "moved"] {
+        let bin = Bin::new();
+        bin.configure("https://127.0.0.1:1");
+        let bare = bin.root.parent().unwrap().join("bare");
+        fs::create_dir(&bare).unwrap();
+        let project = memory_store::project(&bin.root).unwrap();
+        let recorded = if case == "moved" { "moved" } else { &project };
+        cort::project_candidates::record_session_project(&bin.data, "s-end", recorded, &bin.root);
+        if case == "older cort" {
+            for entry in fs::read_dir(bin.data.join("session-projects")).unwrap() {
+                let path = entry.unwrap().path();
+                let mut body: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                body.as_object_mut().unwrap().remove("names_session");
+                fs::write(&path, body.to_string()).unwrap();
+            }
+        }
+        let mut seed = Seed {
+            items: vec![bg_item("t1", "background t1: carried")],
+            // The note cleared in another project does not claim this work for it.
+            project: (case == "cleared elsewhere").then(|| "elsewhere".to_string()),
+            ..Seed::default()
+        };
+        bin_seed(&bin, "s-end", &mut seed);
+        let payload = json!({"session_id": "s-end", "cwd": bare}).to_string();
+        bin.run("hook-sleep", &payload, &[]);
+        let marker = seed_store::read_ended_marker(&bin.data, "s-end").map(|m| m.project);
+        let sound = matches!(case, "sound" | "cleared elsewhere");
+        assert_eq!(marker, sound.then_some(project), "{case}");
+        assert!(
+            seed_store::read_seed(&bin.data, "s-end").is_some(),
+            "{case}"
+        );
+    }
+}
+
+/// claudecat's cache may know one project on this host; that says nothing about whose note this is.
+#[test]
+fn binary_an_end_never_takes_the_only_project_on_the_host_for_the_sessions() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let bare = bin.root.parent().unwrap().join("bare");
+    let cache = bin.root.parent().unwrap().join("claudecat");
+    fs::create_dir(&bare).unwrap();
+    fs::create_dir(&cache).unwrap();
+    // claudecat's cell order: host, session, window, dir, name, start, launcher, args, enabled,
+    // updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases.
+    let row = json!([
+        cort::measure::host_name(),
+        "other",
+        "claude",
+        bin.root,
+        "n",
+        "",
+        "",
+        "",
+        true,
+        0,
+        "",
+        "",
+        "",
+        "",
+        null,
+        "",
+        "",
+        ""
+    ]);
+    fs::write(
+        cache.join("fleet-sessions.json"),
+        json!({"fetched_at": now_ns() / 1_000_000_000, "rows": [row]}).to_string(),
+    )
+    .unwrap();
+    let mut seed = Seed {
+        note: Some(sample_note(5)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-end", &mut seed);
+    let envs = [("CLAUDECAT_DATA_DIR", cache.to_str().unwrap())];
+    let payload = json!({"session_id": "s-end", "source": "startup", "cwd": bare}).to_string();
+    bin.run("hook-wake", &payload, &envs);
+    // The wake read that project's brief by the guess, and did not record it.
+    assert_ne!(bin.rows("hook-wake")[0]["hook"], "no_project");
+    bin.run("hook-sleep", &payload, &envs);
+    assert_eq!(bin.rows("hook-sleep")[0]["hook"], "no_project");
+    assert!(seed_store::read_seed(&bin.data, "s-end").is_some());
+    assert!(seed_store::read_ended_marker(&bin.data, "s-end").is_none());
+}
+
+/// A session that resumes where no project is known is live again: its old end is not replayed
+/// over the note it writes next.
+#[test]
+fn binary_a_resume_with_no_known_project_stands_its_end_marker_down() {
+    let bin = Bin::new();
+    bin.configure("https://127.0.0.1:1");
+    let bare = bin.root.parent().unwrap().join("bare");
+    fs::create_dir(&bare).unwrap();
+    let mut seed = Seed {
+        note: Some(sample_note(5)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-end", &mut seed);
+    let ended = json!({"session_id": "s-end", "cwd": bin.root}).to_string();
+    bin.run("hook-sleep", &ended, &[]);
+    assert!(seed_store::read_ended_marker(&bin.data, "s-end").is_some());
+    let marker = seed_store::read_ended_marker(&bin.data, "s-end").unwrap();
+    let resumed = json!({"session_id": "s-end", "source": "resume", "cwd": bare}).to_string();
+    bin.run("hook-wake", &resumed, &[]);
+    assert_eq!(bin.rows("hook-wake")[0]["hook"], "no_project");
+    assert!(seed_store::read_ended_marker(&bin.data, "s-end").is_none());
+    // The same when the database is not configured at the moment.
+    seed_store::write_ended_marker(&bin.data, &marker).unwrap();
+    fs::remove_file(bin.data.join("turso-memory.json")).unwrap();
+    bin.run("hook-wake", &resumed, &[]);
+    assert_eq!(bin.rows("hook-wake")[1]["hook"], "not_configured");
+    assert!(seed_store::read_ended_marker(&bin.data, "s-end").is_none());
+    assert!(seed_store::read_seed(&bin.data, "s-end").is_some());
+}
+
 /// A cleared note is ended in the database too, although the end has nothing to hand over.
 #[test]
 fn an_end_after_a_clear_ends_the_databases_note() {
@@ -4526,6 +4746,7 @@ fn an_end_after_a_clear_ends_the_databases_note() {
     assert!(next_wake(&f, "s-next").contains("not closed:"));
     let mut cleared = Seed {
         note_cleared_at_ns: Some(9),
+        project: None,
         ..Seed::default()
     };
     seed_store::write_seed(&f.seed_base, "s-worker", &mut cleared).unwrap();
@@ -4585,4 +4806,96 @@ fn a_marker_older_than_a_week_is_dropped() {
     next_wake(&f, "s-next");
     assert!(f.events().is_empty());
     assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+}
+
+/// A stored end takes away only the note file it accounts for: a note the session wrote after a
+/// resume the marker did not see is still that session's own.
+#[test]
+fn a_re_sent_sleep_leaves_a_newer_note_alone() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    end_with(&f, &fail_writes_ledger(&f), "s-worker", None);
+    let marker = seed_store::read_ended_marker(&f.seed_base, "s-worker").unwrap();
+    assert!(marker.event.is_some(), "the end had read the database");
+    age_marker(&f, "s-worker");
+    let mut newer = sample_note(9);
+    newer.next = Some("the next thing".to_string());
+    write_local_seed(&f, "s-worker", Some(newer.clone()), Vec::new());
+    next_wake(&f, "s-next");
+    assert_eq!(sleeps(&f).len(), 1);
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert_eq!(f.local_seed("s-worker").unwrap().note, Some(newer));
+}
+
+/// Clearing one project's note leaves the note the session has in another.
+#[test]
+fn a_clear_in_another_project_does_not_drop_this_projects_note() {
+    for sleep in [false, true] {
+        let f = Fixture::new();
+        f.insert_handoff(
+            "aaaa000000000001",
+            &json!({
+                "id": "aaaa000000000001", "kind": "seed", "role": "(none)", "session": "s1",
+                "items": [], "note": sample_note(500),
+                "recorded_at": (now_ns() - 60_000_000_000).to_string(),
+            }),
+        );
+        let mut seed = Seed {
+            note_cleared_at_ns: Some(600),
+            project: Some("elsewhere".to_string()),
+            ..Seed::default()
+        };
+        seed_store::write_seed(&f.seed_base, "s1", &mut seed).unwrap();
+        if sleep {
+            end_session(&f, "s1");
+            assert!(open_texts(&f).contains(&"next: run the gate".to_string()));
+        } else {
+            wake::run_snap_with_seed(
+                &f.ledger,
+                f.root(),
+                "s1",
+                "claude-code",
+                &f.opts(None, None),
+                Instant::now(),
+                false,
+                &cort::handoff::Place::default(),
+            )
+            .unwrap();
+            let folded = handoff::fold(f.events(), i128::from(i64::MAX));
+            let note = handoff::current_seed(&folded, "s1").and_then(|seed| seed.note);
+            assert_eq!(note, Some(sample_note(500)));
+        }
+    }
+}
+
+/// The same when the end could not read the database and the next wake rebuilds the sleep.
+#[test]
+fn a_re_sent_sleep_carries_no_clear_from_another_project() {
+    for (own, cleared) in [("elsewhere", None), ("here", Some(true))] {
+        let f = Fixture::new();
+        let here = memory_store::project(f.root()).unwrap();
+        let mut seed = Seed {
+            note_cleared_at_ns: Some(600),
+            project: Some(if own == "here" { here } else { own.to_string() }),
+            ..Seed::default()
+        };
+        seed_store::write_seed(&f.seed_base, "s-worker", &mut seed).unwrap();
+        // The end got no further than its first marker.
+        let marker = handoff::EndedMarker {
+            session: "s-worker".to_string(),
+            project: memory_store::project(f.root()).unwrap(),
+            role: handoff::NO_ROLE.to_string(),
+            seat: None,
+            pane: None,
+            ended_at_ns: i64::try_from(now_ns()).unwrap() - 10_000_000_000,
+            harness: None,
+            event_id: "2222000000000002".to_string(),
+            event: None,
+            seed_unread: false,
+            seed_versions: None,
+        };
+        seed_store::write_ended_marker(&f.seed_base, &marker).unwrap();
+        next_wake(&f, "s-next");
+        assert_eq!(sleeps(&f)[0].note_cleared, cleared, "{own}");
+    }
 }

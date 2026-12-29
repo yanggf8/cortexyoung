@@ -1053,6 +1053,14 @@ count line plus a `run cort ...` pointer; no line is ever cut.
 `CORT_MEMORY_PROJECT` has no project to read. When `hook-wake` or `hook-recall` does resolve one
 for a payload session it records `session-projects/<sha256(session)>.json` (project id, root,
 resolved time) in the memory data dir, so a later bare-directory start can be pointed back.
+A session can also end or compact outside its project. `cort zoneout` keeps the note's project id in
+the local seed file (the directory's project; outside any, the previous note's, else the recorded
+one), and `hook-snap` and `hook-sleep` in a directory with no project write to that one; with no
+note they use the recorded one, else the one the last note had. A record counts here only when it names the session itself
+(`names_session`) and its root still has that project: a guess from claudecat's cache may choose a
+brief to read, never where text is written. A note whose project is unknown, or was written by an
+older cort, is not sent: it stays in the local seed file until the 7-day cleanup, where a resume in
+a project, or `cort zonein`, finds it (the end of a dispatched run removes it).
 At a bare directory, `cort wake` gathers candidate projects — never choosing one, never writing
 across projects — from, strongest first: that registry record (≤30 days,
 root exists, and the root's current origin still digests to the recorded id; otherwise stale or
@@ -1119,9 +1127,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     past that the oldest items drop first and the drop is counted (`seed_dropped_size`). Every
     write also removes seed files more than 7 days old and `.tmp` leftovers more than 60 s old.
     The local file may hold a background task's output path; that path never leaves the machine.
-    `hook-sleep` never writes this file (`docs/superpowers/specs/2026-12-10-wake-compact-defaults-design.md`
-    §13.8): it reads it, and at the end removes it only when the bytes are still the ones it read,
-    on every path, so a later write is never lost.
+    `hook-sleep` reads it, and once the handover is stored removes it only when the bytes are still
+    the ones it read, so a later write is never lost; an end that could not hand over keeps it and
+    adds what the transcript showed since.
   - **A `seed` event, one per session (#41; a dispatched run writes none and keeps its seed local only).** The body carries `session`, `role`
     (always `(none)`: an older cort refuses a row without one) and `items` (`kind`, `id`, `text`, `fire_at_ns` -- never a path, a command, a prompt or a tool
     result), and beside `items` the resolved `note` when there is one (below); an older binary
@@ -1195,7 +1203,8 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   items: when a local seed file already exists it is rewritten with the new note, then the seed
   event is written (a failed read or write is reported as `db_error` in the outcome and the call
   still exits 0); with no local file the database's current seed is read first, and a failed read refuses the whole call with nothing written -- but an absent config
-  (`Ok(None)`) or no project writes the local file with `items: []` and no events. The note is
+  (`Ok(None)`) or no project known for the
+  session writes the local file with `items: []` and no events. The note is
   resolved field-wise everywhere it is read: the local note when present; else none, when the local
   file carries `note_cleared_at_ns` (an explicit `--clear`, removed by the next note); else the
   database seed's note. A local file that merely lacks a note never clears the database copy.

@@ -883,6 +883,7 @@ fn a_prev_item_whose_start_is_outside_the_window_is_kept_until_its_end() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![open_task("b0old"), open_task("b0keep")],
     };
     // No word of either task in the window: both carry.
@@ -1083,6 +1084,7 @@ fn stop_true_cancels_the_wakeup() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![SeedItem {
             kind: ItemKind::Wakeup,
             id: "call_w1".to_string(),
@@ -1334,6 +1336,7 @@ fn cap_bytes_drops_the_oldest_items_until_it_fits() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: (0..90)
             .map(|index| SeedItem {
                 kind: ItemKind::Background,
@@ -1382,6 +1385,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![item("b0x2"), item("b0x3")],
     };
     let fits_two = serde_json::to_vec(&two_newest).unwrap().len();
@@ -1391,6 +1395,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
     };
     assert_eq!(seed.cap_bytes(fits_two), 1);
@@ -1402,6 +1407,7 @@ fn cap_bytes_subtraction_is_exact_at_the_boundary() {
         zoned_out_at_ns: None,
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         items: vec![item("b0x1"), item("b0x2"), item("b0x3")],
     };
     assert_eq!(seed.cap_bytes(fits_two - 1), 2);
@@ -1478,6 +1484,7 @@ fn apply_keeps_the_note_its_clear_stamp_and_the_capture_fields() {
         zoned_out_at_ns: Some(111),
         transcript_path: Some("/tmp/t.jsonl".into()),
         note_cleared_at_ns: None,
+        project: None,
         ended: Vec::new(),
     };
     let (seed, _) = apply(&prev, &Window::default(), NOW);
@@ -1493,6 +1500,7 @@ fn apply_keeps_the_note_its_clear_stamp_and_the_capture_fields() {
         zoned_out_at_ns: Some(111),
         transcript_path: Some("/tmp/t.jsonl".into()),
         note_cleared_at_ns: Some(222),
+        project: None,
         ended: Vec::new(),
     };
     let (seed, _) = apply(&prev, &Window::default(), NOW);
@@ -1514,6 +1522,7 @@ fn resolve_note_is_field_wise_never_file_wise() {
     // 2. None when the local seed carries a clear stamp, database note notwithstanding.
     let local = Seed {
         note_cleared_at_ns: Some(5),
+        project: None,
         ..Seed::default()
     };
     assert_eq!(resolve_note(Some(&local), Some(&db_note)), None);

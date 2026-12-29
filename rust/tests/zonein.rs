@@ -249,6 +249,7 @@ fn stamped_compact_shows_the_note_zonein_liveness_and_counts() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let mut ends = BTreeMap::new();
@@ -342,6 +343,7 @@ fn partial_window_scan_still_finishes_seen_tasks() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let mut ends = BTreeMap::new();
@@ -385,6 +387,7 @@ fn no_stamp_compact_form() {
             zoned_out_at_ns: None,
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let board = plain_view("ok", 3, 2, false, vec![board_msg("ops", "7", true)]);
@@ -424,6 +427,7 @@ fn no_stamp_compact_form() {
             zoned_out_at_ns: None,
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let result = f.wake(
@@ -455,6 +459,7 @@ fn resume_shows_the_note_without_the_zonein_view() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let mut ends = BTreeMap::new();
@@ -482,6 +487,7 @@ fn resume_shows_the_note_without_the_zonein_view() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let result = f.wake(
@@ -509,6 +515,7 @@ fn codex_gets_neither_the_note_nor_the_zonein_view() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let result = f.wake(
@@ -543,6 +550,7 @@ fn stamped_board_marks_new_and_the_hook_caps_at_eight_items() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let board = plain_view(
@@ -895,6 +903,7 @@ impl Bin {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: Some(self.transcript().display().to_string()),
             note_cleared_at_ns: None,
+            project: None,
         }
     }
 }
@@ -1294,6 +1303,7 @@ fn hook_wake_compact_scans_the_payload_transcript_first() {
         zoned_out_at_ns: Some(stamp_ns()),
         transcript_path: Some(stored.display().to_string()),
         note_cleared_at_ns: None,
+        project: None,
         ended: Vec::new(),
     };
     bin.write_local("s1", &seed);
@@ -1411,6 +1421,7 @@ fn stamped_compact_suppresses_snap_none_without_items_or_a_note() {
             zoned_out_at_ns: Some(stamp_ns()),
             transcript_path: None,
             note_cleared_at_ns: None,
+            project: None,
         },
     );
     let result = f.wake(

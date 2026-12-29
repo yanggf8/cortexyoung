@@ -1036,6 +1036,7 @@ fn brief_at_the_cap_keeps_every_sections_degraded_line() {
         zoned_out_at_ns: Some(now_ns() as i64),
         transcript_path: None,
         note_cleared_at_ns: None,
+        project: None,
         ended: Vec::new(),
     };
     seed_store::write_seed(&f.seed_base, "s1", &mut seed).unwrap();

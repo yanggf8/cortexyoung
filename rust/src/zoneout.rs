@@ -349,14 +349,34 @@ fn ledger_error_text(error: &LedgerError) -> String {
     }
 }
 
-fn read_db(root: &Path, session: &str) -> DbRead {
+/// The project this note is written for: the one `root` is in; outside any project, the one the
+/// session's last note was for, else the one this machine recorded for the session.
+fn note_project(
+    base: &Path,
+    root: &Path,
+    session: &str,
+    previous: Option<&Seed>,
+) -> Result<String, SessionProjectError> {
+    match memory_store::session_project_ids(root) {
+        Ok((project, _)) => Ok(project),
+        Err(SessionProjectError::NoProject) => previous
+            .filter(|seed| seed.note.is_some())
+            .and_then(|seed| seed.project.clone())
+            .or_else(|| crate::project_candidates::recorded_project(base, session))
+            .or_else(|| previous.and_then(|seed| seed.project.clone()))
+            .ok_or(SessionProjectError::NoProject),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_db(project: Result<String, SessionProjectError>, session: &str) -> DbRead {
     let (url, token) = match memory_store::session_config() {
         Ok(Some(config)) => config,
         Ok(None) => return DbRead::Absent,
         Err(error) => return DbRead::Failed(error),
     };
-    let project = match memory_store::session_project_ids(root) {
-        Ok((project, _)) => project,
+    let project = match project {
+        Ok(project) => project,
         Err(SessionProjectError::NoProject) => return DbRead::Absent,
         Err(SessionProjectError::Failed(message)) => return DbRead::Failed(message),
     };
@@ -458,7 +478,10 @@ pub fn run(input: &Input, place: &handoff::Place) -> Result<Outcome, ZoneoutErro
 
     // "Local file exists" (§12.2): `read_seed` returned a seed. A corrupt, symlinked or
     // non-regular path reads as no local file and takes the read-first case below.
-    if let Some((mut seed, _bytes)) = crate::seed_store::read_seed(&base_dir, &session) {
+    let previous = crate::seed_store::read_seed(&base_dir, &session).map(|(seed, _bytes)| seed);
+    let project = note_project(&base_dir, &input.root, &session, previous.as_ref());
+    if let Some(mut seed) = previous {
+        seed.project = project.as_ref().ok().cloned();
         if input.clear {
             seed.note = None;
             seed.note_cleared_at_ns = Some(now_ns());
@@ -477,7 +500,7 @@ pub fn run(input: &Input, place: &handoff::Place) -> Result<Outcome, ZoneoutErro
             read_error: None,
             write_error: None,
         };
-        match read_db(&input.root, &session) {
+        match read_db(project, &session) {
             DbRead::Absent => outcome.db_absent = true,
             DbRead::Failed(error) => {
                 outcome.read_error = Some(error);
@@ -494,7 +517,8 @@ pub fn run(input: &Input, place: &handoff::Place) -> Result<Outcome, ZoneoutErro
     }
 
     // No local file: read first, in one read (§2.1 case 2).
-    let read = read_db(&input.root, &session);
+    let note_for = project.as_ref().ok().cloned();
+    let read = read_db(project, &session);
     let (mut seed, present) = match &read {
         DbRead::Failed(error) => {
             return Err(ZoneoutError {
@@ -517,6 +541,7 @@ pub fn run(input: &Input, place: &handoff::Place) -> Result<Outcome, ZoneoutErro
             Some(read),
         ),
     };
+    seed.project = note_for;
     if input.clear {
         seed.note_cleared_at_ns = Some(now_ns());
     } else {

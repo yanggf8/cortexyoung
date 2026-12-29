@@ -375,6 +375,12 @@ pub struct EndedMarker {
     /// may lack that file's note: once it is stored, the file is still to be handed over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seed_unread: bool,
+    /// The sha256 of each form of the local seed file that `event` accounts for: the bytes the
+    /// hook read, and what it leaves there when the write fails. A re-send removes only one of
+    /// these, so a note written after the end is kept. Absent in a marker an older cort
+    /// wrote, whose re-send leaves the file alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_versions: Option<Vec<String>>,
 }
 
 /// `HandoffItem::origin` of a text taken from the session's note.

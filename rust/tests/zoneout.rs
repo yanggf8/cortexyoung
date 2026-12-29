@@ -235,6 +235,7 @@ fn local_seed(items: Vec<SeedItem>, note: Option<Note>) -> Seed {
         zoned_out_at_ns: Some(123),
         transcript_path: Some("/tmp/t.jsonl".into()),
         note_cleared_at_ns: Some(999),
+        project: None,
     }
 }
 
@@ -956,4 +957,62 @@ fn no_project_counts_as_an_absent_database() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(bin.local("s1").is_some());
+}
+
+/// Outside its project a session's note still reaches the database of the project this machine
+/// recorded for it.
+#[test]
+fn a_note_written_outside_the_sessions_project_reaches_that_project() {
+    let bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    let project = memory_store::project(&bin.root).unwrap();
+    cort::project_candidates::record_session_project(&bin.data, "s1", &project, &bin.root);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = elsewhere.path().to_str().unwrap();
+    let out = bin.run(
+        &["zoneout", "--session", "s1", "--next", "x", "--root", root],
+        &[],
+    );
+    assert_eq!(payload(&out)["db_written"], 1, "{:?}", payload(&out));
+    assert_eq!(bin.seed_events()[0]["note"]["next"], "x");
+    assert!(bin.local("s1").is_some());
+}
+
+/// A note keeps the project it was written in: the session's record, or a later note written
+/// outside any project, does not move it.
+#[test]
+fn a_note_keeps_the_project_it_was_written_in() {
+    let bin = Bin::new();
+    bin.configure();
+    bin.ledger();
+    let project = memory_store::project(&bin.root).unwrap();
+    bin.run(&["zoneout", "--session", "s1", "--next", "x"], &[]);
+    assert_eq!(bin.local("s1").unwrap().project.as_ref(), Some(&project));
+    let moved = bin.root.parent().unwrap().join("moved");
+    fs::create_dir(&moved).unwrap();
+    cort::project_candidates::record_session_project(&bin.data, "s1", "moved-to", &moved);
+    let out = bin.run(
+        &[
+            "zoneout",
+            "--session",
+            "s1",
+            "--next",
+            "y",
+            "--root",
+            moved.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(payload(&out)["db_written"], 1, "{:?}", payload(&out));
+    assert_eq!(bin.local("s1").unwrap().project, Some(project));
+}
+
+/// With no database the note still remembers its project.
+#[test]
+fn an_unconfigured_note_records_its_project() {
+    let bin = Bin::new();
+    bin.run(&["zoneout", "--session", "s1", "--next", "x"], &[]);
+    let project = memory_store::project(&bin.root).unwrap();
+    assert_eq!(bin.local("s1").unwrap().project, Some(project));
 }

@@ -56,6 +56,14 @@ impl Candidate {
         self.bases.iter().any(|b| b.trusted)
     }
 
+    /// Whether claudecat names this very session, not only the one project on this host. A registry
+    /// record does not count: an older cort recorded such a guess there too.
+    pub fn names_the_session(&self) -> bool {
+        self.bases.iter().any(|b| {
+            b.trusted && matches!(b.source.as_str(), "claudecat_tmux" | "claudecat_session")
+        })
+    }
+
     pub fn basis_text(&self) -> String {
         self.bases
             .iter()
@@ -243,6 +251,7 @@ pub fn record_session_project(data_dir: &Path, session: &str, project_id: &str, 
         "project_id": project_id,
         "root": root.to_string_lossy(),
         "resolved_at_ns": crate::afk_snapshot::now_ns(),
+        "names_session": true,
     });
     let _ = crate::data_dir::write_atomic(&registry_path(data_dir, session), &body.to_string());
 }
@@ -255,15 +264,18 @@ struct Raw {
     basis: Basis,
 }
 
-fn registry_raw(inputs: &Inputs, session: &str) -> Option<Raw> {
-    let text = std::fs::read_to_string(registry_path(&inputs.data_dir, session)).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+fn registry_record(data_dir: &Path, session: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(registry_path(data_dir, session)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn registry_raw(value: &Value, now_ns: i128) -> Option<Raw> {
     let project_id = value["project_id"].as_str()?.to_string();
     let root = value["root"].as_str().map(str::to_string);
     let resolved_at_ns = value["resolved_at_ns"].as_i64().map(i128::from);
     let age_s = resolved_at_ns
-        .map(|at| i64::try_from((inputs.now_ns - at).max(0) / 1_000_000_000).unwrap_or(i64::MAX));
-    let stale = resolved_at_ns.is_none_or(|at| inputs.now_ns - at > REGISTRY_MAX_AGE_NS);
+        .map(|at| i64::try_from((now_ns - at).max(0) / 1_000_000_000).unwrap_or(i64::MAX));
+    let stale = resolved_at_ns.is_none_or(|at| now_ns - at > REGISTRY_MAX_AGE_NS);
     let root_path = root.as_deref().map(Path::new);
     let (trusted, note) = if stale {
         (
@@ -648,7 +660,9 @@ pub fn resolve(
     unreadable_components: usize,
 ) -> Resolution {
     let mut raws: Vec<Raw> = Vec::new();
-    if let Some(raw) = registry_raw(inputs, session) {
+    if let Some(raw) = registry_record(&inputs.data_dir, session)
+        .and_then(|record| registry_raw(&record, inputs.now_ns))
+    {
         raws.push(raw);
     }
     for m in db {
@@ -812,4 +826,42 @@ pub fn resolve_local_hook(session: &str, inputs: &Inputs) -> Resolution {
     let mut local = inputs.clone();
     local.indexed = Vec::new();
     resolve(session, &local, &[], "unchecked", 0)
+}
+
+/// The project a session's end or compaction writes to: the one `root` is in, or, when `root` has
+/// none, the one the session's note was written for, or, with no note, [`recorded_project`], else
+/// the one its last note had. `local` is the seed file as the hook read it, so the text sent and
+/// its destination come from one copy. A note whose project is unknown, or a seed file that does
+/// not read, names none: a note is kept on this machine rather than sent to a guess. No network.
+pub fn handover_project(
+    base: &Path,
+    root: &Path,
+    session: &str,
+    local: Option<&crate::snap_seed::Seed>,
+) -> Result<String, crate::memory_store::SessionProjectError> {
+    use crate::memory_store::{session_project_ids, SessionProjectError};
+    match session_project_ids(root) {
+        Ok((project, _)) => Ok(project),
+        Err(SessionProjectError::NoProject) => match local {
+            Some(seed) if seed.note.is_some() => seed.project.clone(),
+            None if crate::seed_store::seed_file_exists(base, session) => None,
+            _ => recorded_project(base, session)
+                .or_else(|| local.and_then(|seed| seed.project.clone())),
+        }
+        .ok_or(SessionProjectError::NoProject),
+        Err(error) => Err(error),
+    }
+}
+
+/// The project this machine recorded for this very session, while the recorded root still has it.
+/// Only a record that says it names the session counts: one an older cort left may be a guess from
+/// "the only project on this host", which may choose a brief to read but not where text is written.
+pub fn recorded_project(base: &Path, session: &str) -> Option<String> {
+    let record = registry_record(base, session)?;
+    if record["names_session"] != json!(true) {
+        return None;
+    }
+    registry_raw(&record, crate::afk_snapshot::now_ns())
+        .filter(|raw| raw.basis.trusted)
+        .map(|raw| raw.project_id)
 }

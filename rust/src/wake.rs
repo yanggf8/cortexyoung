@@ -628,8 +628,9 @@ pub fn snap_summary_for_session(base_dir: &Path, session: &str) -> (String, bool
     }
 }
 
-/// Start the seed thread at process start, before any network call (§3.5): read the local
-/// file, read the transcript window (giving up at [`seed_read_bound`]), scan it. For
+/// Read the local seed file, then start the seed thread at process start, before any network
+/// call (§3.5). The seed as read is returned too: where it goes is decided from that same copy.
+/// The thread reads the transcript window (giving up at [`seed_read_bound`]), scan it. For
 /// `hook-snap` (`write_local`) a present local file is applied and rewritten at once; for
 /// `hook-sleep` the file is never written (§13.8).
 fn spawn_seed(
@@ -637,7 +638,7 @@ fn spawn_seed(
     opts: &SeedOpts,
     started: Instant,
     write_local: bool,
-) -> mpsc::Receiver<SeedMsg> {
+) -> (mpsc::Receiver<SeedMsg>, Option<crate::snap_seed::Seed>) {
     let (tx, rx) = mpsc::channel();
     // Every seed-file path (read here, write/remove on the main thread) uses this same
     // normalized session string, so surrounding whitespace cannot split them.
@@ -646,11 +647,12 @@ fn spawn_seed(
     let opts = opts.clone();
     let bound = seed_read_bound();
     let delay = seed_thread_delay(&session);
+    let local = crate::seed_store::read_seed(&opts.base_dir, &session);
+    let as_read = local.as_ref().map(|(seed, _)| seed.clone());
     std::thread::spawn(move || {
         if delay > Duration::ZERO {
             std::thread::sleep(delay);
         }
-        let local = crate::seed_store::read_seed(&opts.base_dir, &session);
         let read = crate::seed_store::read_window(opts.transcript_path.as_deref(), started, bound);
         let window = crate::snap_seed::scan(read.lines.iter().map(String::as_str), now_ns_i64());
         let msg = match local {
@@ -679,7 +681,7 @@ fn spawn_seed(
         };
         let _ = tx.send(msg);
     });
-    rx
+    (rx, as_read)
 }
 
 /// Join the seed thread, waiting no later than [`SEED_JOIN_DEADLINE`] after process start.
@@ -878,10 +880,26 @@ fn finalize_seed(
     }
 }
 
+/// A `cort zoneout --clear` clears the note of the project it was run for, not another one's: a
+/// seed written to `project` does not carry a clear made elsewhere.
+fn without_clear_elsewhere(
+    mut seed: crate::snap_seed::Seed,
+    project: &str,
+) -> crate::snap_seed::Seed {
+    if seed.project.as_deref().is_some_and(|own| own != project) {
+        seed.note_cleared_at_ns = None;
+    }
+    seed
+}
+
 /// The db seed of `session` as a [`crate::snap_seed::Seed`], from the fold: its newest `seed`
 /// event's db-form items (no output paths -- those never left the machine that wrote them)
-/// and its note (#21 §2.2).
-fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_seed::Seed> {
+/// and its note (#21 §2.2), which is `project`'s: the ledger read was that project's.
+fn db_seed(
+    handoffs: &handoff::Handoffs,
+    project: &str,
+    session: &str,
+) -> Option<crate::snap_seed::Seed> {
     handoff::current_seed(handoffs, session).map(|seed| crate::snap_seed::Seed {
         items: seed
             .items
@@ -889,6 +907,7 @@ fn db_seed(handoffs: &handoff::Handoffs, session: &str) -> Option<crate::snap_se
             .map(crate::snap_seed::SeedItem::from)
             .collect(),
         note: seed.note,
+        project: Some(project.to_string()),
         ..crate::snap_seed::Seed::default()
     })
 }
@@ -1112,6 +1131,13 @@ pub fn run(
     let Some(session) = session else {
         return with_source(unavailable("no_session_id"), source);
     };
+    // The session is live again: its own end marker stands down before anything here can return,
+    // or another session's wake would replay it over a newer note.
+    if !headless {
+        let id = handoff::normalize_identity("session", session)
+            .unwrap_or_else(|_| session.trim().to_string());
+        let _ = crate::seed_store::remove_ended_marker(&crate::data_dir::data_dir(), &id);
+    }
     // A database that exists and cannot be read still leaves the local note (NUC #8653).
     let unreadable = |outcome: &'static str| {
         let mut result = with_source(unavailable(outcome), source);
@@ -1159,17 +1185,22 @@ pub fn run(
                             root,
                             basis: c.basis_text(),
                         },
+                        c.names_the_session(),
                     )
                 })
             });
             match auto {
-                Some((project_id, resolved)) => {
-                    crate::project_candidates::record_session_project(
-                        &crate::data_dir::data_dir(),
-                        session,
-                        &project_id,
-                        Path::new(&resolved.root),
-                    );
+                Some((project_id, resolved, names_the_session)) => {
+                    // The record also decides where this session's note goes at its end, so a
+                    // guess from "the only project on this host" is read by, never recorded.
+                    if names_the_session {
+                        crate::project_candidates::record_session_project(
+                            &crate::data_dir::data_dir(),
+                            session,
+                            &project_id,
+                            Path::new(&resolved.root),
+                        );
+                    }
                     effective_root = PathBuf::from(&resolved.root);
                     resolved_project = Some(resolved);
                 }
@@ -1972,7 +2003,7 @@ pub fn run_snap(
         base_dir: crate::data_dir::data_dir(),
     };
     // The seed thread starts at process start, before any network call (§3.5).
-    let rx = spawn_seed(&session, &opts, started, true);
+    let (rx, local) = spawn_seed(&session, &opts, started, true);
     let settle = |outcome: &'static str| HookEndResult {
         outcome,
         seed: Some(settle_seed_error(&rx, started, &opts, &session, false)),
@@ -1982,11 +2013,16 @@ pub fn run_snap(
         Ok(None) => return settle("not_configured"),
         Err(_) => return settle("failed"),
     };
-    match crate::memory_store::session_project_ids(root) {
-        Ok(_) => {}
+    let project = match crate::project_candidates::handover_project(
+        &opts.base_dir,
+        root,
+        &session,
+        local.as_ref(),
+    ) {
+        Ok(project) => project,
         Err(SessionProjectError::NoProject) => return settle("no_project"),
         Err(SessionProjectError::Failed(_)) => return settle("failed"),
-    }
+    };
     let ledger = match Ledger::with_transport(
         &url,
         &token,
@@ -2003,7 +2039,7 @@ pub fn run_snap(
     };
     match run_snap_core(
         &ledger,
-        root,
+        &project,
         &session,
         harness,
         Some((&rx, &opts, started)),
@@ -2032,7 +2068,15 @@ pub fn run_snap_with(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    run_snap_core(ledger, root, session, harness, None, headless, place)
+    run_snap_core(
+        ledger,
+        &crate::memory_store::project(root).map_err(LedgerError::Message)?,
+        session,
+        harness,
+        None,
+        headless,
+        place,
+    )
 }
 
 /// [`run_snap_with`] with the seed thread (test seam): `started` is the process start the
@@ -2049,10 +2093,10 @@ pub fn run_snap_with_seed(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    let rx = spawn_seed(session, opts, started, true);
+    let (rx, _) = spawn_seed(session, opts, started, true);
     run_snap_core(
         ledger,
-        root,
+        &crate::memory_store::project(root).map_err(LedgerError::Message)?,
         session,
         harness,
         Some((&rx, opts, started)),
@@ -2063,7 +2107,7 @@ pub fn run_snap_with_seed(
 
 fn run_snap_core(
     ledger: &Ledger,
-    root: &Path,
+    project: &str,
     session: &str,
     harness: &str,
     seed_ctx: Option<(&mpsc::Receiver<SeedMsg>, &SeedOpts, Instant)>,
@@ -2071,7 +2115,7 @@ fn run_snap_core(
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
-    let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
+    let project = project.to_string();
     let handoff_events = handoff_store::read_events(ledger, &project)?;
     let now = crate::remind_store::now_ns()?;
     let handoffs = handoff::fold(handoff_events, now);
@@ -2081,11 +2125,15 @@ fn run_snap_core(
     let seed_final = seed_ctx.map(|(rx, opts, started)| {
         finalize_seed(
             join_seed(rx, started),
-            db_seed(&handoffs, &session),
+            db_seed(&handoffs, &project, &session),
             opts,
             &session,
             true,
         )
+    });
+    let seed_final = seed_final.map(|f| SeedFinal {
+        seed: without_clear_elsewhere(f.seed, &project),
+        ..f
     });
     let seed_counts = seed_final.as_ref().map(|f| f.counts.clone());
     let end = |outcome: &'static str| HookEndResult {
@@ -2224,25 +2272,29 @@ pub fn run_sleep(
         zoned_out_at_ns: None,
         base_dir: crate::data_dir::data_dir(),
     };
-    let rx = spawn_seed(&session, &opts, started, false);
+    let (rx, local) = spawn_seed(&session, &opts, started, false);
     // #41 A: a failure never removes a non-headless session's local file -- with the ended
-    // marker it is what the next wake re-sends, and without one a resume still finds it.
-    // Only a machine with no database or a directory with no project has nowhere to send it.
-    let settle_with = |outcome: &'static str, remove: bool| HookEndResult {
+    // marker it is what the next wake re-sends, and without one (no project is known for the
+    // session, or no database is configured) a resume still finds it.
+    let settle = |outcome: &'static str| HookEndResult {
         outcome,
-        seed: Some(settle_seed_error(&rx, started, &opts, &session, remove)),
+        seed: Some(settle_seed_error(&rx, started, &opts, &session, headless)),
     };
-    let settle = |outcome: &'static str| settle_with(outcome, headless);
     let (url, token) = match crate::memory_store::session_config() {
         Ok(Some(config)) => config,
-        Ok(None) => return settle_with("not_configured", true),
+        Ok(None) => return settle("not_configured"),
         Err(_) => return settle("failed"),
     };
-    match crate::memory_store::session_project_ids(root) {
-        Ok(_) => {}
-        Err(SessionProjectError::NoProject) => return settle_with("no_project", true),
+    let project = match crate::project_candidates::handover_project(
+        &opts.base_dir,
+        root,
+        &session,
+        local.as_ref(),
+    ) {
+        Ok(project) => project,
+        Err(SessionProjectError::NoProject) => return settle("no_project"),
         Err(SessionProjectError::Failed(_)) => return settle("failed"),
-    }
+    };
     let ledger = match Ledger::with_transport(
         &url,
         &token,
@@ -2259,7 +2311,7 @@ pub fn run_sleep(
     };
     match run_sleep_core(
         &ledger,
-        root,
+        &project,
         &session,
         model,
         harness,
@@ -2289,7 +2341,16 @@ pub fn run_sleep_with(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    run_sleep_core(ledger, root, session, model, harness, None, headless, place)
+    run_sleep_core(
+        ledger,
+        &crate::memory_store::project(root).map_err(LedgerError::Message)?,
+        session,
+        model,
+        harness,
+        None,
+        headless,
+        place,
+    )
 }
 
 /// [`run_sleep_with`] with the seed thread (test seam): the thread never writes the local
@@ -2306,10 +2367,10 @@ pub fn run_sleep_with_seed(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
-    let rx = spawn_seed(session, opts, started, false);
+    let (rx, _) = spawn_seed(session, opts, started, false);
     run_sleep_core(
         ledger,
-        root,
+        &crate::memory_store::project(root).map_err(LedgerError::Message)?,
         session,
         model,
         harness,
@@ -2322,7 +2383,7 @@ pub fn run_sleep_with_seed(
 #[allow(clippy::too_many_arguments)]
 fn run_sleep_core(
     ledger: &Ledger,
-    root: &Path,
+    project: &str,
     session: &str,
     _model: Option<&str>,
     harness: &str,
@@ -2331,7 +2392,7 @@ fn run_sleep_core(
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
     let session = handoff::normalize_identity("session", session)?;
-    let project = crate::memory_store::project(root).map_err(LedgerError::Message)?;
+    let project = project.to_string();
     // #41 A: a non-headless hook-sleep prepares the sleep's id and `recorded_at` and writes
     // the ended marker under them, both before any network call -- the seed-less seams write
     // no local files at all, so they keep the plain per-write id. The marker is written from
@@ -2355,6 +2416,7 @@ fn run_sleep_core(
             event_id: event_id.clone(),
             event: None,
             seed_unread: false,
+            seed_versions: None,
         };
         marked = crate::seed_store::write_ended_marker(base, &marker).is_ok();
     }
@@ -2384,18 +2446,23 @@ fn run_sleep_core(
     let seed_final = seed_ctx.map(|(rx, opts, started)| {
         finalize_seed(
             join_seed(rx, started),
-            db_seed(&handoffs, &session),
+            db_seed(&handoffs, &project, &session),
             opts,
             &session,
             false,
         )
     });
+    let seed_final = seed_final.map(|f| SeedFinal {
+        seed: without_clear_elsewhere(f.seed, &project),
+        ..f
+    });
     let expected_bytes = seed_final.as_ref().and_then(|f| f.expected_bytes.clone());
     // With no answer from the seed thread the local file is read here, once: every decision
     // below about its note, its items and whether it read at all uses this one copy.
-    let local_now: Option<crate::snap_seed::Seed> = seed_ctx.and_then(|(_, opts, _)| {
-        crate::seed_store::read_seed(&opts.base_dir, &session).map(|(seed, _bytes)| seed)
-    });
+    let (local_now, bytes_now) = seed_ctx
+        .and_then(|(_, opts, _)| crate::seed_store::read_seed(&opts.base_dir, &session))
+        .map(|(seed, bytes)| (without_clear_elsewhere(seed, &project), bytes))
+        .unzip();
     // The local file is there but did not read: it may hold a note nobody has seen, so its
     // marker stays whatever this end stores.
     let seed_unread = seed_ctx
@@ -2478,7 +2545,7 @@ fn run_sleep_core(
         Some(f) if f.timed_out => {
             local_now
                 .clone()
-                .or_else(|| db_seed(&handoffs, &session))
+                .or_else(|| db_seed(&handoffs, &project, &session))
                 .unwrap_or_default()
                 .items
         }
@@ -2501,7 +2568,9 @@ fn run_sleep_core(
                 .is_some_and(|id| known.iter().any(|done| done == id))
         };
         // The database may hold a task the local file never got; a wake-up died with its epoch.
-        let stored = db_seed(&handoffs, &session).unwrap_or_default().items;
+        let stored = db_seed(&handoffs, &project, &session)
+            .unwrap_or_default()
+            .items;
         let earlier = still_open(handoff::ORIGIN_SEED)
             .into_iter()
             .chain(stored.into_iter().map(|item| item.text))
@@ -2669,6 +2738,21 @@ fn run_sleep_core(
         // #41 A: the marker now carries the finished sleep, so a re-send after a failed or
         // unknown write replays exactly this.
         if let (Some(base), Some((event_id, _))) = (&marker_base, &prepared) {
+            let timed_out = seed_final.as_ref().is_some_and(|f| f.timed_out);
+            let consumed = if timed_out {
+                &bytes_now
+            } else {
+                &expected_bytes
+            };
+            let left = seed_final
+                .as_ref()
+                .filter(|f| !f.timed_out)
+                .and_then(|f| serde_json::to_vec(&f.seed).ok());
+            let seed_versions: Vec<String> = consumed
+                .iter()
+                .chain(&left)
+                .map(|bytes| crate::memory::hash(bytes))
+                .collect();
             let marker = handoff::EndedMarker {
                 session: session.clone(),
                 project: project.clone(),
@@ -2680,6 +2764,7 @@ fn run_sleep_core(
                 event_id: event_id.clone(),
                 event: Some(event.clone()),
                 seed_unread,
+                seed_versions: Some(seed_versions),
             };
             let saved = crate::seed_store::write_ended_marker(base, &marker).is_ok();
             // Without that marker nothing would say the stored sleep lacks the unread file's
@@ -2862,6 +2947,7 @@ fn unread_seed_marker(sent: &handoff::EndedMarker) -> Option<handoff::EndedMarke
         ended_at_ns: recorded.max(sent.ended_at_ns).checked_add(1)?,
         event: None,
         seed_unread: false,
+        seed_versions: None,
         ..sent.clone()
     })
 }
@@ -2917,6 +3003,7 @@ fn ended_resends(base: &Path, project: &str, session: &str) -> (Vec<Stmt>, Vec<S
             }
             continue;
         };
+        let seed = without_clear_elsewhere(seed, project);
         let mut items: Vec<HandoffItem> = Vec::new();
         let note_texts = seed
             .note
@@ -3118,7 +3205,16 @@ fn wake(
                         let _ = crate::seed_store::write_ended_marker(base, &next);
                     }
                 } else if owned {
-                    if let Some(bytes) = bytes {
+                    // A session may have resumed and written a new note since: only a file the
+                    // stored sleep accounts for goes.
+                    let accounted = |bytes: &Vec<u8>| {
+                        marker.event.is_none()
+                            || marker
+                                .seed_versions
+                                .as_ref()
+                                .is_some_and(|known| known.contains(&crate::memory::hash(bytes)))
+                    };
+                    if let Some(bytes) = bytes.as_ref().filter(|bytes| accounted(bytes)) {
                         let _ =
                             crate::seed_store::remove_if_unchanged(base, &marker.session, bytes);
                     }
