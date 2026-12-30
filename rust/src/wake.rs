@@ -22,7 +22,7 @@ use crate::memory_store::{
 };
 use crate::probe::{self, ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{ErrorKind, RemoteError, Stmt, Transport, UreqTransport};
-use crate::wake_check::{self, Check};
+use crate::wake_check::{self, Check, Target};
 use crate::wake_check_store;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -88,6 +88,8 @@ pub const RELATED_MIN_REMAINING: Duration = Duration::from_millis(3_500);
 /// Seeded items shown per seed block in the brief (§5): the rest is a count plus
 /// `cort handoff list`.
 pub const MAX_SEEDED_LINES: usize = 8;
+/// Failing checks the degraded checks line names; the rest is a count.
+const MAX_DEGRADED_CHECK_NAMES: usize = 5;
 /// Related-memory hits shown, and the section's byte cap (§5).
 pub const MAX_RELATED_HITS: usize = 5;
 pub const MAX_RELATED_BYTES: usize = 1200;
@@ -3488,10 +3490,26 @@ fn wake(
         None => probe_total,
     };
     let probe_started = Instant::now();
-    // A check filed for a role is not widened to every session: no session has a role, so the
-    // brief only counts it and names the command that runs it.
-    let (role_checks, applicable_checks): (Vec<&Check>, Vec<&Check>) =
-        checks_folded.checks.iter().partition(|c| c.role.is_some());
+    // A bound check runs only in the session sitting at its seat. A dispatched worker inherits
+    // the dispatcher's tmux environment without sitting there, so it has no seat here and is
+    // not asked to repair old role checks either: both belong to the session that sent it.
+    let seat = place
+        .filter(|_| !headless)
+        .and_then(|place| place.seat.as_deref());
+    let applicable_checks: Vec<&Check> = checks_folded
+        .checks
+        .iter()
+        .filter(|c| c.applies_to(seat))
+        .collect();
+    let role_checks: Vec<(&Check, &str)> = checks_folded
+        .checks
+        .iter()
+        .filter(|_| !headless)
+        .filter_map(|c| match c.target() {
+            Target::RetiredRole(role) => Some((c, role)),
+            _ => None,
+        })
+        .collect();
     let check_specs: Vec<ProbeSpec> = applicable_checks
         .iter()
         .map(|c| ProbeSpec {
@@ -3632,7 +3650,8 @@ fn wake(
         handoff: &handoff_view,
         checks: &applicable_checks,
         check_results: &check_results,
-        role_checks: role_checks.len(),
+        role_checks: &role_checks,
+        in_tmux: seat.is_some(),
         trust_invalid,
         source,
         own_seed: own_seed.as_ref(),
@@ -4023,8 +4042,10 @@ struct View<'a> {
     handoff: &'a HandoffView,
     checks: &'a [&'a Check],
     check_results: &'a [ProbeResult],
-    /// Checks filed for a role: counted, never run here.
-    role_checks: usize,
+    /// Old checks filed for a role, with that role: named, never run.
+    role_checks: &'a [(&'a Check, &'a str)],
+    /// Whether this session has a seat, so a bare `cort wake check bind` works from it.
+    in_tmux: bool,
     trust_invalid: Option<&'a str>,
     /// Where the hook was called from: the seeded and related sections only exist on the
     /// paths each source allows.
@@ -4154,6 +4175,13 @@ fn build_json(view: &View, source: Source, read_only: bool, brief: &str) -> Valu
         "results": check_rows,
         "untrusted": untrusted,
     });
+    if !view.role_checks.is_empty() {
+        checks_json["role_checks"] = view
+            .role_checks
+            .iter()
+            .map(|(c, role)| json!({"name": c.name, "role": role, "bind": bind_command(view, c)}))
+            .collect();
+    }
     if let Some(msg) = view.trust_invalid {
         checks_json["trust_file_invalid"] = json!(msg);
     }
@@ -4685,88 +4713,156 @@ fn related_section(view: &View) -> Section {
     }
 }
 
+/// The command that re-files an old role check for this session's seat, or, with no seat here,
+/// with the flag still to be filled in.
+fn bind_command(view: &View, check: &Check) -> String {
+    let name = shell_arg(&clean(&check.name));
+    if view.in_tmux {
+        format!("cort wake check bind {name}")
+    } else {
+        format!("cort wake check bind {name} --seat <host>/<tmux session>")
+    }
+}
+
+/// The checks that did not pass come first, each with its outcome and `--if-missing` text; the
+/// degraded form still names them.
 fn checks_section(view: &View) -> Section {
-    let filed_for_role = (view.role_checks > 0).then(|| {
-        format!(
-            "checks: {} filed for a role (not run); run cort wake run-checks --role <role>",
-            view.role_checks
-        )
-    });
-    if view.check_results.is_empty() {
-        return Section::fixed(filed_for_role.into_iter().collect());
-    }
     let mut full = Vec::new();
-    if let Some(msg) = view.trust_invalid {
-        full.push(format!(
-            "checks: trust file invalid ({}); untrusted checks not run",
-            clean(msg)
-        ));
-    }
-    let mut untrusted = 0usize;
-    let mut counts = ProbeCounts::default();
-    for res in view.check_results {
-        counts.record(res.outcome);
-        if res.outcome == ProbeOutcome::Untrusted {
-            untrusted += 1;
-            continue;
+    let mut degraded = Vec::new();
+    if !view.check_results.is_empty() {
+        if let Some(msg) = view.trust_invalid {
+            full.push(format!(
+                "checks: trust file invalid ({}); untrusted checks not run",
+                clean(msg)
+            ));
         }
-        let outcome = probe_outcome_str(res.outcome);
-        let if_missing = (res.outcome != ProbeOutcome::Ok)
-            .then(|| {
+        let of = |outcomes: &[ProbeOutcome]| -> Vec<&ProbeResult> {
+            view.check_results
+                .iter()
+                .filter(|res| outcomes.contains(&res.outcome))
+                .collect()
+        };
+        let not_ok = of(&[
+            ProbeOutcome::Missing,
+            ProbeOutcome::Timeout,
+            ProbeOutcome::Error,
+        ]);
+        if !not_ok.is_empty() {
+            full.push(format!(
+                "checks: {} of {} NOT ok",
+                not_ok.len(),
+                view.check_results.len()
+            ));
+        }
+        full.extend(not_ok.iter().map(|res| check_line(view, res)));
+        full.extend(
+            of(&[ProbeOutcome::Skipped])
+                .iter()
+                .map(|res| check_line(view, res)),
+        );
+        // An untrusted check of this seat was filed for this very session: it is named. The
+        // ones filed for every session stay one count.
+        let (bound, anywhere): (Vec<&ProbeResult>, Vec<&ProbeResult>) =
+            of(&[ProbeOutcome::Untrusted]).into_iter().partition(|res| {
                 view.checks
                     .iter()
-                    .find(|c| c.name == res.name)
-                    .and_then(|c| c.if_missing.as_deref())
-            })
-            .flatten();
-        if let Some(text) = if_missing {
-            full.push(format!(
-                "- {}: {} — {}",
+                    .any(|c| c.name == res.name && c.seat.is_some())
+            });
+        full.extend(bound.iter().map(|res| {
+            format!(
+                "- {}: untrusted (not run); read its probe with cort wake check list, then run \
+                 cort wake trust {}",
                 clean(&res.name),
-                outcome,
-                clean(text)
+                res.sha8
+            )
+        }));
+        full.extend(
+            of(&[ProbeOutcome::Ok])
+                .iter()
+                .map(|res| check_line(view, res)),
+        );
+        if !anywhere.is_empty() {
+            full.push(format!(
+                "checks: {} untrusted (not run); run cort wake check list · cort wake trust <sha8>",
+                anywhere.len()
             ));
-        } else if res.outcome == ProbeOutcome::Error {
-            if let Some(reason) = res.reason.as_deref() {
-                full.push(format!(
-                    "- {}: {} — {}",
-                    clean(&res.name),
-                    outcome,
-                    clean(reason)
-                ));
-            } else {
-                full.push(format!("- {}: {}", clean(&res.name), outcome));
-            }
-        } else {
-            full.push(format!("- {}: {}", clean(&res.name), outcome));
         }
-    }
-    if untrusted > 0 {
-        full.push(format!(
-            "checks: {untrusted} untrusted (not run); run cort wake check list · cort wake trust <sha8>"
+        let mut counts = ProbeCounts::default();
+        for res in view.check_results {
+            counts.record(res.outcome);
+        }
+        let mut parts = Vec::new();
+        for (n, label) in [
+            (counts.ok, "ok"),
+            (counts.missing, "missing"),
+            (counts.timeout, "timeout"),
+            (counts.untrusted, "untrusted"),
+            (counts.skipped, "skipped"),
+            (counts.error, "error"),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {label}"));
+            }
+        }
+        let named = if not_ok.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = not_ok
+                .iter()
+                .take(MAX_DEGRADED_CHECK_NAMES)
+                .map(|res| clean(&res.name.chars().take(40).collect::<String>()))
+                .collect();
+            let more = not_ok.len() - names.len();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            format!("; NOT ok: {}{more}", names.join(", "))
+        };
+        degraded.push(format!(
+            "checks: {} ({}){named}; run cort wake run-checks",
+            counts.total(),
+            parts.join(", ")
         ));
     }
-    full.extend(filed_for_role.clone());
-    let mut parts = Vec::new();
-    for (n, label) in [
-        (counts.ok, "ok"),
-        (counts.missing, "missing"),
-        (counts.timeout, "timeout"),
-        (counts.untrusted, "untrusted"),
-        (counts.skipped, "skipped"),
-        (counts.error, "error"),
-    ] {
-        if n > 0 {
-            parts.push(format!("{n} {label}"));
-        }
+    if !view.role_checks.is_empty() {
+        let n = view.role_checks.len();
+        full.push(format!(
+            "checks: {n} not run, filed for a role and roles are retired; read the probe with \
+             cort wake check list, then bind it (--anywhere: every session):"
+        ));
+        full.extend(view.role_checks.iter().map(|(c, role)| {
+            format!(
+                "- {} (role {}): {}",
+                clean(&c.name),
+                clean(role),
+                bind_command(view, c)
+            )
+        }));
+        degraded.push(format!(
+            "checks: {n} not run, filed for a retired role; run cort wake check list, then cort \
+             wake check bind <name>"
+        ));
     }
-    let mut degraded = vec![format!(
-        "checks: {} ({}); run cort wake",
-        counts.total(),
-        parts.join(", ")
-    )];
-    degraded.extend(filed_for_role);
     Section { full, degraded }
+}
+
+/// One check that ran, or that the budget skipped: name, outcome, and what to do about it.
+fn check_line(view: &View, res: &ProbeResult) -> String {
+    let line = format!("- {}: {}", clean(&res.name), probe_outcome_str(res.outcome));
+    if res.outcome == ProbeOutcome::Ok {
+        return line;
+    }
+    let if_missing = view
+        .checks
+        .iter()
+        .find(|c| c.name == res.name)
+        .and_then(|c| c.if_missing.as_deref());
+    match if_missing.or(res.reason.as_deref()) {
+        Some(text) => format!("{line} — {}", clean(text)),
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -5034,7 +5130,8 @@ mod tests {
             handoff: &handoff,
             checks: &[],
             check_results: &[],
-            role_checks: 0,
+            role_checks: &[],
+            in_tmux: false,
             trust_invalid: None,
             source: Source::Compact,
             own_seed: None,

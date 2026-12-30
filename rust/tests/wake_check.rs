@@ -11,6 +11,7 @@ fn event(id: &str, kind: EventKind, check: &str, at: i128) -> WakeCheckEvent {
         expect: None,
         if_missing: None,
         role: None,
+        seat: None,
         recorded_at: at.to_string(),
         recorded_machine: Some("testmachine".to_string()),
         recorded_machine_source: Some("test".to_string()),
@@ -264,9 +265,9 @@ fn validate(
     probe: &str,
     expect: Option<&str>,
     if_missing: Option<&str>,
-    role: Option<&str>,
+    seat: Option<&str>,
 ) -> Result<(), String> {
-    wake_check::validate_add(name, probe, expect, if_missing, role)
+    wake_check::validate_add(name, probe, expect, if_missing, seat)
 }
 
 #[test]
@@ -276,7 +277,7 @@ fn validate_add_accepts_a_good_check() {
         "ping -c1 nuc.local",
         Some("bytes from"),
         Some("start the NUC"),
-        Some("coordinator"),
+        Some("nuc/main"),
     )
     .unwrap();
     validate("bare", "true", None, None, None).unwrap();
@@ -337,9 +338,102 @@ fn validate_add_bounds_texts() {
 }
 
 #[test]
-fn validate_add_checks_the_role_shape() {
-    let err = validate("ok-name", "true", None, None, Some("Bad Role")).unwrap_err();
-    assert!(err.starts_with("wake_check_role_invalid"), "{err}");
-    validate("ok-name", "true", None, None, Some("coordinator")).unwrap();
-    validate("ok-name", "true", None, None, Some(&"r".repeat(41))).unwrap_err();
+fn validate_add_checks_the_seat_shape() {
+    for bad in ["", "nuc", "nuc/", "/main", "nuc/main:window"] {
+        let err = validate("ok-name", "true", None, None, Some(bad)).unwrap_err();
+        assert!(err.starts_with("wake_check_seat_invalid"), "{bad:?}: {err}");
+    }
+    let err = validate("ok-name", "true", None, None, Some("nuc/ma\tin")).unwrap_err();
+    assert!(err.starts_with("wake_check_control_chars"), "{err}");
+    let long = format!("nuc/{}", "s".repeat(200));
+    let err = validate("ok-name", "true", None, None, Some(&long)).unwrap_err();
+    assert!(err.starts_with("wake_check_too_long"), "{err}");
+    for good in ["nuc/main", "NUC-11/my session", "nuc/a/b"] {
+        validate("ok-name", "true", None, None, Some(good)).unwrap();
+    }
+}
+
+#[test]
+fn a_check_goes_to_this_seat_unless_told_otherwise() {
+    let here = || Some("nuc/main".to_string());
+    assert_eq!(
+        wake_check::target_seat(None, false, here),
+        Ok(Some("nuc/main".into()))
+    );
+    // An explicit answer never asks tmux.
+    let never = || panic!("asked for this session's seat");
+    assert_eq!(
+        wake_check::target_seat(Some("gpu/dev".into()), false, never),
+        Ok(Some("gpu/dev".into()))
+    );
+    assert_eq!(wake_check::target_seat(None, true, never), Ok(None));
+    // Outside tmux with neither flag there is nothing to bind to.
+    let err = wake_check::target_seat(None, false, || None).unwrap_err();
+    assert!(err.starts_with("wake_check_no_seat"), "{err}");
+    assert!(
+        err.contains("--seat") && err.contains("--anywhere"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_check_applies_by_its_seat_and_a_role_alone_applies_nowhere() {
+    let applies = |seat: Option<&str>, role: Option<&str>, here: Option<&str>| {
+        let mut event = add("aa", "nuc-online", 1, "true");
+        event.seat = seat.map(str::to_string);
+        event.role = role.map(str::to_string);
+        wake_check::fold(vec![event]).checks[0].applies_to(here)
+    };
+    // Exactly this seat, never a prefix, another host, or a session outside tmux.
+    assert!(applies(Some("nuc/main"), None, Some("nuc/main")));
+    for elsewhere in [
+        Some("nuc/main2"),
+        Some("nuc/mai"),
+        Some("gpu/main"),
+        Some("NUC/main"),
+        None,
+    ] {
+        assert!(!applies(Some("nuc/main"), None, elsewhere), "{elsewhere:?}");
+    }
+    // A row with neither keeps its old meaning: everywhere.
+    assert!(applies(None, None, Some("nuc/main")));
+    assert!(applies(None, None, None));
+    // An old role row runs nowhere until it is bound.
+    assert!(!applies(None, Some("coordinator"), Some("nuc/main")));
+    assert!(!applies(None, Some("coordinator"), None));
+}
+
+/// The event as cort declared it before `seat` existed: an installed older version reads a new
+/// row with this shape.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+struct EventBeforeSeat {
+    id: String,
+    kind: EventKind,
+    #[serde(default)]
+    check: Option<String>,
+    #[serde(default)]
+    probe: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    recorded_at: String,
+}
+
+#[test]
+fn an_older_cort_reads_a_row_with_a_seat_and_old_rows_gain_no_seat() {
+    let mut bound = add("aa", "nuc-online", 1, "ping -c1 nuc");
+    bound.seat = Some("nuc/main".into());
+    let body = serde_json::to_string(&bound).unwrap();
+    let old: EventBeforeSeat = serde_json::from_str(&body).unwrap();
+    assert_eq!(old.kind, EventKind::Add);
+    assert_eq!(old.probe.as_deref(), Some("ping -c1 nuc"));
+    assert_eq!(old.role, None);
+    assert_eq!(wake_check::parse_event(&body).unwrap(), bound);
+    // A row an older cort wrote has no seat, and a row without one is written without the key.
+    let legacy = r#"{"id":"bb","kind":"add","check":"c","probe":"true","role":"coordinator","recorded_at":"1"}"#;
+    let parsed = wake_check::parse_event(legacy).unwrap();
+    assert_eq!(parsed.seat, None);
+    assert_eq!(parsed.role.as_deref(), Some("coordinator"));
+    let plain = serde_json::to_string(&add("cc", "c", 1, "true")).unwrap();
+    assert!(!plain.contains("seat"), "{plain}");
 }

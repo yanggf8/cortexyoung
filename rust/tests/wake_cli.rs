@@ -51,6 +51,10 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> (Output, Value) {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], envs: &[(&str, &str)]) -> (Output, Value) {
         let output = Command::new(env!("CARGO_BIN_EXE_cort"))
             .current_dir(&self.repo)
             .env("CORT_MEMORY_DIR", &self.memory)
@@ -58,6 +62,9 @@ impl Fixture {
             .env("HOME", &self.home)
             .env_remove("CORT_MEMORY_PROJECT")
             .env_remove("CLAUDECAT_MEMORY_PROJECT")
+            // The tmux session the tests themselves run in is not theirs.
+            .env_remove("TMUX_PANE")
+            .envs(envs.iter().copied())
             .args(args)
             .output()
             .unwrap();
@@ -116,6 +123,7 @@ fn wake_help_lists_the_verbs() {
             [
                 "check",
                 "check add",
+                "check bind",
                 "check list",
                 "check remove",
                 "run-checks",
@@ -128,15 +136,18 @@ fn wake_help_lists_the_verbs() {
             "--probe",
             "--expect",
             "--if-missing",
-            "--role",
+            "--seat",
+            "--anywhere",
             "--harness",
             "--root",
             "--format",
         ] {
             assert!(add.contains(flag), "{add} lacks {flag}");
         }
-        let list = value["commands"]["check list"].as_str().unwrap();
-        assert!(list.contains("--role"), "{list}");
+        for verb in ["check add", "check list", "run-checks"] {
+            let line = value["commands"][verb].as_str().unwrap();
+            assert!(!line.contains("--role"), "{line}");
+        }
         let remove = value["commands"]["check remove"].as_str().unwrap();
         assert!(remove.contains("<NAME>"), "{remove}");
         let trust = value["commands"]["trust"].as_str().unwrap();
@@ -147,7 +158,16 @@ fn wake_help_lists_the_verbs() {
     }
     let (_, value) = f.run(&["wake", "check", "--help"]);
     let keys: Vec<&String> = value["commands"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["check", "check add", "check list", "check remove"]);
+    assert_eq!(
+        keys,
+        [
+            "check",
+            "check add",
+            "check bind",
+            "check list",
+            "check remove"
+        ]
+    );
     assert!(!f.cache.exists(), "--help must not touch the cache");
 }
 
@@ -223,6 +243,7 @@ fn verbs_without_a_config_report_memory_config_error() {
         "nuc-online",
         "--probe",
         "ping -c1 nuc",
+        "--anywhere",
     ]);
     f.assert_unconfigured(&[
         "wake",
@@ -235,32 +256,93 @@ fn verbs_without_a_config_report_memory_config_error() {
         "bytes from",
         "--if-missing",
         "start the NUC",
-        "--role",
-        "coordinator",
+        "--seat",
+        "nuc/main",
         "--harness",
         "codex",
     ]);
+    f.assert_unconfigured(&["wake", "check", "bind", "nuc-online", "--anywhere"]);
+    f.assert_unconfigured(&["wake", "check", "bind", "nuc-online", "--seat", "nuc/main"]);
     f.assert_unconfigured(&["wake", "check", "remove", "nuc-online"]);
     f.assert_unconfigured(&["wake", "check", "list"]);
-    f.assert_unconfigured(&[
-        "wake",
-        "check",
-        "list",
-        "--role",
-        "coordinator",
-        "-f",
-        "lean",
-    ]);
+    f.assert_unconfigured(&["wake", "check", "list", "-f", "lean"]);
     f.assert_unconfigured(&["wake", "trust", "all-listed"]);
     f.assert_unconfigured(&["wake", "trust", "b5bea41b6c62"]);
     f.assert_unconfigured(&["wake", "run-checks"]);
-    f.assert_unconfigured(&["wake", "run-checks", "--role", "coordinator", "-f", "lean"]);
-    // A bad role shape is refused from the arguments alone, like a bad name.
-    let (_, value) = f.run(&[
-        "wake", "check", "add", "ok-name", "--probe", "true", "--role", "Bad Role",
-    ]);
-    let message = value["detail"]["message"].as_str().unwrap();
-    assert!(message.starts_with("wake_check_role_invalid"), "{value}");
+    f.assert_unconfigured(&["wake", "run-checks", "-f", "lean"]);
+    // A bad seat shape is refused from the arguments alone, like a bad name.
+    for args in [
+        &[
+            "wake", "check", "add", "ok-name", "--probe", "true", "--seat", "main",
+        ][..],
+        &["wake", "check", "bind", "ok-name", "--seat", "main"],
+    ] {
+        let (_, value) = f.run(args);
+        let message = value["detail"]["message"].as_str().unwrap();
+        assert!(message.starts_with("wake_check_seat_invalid"), "{value}");
+    }
+    // Roles are gone from the check verbs, and the two targets exclude each other.
+    for args in [
+        &["wake", "check", "list", "--role", "coordinator"][..],
+        &["wake", "run-checks", "--role", "coordinator"],
+        &[
+            "wake",
+            "check",
+            "add",
+            "ok-name",
+            "--probe",
+            "true",
+            "--role",
+            "coordinator",
+        ],
+        &[
+            "wake",
+            "check",
+            "bind",
+            "ok-name",
+            "--anywhere",
+            "--seat",
+            "nuc/main",
+        ],
+    ] {
+        let (output, value) = f.run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!value.to_string().contains("not configured"), "{value}");
+    }
+}
+
+/// With neither flag the seat is this tmux session's; outside tmux that is a refusal before
+/// the config is read, so nothing can have been written.
+#[cfg(unix)]
+#[test]
+fn a_check_needs_a_tmux_session_or_a_flag() {
+    let f = Fixture::new();
+    let add = ["wake", "check", "add", "nuc-online", "--probe", "true"];
+    let bind = ["wake", "check", "bind", "nuc-online"];
+    let tmux_dir = f.home.join("tmux-bin");
+    fs::create_dir(&tmux_dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_tmux"), tmux_dir.join("tmux")).unwrap();
+    let path = std::env::join_paths(std::iter::once(tmux_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    for args in [&add[..], &bind[..]] {
+        let (output, value) = f.run(args);
+        assert!(!output.status.success());
+        let message = value["detail"]["message"].as_str().unwrap();
+        assert!(message.starts_with("wake_check_no_seat"), "{value}");
+        assert!(message.contains("nothing was written"), "{value}");
+        let (_, value) = f.run_with(
+            args,
+            &[
+                ("PATH", path.to_str().unwrap()),
+                ("TMUX_PANE", "%1"),
+                ("FAKE_TMUX_TARGET", "main:claude"),
+            ],
+        );
+        let message = value["detail"]["message"].as_str().unwrap();
+        assert!(message.contains("not configured"), "{value}");
+    }
 }
 
 #[test]
@@ -279,6 +361,15 @@ fn usage_row_names_the_verb_and_never_the_probe_text() {
             "sensitive-expect-pattern",
             "--if-missing",
             "zebra-if-missing",
+            "--seat",
+            "zebra-host/quokka-seat",
+        ],
+        vec![
+            "wake",
+            "check",
+            "bind",
+            "sensitive-check-name",
+            "--anywhere",
         ],
         vec!["wake", "run-checks"],
         vec!["wake", "trust", "all-listed"],
@@ -292,6 +383,7 @@ fn usage_row_names_the_verb_and_never_the_probe_text() {
     assert!(db.contains("wake"), "wake rows must be recorded");
     for verb in [
         "check-add",
+        "check-bind",
         "check-remove",
         "check-list",
         "trust",

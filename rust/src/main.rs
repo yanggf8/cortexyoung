@@ -83,7 +83,7 @@ fn usage_value() -> Value {
             "zonein": "cort zonein [--session S] [--root P] [-f json|lean]  (prints this session's note and open background work after a compact, with their liveness and any pending board messages; --session defaults to CORT_SESSION; read-only)",
             "sleep": "cort sleep [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends; --session defaults to CORT_SESSION; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
             "handoff": "cort handoff <list|adopt|drop> [options]  (open items across the project's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
-            "wake": "cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check remove|check list|trust|run-checks> [options]  (prints the wake brief, read-only, and manages startup checks; cort wake --help lists each verb)",
+            "wake": "cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check bind|check remove|check list|trust|run-checks> [options]  (prints the wake brief, read-only, and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|wake|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "afk": "cort afk <on|off|status> [options]  (whether the supervisor is away, one fleet-wide record in the memory database, not per project; cort afk --help lists each verb)",
             "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
@@ -169,7 +169,7 @@ fn wake_usage_value() -> Value {
     verbs_usage_value(
         WakeArgs::command(),
         "cort wake",
-        "Bare `cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the wake brief (read-only; --session defaults to CORT_SESSION or `default`). Commands read the project at --root (default: the cwd). A check name is [a-z0-9][a-z0-9-]{0,39}; a probe is a read-only shell command written to the shared memory database by any machine, and runs here only after `cort wake trust` recorded its SHA-256 in the local wake-trust.json; `cort wake trust all-listed` trusts every hash the current checks carry.",
+        "Bare `cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean]` prints the wake brief (read-only; --session defaults to CORT_SESSION or `default`). Commands read the project at --root (default: the cwd). A check name is [a-z0-9][a-z0-9-]{0,39}; a probe is a read-only shell command written to the shared memory database by any machine, and runs here only after its SHA-256 is in the local wake-trust.json: `check add` and `check bind` record it on the machine they run on, when the check is for that host or --anywhere, and `cort wake trust` records it for a check another machine filed; `cort wake trust all-listed` trusts every hash the current checks carry. A check runs in the wake brief of the session at its seat, <host>/<tmux session>: this session's by default, --seat names another, --anywhere is every session of the project.",
     )
 }
 
@@ -2119,7 +2119,7 @@ struct WakeArgs {
 
 #[derive(Subcommand, Debug)]
 enum WakeAction {
-    /// Startup checks: add, remove, list.
+    /// Startup checks: add, bind, remove, list.
     Check {
         #[command(subcommand)]
         action: WakeCheckAction,
@@ -2134,10 +2134,8 @@ enum WakeAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
-    /// Run the trusted checks now and print the results.
+    /// Run the trusted checks for this session's seat, and those for every session, now.
     RunChecks {
-        #[arg(long)]
-        role: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
@@ -2147,7 +2145,7 @@ enum WakeAction {
 
 #[derive(Subcommand, Debug)]
 enum WakeCheckAction {
-    /// File a startup check; the probe runs at wake only once trusted on this machine.
+    /// File a startup check for this tmux session, and trust its probe on this machine.
     Add {
         /// `[a-z0-9][a-z0-9-]{0,39}`.
         name: String,
@@ -2159,9 +2157,29 @@ enum WakeCheckAction {
         /// Text shown when the check is not ok.
         #[arg(long = "if-missing")]
         if_missing: Option<String>,
-        /// Only checks carrying this role run/list when the filter is given.
+        /// `<host>/<tmux session>`: run it in that session's brief instead of this one's.
+        #[arg(long, conflicts_with = "anywhere")]
+        seat: Option<String>,
+        /// Run it in the brief of every session of the project.
         #[arg(long)]
-        role: Option<String>,
+        anywhere: bool,
+        #[arg(long, value_parser = HARNESS_VALUES)]
+        harness: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// Re-file an active check, its texts unchanged, for this tmux session (or --seat,
+    /// --anywhere), and trust its probe on this machine; the reply prints the whole probe.
+    Bind {
+        name: String,
+        /// `<host>/<tmux session>`: run it in that session's brief instead of this one's.
+        #[arg(long, conflicts_with = "anywhere")]
+        seat: Option<String>,
+        /// Run it in the brief of every session of the project.
+        #[arg(long)]
+        anywhere: bool,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
         #[arg(long, default_value = ".")]
@@ -2179,10 +2197,8 @@ enum WakeCheckAction {
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
-    /// The active checks, each with its probe's sha8 and trusted|untrusted on this machine.
+    /// The active checks, each with its seat, its probe's sha8 and trusted|untrusted here.
     List {
-        #[arg(long)]
-        role: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
@@ -6109,6 +6125,15 @@ fn cmd_wake_with_ledger(
         }) => ("check-add", harness, root, format),
         Some(WakeAction::Check {
             action:
+                WakeCheckAction::Bind {
+                    harness,
+                    root,
+                    format,
+                    ..
+                },
+        }) => ("check-bind", harness, root, format),
+        Some(WakeAction::Check {
+            action:
                 WakeCheckAction::Remove {
                     harness,
                     root,
@@ -6130,6 +6155,13 @@ fn cmd_wake_with_ledger(
     usage.args_summary = row.to_string();
     usage.project_id = cort::memory_store::project(root).ok();
     let format = resolve_fmt(format.as_deref())?;
+    let here_seat = || cort::handoff_store::detect_place().seat;
+    let host = cort::measure::host_name();
+    let trust_dir = cort::data_dir::data_dir();
+    let here = wake_check_store::Here {
+        host: &host,
+        trust_dir: &trust_dir,
+    };
     let (render_command, payload) = match a.action {
         None => {
             let session = a.session.or_else(|| std::env::var("CORT_SESSION").ok());
@@ -6169,7 +6201,8 @@ fn cmd_wake_with_ledger(
                     probe,
                     expect,
                     if_missing,
-                    role,
+                    seat,
+                    anywhere,
                     harness,
                     root,
                     format: _,
@@ -6182,22 +6215,51 @@ fn cmd_wake_with_ledger(
                 &probe,
                 expect.as_deref(),
                 if_missing.as_deref(),
-                role.as_deref(),
+                seat.as_deref(),
             )
             .map_err(memory_error)?;
+            let seat =
+                cort::wake_check::target_seat(seat, anywhere, here_seat).map_err(memory_error)?;
             let args = wake_check_store::AddArgs {
                 name,
                 probe,
                 expect,
                 if_missing,
-                role,
+                seat,
                 harness,
             };
             (
                 "wake-check-add",
                 match ledger {
-                    Some(ledger) => wake_check_store::add_with(&root, args, ledger),
-                    None => wake_check_store::add(&root, args),
+                    Some(ledger) => wake_check_store::add_with(&root, args, ledger, &here),
+                    None => cort::memory_store::Ledger::open()
+                        .and_then(|l| wake_check_store::add_with(&root, args, &l, &here)),
+                }
+                .map_err(wake_error)?,
+            )
+        }
+        Some(WakeAction::Check {
+            action:
+                WakeCheckAction::Bind {
+                    name,
+                    seat,
+                    anywhere,
+                    harness,
+                    root,
+                    format: _,
+                },
+        }) => {
+            cort::wake_check::validate_target(&name, seat.as_deref()).map_err(memory_error)?;
+            let seat =
+                cort::wake_check::target_seat(seat, anywhere, here_seat).map_err(memory_error)?;
+            let bind = |ledger: &cort::memory_store::Ledger| {
+                wake_check_store::bind_with(&root, &name, seat, harness, ledger, &here)
+            };
+            (
+                "wake-check-bind",
+                match ledger {
+                    Some(ledger) => bind(ledger),
+                    None => cort::memory_store::Ledger::open().and_then(|l| bind(&l)),
                 }
                 .map_err(wake_error)?,
             )
@@ -6215,17 +6277,12 @@ fn cmd_wake_with_ledger(
             wake_check_store::remove(&root, &name, harness).map_err(wake_error)?,
         ),
         Some(WakeAction::Check {
-            action:
-                WakeCheckAction::List {
-                    role,
-                    root,
-                    format: _,
-                },
+            action: WakeCheckAction::List { root, format: _ },
         }) => (
             "wake-check-list",
             match ledger {
-                Some(ledger) => wake_check_store::list_with(&root, role.as_deref(), ledger),
-                None => wake_check_store::list(&root, role.as_deref()),
+                Some(ledger) => wake_check_store::list_with(&root, ledger),
+                None => wake_check_store::list(&root),
             }
             .map_err(memory_read_error)?,
         ),
@@ -6244,18 +6301,19 @@ fn cmd_wake_with_ledger(
                 .map_err(wake_error)?,
             )
         }
-        Some(WakeAction::RunChecks {
-            role,
-            root,
-            format: _,
-        }) => (
-            "wake-run-checks",
-            match ledger {
-                Some(ledger) => wake_check_store::run_checks_with(&root, role.as_deref(), ledger),
-                None => wake_check_store::run_checks(&root, role.as_deref()),
-            }
-            .map_err(memory_read_error)?,
-        ),
+        Some(WakeAction::RunChecks { root, format: _ }) => {
+            let seat = here_seat();
+            (
+                "wake-run-checks",
+                match ledger {
+                    Some(ledger) => {
+                        wake_check_store::run_checks_with(&root, seat.as_deref(), ledger)
+                    }
+                    None => wake_check_store::run_checks(&root, seat.as_deref()),
+                }
+                .map_err(memory_read_error)?,
+            )
+        }
     };
     Ok(Emit {
         render_command: Some(render_command),
@@ -7922,6 +7980,9 @@ mod tests {
         let previous_cache = std::env::var_os("CORT_CACHE_DIR");
         std::env::set_var("CORT_MEMORY_DIR", temp.path().join("memory"));
         std::env::set_var("CORT_CACHE_DIR", temp.path());
+        // `run-checks` asks tmux for this pane's session; the machine's tmux is not the test's.
+        let previous_pane = std::env::var_os("TMUX_PANE");
+        std::env::remove_var("TMUX_PANE");
         let ledger = cort::memory_store::Ledger::with_transport(
             "https://example.test",
             "test",
@@ -7943,36 +8004,34 @@ mod tests {
                 "secret-probe",
                 "--if-missing",
                 "secret-missing",
-                "--role",
-                "secret-role",
+                "--seat",
+                "secret-host/secret-seat",
                 "--root",
                 root_arg,
             ],
             vec![
                 "wake",
                 "check",
-                "list",
-                "--role",
-                "secret-role",
+                "bind",
+                "secret-name",
+                "--anywhere",
                 "--root",
                 root_arg,
             ],
+            vec!["wake", "check", "list", "--root", root_arg],
             vec!["wake", "trust", &hash, "--root", root_arg],
             vec!["wake", "trust", "all-listed", "--root", root_arg],
-            vec![
-                "wake",
-                "run-checks",
-                "--role",
-                "secret-role",
-                "--root",
-                root_arg,
-            ],
+            vec!["wake", "run-checks", "--root", root_arg],
         ];
-        for (args, verb) in
-            operations
-                .iter()
-                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
-        {
+        let verbs = [
+            "check-add",
+            "check-bind",
+            "check-list",
+            "trust",
+            "trust",
+            "run-checks",
+        ];
+        for (args, verb) in operations.iter().zip(verbs) {
             let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
             let mut usage = super::usage_from_args(&args);
             let result = super::cmd_wake_with_ledger(&args[1..], &mut usage, Some(&ledger));
@@ -7990,7 +8049,8 @@ mod tests {
                 "secret-name",
                 "secret-probe",
                 "secret-missing",
-                "secret-role",
+                "secret-host",
+                "secret-seat",
                 &hash,
             ] {
                 assert!(
@@ -8007,11 +8067,8 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(rows.len(), 5);
-        for ((summary, status), verb) in
-            rows.iter()
-                .zip(["check-add", "check-list", "trust", "trust", "run-checks"])
-        {
+        assert_eq!(rows.len(), verbs.len());
+        for ((summary, status), verb) in rows.iter().zip(verbs) {
             assert_eq!(status, "ok");
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(summary).unwrap(),
@@ -8021,6 +8078,7 @@ mod tests {
         for (key, value) in [
             ("CORT_MEMORY_DIR", previous_memory),
             ("CORT_CACHE_DIR", previous_cache),
+            ("TMUX_PANE", previous_pane),
         ] {
             if let Some(value) = value {
                 std::env::set_var(key, value);

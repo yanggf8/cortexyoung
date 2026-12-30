@@ -1121,10 +1121,14 @@ impl Fixture {
                 probe: "true".into(),
                 expect: None,
                 if_missing: None,
-                role: None,
+                seat: None,
                 harness: None,
             },
             &self.ledger,
+            &cort::wake_check_store::Here {
+                host: "here",
+                trust_dir: &self.root().join("trust"),
+            },
         )
         .unwrap();
     }

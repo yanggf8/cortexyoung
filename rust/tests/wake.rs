@@ -163,7 +163,7 @@ impl Fixture {
         )
     }
 
-    fn add_check(&self, name: &str, probe: &str, if_missing: Option<&str>, role: Option<&str>) {
+    fn add_check(&self, name: &str, probe: &str, if_missing: Option<&str>, seat: Option<&str>) {
         cort::wake_check_store::add_with(
             self.root(),
             cort::wake_check_store::AddArgs {
@@ -171,12 +171,48 @@ impl Fixture {
                 probe: probe.into(),
                 expect: None,
                 if_missing: if_missing.map(str::to_string),
-                role: role.map(str::to_string),
+                seat: seat.map(str::to_string),
                 harness: None,
             },
             &self.ledger,
+            &cort::wake_check_store::Here {
+                host: &self.host,
+                trust_dir: &self.root().join("trust"),
+            },
         )
         .unwrap();
+    }
+
+    /// A check as an older cort filed it for a role: the row carries `role` and no `seat`.
+    fn add_role_check(&self, name: &str, probe: &str, role: &str) {
+        let project = memory_store::project(self.root()).unwrap();
+        let id = format!("a{:015x}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let row = json!({
+            "id": id, "kind": "add", "check": name, "probe": probe, "role": role,
+            "recorded_at": now_ns().to_string(),
+        });
+        self.sql(&format!(
+            "INSERT INTO project_wake_checks VALUES ('{project}', '{id}', '{}')",
+            row.to_string().replace('\'', "''")
+        ));
+    }
+
+    /// The brief a session at `seat` (`None`: outside tmux) gets on `source`.
+    fn wake_at(&self, seat: Option<&str>, source: Source, trust: &cort::probe::Trust) -> String {
+        let result = wake::run_with_trust_place(
+            &self.ledger,
+            self.root(),
+            "s-seat",
+            source,
+            trust,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            &cort::handoff::Place {
+                seat: seat.map(str::to_string),
+                pane: None,
+            },
+        );
+        text(&result).to_string()
     }
 
     fn snap(&self, session: &str, items: Vec<cort::handoff::HandoffItem>) -> Value {
@@ -1111,17 +1147,19 @@ fn brief_adoption_is_project_wide_and_unslept_sessions_read_by_place() {
 }
 
 #[test]
-fn brief_checks_run_with_if_missing_and_untrusted_count_and_a_roles_checks_only_count() {
+fn brief_checks_run_with_if_missing_and_untrusted_count_and_an_old_role_check_is_named() {
     let f = Fixture::new();
     let sentinel = f.root().join("untrusted-check.sentinel");
     let untrusted_cmd = format!("touch '{}'", sentinel.display());
     f.add_check("a-ok", "true", Some("should not appear"), None);
     f.add_check("b-shared-miss", "false", Some("start shared service"), None);
-    f.add_check("c-other-role", "false", Some("ops only"), Some("ops"));
+    let role_sentinel = f.root().join("role-check.sentinel");
+    let role_cmd = format!("touch '{}'", role_sentinel.display());
+    f.add_role_check("c-old-role", &role_cmd, "ops");
     f.add_check("d-untrusted-1", &untrusted_cmd, None, None);
     f.add_check("e-untrusted-2", "echo hi", None, None);
 
-    let trust = trust_cmds(&["true", "false"]);
+    let trust = trust_cmds(&["true", "false", &role_cmd]);
     let res = f.wake_with_trust(
         "s-checks",
         Source::Startup,
@@ -1136,11 +1174,29 @@ fn brief_checks_run_with_if_missing_and_untrusted_count_and_a_roles_checks_only_
         t.contains("- b-shared-miss: missing — start shared service\n"),
         "{t}"
     );
-    // Trusted, but filed for a role, which no session has: named, not run.
-    assert!(!t.contains("c-other-role"), "{t}");
+    // What did not pass is headed and comes before what did.
     assert!(
-        t.contains("checks: 1 filed for a role (not run); run cort wake run-checks --role <role>"),
+        t.contains("checks: 1 of 4 NOT ok\n- b-shared-miss: missing"),
         "{t}"
+    );
+    assert!(
+        t.find("- b-shared-miss").unwrap() < t.find("- a-ok").unwrap(),
+        "{t}"
+    );
+    // Trusted, but filed for a role, which no session has: named with its repair, not run.
+    assert!(
+        t.contains("checks: 1 not run, filed for a role and roles are retired;"),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "- c-old-role (role ops): cort wake check bind c-old-role --seat <host>/<tmux session>\n"
+        ),
+        "{t}"
+    );
+    assert!(
+        !role_sentinel.exists(),
+        "an unbound role check must not run"
     );
     assert!(
         t.contains(
@@ -1153,6 +1209,172 @@ fn brief_checks_run_with_if_missing_and_untrusted_count_and_a_roles_checks_only_
     assert_eq!(fields["probes"]["ok"], 1, "{fields}");
     assert_eq!(fields["probes"]["missing"], 1, "{fields}");
     assert_eq!(fields["probes"]["untrusted"], 2, "{fields}");
+}
+
+#[test]
+fn a_bound_check_runs_only_in_the_session_at_its_seat() {
+    let f = Fixture::new();
+    let here = format!("{}/main", f.host);
+    let ran = f.root().join("bound-check.sentinel");
+    let probe = format!("touch '{}'; false", ran.display());
+    f.add_check("a-bound", &probe, Some("start the NUC"), Some(&here));
+    f.add_check("b-everywhere", "true", None, None);
+    let trust = trust_cmds(&[&probe, "true"]);
+    let next_door = format!("{}/main2", f.host);
+    for seat in [None, Some(next_door.as_str()), Some("other-host/main")] {
+        for source in [Source::Startup, Source::Compact] {
+            let t = f.wake_at(seat, source, &trust);
+            assert!(!t.contains("a-bound"), "{seat:?}: {t}");
+            assert!(t.contains("- b-everywhere: ok"), "{seat:?}: {t}");
+            assert!(!ran.exists(), "{seat:?}");
+        }
+    }
+    for source in [
+        Source::Startup,
+        Source::Resume,
+        Source::Clear,
+        Source::Compact,
+    ] {
+        let t = f.wake_at(Some(&here), source, &trust);
+        assert!(t.contains("- a-bound: missing — start the NUC\n"), "{t}");
+        assert!(t.contains("- b-everywhere: ok"), "{t}");
+        assert!(ran.exists());
+        fs::remove_file(&ran).unwrap();
+    }
+}
+
+/// A bound check another machine filed for this seat: this machine never decided to run its
+/// probe, so it is named with the command that decides, and not run.
+#[test]
+fn an_untrusted_check_bound_here_is_named_with_its_trust_command_and_not_run() {
+    let f = Fixture::new();
+    let here = format!("{}/main", f.host);
+    let ran = f.root().join("foreign-probe.sentinel");
+    let probe = format!("touch '{}'", ran.display());
+    f.add_check("nuc-online", &probe, Some("start the NUC"), Some(&here));
+    let t = f.wake_at(Some(&here), Source::Startup, &trust_cmds(&[]));
+    assert!(
+        t.contains(&format!(
+            "- nuc-online: untrusted (not run); read its probe with cort wake check list, then \
+             run cort wake trust {}\n",
+            cort::probe::Trust::sha8(&probe)
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("checks: 1 untrusted"), "{t}");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn an_old_role_check_is_named_with_the_bind_command_for_this_seat() {
+    let f = Fixture::new();
+    let here = format!("{}/main", f.host);
+    f.add_role_check("nuc-online", "false", "coordinator");
+    f.add_role_check("db-up", "false", "coordinator");
+    let trust = trust_cmds(&["false"]);
+    let t = f.wake_at(Some(&here), Source::Startup, &trust);
+    assert!(
+        t.contains("checks: 2 not run, filed for a role and roles are retired;"),
+        "{t}"
+    );
+    for name in ["nuc-online", "db-up"] {
+        assert!(
+            t.contains(&format!(
+                "- {name} (role coordinator): cort wake check bind {name}\n"
+            )),
+            "{t}"
+        );
+    }
+    assert!(!t.contains("NOT ok"), "{t}");
+}
+
+/// When the checks do not fit whole, the one line left still names what failed.
+#[test]
+fn a_degraded_checks_section_still_names_the_failing_checks() {
+    let f = Fixture::new();
+    for i in 0..60 {
+        f.add_check(&format!("ok-{i:02}"), "true", None, None);
+    }
+    f.add_check("nuc-online", "false", Some("start the NUC"), None);
+    let t = f.wake_at(None, Source::Startup, &trust_cmds(&["true", "false"]));
+    assert_within_caps(&t);
+    assert!(
+        t.contains("checks: 61 (60 ok, 1 missing); NOT ok: nuc-online; run cort wake run-checks"),
+        "{t}"
+    );
+}
+
+/// The hook end to end: the seat comes from tmux, and a dispatched run in the same tmux session
+/// neither runs the seat's check nor is told to bind the old ones.
+#[cfg(debug_assertions)]
+#[test]
+fn hook_wake_runs_the_seats_check_but_a_dispatched_run_there_does_not() {
+    let bin = Bin::new();
+    let db_path = seam_db_for(&bin);
+    let host = cort::measure::host_name();
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SqliteTransport::open(&db_path).unwrap()),
+    )
+    .unwrap();
+    let ran = bin.root.join("seat-check.sentinel");
+    let probe = format!("touch '{}'", ran.display());
+    for (name, seat) in [
+        ("seat-check", Some(format!("{host}/main"))),
+        ("shared-check", None),
+    ] {
+        cort::wake_check_store::add_with(
+            &bin.root,
+            cort::wake_check_store::AddArgs {
+                name: name.into(),
+                probe: if seat.is_some() {
+                    probe.clone()
+                } else {
+                    "true".into()
+                },
+                expect: None,
+                if_missing: None,
+                seat,
+                harness: None,
+            },
+            &ledger,
+            // What `check add` typed on this machine does: the trust lands beside the hook's.
+            &cort::wake_check_store::Here {
+                host: &host,
+                trust_dir: &bin.data,
+            },
+        )
+        .unwrap();
+    }
+    bin.configure("https://example.test");
+    let tmux_dir = bin.root.parent().unwrap().join("tmux-bin");
+    fs::create_dir(&tmux_dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_tmux"), tmux_dir.join("tmux")).unwrap();
+    let path = format!(
+        "{}:{}",
+        tmux_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
+    let in_tmux = [
+        seam,
+        ("PATH", path.as_str()),
+        ("TMUX_PANE", "%1"),
+        ("FAKE_TMUX_TARGET", "main:claude"),
+    ];
+    let dispatched = [&in_tmux[..], &[("CORT_WAKE_CLAIM", "0")]].concat();
+    let (out, _) = bin.run("hook-wake", &bin.payload("s-worker"), &dispatched);
+    let brief = brief_context(&out);
+    assert!(brief.contains("- shared-check: ok"), "{brief}");
+    assert!(!brief.contains("seat-check"), "{brief}");
+    assert!(!ran.exists());
+
+    let (out, _) = bin.run("hook-wake", &bin.payload("s-main"), &in_tmux);
+    let brief = brief_context(&out);
+    assert!(brief.contains("- shared-check: ok"), "{brief}");
+    assert!(brief.contains("- seat-check: ok"), "{brief}");
+    assert!(ran.exists());
 }
 
 #[test]
@@ -1573,7 +1795,7 @@ fn wake_usage_rows_never_leak_item_probe_role_or_session_text() {
         Some("secret-missing-xyz"),
         None,
     );
-    f.add_check("secret-check-2", secret_probe, None, Some(secret_role));
+    f.add_role_check("secret-check-2", secret_probe, secret_role);
     f.snap(
         secret_session,
         vec![handoff_item(secret_item, Some(secret_probe), None)],
@@ -1925,14 +2147,14 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
     let ledger =
         Ledger::with_transport("https://example.test", "test", Box::new(Owned(inner))).unwrap();
     cort::handoff_store::list_with(&bin.root, None, true, &ledger).unwrap();
-    let secret_role = "secret-role-bin";
+    let secret_seat = "secret-host-bin/secret-seat-bin";
     let secret_session = "secret-session-bin";
     let secret_item = "SECRET ITEM TEXT BIN";
     let secret_probe = "echo SECRET-PROBE-BIN";
     let secret_missing = "SECRET-IF-MISSING-BIN";
-    for (name, role) in [
+    for (name, seat) in [
         ("secret-check-name", None),
-        ("secret-check-name-2", Some(secret_role.to_string())),
+        ("secret-check-name-2", Some(secret_seat.to_string())),
     ] {
         cort::wake_check_store::add_with(
             &bin.root,
@@ -1941,10 +2163,14 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
                 probe: secret_probe.into(),
                 expect: None,
                 if_missing: Some(secret_missing.into()),
-                role,
+                seat,
                 harness: None,
             },
             &ledger,
+            &cort::wake_check_store::Here {
+                host: "here",
+                trust_dir: &bin.data,
+            },
         )
         .unwrap();
     }
@@ -1999,7 +2225,7 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
     assert_eq!(row["probes"]["ok"], 2);
     let raw_row = row.to_string();
     for secret in [
-        secret_role,
+        secret_seat,
         secret_session,
         secret_item,
         "SECRET-PROBE-BIN",
@@ -2039,10 +2265,14 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
             probe: slow_probe.clone(),
             expect: None,
             if_missing: Some("missing".into()),
-            role: None,
+            seat: None,
             harness: None,
         },
         &ledger,
+        &cort::wake_check_store::Here {
+            host: "here",
+            trust_dir: &bin.data,
+        },
     )
     .unwrap();
     bin.configure("https://example.test");
