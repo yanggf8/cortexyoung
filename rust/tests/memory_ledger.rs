@@ -3071,9 +3071,6 @@ fn read_commands() -> Vec<ReadCommand> {
         )
         .unwrap();
     }
-    fn role_who(f: &Recorded) {
-        cort::role_store::who_with(f.root(), &f.ledger).unwrap();
-    }
     fn handoff_list(f: &Recorded) {
         cort::handoff_store::list_with(f.root(), None, true, &f.ledger).unwrap();
     }
@@ -3094,7 +3091,6 @@ fn read_commands() -> Vec<ReadCommand> {
         }),
         ("question list", question_list),
         ("remind list", remind_list),
-        ("role who", role_who),
         ("handoff list", handoff_list),
     ]
 }

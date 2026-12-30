@@ -8,7 +8,6 @@
 use cort::handoff;
 use cort::memory_store::{self, Ledger};
 use cort::remote::{SqliteTransport, Transport};
-use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Seed, SeedItem};
 use cort::wake::{self, Source};
@@ -96,7 +95,7 @@ impl Fixture {
             Box::new(Shared(inner.clone())),
         )
         .unwrap();
-        role_store::who_with(temp.path(), &ledger).unwrap();
+        cort::handoff_store::list_with(temp.path(), None, true, &ledger).unwrap();
         let seed_base = temp.path().join("seedbase");
         Fixture {
             _temp: temp,

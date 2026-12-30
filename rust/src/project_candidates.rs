@@ -2,7 +2,7 @@
 //!
 //! When `hook-wake` or `cort wake` runs in a directory with no git origin and no
 //! `CORT_MEMORY_PROJECT`, there is no project to read — but the session may still be
-//! recognizably attached to one. This module gathers candidates from four sources,
+//! recognizably attached to one. This module gathers candidates from three sources,
 //! strongest first: it merges by project, marks each basis trusted or not, and
 //! reports `unique`, `ambiguous`, `conflict` or `untrusted`. Nothing here writes to
 //! the shared database. Since #30 exactly one trusted project with a local root
@@ -12,11 +12,9 @@
 //!
 //! Sources: (a) a local session→project registry this binary writes whenever a hook
 //! resolves a project for a payload session, validated against the root's current
-//! origin before it is trusted; (b) a shared-database read of the old `project_roles` rows
-//! for leases/events naming this session (nothing writes new ones);
-//! (c) claudecat's own `fleet-sessions.json` cache
+//! origin before it is trusted; (b) claudecat's own `fleet-sessions.json` cache
 //! (read-if-present only — absence is a silent no-op, and cort never reads
-//! claudecat's database); (d) this machine's local index registry, untrusted.
+//! claudecat's database); (c) this machine's local index registry, untrusted.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -27,13 +25,6 @@ use crate::memory_store::LedgerError;
 
 pub const REGISTRY_MAX_AGE_NS: i128 = 30 * 86_400_000_000_000;
 pub const CLAUDECAT_MAX_AGE_S: i64 = 7 * 86_400;
-
-const LOCAL_TRUSTED_SOURCES: [&str; 4] = [
-    "session_registry",
-    "claudecat_tmux",
-    "claudecat_session",
-    "claudecat_unique_host",
-];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Basis {
@@ -98,7 +89,6 @@ impl Candidate {
 fn basis_label(b: &Basis) -> String {
     let label = match b.source.as_str() {
         "session_registry" => "session registry (validated)",
-        "database_session" => "shared database: this session appears in the project's roles",
         "claudecat_tmux" => "claudecat session registration matched by tmux pane",
         "claudecat_session" => {
             "claudecat session registration (no window specified) matched by tmux session"
@@ -315,7 +305,7 @@ fn registry_raw(value: &Value, now_ns: i128) -> Option<Raw> {
     })
 }
 
-// ---- (d) claudecat's session cache ----------------------------------------------
+// ---- (b) claudecat's session cache ----------------------------------------------
 
 fn cell_text(row: &[Value], index: usize) -> Option<String> {
     match row.get(index) {
@@ -535,7 +525,7 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
     Vec::new()
 }
 
-// ---- (e) the local index registry -------------------------------------------------
+// ---- (c) the local index registry -------------------------------------------------
 
 fn index_raws(inputs: &Inputs) -> (Vec<Raw>, Vec<String>) {
     let mut raws = Vec::new();
@@ -567,14 +557,9 @@ pub struct Resolution {
     /// `unique|ambiguous|conflict|untrusted|none`.
     pub status: String,
     pub candidates: Vec<Candidate>,
-    /// `checked` when the shared database answered, `unchecked` when it could not
-    /// be read (or was not configured) and only local sources spoke.
-    pub database: String,
     /// Indexed roots whose own origin does not resolve: shown in the message, never
     /// promoted to candidates.
     pub indexed_roots: Vec<String>,
-    /// Project components in the database that did not decode and were isolated.
-    pub unreadable_components: usize,
 }
 
 /// The one project a `unique` resolution auto-reads (#30): its local root and
@@ -593,32 +578,9 @@ impl Resolution {
     }
 
     /// The candidate #30 auto-reads for a hand-run `cort wake`: the trusted
-    /// unique project, when it has a local root to read. A rootless unique
-    /// (only the database knows it) keeps the refusal — there is nothing local
-    /// to read a brief from.
+    /// unique project, when it has a local root to read.
     pub fn trusted_unique_project(&self) -> Option<ResolvedProject> {
         let candidate = self.trusted_unique()?;
-        Some(ResolvedProject {
-            root: candidate.root.clone()?,
-            basis: candidate.basis_text(),
-        })
-    }
-
-    /// The trusted-unique candidate when its trust comes from a local source
-    /// (registry or claudecat): the hook's auto-read gate,
-    /// which never does the shared-database full-table read.
-    pub fn local_trusted_unique(&self) -> Option<&Candidate> {
-        let candidate = self.trusted_unique()?;
-        candidate
-            .bases
-            .iter()
-            .any(|b| b.trusted && LOCAL_TRUSTED_SOURCES.contains(&b.source.as_str()))
-            .then_some(candidate)
-    }
-
-    /// [`Self::local_trusted_unique`] as the auto-read root and basis text.
-    pub fn local_trusted_unique_project(&self) -> Option<ResolvedProject> {
-        let candidate = self.local_trusted_unique()?;
         Some(ResolvedProject {
             root: candidate.root.clone()?,
             basis: candidate.basis_text(),
@@ -642,42 +604,20 @@ impl Resolution {
             "message": message,
             "cwd": cwd.to_string_lossy(),
             "status": self.status,
-            "database": self.database,
             "candidates": self.candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
             "suggested_commands": self.suggested_commands(),
             "indexed_roots": self.indexed_roots,
-            "unreadable_components": self.unreadable_components,
         })
     }
 }
 
-/// Resolve candidates for `session` at `cwd`. `db` carries the shared-database
-/// session matches when that read answered; `database` says whether it did.
-pub fn resolve(
-    session: &str,
-    inputs: &Inputs,
-    db: &[String],
-    database: &str,
-    unreadable_components: usize,
-) -> Resolution {
+/// Resolve candidates for `session` from this machine's own records; no network.
+pub fn resolve(session: &str, inputs: &Inputs) -> Resolution {
     let mut raws: Vec<Raw> = Vec::new();
     if let Some(raw) = registry_record(&inputs.data_dir, session)
         .and_then(|record| registry_raw(&record, inputs.now_ns))
     {
         raws.push(raw);
-    }
-    for m in db {
-        raws.push(Raw {
-            project_id: m.clone(),
-            root: None,
-            name: None,
-            basis: Basis {
-                source: "database_session".into(),
-                trusted: true,
-                age_s: None,
-                note: None,
-            },
-        });
     }
     let claudecat = claudecat_raws(inputs);
     raws.extend(claudecat);
@@ -735,9 +675,7 @@ pub fn resolve(
     Resolution {
         status: status.to_string(),
         candidates,
-        database: database.to_string(),
         indexed_roots,
-        unreadable_components,
     }
 }
 
@@ -745,31 +683,8 @@ pub fn resolve(
 /// `project_unresolved` refusal carrying the candidates when there are any, else
 /// today's message with the indexed roots appended. Read-only: this never writes
 /// to the ledger and never suggests a claim.
-/// Resolve with the shared-database session matches when `ledger` answered:
-/// the one read every bare-directory surface shares (#28 candidates, #30's
-/// auto-read gate, the refusal below).
-pub fn resolve_with_ledger(
-    session: &str,
-    inputs: &Inputs,
-    ledger: Option<&crate::memory_store::Ledger>,
-) -> Resolution {
-    let (db, database, unreadable) = match ledger {
-        Some(ledger) => match crate::role_store::session_matches(ledger, session) {
-            Ok((matches, unreadable)) => (matches, "checked", unreadable),
-            Err(_) => (Vec::new(), "unchecked", 0),
-        },
-        None => (Vec::new(), "unchecked", 0),
-    };
-    resolve(session, inputs, &db, database, unreadable)
-}
-
-pub fn unresolved_error(
-    session: &str,
-    cwd: &Path,
-    inputs: &Inputs,
-    ledger: Option<&crate::memory_store::Ledger>,
-) -> LedgerError {
-    let resolution = resolve_with_ledger(session, inputs, ledger);
+pub fn unresolved_error(session: &str, cwd: &Path, inputs: &Inputs) -> LedgerError {
+    let resolution = resolve(session, inputs);
     if resolution.candidates.is_empty() {
         let mut message = "project needs an origin remote or CORT_MEMORY_PROJECT".to_string();
         if !resolution.indexed_roots.is_empty() {
@@ -786,25 +701,13 @@ pub fn unresolved_error(
                 .trusted_unique()
                 .expect("unique has a trusted candidate");
             let shown = c.root.as_deref().unwrap_or(c.project_id.as_str());
-            let commands = resolution.suggested_commands();
-            if commands.is_empty() {
-                format!(
-                    "no project at {}; candidate {} ({}) — no local checkout of it on \
-                     this machine, so no --root suggestion; start cort in that \
-                     project's checkout",
-                    cwd.display(),
-                    shown,
-                    c.basis_text()
-                )
-            } else {
-                format!(
-                    "no project at {}; candidate {} ({}) — run: {}",
-                    cwd.display(),
-                    shown,
-                    c.basis_text(),
-                    commands.join("; ")
-                )
-            }
+            format!(
+                "no project at {}; candidate {} ({}) — run: {}",
+                cwd.display(),
+                shown,
+                c.basis_text(),
+                resolution.suggested_commands().join("; ")
+            )
         }
         other => format!(
             "no project at {} and session {} does not resolve to one project ({}; {} candidate(s))",
@@ -821,12 +724,12 @@ pub fn unresolved_error(
     }
 }
 
-/// Local-only resolution for `hook-wake`'s no-project arm: no database read, no
-/// index registry — registry and claudecat only.
+/// Resolution for `hook-wake`'s no-project arm: no index registry — session registry and
+/// claudecat only.
 pub fn resolve_local_hook(session: &str, inputs: &Inputs) -> Resolution {
     let mut local = inputs.clone();
     local.indexed = Vec::new();
-    resolve(session, &local, &[], "unchecked", 0)
+    resolve(session, &local)
 }
 
 /// The project a session's end or compaction writes to (a note of another project goes there on its

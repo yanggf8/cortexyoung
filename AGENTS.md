@@ -293,11 +293,10 @@ transcript file.
 **Three wake events (`docs/superpowers/specs/2026-12-09-cort-wake-design.md` §8).** `HookEvent::Wake`
 (`SessionStart`, `hook-wake`, 15 s) is a second entry beside recall, never merged into it; it prints a brief of at most 60 lines and 6000 bytes under its
 own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row, killing any active
-probe group before exit). Roles are read-only since
-2026-12-29 (board #11407): `cort role who|show` read the old `project_roles` rows, every other role verb
-and `cort wake --role/--claim` answer `role_disabled` and write nothing, and no hook, brief or handoff
-needs a role (only a hand-run `cort wake` at a bare directory still searches the old rows, #28); the
-brief counts a startup check filed for a role and does not run it; `project_roles` stays provisioned and is never deleted. A dispatched run (an
+probe group before exit). `cort role` was removed on
+2026-12-30 (#50; its writes had been off since 2026-12-29, board #11407), and no hook, brief or handoff
+needs a role; the brief counts a startup check filed for a role and does not run it. `project_roles`
+stays provisioned and is never deleted, and only `cort memory alias` still reads its old rows. A dispatched run (an
 `sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`, set it in dispatch wrappers) has, since #41, two end hooks
 that write no handoff row and only maintain the seed file. First-prompt rule (#26):
 on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the
@@ -462,8 +461,7 @@ in the shared database; display-only until `Sleep` hands it over; details in `do
 A session started in a bare directory (no origin, no `CORT_MEMORY_PROJECT`) resolves no project
 (#28): `hook-wake`/`hook-recall` record each payload session's resolved project in a local
 `session-projects/` registry, and at a bare directory `cort wake` lists candidate projects from
-that registry (validated against the root's current origin, ≤30d), the shared database's old role
-rows naming the session, claudecat's `fleet-sessions.json`
+that registry (validated against the root's current origin, ≤30d), claudecat's `fleet-sessions.json`
 cache read-if-present (tmux-pane match or sole project for the host), and the local index
 registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis. Since #30 (issue: a tmux session launched from $HOME registered with a
 literal `~/` dir and a NULL window), claudecat dirs expand a leading `~/` (or bare `~`)

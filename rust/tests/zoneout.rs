@@ -89,7 +89,7 @@ impl Bin {
     }
 
     /// A ledger over the same file the binary reaches through the sqlite seam, with the
-    /// tables provisioned once (the read `who_with` runs creates them).
+    /// tables provisioned once (any read creates them).
     fn ledger(&self) -> Ledger {
         let ledger = Ledger::with_transport(
             "https://example.test",
@@ -97,7 +97,7 @@ impl Bin {
             Box::new(SqliteTransport::open(&self.db_path).unwrap()),
         )
         .unwrap();
-        cort::role_store::who_with(&self.root, &ledger).unwrap();
+        cort::handoff_store::list_with(&self.root, None, true, &ledger).unwrap();
         ledger
     }
 

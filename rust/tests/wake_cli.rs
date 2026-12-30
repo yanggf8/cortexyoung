@@ -181,15 +181,14 @@ fn bare_wake_validates_args_before_config_and_records_safe_usage_row() {
         "--source",
         "compact",
     ]);
-    // A role is refused as switched off, before config, and never recorded.
+    // The brief takes no role: an unknown argument, refused before config and never recorded.
     for args in [
         &["wake", "--role", "secret-role"][..],
         &["wake", "--role", "secret-role", "--claim"],
     ] {
         let (output, value) = f.run(args);
         assert!(!output.status.success());
-        let message = value["detail"]["message"].as_str().unwrap();
-        assert!(message.starts_with("role_disabled"), "{value}");
+        assert_eq!(value["error"], "invalid_argument", "{value}");
     }
     let db = String::from_utf8_lossy(&fs::read(f.cache.join("usage.db")).unwrap()).into_owned();
     assert!(db.contains("\"verb\":\"brief\""), "{db}");
@@ -311,4 +310,59 @@ fn usage_row_names_the_verb_and_never_the_probe_text() {
     ] {
         assert!(!db.contains(word), "{word} leaked into usage.db");
     }
+}
+
+#[test]
+fn wake_help_offers_no_role_option() {
+    let f = Fixture::new();
+    let (output, value) = f.run(&["wake", "--help"]);
+    assert!(output.status.success());
+    assert!(!value["note"].as_str().unwrap().contains("--claim"));
+    let (_, value) = f.run(&["--help"]);
+    for command in ["wake", "snap", "sleep"] {
+        let line = value["commands"][command].as_str().unwrap();
+        assert!(!line.contains("--role"), "{line}");
+        assert!(!line.contains("--claim"), "{line}");
+    }
+}
+
+/// The PreToolUse hook spawns this to refresh the local AFK snapshot, so no path of it may
+/// print or fail.
+#[test]
+fn background_afk_status_prints_nothing_and_exits_zero_on_every_path() {
+    let f = Fixture::new();
+    for args in [
+        vec!["afk", "status", "--background"],
+        vec!["afk", "status", "--background", "--no-such-flag"],
+        vec!["afk", "status", "--background", "-f", "xml"],
+        vec!["afk", "status", "--background", "--help"],
+    ] {
+        let (output, _) = f.run(&args);
+        assert!(output.status.success(), "{args:?}: {}", output.status);
+        assert!(output.stdout.is_empty(), "{args:?}: stdout not empty");
+        assert!(output.stderr.is_empty(), "{args:?}: stderr not empty");
+    }
+    let (output, value) = f.run(&["afk", "status"]);
+    assert!(!output.status.success());
+    assert_eq!(value["error"], "memory_error", "{value}");
+    // The bare flag only: a value is an ordinary argument error.
+    let (output, value) = f.run(&["afk", "status", "--background=false"]);
+    assert!(!output.status.success());
+    assert_eq!(value["error"], "invalid_argument", "{value}");
+}
+
+/// `cort role` was removed: it fails like any word cort does not know, and no usage lists it.
+#[test]
+fn role_is_an_unknown_command() {
+    let f = Fixture::new();
+    for args in [&["role"][..], &["role", "who"], &["role", "claim", "dev"]] {
+        let (output, value) = f.run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(value["error"], "unknown_command", "{args:?}: {value}");
+        assert_eq!(value["detail"]["command"], "role");
+        let known = value["detail"]["known"].as_array().unwrap();
+        assert!(!known.contains(&json!("role")), "{value}");
+    }
+    let (_, value) = f.run(&["--help"]);
+    assert!(value["commands"].get("role").is_none(), "{value}");
 }

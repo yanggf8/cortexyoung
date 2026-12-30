@@ -4,7 +4,6 @@
 
 use cort::memory_store::{self, Ledger};
 use cort::remote::{SqliteTransport, Transport};
-use cort::role_store;
 use cort::wake::{self, Source, WakeResult};
 use serde_json::{json, Value};
 use std::fs;
@@ -76,7 +75,7 @@ impl Fixture {
         )
         .unwrap();
         // Provisions the tables once.
-        role_store::who_with(temp.path(), &ledger).unwrap();
+        cort::handoff_store::list_with(temp.path(), None, true, &ledger).unwrap();
         let host = cort::measure::host_name();
         Fixture {
             _temp: temp,
@@ -540,7 +539,7 @@ fn seam_db_for(bin: &Bin) -> PathBuf {
             Box::new(SqliteTransport::open(&db_path).unwrap()),
         )
         .unwrap();
-        role_store::who_with(&bin.root, &ledger).unwrap();
+        cort::handoff_store::list_with(&bin.root, None, true, &ledger).unwrap();
     }
     db_path
 }
@@ -680,8 +679,8 @@ fn a_bare_directory_hook_conflict_stays_silent_and_writes_nothing() {
             Box::new(SqliteTransport::open(&db_path).unwrap()),
         )
         .unwrap();
-        role_store::who_with(&bin.root, &ledger).unwrap();
-        role_store::who_with(&repo_b, &ledger).unwrap();
+        cort::handoff_store::list_with(&bin.root, None, true, &ledger).unwrap();
+        cort::handoff_store::list_with(&repo_b, None, true, &ledger).unwrap();
     }
     let seam = ("CORT_TEST_WAKE_SQLITE_DB", db_path.to_str().unwrap());
     bin.configure("https://example.test");
@@ -1925,7 +1924,7 @@ fn hook_wake_binary_with_item_text_never_leaks_into_usage_row() {
     }
     let ledger =
         Ledger::with_transport("https://example.test", "test", Box::new(Owned(inner))).unwrap();
-    role_store::who_with(&bin.root, &ledger).unwrap();
+    cort::handoff_store::list_with(&bin.root, None, true, &ledger).unwrap();
     let secret_role = "secret-role-bin";
     let secret_session = "secret-session-bin";
     let secret_item = "SECRET ITEM TEXT BIN";
@@ -2030,7 +2029,7 @@ fn probe_budget_recomputes_in_hook_wake_binary_under_slow_network() {
     }
     let ledger =
         Ledger::with_transport("https://example.test", "test", Box::new(Owned(inner))).unwrap();
-    role_store::who_with(&bin.root, &ledger).unwrap();
+    cort::handoff_store::list_with(&bin.root, None, true, &ledger).unwrap();
     let sentinel = bin.root.join("bin-slow-net.sentinel");
     let slow_probe = format!("touch '{}' && sleep 5", sentinel.display());
     cort::wake_check_store::add_with(
@@ -2111,7 +2110,8 @@ fn docs_and_skill_reflect_wake_and_handoff_rules() {
     assert!(skill_doc.contains("cort wake [--session <id>]"));
     assert!(skill_doc.contains("already-loaded background data"));
     assert!(skill_doc.contains("loading could not be confirmed"));
-    assert!(skill_doc.contains("`role_disabled`"));
+    assert!(!skill_doc.contains("cort role"));
+    assert!(skill_doc.contains("`cort memory status`"));
     assert!(skill_doc.contains("--session <id>"));
     assert!(!skill_doc.contains("--role <role>"));
     assert!(!skill_doc.contains("lease"));

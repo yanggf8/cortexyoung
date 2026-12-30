@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 // measurement that has a numerator -- and since the thin trigger landed the row says only that a
 // fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 31] = [
+const KNOWN_COMMANDS: [&str; 30] = [
     "index",
     "status",
     "projects",
@@ -44,7 +44,6 @@ const KNOWN_COMMANDS: [&str; 31] = [
     "question",
     "remind",
     "afk",
-    "role",
     "snap",
     "zoneout",
     "zonein",
@@ -79,7 +78,6 @@ fn usage_value() -> Value {
             "usage": "cort usage [days] [-f json|lean]",
             "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|parent|tag|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
-            "role": "cort role <who|show> [options]  (read-only: the old role records per repo in the memory database; the write verbs are switched off and answer role_disabled)",
             "snap": "cort snap [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event)",
             "zonein": "cort zonein [--session S] [--root P] [-f json|lean]  (prints this session's note and open background work after a compact, with their liveness and any pending board messages; --session defaults to CORT_SESSION; read-only)",
@@ -154,15 +152,6 @@ fn afk_usage_value() -> Value {
         AfkArgs::command(),
         "cort afk",
         "`present` only means nobody recorded AFK: the supervisor may have forgotten `cort afk on`, and no agent infers it. AFK is one fleet-wide record in the shared memory database, not per project. `on` and `off` need --quote with the supervisor's own words (at most 280 bytes, never blank, no control characters, refused when it looks like a secret); --note on `on` takes the same text rules; --until takes the cort remind time grammar (YYYY-MM-DD, YYYY-MM-DD±HH:MM, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM±HH:MM). status -f json answers {\"afk\":bool,\"since\":RFC3339|null,\"until\":RFC3339|null,\"note\":string|null,\"maybe_back_at\":RFC3339|null,\"overdue\":bool}. While AFK, an ordinary prompt only earns a `maybe_back`, but a prompt that is exactly `.` after trimming whitespace is the supervisor's explicit return: hook-remind spawns a detached `cort afk back-dot`, which records a guarded `back` (quote `.`, once per AFK period across machines, nothing when its period is over) and reads back afk=false before reporting success. Set CORT_AFK_DOT_RETURN=0 to opt out; a `.` then counts as an ordinary may-be-back prompt.",
-    )
-}
-
-/// `cort role --help`, rendered from `RoleArgs` as the remind usage is from `RemindArgs`.
-fn role_usage_value() -> Value {
-    verbs_usage_value(
-        RoleArgs::command(),
-        "cort role",
-        "Read-only: the role records written before the role verbs were switched off. Commands read the project at --root (default: the cwd). define, undefine, assign, unassign, claim, release and renew answer role_disabled and write nothing.",
     )
 }
 
@@ -306,7 +295,7 @@ fn before_separator(args: &[String]) -> impl Iterator<Item = &String> {
 
 /// `--help` and `-h` are flags and count wherever they appear before `--`. The bare word `help` is
 /// a command word, so it counts only where one can stand: first, or directly after `memory`,
-/// `question`, `remind`, `afk`, `role`, `handoff` or `wake`.
+/// `question`, `remind`, `afk`, `handoff` or `wake`.
 /// Anywhere else it is a value -- `cort memory recall help` searches the ledger for the topic "help".
 fn wants_help(args: &[String]) -> bool {
     let at = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
@@ -316,7 +305,6 @@ fn wants_help(args: &[String]) -> bool {
             || at(0, "question")
             || at(0, "remind")
             || at(0, "afk")
-            || at(0, "role")
             || at(0, "handoff")
             || at(0, "wake"))
             && at(1, "help"))
@@ -731,12 +719,6 @@ fn render_emit(emit: &Emit) -> String {
         .filter(|_| emit.format == Format::Lean)
     {
         cort::remind_store::render_lean(verb, &emit.payload)
-    } else if let Some(verb) = emit
-        .render_command
-        .and_then(|c| c.strip_prefix("role-"))
-        .filter(|_| emit.format == Format::Lean)
-    {
-        cort::role_store::render_lean(verb, &emit.payload)
     } else if let Some(verb) = emit
         .render_command
         .and_then(|c| c.strip_prefix("handoff-"))
@@ -1957,37 +1939,6 @@ enum NoteAction {
     disable_help_flag = true,
     disable_version_flag = true
 )]
-struct RoleArgs {
-    #[command(subcommand)]
-    action: RoleAction,
-}
-
-#[derive(Subcommand, Debug)]
-enum RoleAction {
-    /// The cast list, or one role's card.
-    Show {
-        role: Option<String>,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
-        format: Option<String>,
-    },
-    /// Every standing lease: role, session, host, model, harness, account, claimed, last seen,
-    /// expiry, live|stale, drift. `-f json` (the default) is the machine-readable contract.
-    Who {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
-        format: Option<String>,
-    },
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    no_binary_name = true,
-    disable_help_flag = true,
-    disable_version_flag = true
-)]
 struct SnapArgs {
     /// Ignored since roles were switched off: a handoff carries none.
     #[arg(long)]
@@ -2158,12 +2109,6 @@ struct WakeArgs {
     action: Option<WakeAction>,
     #[arg(long)]
     session: Option<String>,
-    /// Parsed only to answer `role_disabled`: a role can no longer be claimed.
-    #[arg(long, hide = true)]
-    role: Option<String>,
-    /// As `--role`.
-    #[arg(long, hide = true)]
-    claim: bool,
     #[arg(long, value_parser = ["startup", "resume", "clear", "compact"])]
     source: Option<String>,
     #[arg(long, default_value = ".")]
@@ -2428,7 +2373,6 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("question") => cmd_question(&args[1..], usage),
         Some("remind") => cmd_remind(&args[1..], usage),
         Some("afk") => cmd_afk(&args[1..], usage),
-        Some("role") => cmd_role(&args[1..], usage),
         Some("snap") => cmd_snap(&args[1..], usage),
         Some("zoneout") => cmd_zoneout(&args[1..], usage),
         Some("zonein") => cmd_zonein(&args[1..], usage),
@@ -5808,64 +5752,6 @@ fn cmd_remind(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
     })
 }
 
-/// The `cort role` verbs that used to write. They answer `role_disabled` whatever follows them.
-const ROLE_WRITE_VERBS: [&str; 7] = [
-    "define", "undefine", "assign", "unassign", "claim", "release", "renew",
-];
-
-fn role_disabled(what: &str) -> CortError {
-    CortError::new(
-        "role_disabled",
-        json!({"message": format!(
-            "role_disabled: {what} is switched off and wrote nothing; cort role who and cort role show still read the old records"
-        )}),
-    )
-}
-
-fn cmd_role(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    use cort::role_store;
-    if let Some(verb) = args
-        .first()
-        .and_then(|a| ROLE_WRITE_VERBS.into_iter().find(|verb| a == verb))
-    {
-        usage.args_summary = json!({"v": 1, "verb": verb}).to_string();
-        return Err(role_disabled(&format!("cort role {verb}")));
-    }
-    let a = RoleArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("role", args, &RoleArgs::command(), e))?;
-    let (verb, root, format) = match &a.action {
-        RoleAction::Show { root, format, .. } => ("show", root, format),
-        RoleAction::Who { root, format } => ("who", root, format),
-    };
-    usage.args_summary = json!({"v": 1, "verb": verb}).to_string();
-    usage.project_id = cort::memory_store::project(root).ok();
-    let format = resolve_fmt(format.as_deref())?;
-    let (render_command, payload) = match a.action {
-        RoleAction::Show {
-            role,
-            root,
-            format: _,
-        } => {
-            if let Some(name) = &role {
-                cort::role::check_role_name(name).map_err(memory_error)?;
-            }
-            (
-                "role-show",
-                role_store::show(&root, role.as_deref()).map_err(memory_read_error)?,
-            )
-        }
-        RoleAction::Who { root, format: _ } => (
-            "role-who",
-            role_store::who(&root).map_err(memory_read_error)?,
-        ),
-    };
-    Ok(Emit {
-        render_command: Some(render_command),
-        format,
-        payload,
-    })
-}
-
 /// `--item` plus one parallel list applied by index. A list given at all has exactly one entry
 /// per `--item` (like `--status`): an empty entry means that item gets nothing -- the way to
 /// skip an index without shifting the rest -- and a list not given gives every item nothing.
@@ -6208,10 +6094,6 @@ fn cmd_wake_with_ledger(
     use cort::wake_check_store;
     let a = WakeArgs::try_parse_from(args.iter())
         .map_err(|e| clap_fail("wake", args, &WakeArgs::command(), e))?;
-    if a.role.is_some() || a.claim {
-        usage.args_summary = json!({"v": 1, "verb": "brief"}).to_string();
-        return Err(role_disabled("cort wake --role/--claim"));
-    }
     // The row names the verb and the declared harness only: probe commands, expect
     // patterns, if-missing text and check names are the user's words and never enter
     // usage.db.
@@ -6807,7 +6689,7 @@ fn memory_read_error(error: cort::memory_store::LedgerError) -> CortError {
                 kind,
                 ErrorKind::Unreachable | ErrorKind::Timeout | ErrorKind::Blocked
             ) {
-                detail["hint"] = json!("Check harness network restrictions. Try one read-only cort role who probe with approved network access before diagnosing an outage. Verify uncertain writes before retrying.");
+                detail["hint"] = json!("Check harness network restrictions. Try one read-only cort memory status probe with approved network access before diagnosing an outage. Verify uncertain writes before retrying.");
             }
             CortError::new("memory_remote_unavailable", detail)
         }
@@ -7625,8 +7507,6 @@ fn main() {
             narrow_usage(remind_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "afk") {
             narrow_usage(afk_usage_value(), &args[1..])
-        } else if args.first().is_some_and(|a| a == "role") {
-            narrow_usage(role_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "handoff") {
             narrow_usage(handoff_usage_value(), &args[1..])
         } else if args.first().is_some_and(|a| a == "wake") {
@@ -7769,7 +7649,7 @@ mod tests {
             if matches!(kind, Unreachable | Timeout | Blocked) {
                 let hint = detail.as_object_mut().unwrap().remove("hint").unwrap();
                 let text = hint.as_str().unwrap();
-                assert!(text.contains("read-only cort role who"));
+                assert!(text.contains("read-only cort memory status"));
                 assert!(text.contains("approved network"));
                 assert!(!text.contains("://"));
             }

@@ -87,8 +87,8 @@ impl World {
             Box::new(Shared(inner.clone())),
         )
         .unwrap();
-        // Provisions the roles table once.
-        cort::role_store::who_with(&repo_a, &ledger).unwrap();
+        // Provisions the tables once.
+        cort::handoff_store::list_with(&repo_a, None, true, &ledger).unwrap();
         World {
             started_s: (now_ns() / 1_000_000_000) as i64,
             data: base.join("data"),
@@ -211,91 +211,42 @@ fn refused(error: LedgerError) -> (String, Value) {
     }
 }
 
+/// A role row an older cort wrote for this session no longer names a project.
 #[test]
-fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
-    // #30: a trusted unique with a local root auto-reads read-only instead of
-    // refusing; the candidate detail it used to carry is asserted through
-    // `resolve`/`unresolved_error` in the tests below.
+fn an_old_role_row_is_no_candidate_and_stays_untouched() {
     let w = World::new();
     w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
-    let before = w.role_rows();
 
-    let cli = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
-        .expect("a trusted unique auto-reads");
-    assert_eq!(
-        cli.json["resolved_project"]["root"],
-        w.repo_a.display().to_string()
-    );
-    assert!(
-        cli.json["resolved_project"]["basis"]
-            .as_str()
-            .unwrap()
-            .contains("shared database: this session appears"),
-        "{}",
-        cli.json["resolved_project"]
-    );
-    assert_eq!(cli.json["read_only"], true);
-    let text = cli.result.text.as_deref().unwrap();
-    assert!(
-        text.contains(&format!(
-            "project: {} (via shared database: this session appears",
-            w.repo_a.display()
-        )),
-        "{text}"
-    );
-    assert!(!text.contains("role:"), "{text}");
-    assert!(!text.contains("lease:"), "{text}");
-    assert_eq!(w.role_rows(), before, "auto-read wrote to the ledger");
-
-    // The resolution underneath still carries the candidate detail.
-    let resolution =
-        project_candidates::resolve_with_ledger("sess-1", &w.inputs(), Some(&w.ledger));
-    assert_eq!(resolution.status, "unique");
-    assert_eq!(resolution.database, "checked");
-    let a = resolution
-        .candidates
-        .iter()
-        .find(|c| c.project_id == w.project_a())
-        .expect("alpha is a candidate");
-    let db_basis = a
-        .bases
-        .iter()
-        .find(|b| b.source == "database_session")
-        .expect("the database basis stands");
-    assert!(db_basis.trusted);
-    assert_eq!(a.root.as_deref(), Some(w.repo_a.to_string_lossy().as_ref()));
+    let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
+        .err()
+        .unwrap();
+    let (code, detail) = refused(error);
+    assert_eq!(code, "project_unresolved");
+    assert_eq!(detail["status"], "untrusted", "{detail}");
+    assert_eq!(detail["suggested_commands"], json!([]));
+    assert_eq!(w.role_rows(), 1);
 }
 
 #[test]
 fn two_projects_naming_the_session_are_ambiguous() {
     let w = World::new();
-    w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
-    w.insert_claim(&w.project_b(), "sess-1", "nuc-host");
+    w.write_claudecat(
+        w.started_s,
+        vec![
+            w.fleet_row("s", "codex", &w.repo_a),
+            w.fleet_row("s", "codex", &w.repo_b),
+        ],
+    );
+    let mut inputs = w.inputs();
+    inputs.tmux_target = Some("s:codex".into());
 
-    let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
+    let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &inputs)
         .err()
         .unwrap();
     let (code, detail) = refused(error);
     assert_eq!(code, "project_unresolved");
     assert_eq!(detail["status"], "ambiguous");
     assert_eq!(detail["candidates"].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn a_registry_and_database_disagreement_is_a_conflict_and_writes_nothing() {
-    let w = World::new();
-    // The local registry says alpha (validated); the database says beta.
-    project_candidates::record_session_project(&w.data, "sess-1", &w.project_a(), &w.repo_a);
-    w.insert_claim(&w.project_b(), "sess-1", "nuc-host");
-    let before = w.role_rows();
-
-    let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
-        .err()
-        .unwrap();
-    let (code, detail) = refused(error);
-    assert_eq!(code, "project_unresolved");
-    assert_eq!(detail["status"], "conflict", "{detail}");
-    assert_eq!(w.role_rows(), before, "resolution wrote to the ledger");
 }
 
 #[test]
@@ -310,7 +261,7 @@ fn a_stale_or_moved_registry_record_is_never_trusted() {
     fs::write(&file, value.to_string()).unwrap();
 
     let mut inputs = w.inputs();
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution
         .candidates
         .iter()
@@ -338,7 +289,7 @@ fn a_stale_or_moved_registry_record_is_never_trusted() {
         .status
         .success());
     inputs.now_ns = now_ns();
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let moved = resolution
         .candidates
         .iter()
@@ -363,14 +314,12 @@ fn a_recorded_root_that_became_another_project_is_never_the_candidates_root() {
     fs::rename(&w.repo_b, &w.repo_a).unwrap();
     let mut inputs = w.inputs();
 
-    let resolution = project_candidates::resolve(
-        "sess-1",
-        &inputs,
-        std::slice::from_ref(&project_a),
-        "checked",
-        0,
-    );
-    let alpha = resolution.trusted_unique().expect("the database names it");
+    let resolution = project_candidates::resolve("sess-1", &inputs);
+    let alpha = resolution
+        .candidates
+        .iter()
+        .find(|c| c.project_id == project_a)
+        .expect("the record still lists alpha");
     assert_eq!(alpha.root, None);
     let note = alpha.bases[0].note.as_deref().unwrap();
     assert!(note.contains(w.repo_a.to_str().unwrap()), "{note}");
@@ -383,7 +332,7 @@ fn a_recorded_root_that_became_another_project_is_never_the_candidates_root() {
     );
     inputs.tmux_target = Some("s:codex".into());
     let resolution = project_candidates::resolve_local_hook("sess-1", &inputs);
-    let resolved = resolution.local_trusted_unique_project().unwrap();
+    let resolved = resolution.trusted_unique_project().unwrap();
     assert_eq!(resolved.root, moved.to_string_lossy());
     assert_eq!(
         memory_store::project_from_git_origin(Path::new(&resolved.root)).unwrap(),
@@ -397,7 +346,7 @@ fn claudecat_cache_absent_malformed_or_stale_is_invisible_not_an_error() {
     let inputs = w.inputs();
 
     // Absent (no file at all).
-    let r = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let r = project_candidates::resolve("sess-1", &inputs);
     assert!(r
         .candidates
         .iter()
@@ -406,7 +355,7 @@ fn claudecat_cache_absent_malformed_or_stale_is_invisible_not_an_error() {
     // Malformed.
     fs::create_dir_all(&w.claudecat).unwrap();
     fs::write(w.claudecat.join("fleet-sessions.json"), "not json").unwrap();
-    let r = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let r = project_candidates::resolve("sess-1", &inputs);
     assert!(r
         .candidates
         .iter()
@@ -415,7 +364,7 @@ fn claudecat_cache_absent_malformed_or_stale_is_invisible_not_an_error() {
     // Stale: fetched 8 days ago, past claudecat's own 7-day max age.
     let now_s = (now_ns() / 1_000_000_000) as i64;
     w.write_claudecat(now_s - 8 * 86_400, vec![w.fleet_row("s", "w", &w.repo_a)]);
-    let r = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let r = project_candidates::resolve("sess-1", &inputs);
     assert!(
         r.candidates
             .iter()
@@ -432,7 +381,7 @@ fn a_tmux_matched_claudecat_row_is_trusted() {
     w.write_claudecat(now_s, vec![w.fleet_row("bsrthink", "codex", &w.repo_a)]);
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("bsrthink:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
     assert!(
@@ -445,7 +394,7 @@ fn a_tmux_matched_claudecat_row_is_trusted() {
     // #30: the hook auto-reads this locally-trusted unique instead of the old
     // one candidate line naming `--root`.
     let resolved = resolution
-        .local_trusted_unique_project()
+        .trusted_unique_project()
         .expect("the hook auto-read project");
     assert_eq!(resolved.root, w.repo_a.display().to_string());
     assert!(
@@ -456,32 +405,13 @@ fn a_tmux_matched_claudecat_row_is_trusted() {
 }
 
 #[test]
-fn a_database_only_candidate_without_a_local_root_says_so_instead_of_an_empty_command() {
-    let w = World::new();
-    w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
-    let mut inputs = w.inputs();
-    inputs.indexed = vec![(w.repo_b.to_string_lossy().into_owned(), "beta".into())];
-
-    let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &inputs)
-        .err()
-        .unwrap();
-    let (code, detail) = refused(error);
-    assert_eq!(code, "project_unresolved");
-    assert_eq!(detail["status"], "unique");
-    assert_eq!(detail["suggested_commands"], json!([]));
-    let message = detail["message"].as_str().unwrap();
-    assert!(message.contains("no local checkout"), "{message}");
-    assert!(!message.trim_end().ends_with("run:"), "{message}");
-}
-
-#[test]
 fn a_single_registered_project_for_this_host_is_a_unique_host_candidate() {
     let w = World::new();
     let now_s = (now_ns() / 1_000_000_000) as i64;
     w.write_claudecat(now_s, vec![w.fleet_row("bsrthink", "codex", &w.repo_a)]);
 
     // No tmux pane: every fresh row for this host resolves to one project dir.
-    let resolution = project_candidates::resolve("sess-1", &w.inputs(), &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &w.inputs());
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
     assert!(a
@@ -497,7 +427,7 @@ fn a_single_registered_project_for_this_host_is_a_unique_host_candidate() {
             w.fleet_row("other", "codex", &w.repo_b),
         ],
     );
-    let resolution = project_candidates::resolve("sess-1", &w.inputs(), &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &w.inputs());
     assert!(
         resolution
             .candidates
@@ -509,14 +439,13 @@ fn a_single_registered_project_for_this_host_is_a_unique_host_candidate() {
 }
 
 #[test]
-fn an_unconfigured_database_leaves_local_candidates_marked_unchecked() {
+fn a_unique_candidate_names_its_read_only_command() {
     let w = World::new();
     project_candidates::record_session_project(&w.data, "sess-1", &w.project_a(), &w.repo_a);
 
-    let error = project_candidates::unresolved_error("sess-1", &w.bare, &w.inputs(), None);
+    let error = project_candidates::unresolved_error("sess-1", &w.bare, &w.inputs());
     let (code, detail) = refused(error);
     assert_eq!(code, "project_unresolved");
-    assert_eq!(detail["database"], "unchecked");
     assert_eq!(detail["status"], "unique");
     assert_eq!(
         detail["suggested_commands"],
@@ -550,7 +479,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
     let mut inputs = w.inputs();
     assert_eq!(inputs.home, w.base);
     inputs.tmux_target = Some("bsrthink:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
     assert_eq!(
@@ -571,7 +500,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
         w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some("codex"), "~")],
     );
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.root.as_deref(), Some(w.repo_a.to_string_lossy().as_ref()));
 
@@ -583,7 +512,7 @@ fn a_tilde_dir_in_the_claudecat_cache_resolves_against_home() {
         w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some("codex"), "~/alpha")],
     );
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     assert!(
         claudecat_bases(&resolution, &w.project_a()).is_empty(),
         "a ~/ row without a home must not resolve: {:?}",
@@ -600,7 +529,7 @@ fn a_null_window_row_matches_the_same_tmux_session_as_claudecat_session() {
     );
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("bsrthink:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     assert_eq!(resolution.status, "unique");
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
@@ -625,7 +554,7 @@ fn a_null_window_row_matches_the_same_tmux_session_as_claudecat_session() {
         w.started_s,
         vec![w.fleet_row_dir("bsrthink", Some(""), &w.repo_a.to_string_lossy())],
     );
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert!(a
         .bases
@@ -645,7 +574,7 @@ fn an_exact_window_match_wins_over_an_unspecified_row_for_the_same_session() {
     );
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("s:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let a = resolution.trusted_unique().expect("one trusted candidate");
     assert_eq!(a.project_id, w.project_a());
     assert!(a
@@ -665,7 +594,7 @@ fn a_named_window_is_never_a_wildcard_for_another_window() {
     w.write_claudecat(w.started_s, vec![w.fleet_row("s", "other", &w.repo_a)]);
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("s:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     assert!(
         claudecat_bases(&resolution, &w.project_a()).is_empty(),
         "a row for window `other` must not match pane window `codex`: {:?}",
@@ -686,7 +615,7 @@ fn two_unspecified_rows_for_one_session_naming_two_projects_trust_neither() {
     );
     let mut inputs = w.inputs();
     inputs.tmux_target = Some("s:codex".into());
-    let resolution = project_candidates::resolve("sess-1", &inputs, &[], "unchecked", 0);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     assert!(claudecat_bases(&resolution, &w.project_a()).is_empty());
     assert!(claudecat_bases(&resolution, &w.project_b()).is_empty());
     assert!(resolution.trusted_unique().is_none());
@@ -781,7 +710,7 @@ fn no_candidates_keeps_the_old_message_with_indexed_roots_appended() {
     let mut inputs = w.inputs();
     inputs.indexed = vec![(gone.to_string_lossy().into_owned(), "gone".into())];
 
-    let error = project_candidates::unresolved_error("sess-1", &w.bare, &inputs, None);
+    let error = project_candidates::unresolved_error("sess-1", &w.bare, &inputs);
     match error {
         LedgerError::Message(message) => {
             assert!(
