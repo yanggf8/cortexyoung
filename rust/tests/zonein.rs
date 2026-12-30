@@ -1220,10 +1220,15 @@ fn zonein_runs_no_probes() {
             probe: check_probe.clone(),
             expect: None,
             if_missing: Some("check missing".into()),
-            role: None,
+            seat: None,
             harness: None,
         },
         &ledger,
+        &cort::wake_check_store::Here {
+            host: "here",
+            // Not trusted here yet: the `hook-wake` below must not run it either.
+            trust_dir: &bin.root.join("far-trust"),
+        },
     )
     .unwrap();
     // s1 holds `dev` (claimed through the hook) and snapped a probe item, so the zonein
@@ -2830,10 +2835,14 @@ fn board_wait_stays_parallel_to_startup_checks() {
             probe: probe.clone(),
             expect: None,
             if_missing: None,
-            role: None,
+            seat: None,
             harness: None,
         },
         &ledger,
+        &cort::wake_check_store::Here {
+            host: "here",
+            trust_dir: &bin.data,
+        },
     )
     .unwrap();
     cort::probe::Trust::write(

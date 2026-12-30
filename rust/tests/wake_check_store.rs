@@ -4,7 +4,7 @@
 use cort::memory_store::{Ledger, LedgerError};
 use cort::probe::Trust;
 use cort::remote::{RemoteError, SqliteTransport, Transport};
-use cort::wake_check_store::{self, AddArgs};
+use cort::wake_check_store::{self, AddArgs, Here};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -179,12 +179,50 @@ impl Fixture {
             .unwrap_or(0)
     }
 
+    /// A check another machine filed: the row is there and this machine's trust file, which
+    /// the verbs under test read, is untouched.
     fn add(&self, args: AddArgs) -> Result<Value, LedgerError> {
-        wake_check_store::add_with(self.root(), args, &self.ledger)
+        let there = Here {
+            host: "far-host",
+            trust_dir: &self.root().join("far-trust"),
+        };
+        wake_check_store::add_with(self.root(), args, &self.ledger, &there)
+    }
+
+    /// `check add` typed on this machine. Writes the shared trust file: hold `TRUST`.
+    fn add_here(&self, args: AddArgs) -> Result<Value, LedgerError> {
+        wake_check_store::add_with(self.root(), args, &self.ledger, &here())
     }
 
     fn add_ok(&self, name: &str, probe: &str) -> Value {
         self.add(args(name, probe)).unwrap()
+    }
+
+    fn bind(&self, name: &str, seat: Option<&str>) -> Result<Value, LedgerError> {
+        let seat = seat.map(str::to_string);
+        wake_check_store::bind_with(self.root(), name, seat, None, &self.ledger, &here())
+    }
+
+    /// A row as an older cort wrote it for a role.
+    fn add_role_row(&self, name: &str, probe: &str, role: &str) {
+        self.list();
+        let project = cort::memory_store::project(self.root()).unwrap();
+        let body = json!({
+            "id": format!("old-{name}"), "kind": "add", "check": name, "probe": probe,
+            "expect": "up", "if_missing": "start it", "role": role, "recorded_at": "1",
+        });
+        self.query(&format!(
+            "INSERT INTO project_wake_checks VALUES ('{project}', 'old-{name}', '{body}')"
+        ))
+        .unwrap();
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.query("SELECT body FROM project_wake_checks ORDER BY rowid")
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(row[0]["value"].as_str().unwrap()).unwrap())
+            .collect()
     }
 
     fn remove(&self, name: &str) -> Result<Value, LedgerError> {
@@ -192,7 +230,7 @@ impl Fixture {
     }
 
     fn list(&self) -> Value {
-        wake_check_store::list_with(self.root(), None, &self.ledger).unwrap()
+        wake_check_store::list_with(self.root(), &self.ledger).unwrap()
     }
 
     fn trust_all(&self) -> Value {
@@ -210,8 +248,16 @@ fn args(name: &str, probe: &str) -> AddArgs {
         probe: probe.into(),
         expect: None,
         if_missing: None,
-        role: None,
+        seat: None,
         harness: None,
+    }
+}
+
+/// This machine for the verbs that write trust: the shared test directory, never the host's.
+fn here() -> Here<'static> {
+    Here {
+        host: "here-host",
+        trust_dir: memory_dir(),
     }
 }
 
@@ -240,7 +286,7 @@ fn add_then_list_shows_the_check() {
     let mut a = args("nuc-online", "ping -c1 nuc.local");
     a.expect = Some("bytes from".into());
     a.if_missing = Some("start the NUC".into());
-    a.role = Some("coordinator".into());
+    a.seat = Some("here-host/main".into());
     let out = f.add(a).unwrap();
     assert_eq!(out["outcome"], "added", "{out}");
     assert_eq!(out["check"]["name"], "nuc-online");
@@ -249,7 +295,8 @@ fn add_then_list_shows_the_check() {
     assert_eq!(c["probe"], "ping -c1 nuc.local");
     assert_eq!(c["expect"], "bytes from");
     assert_eq!(c["if_missing"], "start the NUC");
-    assert_eq!(c["role"], "coordinator");
+    assert_eq!(c["seat"], "here-host/main");
+    assert!(c.get("role").is_none(), "{c}");
     assert_eq!(c["trusted"], json!(false), "no trust file exists");
     assert_eq!(c["sha8"], Trust::sha8("ping -c1 nuc.local"));
     assert_eq!(f.rows(), 1);
@@ -261,6 +308,11 @@ fn add_then_list_shows_the_check() {
 fn refusals_fire_before_any_network_round_trip() {
     let f = Fixture::new();
     for (name, a) in [
+        ("seat", {
+            let mut a = args("ok-name", "true");
+            a.seat = Some("no-session".into());
+            a
+        }),
         ("name", args("Bad Name", "true")),
         ("expect", {
             let mut a = args("ok-name", "true");
@@ -306,29 +358,6 @@ fn remove_deletes_and_a_second_remove_refuses() {
     let err = message(f.remove("never-added").unwrap_err());
     assert!(err.starts_with("wake_check_not_found"), "{err}");
     assert_eq!(f.rows(), before);
-}
-
-#[test]
-fn list_filters_by_role() {
-    let f = Fixture::new();
-    let mut a = args("worker-check", "true");
-    a.role = Some("worker".into());
-    f.add(a).unwrap();
-    let mut a = args("coordinator-check", "true");
-    a.role = Some("coordinator".into());
-    f.add(a).unwrap();
-    f.add_ok("roleless-check", "true");
-    let listed = wake_check_store::list_with(f.root(), Some("coordinator"), &f.ledger).unwrap();
-    let names: Vec<&str> = listed["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["coordinator-check"], "{listed}");
-    // A role filter nothing carries answers empty, not an error.
-    let listed = wake_check_store::list_with(f.root(), Some("ghost"), &f.ledger).unwrap();
-    assert_eq!(listed["checks"].as_array().unwrap().len(), 0);
 }
 
 #[test]
@@ -556,22 +585,6 @@ fn run_checks_reports_missing_and_if_missing_text() {
 }
 
 #[test]
-fn run_checks_filters_by_role() {
-    let _guard = TRUST.lock().unwrap();
-    reset_trust();
-    let f = Fixture::new();
-    let mut a = args("worker-check", "echo worker");
-    a.role = Some("worker".into());
-    f.add(a).unwrap();
-    f.add_ok("coordinator-check", "echo coordinator");
-    f.trust_all();
-    let out = wake_check_store::run_checks_with(f.root(), Some("worker"), &f.ledger).unwrap();
-    let results = out["results"].as_array().unwrap();
-    assert_eq!(results.len(), 1, "{out}");
-    assert_eq!(results[0]["name"], "worker-check");
-}
-
-#[test]
 fn lost_response_reports_outcome_unknown() {
     let f = Fixture::new();
     f.list();
@@ -619,7 +632,7 @@ fn lean_renders_one_row_per_check_with_no_empty_field() {
     let f = Fixture::new();
     let mut a = args("nuc-online", "echo up");
     a.if_missing = Some("start the NUC".into());
-    a.role = Some("coordinator".into());
+    a.seat = Some("here-host/main".into());
     f.add(a).unwrap();
     f.trust_all();
     let out = f.add_ok("plain", "exit 1");
@@ -784,7 +797,7 @@ fn alias_add_counts_wake_checks_and_remove_refuses_to_split_a_check() {
     let added = alias_add_with(f.root(), AliasFrom::Project(old.into()), &f.ledger).unwrap();
     assert_eq!(added.outcome, "linked");
     assert_eq!(
-        wake_check_store::list_with(f.root(), None, &f.ledger).unwrap()["checks"]
+        wake_check_store::list_with(f.root(), &f.ledger).unwrap()["checks"]
             .as_array()
             .unwrap()
             .len(),
@@ -827,4 +840,180 @@ fn a_wake_check_write_that_never_left_is_not_recorded_with_no_read_back() {
     assert!(matches!(err, LedgerError::NotRecorded { .. }), "{err:?}");
     assert_eq!(f.control.lock().unwrap().posts, before + 2);
     assert_eq!(f.rows(), 0);
+}
+
+fn trusted_here(probe: &str) -> bool {
+    Trust::load(memory_dir()).unwrap().is_trusted(probe)
+}
+
+#[test]
+fn an_add_for_this_machine_trusts_its_probe_and_only_its_probe() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.add_ok("foreign", "echo foreign");
+    let mut bound = args("bound", "echo bound");
+    bound.seat = Some("here-host/main".into());
+    let out = f.add_here(bound).unwrap();
+    assert_eq!(out["trusted"]["probe"], "echo bound", "{out}");
+    assert_eq!(out["trusted"]["sha8"], Trust::sha8("echo bound"), "{out}");
+    assert_eq!(out["check"]["seat"], "here-host/main", "{out}");
+    let lean = wake_check_store::render_lean("check-add", &out);
+    assert_eq!(
+        lean,
+        format!(
+            "added bound\nfor\there-host/main\ntrusted\t{}\t\"echo bound\"\n",
+            Trust::sha8("echo bound")
+        )
+    );
+    let out = f.add_here(args("anywhere", "echo anywhere")).unwrap();
+    let lean = wake_check_store::render_lean("check-add", &out);
+    assert!(lean.contains("\nfor\tanywhere\n"), "{lean}");
+    assert!(trusted_here("echo bound") && trusted_here("echo anywhere"));
+    assert!(!trusted_here("echo foreign"));
+}
+
+#[test]
+fn an_add_for_another_hosts_seat_leaves_this_machines_trust_alone() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    let mut a = args("far-check", "echo far");
+    a.seat = Some("here-host2/main".into());
+    let out = f.add_here(a).unwrap();
+    assert_eq!(out["outcome"], "added", "{out}");
+    assert_eq!(out["check"]["trusted"], json!(false), "{out}");
+    assert!(out.get("trusted").is_none(), "{out}");
+    let next = out["next"].as_str().unwrap();
+    assert!(
+        next.contains("here-host2")
+            && next.contains(&format!("cort wake trust {}", Trust::sha8("echo far"))),
+        "{next}"
+    );
+    assert!(!Trust::path(memory_dir()).exists());
+    let lean = wake_check_store::render_lean("check-add", &out);
+    assert!(lean.contains("\nnext\t"), "{lean}");
+}
+
+/// The check is stored and the trust file is not touched: a named refusal, not a success.
+#[test]
+fn an_add_that_cannot_trust_says_what_was_done_and_what_was_not() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    std::fs::write(Trust::path(memory_dir()), "not json").unwrap();
+    let not_trusted = |err: LedgerError| match err {
+        LedgerError::Refused {
+            code,
+            message,
+            detail,
+        } => {
+            assert_eq!(code, "wake_check_not_trusted");
+            assert_eq!(detail["filed"], json!(true));
+            assert_eq!(detail["trusted"], json!(false));
+            assert!(
+                message.contains(&format!("cort wake trust {}", Trust::sha8("echo up"))),
+                "{message}"
+            );
+            message
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let message = not_trusted(f.add_here(args("nuc-online", "echo up")).unwrap_err());
+    assert!(message.contains("wake_trust_file_invalid"), "{message}");
+    assert_eq!(f.rows(), 1, "the check itself is stored");
+    assert_eq!(
+        std::fs::read_to_string(Trust::path(memory_dir())).unwrap(),
+        "not json"
+    );
+    reset_trust();
+    let lock = cort::upgrade::try_exclusive_lock(&memory_dir().join("wake-trust.lock")).unwrap();
+    let message = not_trusted(f.bind("nuc-online", None).unwrap_err());
+    drop(lock);
+    assert!(message.contains("wake_trust_lock_busy"), "{message}");
+    assert!(!Trust::path(memory_dir()).exists());
+}
+
+#[test]
+fn bind_refiles_an_old_role_check_for_a_seat_and_shows_the_probe_it_trusts() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.add_role_row("nuc-online", "echo up", "coordinator");
+    let listed = f.list();
+    assert_eq!(check_of(&listed, "nuc-online")["role"], "coordinator");
+    let lean = wake_check_store::render_lean("check-list", &listed);
+    assert!(lean.ends_with("\trole:coordinator\n"), "{lean}");
+    // Unbound, it does not run even where its probe is trusted.
+    f.trust_all();
+    let out = wake_check_store::run_checks_with(f.root(), Some("here-host/main"), &f.ledger);
+    let out = out.unwrap();
+    assert_eq!(out["results"], json!([]), "{out}");
+    assert_eq!(
+        out["not_run"],
+        json!([{"name": "nuc-online", "role": "coordinator"}])
+    );
+    let lean = wake_check_store::render_lean("run-checks", &out);
+    assert_eq!(lean, "not_run\tnuc-online\trole:coordinator\n");
+    reset_trust();
+
+    let out = f.bind("nuc-online", Some("here-host/main")).unwrap();
+    assert_eq!(out["outcome"], "bound", "{out}");
+    assert_eq!(out["trusted"]["probe"], "echo up", "{out}");
+    let lean = wake_check_store::render_lean("check-bind", &out);
+    assert!(
+        lean.starts_with("bound nuc-online\nfor\there-host/main\ntrusted\t"),
+        "{lean}"
+    );
+    assert!(lean.contains("\"echo up\""), "{lean}");
+    let bodies = f.bodies();
+    assert_eq!(bodies.len(), 2, "a new row, the old one untouched");
+    let row = &bodies[1];
+    assert_eq!(row["kind"], "add");
+    assert_eq!(row["probe"], "echo up");
+    assert_eq!(row["expect"], "up");
+    assert_eq!(row["if_missing"], "start it");
+    assert_eq!(row["seat"], "here-host/main");
+    assert!(row.get("role").is_none(), "{row}");
+
+    let out = wake_check_store::run_checks_with(f.root(), Some("here-host/main"), &f.ledger);
+    assert_eq!(out.unwrap()["ok"], 1);
+    // Another seat, or none, does not run it and says so.
+    for seat in [Some("here-host/other"), None] {
+        let out = wake_check_store::run_checks_with(f.root(), seat, &f.ledger).unwrap();
+        assert_eq!(out["results"], json!([]), "{out}");
+        assert_eq!(out["not_run"][0]["seat"], "here-host/main", "{out}");
+    }
+    // Anywhere drops the seat again.
+    let out = f.bind("nuc-online", None).unwrap();
+    assert!(out["check"].get("seat").is_none(), "{out}");
+    assert_eq!(f.run()["ok"], 1);
+}
+
+#[test]
+fn bind_refuses_an_unknown_check_and_a_bad_seat_and_writes_nothing() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.list();
+    let err = message(f.bind("ghost", None).unwrap_err());
+    assert!(err.starts_with("wake_check_not_found"), "{err}");
+    let posts = f.posts();
+    let err = message(f.bind("ghost", Some("nowhere")).unwrap_err());
+    assert!(err.starts_with("wake_check_seat_invalid"), "{err}");
+    assert_eq!(f.posts(), posts);
+    assert_eq!(f.rows(), 0);
+    assert!(!Trust::path(memory_dir()).exists());
+}
+
+#[test]
+fn a_bind_to_another_hosts_seat_does_not_trust_here() {
+    let _guard = TRUST.lock().unwrap();
+    reset_trust();
+    let f = Fixture::new();
+    f.add_role_row("nuc-online", "echo up", "coordinator");
+    let out = f.bind("nuc-online", Some("far-host/main")).unwrap();
+    assert!(out.get("trusted").is_none(), "{out}");
+    assert!(out["next"].as_str().unwrap().contains("far-host"), "{out}");
+    assert!(!Trust::path(memory_dir()).exists());
 }

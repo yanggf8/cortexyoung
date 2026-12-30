@@ -296,8 +296,12 @@ own 8 s network deadline and 9.5 s watchdog (no stdout, one `watchdog` usage row
 probe group before exit). Roles are read-only since
 2026-12-29 (board #11407): `cort role who|show` read the old `project_roles` rows, every other role verb
 and `cort wake --role/--claim` answer `role_disabled` and write nothing, and no hook, brief or handoff
-needs a role (only a hand-run `cort wake` at a bare directory still searches the old rows, #28); the
-brief counts a startup check filed for a role and does not run it; `project_roles` stays provisioned and is never deleted. A dispatched run (an
+needs a role (only a hand-run `cort wake` at a bare directory still searches the old rows, #28); a
+startup check is bound to a seat, `<host>/<tmux session>` (`cort wake check add`, this session's by default;
+`--anywhere` for every session of the project), and runs only in the brief of the session exactly there, never
+in a dispatched run, once its probe is trusted on that machine -- `add` and `bind` trust it where they are
+typed, a check from another machine still needs `cort wake trust` there; an old check filed for a role runs
+nowhere and the brief names it with its `cort wake check bind <name>`; `project_roles` stays provisioned and is never deleted. A dispatched run (an
 `sdk-*` entrypoint or `CORT_WAKE_CLAIM=0`, set it in dispatch wrappers) has, since #41, two end hooks
 that write no handoff row and only maintain the seed file. First-prompt rule (#26):
 on a vague wake-up (empty, a lone `.`, a greeting) open with one short status line from the

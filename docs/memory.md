@@ -1509,13 +1509,18 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
   Each listed adoptable item shows its id, text, `from <session8>/<host>`, `until`, and probe
   result (`probe ok`, `probe untrusted (<sha8>)`, or `probe <outcome> (stale)` for other
   non-ok outcomes), and `adopt: cort handoff adopt <id> --session <this session>`.
-- **Checks in the brief.** Every startup check filed without `--role` runs
-  through `probe::run_probes`, showing one line per trusted check (`ok|missing|timeout|skipped|error`,
-  plus `--if-missing` text for non-ok outcomes) and a count line for untrusted checks pointing to
-  `cort wake check list` and `cort wake trust`. Check probes run first and share one 5 s probe
-  budget with the handoff item probes (which use whatever budget remains). A check
-  filed for a role is never run there, since no session has one: one line counts them and names
-  `cort wake run-checks --role <role>`.
+- **Checks in the brief.** A startup check bound to a seat runs only in the session at exactly that
+  `<host>/<tmux session>`, on every source; elsewhere the brief says nothing about it. One filed
+  `--anywhere` (and any old row with neither seat nor role) runs in every session. They run through
+  `probe::run_probes`. What failed comes first, under `checks: <n> of <m> NOT ok`: one line per check
+  with its outcome (`missing|timeout|error`) and its `--if-missing` text, then `skipped`, untrusted and
+  `ok` ones. An untrusted check bound to this seat is named with its `cort wake trust <sha8>`;
+  untrusted `--anywhere` ones stay one count line. When the section does not fit whole, its one line
+  still names up to 5 failing checks. Check probes run first and share one 5 s probe budget with the
+  handoff item probes (which use whatever budget remains). An old check filed for a role never runs:
+  the brief names each with its `cort wake check bind <name>`. A dispatched run inherits its
+  dispatcher's tmux environment without being that session, so it runs only the `--anywhere` checks and
+  is shown neither the seat's nor the old role ones. `cort zonein` runs no checks.
 - **Budget.** Network deadline 8 s from process start, no retries; the related-memory search
   runs next (above) and the probes then share up to 5 s of what remains before the 9.5 s watchdog
   (keeping at least 700 ms to assemble and write; when nothing remains, probes are `skipped` and
@@ -1695,22 +1700,37 @@ aliases and written through the same checked-write path as reminders.
 
 ```sh
 cort wake check add nuc-online --probe 'ping -c1 nuc.local' [--expect 'bytes from'] \
-                               [--if-missing 'start the NUC'] [--role coordinator]
+                               [--if-missing 'start the NUC'] [--seat <host>/<tmux session> | --anywhere]
+cort wake check bind nuc-online [--seat <host>/<tmux session> | --anywhere]   # re-file, same texts
 cort wake check remove nuc-online
-cort wake check list                 # each check with its probe's sha8 and trusted|untrusted
-cort wake trust <probe-sha8|all-listed>   # local, per machine
-cort wake run-checks                 # run the trusted checks now and print the results
+cort wake check list                 # each check: seat, probe's sha8, trusted|untrusted here
+cort wake trust <probe-sha8|all-listed>   # local, per machine: a check another machine filed
+cort wake run-checks                 # run now what this session's brief runs, and print the results
 ```
 
+- **Seat.** A check belongs to a seat, `<host>/<tmux session>`, the same one snap, sleep and seed
+  events carry. `add` and `bind` use this session's own unless `--seat` names another or `--anywhere`
+  files it for every session of the project; outside tmux with neither they refuse
+  (`wake_check_no_seat`) and write nothing. The match is exact. The seat is an optional field of the
+  `add` row: an older cort ignores it and so runs a bound check in every session of a machine that
+  trusts the probe.
+- **Old role checks.** Roles are retired, and a check filed with `--role` runs nowhere. `bind <name>`
+  re-files it with the same probe, `--expect` and `--if-missing` for a seat and without the role; it
+  also moves any other check to another seat.
 - **Trust.** A probe is a shell command written into a **shared** database by any machine, so
-  running it is a decision each machine makes for itself: it runs only after `cort wake trust`
-  recorded the SHA-256 of the command's bytes in `wake-trust.json` under the memory data
-  directory. `list` shows each check's `sha8` and `trusted|untrusted` on this machine;
+  running it is a decision each machine makes for itself: it runs only when the SHA-256 of the
+  command's bytes is in `wake-trust.json` under the memory data directory. `add` and `bind` record it
+  on the machine they run on, and print the whole probe they trusted, when the check is for this host's
+  seat or `--anywhere`; for another host's seat they leave this machine's trust alone and name the
+  command to run there. When the check was stored but the trust could not be written (an invalid file, a
+  busy lock) they exit non-zero with `wake_check_not_trusted`: the check stands, and
+  `cort wake trust <sha8>` completes it. A check another machine filed still needs
+  `cort wake trust` here. `list` shows each check's `sha8` and `trusted|untrusted` on this machine;
   `cort wake trust all-listed` trusts whatever the shared database holds at that moment: review
   `cort wake check list` first. It re-reads the shared table, so a probe added after that list
   is trusted too; the `added` lines record what was newly trusted. Prefer a sha8 prefix for
   any probe that was not just listed. Trust covers
-  only the probe text, not `--expect`, `--if-missing`, or role, and is per machine, not per
+  only the probe text, not `--expect`, `--if-missing`, or seat, and is per machine, not per
   project. Trusting never revokes: entries are kept until the file is edited by hand. An invalid
   file is reported (`trust_file_invalid`); trust refuses to overwrite it. The lean trust output
   encodes the full probe as a JSON string so tabs and newlines remain distinguishable.
@@ -1726,10 +1746,9 @@ cort wake run-checks                 # run the trusted checks now and print the 
   and, when given, `--expect` matching stdout. Probes run sequentially in name order; a check
   past the total budget is `skipped`. cort never starts, restarts or kills anything but its
   own probes' process groups, and never interprets output beyond the match.
-- **Names and roles.** A check name is `[a-z0-9][a-z0-9-]{0,39}`; the latest add for a name
-  wins and a `remove` deletes it. `--role` is an optional filter (`check list --role R`,
-  `run-checks --role R`); the wake brief only counts a check that has one. The usage row records the verb
-  only — probe text never enters `usage.db`.
+- **Names.** A check name is `[a-z0-9][a-z0-9-]{0,39}`; the latest add (or bind) for a name
+  wins and a `remove` deletes it. `run-checks` lists the checks it left out (another seat's, an old
+  role's) under `not_run`. The usage row records the verb only — probe text never enters `usage.db`.
 - **Deploy.** On an older database that lacks `project_wake_checks`, a `cort wake check` or
   `cort wake trust` command creates it; `cort wake check list` once on any machine provisions
   the table for the fleet.

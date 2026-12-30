@@ -9,7 +9,7 @@ use crate::memory_store::{
 };
 use crate::probe::{ProbeOutcome, ProbeResult, ProbeSpec, Trust, TrustError};
 use crate::remote::{Cell, Stmt};
-use crate::wake_check::{self, Check, EventKind, Folded, WakeCheckEvent};
+use crate::wake_check::{self, Check, EventKind, Folded, Target, WakeCheckEvent};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -25,8 +25,16 @@ pub struct AddArgs {
     pub probe: String,
     pub expect: Option<String>,
     pub if_missing: Option<String>,
-    pub role: Option<String>,
+    /// `<host>/<tmux session>`; `None` files it for every session of the project.
+    pub seat: Option<String>,
     pub harness: Option<String>,
+}
+
+/// This machine, as the verbs that write trust need it: its name in a seat, and the directory
+/// holding `wake-trust.json`. Passed in, so no test reaches the host's own trust file.
+pub struct Here<'a> {
+    pub host: &'a str,
+    pub trust_dir: &'a Path,
 }
 
 pub(crate) fn read_stmt(project: &str) -> Stmt {
@@ -101,6 +109,7 @@ fn new_event(
         expect: None,
         if_missing: None,
         role: None,
+        seat: None,
         recorded_at: timestamp.to_string(),
         recorded_machine: Some(machine.to_string()),
         recorded_machine_source: Some(crate::usage::machine_id_source().to_string()),
@@ -161,6 +170,9 @@ fn check_json(c: &Check, trusted: bool) -> Value {
     if let Some(role) = &c.role {
         value["role"] = json!(role);
     }
+    if let Some(seat) = &c.seat {
+        value["seat"] = json!(seat);
+    }
     value
 }
 
@@ -180,11 +192,14 @@ fn not_recorded(error: LedgerError) -> LedgerError {
     crate::remind_store::not_recorded(error)
 }
 
-pub fn add(root: &Path, args: AddArgs) -> Result<Value, LedgerError> {
-    add_with(root, args, &Ledger::open()?)
-}
-
-pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, LedgerError> {
+/// File a check, and trust its probe here when it is for this machine: whoever typed the
+/// command made the local decision a probe needs.
+pub fn add_with(
+    root: &Path,
+    args: AddArgs,
+    ledger: &Ledger,
+    here: &Here,
+) -> Result<Value, LedgerError> {
     // Re-validated here (the CLI refuses before opening the ledger; direct callers get the
     // same refusal before any read).
     wake_check::validate_add(
@@ -192,10 +207,55 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
         &args.probe,
         args.expect.as_deref(),
         args.if_missing.as_deref(),
-        args.role.as_deref(),
+        args.seat.as_deref(),
     )?;
     let project = project(root)?;
     let (events, _) = load(ledger, &project).map_err(not_recorded)?;
+    file(ledger, &project, &events, args, here, "added")
+}
+
+/// Re-file an active check with the same probe, `--expect` and `--if-missing` for `seat`
+/// (`None`: anywhere). The new row carries no role, so this is also how an old role check runs
+/// again. The probe trusted here is the very text the reply prints.
+pub fn bind_with(
+    root: &Path,
+    name: &str,
+    seat: Option<String>,
+    harness: Option<String>,
+    ledger: &Ledger,
+    here: &Here,
+) -> Result<Value, LedgerError> {
+    wake_check::validate_target(name, seat.as_deref())?;
+    let project = project(root)?;
+    let (events, folded) = load(ledger, &project).map_err(not_recorded)?;
+    let check = find(&folded, name).ok_or_else(|| not_found(name))?;
+    let args = AddArgs {
+        name: check.name.clone(),
+        probe: check.probe.clone(),
+        expect: check.expect.clone(),
+        if_missing: check.if_missing.clone(),
+        seat,
+        harness,
+    };
+    file(ledger, &project, &events, args, here, "bound")
+}
+
+fn not_found(name: &str) -> LedgerError {
+    LedgerError::Message(format!(
+        "wake_check_not_found: {name} is not an active check"
+    ))
+}
+
+/// Write one add event, then trust its probe on this machine when the check is for this host's
+/// seat or for everywhere. A check for another host's seat leaves this machine's trust alone.
+fn file(
+    ledger: &Ledger,
+    project: &str,
+    events: &[WakeCheckEvent],
+    args: AddArgs,
+    here: &Here,
+    outcome: &'static str,
+) -> Result<Value, LedgerError> {
     let mut event = new_event(
         EventKind::Add,
         &format!("{}\0{}", args.name, args.probe),
@@ -203,17 +263,52 @@ pub fn add_with(root: &Path, args: AddArgs, ledger: &Ledger) -> Result<Value, Le
     )?;
     event.check = Some(args.name.clone());
     event.probe = Some(args.probe.clone());
-    event.expect = args.expect.clone();
-    event.if_missing = args.if_missing.clone();
-    event.role = args.role.clone();
-    write_event(ledger, &project, &event)?;
-    let (trust, _) = load_trust();
-    let folded = after_write(&events, event);
-    let check = find(&folded, &args.name);
-    Ok(json!({
-        "outcome": "added",
-        "check": check.map(|c| check_json(c, trust.is_trusted(&c.probe))),
-    }))
+    event.expect = args.expect;
+    event.if_missing = args.if_missing;
+    event.seat = args.seat.clone();
+    write_event(ledger, project, &event)?;
+    let sha8 = Trust::sha8(&args.probe);
+    let other_host = args
+        .seat
+        .as_deref()
+        .and_then(|seat| seat.split_once('/'))
+        .map(|(host, _)| host)
+        .filter(|host| *host != here.host);
+    if other_host.is_none() {
+        let hashes = BTreeSet::from([Trust::hash(&args.probe)]);
+        if let Err(error) = extend_trust(here.trust_dir, &hashes) {
+            let reason = match error {
+                LedgerError::Message(message) => message,
+                other => format!("{other:?}"),
+            };
+            return Err(LedgerError::Refused {
+                code: "wake_check_not_trusted",
+                message: format!(
+                    "{} is filed, but its probe is not trusted on this machine and will not run here: {reason}; nothing was rolled back; once that is settled, complete it with `cort wake trust {sha8}`",
+                    args.name
+                ),
+                detail: json!({
+                    "name": args.name, "filed": true, "trusted": false, "sha8": sha8,
+                }),
+            });
+        }
+    }
+    let trust = Trust::load(here.trust_dir).unwrap_or_else(|_| Trust::empty());
+    let folded = after_write(events, event);
+    let mut out = json!({
+        "outcome": outcome,
+        "check": find(&folded, &args.name).map(|c| check_json(c, trust.is_trusted(&c.probe))),
+    });
+    match other_host {
+        // What this machine was just allowed to run, whole, as `cort wake trust` prints it.
+        None => out["trusted"] = json!({"sha8": sha8, "probe": args.probe}),
+        Some(host) => {
+            out["next"] = json!(format!(
+                "its probe runs on {host} only after `cort wake trust {sha8}` there"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 pub fn remove(root: &Path, name: &str, harness: Option<String>) -> Result<Value, LedgerError> {
@@ -235,9 +330,7 @@ pub fn remove_with(
     let project = project(root)?;
     let (_, folded) = load(ledger, &project).map_err(not_recorded)?;
     if find(&folded, name).is_none() {
-        return Err(LedgerError::Message(format!(
-            "wake_check_not_found: {name} is not an active check"
-        )));
+        return Err(not_found(name));
     }
     let mut event = new_event(EventKind::Remove, name, harness)?;
     event.check = Some(name.to_string());
@@ -245,20 +338,19 @@ pub fn remove_with(
     Ok(json!({"outcome": "removed", "name": name}))
 }
 
-pub fn list(root: &Path, role: Option<&str>) -> Result<Value, LedgerError> {
-    list_with(root, role, &Ledger::open()?)
+pub fn list(root: &Path) -> Result<Value, LedgerError> {
+    list_with(root, &Ledger::open()?)
 }
 
-/// The active checks in name order, each with its probe's sha8 and `trusted` on this
-/// machine; `--role` keeps only the checks carrying that role.
-pub fn list_with(root: &Path, role: Option<&str>, ledger: &Ledger) -> Result<Value, LedgerError> {
+/// The active checks in name order, each with its seat (or its old role), its probe's sha8 and
+/// `trusted` on this machine.
+pub fn list_with(root: &Path, ledger: &Ledger) -> Result<Value, LedgerError> {
     let project = project(root)?;
     let (events, folded) = load(ledger, &project)?;
     let (trust, trust_file_invalid) = load_trust();
     let checks: Vec<Value> = folded
         .checks
         .iter()
-        .filter(|c| role.is_none_or(|r| c.role.as_deref() == Some(r)))
         .map(|c| check_json(c, trust.is_trusted(&c.probe)))
         .collect();
     let mut out = json!({
@@ -343,25 +435,12 @@ pub fn trust_with(
         }
     };
     let dir = crate::data_dir::data_dir();
-    let _lock = take_trust_lock(&dir)?;
-    // An invalid existing file is a refusal, not a silent replacement: its bytes survive
-    // for a human to repair, and nothing is written.
-    let existing = match Trust::load(&dir) {
-        Ok(trust) => trust.into_commands(),
-        Err(TrustError::Invalid(reason)) => {
-            return Err(LedgerError::Message(format!(
-                "wake_trust_file_invalid: {}: {reason}",
-                Trust::path(&dir).display()
-            )));
-        }
-    };
+    let (existing, count) = extend_trust(&dir, &added)?;
     // `added` is what this command newly trusts (name, sha8 and the full probe text),
     // in check-name order like the list; `already` is what the file held among the
     // listed hashes.
-    let mut commands = existing.clone();
     let mut added: Vec<Value> = added
-        .iter()
-        .filter(|hash| commands.insert(hash.to_string()))
+        .difference(&existing)
         .map(|hash| {
             let (name, probe) = by_hash.get(hash).copied().unwrap_or(("", ""));
             json!({
@@ -381,15 +460,35 @@ pub fn trust_with(
         .intersection(&listed)
         .map(|hash| hash.chars().take(8).collect::<String>())
         .collect();
-    let path = Trust::path(&dir);
-    Trust::write(&dir, &commands).map_err(LedgerError::Message)?;
     Ok(json!({
         "outcome": "trusted",
-        "count": commands.len(),
+        "count": count,
         "added": added,
         "already": already,
-        "path": path,
+        "path": Trust::path(&dir),
     }))
+}
+
+/// Add `hashes` to the trust file in `dir` under its lock: what the file held before, and how
+/// many it holds now. An invalid existing file is a refusal, not a silent replacement: its
+/// bytes survive for a human to repair, and nothing is written.
+fn extend_trust(
+    dir: &Path,
+    hashes: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, usize), LedgerError> {
+    let _lock = take_trust_lock(dir)?;
+    let existing = match Trust::load(dir) {
+        Ok(trust) => trust.into_commands(),
+        Err(TrustError::Invalid(reason)) => {
+            return Err(LedgerError::Message(format!(
+                "wake_trust_file_invalid: {}: {reason}",
+                Trust::path(dir).display()
+            )));
+        }
+    };
+    let commands: BTreeSet<String> = existing.union(hashes).cloned().collect();
+    Trust::write(dir, &commands).map_err(LedgerError::Message)?;
+    Ok((existing, commands.len()))
 }
 
 /// Hold an exclusive flock on `wake-trust.lock` beside the trust file, so two concurrent
@@ -422,8 +521,8 @@ fn take_trust_lock(dir: &Path) -> Result<std::fs::File, LedgerError> {
     ))
 }
 
-pub fn run_checks(root: &Path, role: Option<&str>) -> Result<Value, LedgerError> {
-    run_checks_with(root, role, &Ledger::open()?)
+pub fn run_checks(root: &Path, seat: Option<&str>) -> Result<Value, LedgerError> {
+    run_checks_with(root, seat, &Ledger::open()?)
 }
 
 /// Test seam: the shell the probes run through is injectable, so a spawn failure can be
@@ -431,26 +530,27 @@ pub fn run_checks(root: &Path, role: Option<&str>) -> Result<Value, LedgerError>
 #[doc(hidden)]
 pub fn run_checks_with_shell(
     root: &Path,
-    role: Option<&str>,
+    seat: Option<&str>,
     ledger: &Ledger,
     shell: &str,
 ) -> Result<Value, LedgerError> {
-    run_checks_in(root, role, ledger, shell)
+    run_checks_in(root, seat, ledger, shell)
 }
 
-/// Run the (role-filtered) checks now, trusted ones only, and report each outcome. For a
-/// human or an agent to test a probe; the same runner the wake brief will use.
+/// Run now what the wake brief of a session at `seat` runs, trusted probes only, and report
+/// each outcome with the same runner. The checks left out (another seat's, an old role's) are
+/// named under `not_run`.
 pub fn run_checks_with(
     root: &Path,
-    role: Option<&str>,
+    seat: Option<&str>,
     ledger: &Ledger,
 ) -> Result<Value, LedgerError> {
-    run_checks_in(root, role, ledger, "sh")
+    run_checks_in(root, seat, ledger, "sh")
 }
 
 fn run_checks_in(
     root: &Path,
-    role: Option<&str>,
+    seat: Option<&str>,
     ledger: &Ledger,
     shell: &str,
 ) -> Result<Value, LedgerError> {
@@ -460,7 +560,7 @@ fn run_checks_in(
     let specs: Vec<ProbeSpec> = folded
         .checks
         .iter()
-        .filter(|c| role.is_none_or(|r| c.role.as_deref() == Some(r)))
+        .filter(|c| c.applies_to(seat))
         .map(|c| ProbeSpec {
             name: c.name.clone(),
             cmd: c.probe.clone(),
@@ -493,10 +593,20 @@ fn run_checks_in(
             value
         })
         .collect();
+    let not_run: Vec<Value> = folded
+        .checks
+        .iter()
+        .filter(|c| !c.applies_to(seat))
+        .map(|c| match c.target() {
+            Target::RetiredRole(role) => json!({"name": c.name, "role": role}),
+            _ => json!({"name": c.name, "seat": c.seat}),
+        })
+        .collect();
     let mut out = json!({
         "outcome": "ran",
         "project_id": project,
         "results": rows,
+        "not_run": not_run,
         "ok": count(ProbeOutcome::Ok),
         "missing": count(ProbeOutcome::Missing),
         "timeout": count(ProbeOutcome::Timeout),
@@ -518,19 +628,45 @@ fn lean_field(s: &str) -> String {
     crate::remind_store::lean_field(s)
 }
 
-/// `-f lean` for `cort wake <verb>`: `check add` prints `added <name>`; `check remove`
-/// prints `removed <name>`; `check list` one TSV row per check
-/// (`<name> <sha8> <trusted|untrusted> <probe> <role|->`); `trust` prints `trusted <n>`;
-/// `run-checks` one TSV row per result (`<name> <outcome> <exit|-> <if_missing|->`).
+/// Which sessions a listed check is for, as one lean field: its seat, `anywhere`, or
+/// `role:<role>` for an old row that runs nowhere until bound.
+fn lean_target(c: &Value) -> String {
+    match (c["seat"].as_str(), c["role"].as_str()) {
+        (Some(seat), _) => lean_field(seat),
+        (None, Some(role)) => format!("role:{}", lean_field(role)),
+        (None, None) => "anywhere".to_string(),
+    }
+}
+
+/// `-f lean` for `cort wake <verb>`: `check list` prints one TSV row per check
+/// (`<name> <sha8> <trusted|untrusted> <probe> <seat|anywhere|role:R>`); `check add` prints
+/// `added <name>` and `check bind` `bound <name>`, then `for <seat|anywhere>`, then
+/// `trusted <sha8> <probe>` or, when another host still has to trust it, a `next` line;
+/// `check remove` prints `removed <name>`;
+/// `trust` prints `trusted <n>`; `run-checks` one TSV row per result
+/// (`<name> <outcome> <exit|-> <if_missing|->`) and one `not_run` row per check left out.
 /// No field is ever empty.
 pub fn render_lean(verb: &str, payload: &Value) -> String {
     let mut out = String::new();
     match verb {
-        "check-add" => {
+        "check-add" | "check-bind" => {
+            let check = &payload["check"];
             out.push_str(&format!(
-                "added {}\n",
-                lean_field(payload["check"]["name"].as_str().unwrap_or(""))
+                "{} {}\n",
+                lean_field(payload["outcome"].as_str().unwrap_or("")),
+                lean_field(check["name"].as_str().unwrap_or(""))
             ));
+            out.push_str(&format!("for\t{}\n", lean_target(check)));
+            if let Some(probe) = payload["trusted"]["probe"].as_str() {
+                out.push_str(&format!(
+                    "trusted\t{}\t{}\n",
+                    lean_field(payload["trusted"]["sha8"].as_str().unwrap_or("")),
+                    serde_json::to_string(probe).unwrap_or_default()
+                ));
+            }
+            if let Some(next) = payload["next"].as_str() {
+                out.push_str(&format!("next\t{}\n", lean_field(next)));
+            }
         }
         "check-remove" => {
             out.push_str(&format!(
@@ -557,7 +693,7 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                         "untrusted"
                     },
                     serde_json::to_string(c["probe"].as_str().unwrap_or("")).unwrap_or_default(),
-                    lean_field(c["role"].as_str().unwrap_or("")),
+                    lean_target(c),
                 ));
             }
         }
@@ -616,6 +752,17 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                         lean_field(reason)
                     ));
                 }
+            }
+            for c in payload["not_run"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                out.push_str(&format!(
+                    "not_run\t{}\t{}\n",
+                    lean_field(c["name"].as_str().unwrap_or("")),
+                    lean_target(c)
+                ));
             }
         }
         "brief" => {
