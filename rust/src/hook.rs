@@ -6,7 +6,8 @@
 //! its vocabulary stays in [`LEGACY_SUGGEST_OUTCOMES`] and [`SUGGEST_DECLINES`] so a census can
 //! still attribute the rows it left in `usage.db` to the rule that refused them.
 //!
-//! `PostToolUse` (`hook-refresh`) keeps its own vocabulary in [`REFRESH_OUTCOMES`].
+//! `PostToolUse` (`hook-refresh`) keeps its own vocabulary in [`REFRESH_OUTCOMES`] and, for rows
+//! older versions wrote, [`LEGACY_REFRESH_OUTCOMES`].
 
 /// The closed outcome vocabulary `hook-suggest` can record, one entry per writer path. It exists
 /// so a funnel over `usage.db` can be checked for closure without re-reading the dispatcher: a
@@ -67,21 +68,14 @@ pub const SUGGEST_DECLINES: [&str; 10] = [
     "context_lines_requested",
 ];
 
-/// The closed outcome vocabulary `hook-refresh` can record, one entry per writer path — the
-/// `PostToolUse` twin of [`SUGGEST_OUTCOMES`], with the same contract: a census of real rows that
-/// surfaces a value not listed here means a writer path grew without the vocabulary growing with
-/// it. Unlike the suggest funnel there is no decline layer: every refresh outcome is attributed
-/// directly, so the census buckets these verbatim. Each string's single home is `cmd_hook_refresh`
-/// (`main.rs`), in the order the function reaches them:
-/// - `upgrade_stood_down` — the protected-entry guard was held, before any pack read
-/// - `no_index` — the edited path (or the payload's `cwd`) resolves to no indexed project
-/// - `db_unavailable` — the resolved project's database would not answer
-/// - `no_ast_grep` — the pinned `ast-grep` binary could not be located
-/// - `refreshed` — `incremental_index` reindexed or removed at least one file
-/// - `already_current` — `incremental_index` ran and changed nothing
-/// - `rebuild_required` — the index demands a full rebuild under `RebuildPolicy::Forbid`
-/// - `busy_or_failed` — any other `incremental_index` failure (lock contention included)
-pub const REFRESH_OUTCOMES: [&str; 8] = [
+/// The closed outcome vocabulary `hook-refresh` can record since the local code index was removed
+/// (2026-12-30), with the same contract as [`SUGGEST_OUTCOMES`]: `fired` when a payload was read,
+/// `no_payload` when stdin was not JSON. Its single home is `cmd_hook_refresh` (`main.rs`).
+pub const REFRESH_OUTCOMES: [&str; 2] = ["no_payload", "fired"];
+
+/// The `hook-refresh` outcomes of the versions that repaired the local code index. They are not
+/// written any more, but `usage.db` keeps its rows for months, so the census still names them.
+pub const LEGACY_REFRESH_OUTCOMES: [&str; 8] = [
     "upgrade_stood_down",
     "no_index",
     "db_unavailable",

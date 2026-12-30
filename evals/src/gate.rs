@@ -121,7 +121,7 @@ pub fn run(args: &[String]) -> i32 {
         Ok(root) => root,
         Err(error) => return setup_failure(error),
     };
-    let nice = cort_evals::arms::resolve_binary("nice");
+    let nice = cort_evals::which::resolve_binary("nice");
     let mut completed: Vec<Value> = Vec::new();
     for step in &plan.steps {
         let mut command = match &nice {

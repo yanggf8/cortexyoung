@@ -73,30 +73,12 @@ impl From<io::Error> for SettingsError {
 /// The tool whose fires `hook-suggest` records.
 const MATCHER: &str = "Bash";
 
-/// The tools whose payload `hook-refresh` reacts to -- the ones that change the tree.
+/// The tools whose fires `hook-refresh` records: the ones that change files.
 ///
-/// A second event was added on 2026-09-03. The first one only ever *told* the agent the index was
-/// behind, and measured that advice is worth almost nothing: 19 `index` runs against 2,700+ hook
-/// fires in 90 days on this machine. Worse, the staleness it reports compares commits, so the whole
-/// window in which a file is edited and not yet committed -- most of the time anyone is working --
-/// looked fresh while the answers were already wrong.
-///
-/// `cort index --incremental` is cheap enough to run on every edit instead: measured 23-37ms when
-/// nothing changed, ~206ms after one edited file, and it tracks file *content*, so it closes that
-/// window rather than the commit-shaped half of it.
-///
-/// `Bash` is in the list, and it is the reason this constant is not just the edit tools. An agent
-/// does not only edit through the harness's edit tools: a `python3 - <<PY` heredoc, a `sed -i`, a
-/// `git checkout` all change the tree and none of them is an `Edit`. Measured on this repo on
-/// 2026-09-03 -- a session that wrote most of its changes through shell went 2 hours and 3 commits
-/// without firing this hook once, and the index sat at the head it held when the last `Write`
-/// happened. That is the same blind spot the repo already names for formatting ("editing through
-/// `sed`/`perl` formats nothing"), one organ over.
-///
-/// The cost of the wider net is bounded by the same measurement: a `Bash` call that changed nothing
-/// is the 23-37ms case, which is what almost all of them are. Being silent and exiting 0 whatever
-/// happens is what makes that trade payable -- an expensive or noisy hook on every shell command
-/// would not be.
+/// `hook-refresh` kicks the note upload and collection and classifies private-memory saves. Until
+/// 2026-12-30 it also repaired the local code index, which is why `Bash` is in the list: a heredoc
+/// or a `sed -i` changes files without an edit tool. The matcher is kept as it was: a private-memory
+/// save arrives through either, and a changed matcher makes Codex ask to trust the entry again.
 pub(crate) const EDIT_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit";
 
 /// Which hook an entry is, everywhere that has to tell them apart.
@@ -108,7 +90,8 @@ pub enum HookEvent {
     /// Before a matched tool call (`Bash`, plus Kimi's `Grep`): record the fire (thin trigger since
     /// 2026-10-25).
     Suggest,
-    /// After an edit: bring the index up to the tree.
+    /// After an edit: record the fire, classify a private-memory save, kick the note upload and
+    /// collection.
     Refresh,
     /// Recall reviewed project memory at session start or Kimi's first prompt.
     Recall,
@@ -202,7 +185,7 @@ impl HookEvent {
     /// Seconds the harness allows this hook before killing it: the one table all three dialects
     /// write and check, since what it must agree with is the hook and not the file format.
     ///
-    /// The others write a row, kick collection or repair an index; their limit is here so a
+    /// The others write a row, kick collection; their limit is here so a
     /// pathological case can never hold up a tool call. Recall waits for a shared database that
     /// cold-starts, so its limit has to hold `remote::RECALL_DEADLINE` (where the reading is) plus
     /// `RECALL_WATCHDOG_MARGIN` and `RECALL_WRITE_GRACE`; `recall_envelope_fits_its_hook_limit`

@@ -1,3 +1,5 @@
+mod support;
+
 use cort::collect::{
     batch_cursors, run_collect, CollectConfig, CollectRun, CollectState, ErrorKind, Failure,
     KickPaths,
@@ -6,12 +8,13 @@ use cort::measure_store::{
     CompactionRow, GateRow, MachineHost, MeasureStore, OpenError, SqliteStore,
 };
 use cort::telemetry::TelemetryEvent;
-use cort::usage::{insert_health_row_at, record_command_at, CommandRecord, HealthRow};
+use cort::usage::{record_command_at, CommandRecord, HealthRow};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use support::insert_health_row;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 const NOW: i64 = 1_800_000_000_000;
@@ -127,7 +130,7 @@ fn command(paths: &KickPaths) {
     );
 }
 fn health(paths: &KickPaths) {
-    insert_health_row_at(
+    insert_health_row(
         &paths.usage_db,
         &HealthRow {
             id: 0,

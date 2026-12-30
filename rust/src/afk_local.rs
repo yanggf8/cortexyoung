@@ -146,7 +146,7 @@ pub fn refresh_kick(session: &str) -> &'static str {
         || {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             command.args(["afk", "status", "--background"]);
-            crate::heal::spawn_detached(command)
+            crate::detach::spawn_detached(command)
         },
     )
 }
@@ -240,7 +240,7 @@ fn detached_afk_child(
         format!("--away-id={away_id}"),
         format!("--harness={harness}"),
     ]);
-    crate::heal::spawn_detached(command)
+    crate::detach::spawn_detached(command)
 }
 
 impl MaybeBackSpawner for DetachedMaybeBack {

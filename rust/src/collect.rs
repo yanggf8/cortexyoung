@@ -1,4 +1,4 @@
-//! Local collection state and the two event-driven due decisions.
+//! Local collection state and the event-driven due decision.
 
 use crate::data_dir::{data_dir, write_atomic};
 use crate::measure::{self, RecordInputs, RecordOutcome};
@@ -17,26 +17,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WATCHDOG_GRACE_MS: u64 = 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lane {
-    Batch,
-    Health,
-}
-
 pub trait Spawner {
-    fn spawn(&mut self, lane: Lane, harness: &str) -> std::io::Result<()>;
+    fn spawn(&mut self, harness: &str) -> std::io::Result<()>;
 }
 
 pub struct DetachedSpawner;
 
 pub const HARNESS_ENV: &str = "CORT_COLLECT_HARNESS";
 
-pub fn spawn_args(lane: Lane) -> [&'static str; 3] {
-    match lane {
-        Lane::Batch => ["measure", "collect", "--background"],
-        Lane::Health => ["measure", "health", "--background"],
-    }
-}
+pub const SPAWN_ARGS: [&str; 3] = ["measure", "collect", "--background"];
 
 /// Append one child-process result without depending on the detached stdout/stderr handles.
 ///
@@ -75,16 +64,16 @@ pub fn append_log(data_dir: &Path, file_name: &str, line: &str) -> Result<(), St
     }
 }
 
-pub fn detached_command(exe: &Path, lane: Lane, harness: &str) -> std::process::Command {
+pub fn detached_command(exe: &Path, harness: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(spawn_args(lane)).env(HARNESS_ENV, harness);
+    cmd.args(SPAWN_ARGS).env(HARNESS_ENV, harness);
     cmd
 }
 
 impl Spawner for DetachedSpawner {
-    fn spawn(&mut self, lane: Lane, harness: &str) -> std::io::Result<()> {
+    fn spawn(&mut self, harness: &str) -> std::io::Result<()> {
         let exe = std::env::current_exe()?;
-        crate::heal::spawn_detached(detached_command(&exe, lane, harness))
+        crate::detach::spawn_detached(detached_command(&exe, harness))
     }
 }
 
@@ -115,31 +104,26 @@ enum KickResult {
     SpawnFailed,
 }
 
-fn try_lane(
+fn try_spawn(
     paths: &KickPaths,
-    lane: Lane,
     harness: &str,
     now_ms: i64,
     interval_ms: i64,
     spawner: &mut dyn Spawner,
 ) -> KickResult {
-    let (name, run_lock) = match lane {
-        Lane::Batch => ("batch", "measure-collect.lock"),
-        Lane::Health => ("health", "measure-health.lock"),
-    };
     // The child owns the run lock. This probe must end before taking the kick lock.
-    match crate::upgrade::try_exclusive_lock(&paths.data_dir.join(run_lock)) {
+    match crate::upgrade::try_exclusive_lock(&paths.data_dir.join("measure-collect.lock")) {
         Ok(lock) => drop(lock),
         Err(crate::upgrade::LockError::AdmissionBusy) => return KickResult::Busy,
         Err(_) => return KickResult::StampFailed,
     }
-    let kick_lock = paths.data_dir.join(format!("measure-{name}.kick.lock"));
+    let kick_lock = paths.data_dir.join("measure-batch.kick.lock");
     let _guard = match crate::upgrade::try_exclusive_lock(&kick_lock) {
         Ok(lock) => lock,
         Err(crate::upgrade::LockError::AdmissionBusy) => return KickResult::Busy,
         Err(_) => return KickResult::StampFailed,
     };
-    let stamp = paths.data_dir.join(format!("measure-{name}.spawned"));
+    let stamp = paths.data_dir.join("measure-batch.spawned");
     let previous = fs::read_to_string(&stamp)
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok());
@@ -149,7 +133,7 @@ fn try_lane(
     if write_atomic(&stamp, &now_ms.to_string()).is_err() {
         return KickResult::StampFailed;
     }
-    match spawner.spawn(lane, harness) {
+    match spawner.spawn(harness) {
         Ok(()) => KickResult::Spawned,
         Err(_) => KickResult::SpawnFailed,
     }
@@ -174,40 +158,21 @@ pub fn kick_at(
         None => return "no_counters",
     };
     let batch = CollectState::load(&paths.data_dir.join("measure-collect-state.json"));
-    let health = HealthState::load(&paths.data_dir.join("measure-health-state.json"));
-    let batch_due = batch_due(&batch, &counters, harness, now_ms, cfg);
-    let health_due = health_due(&health, &counters, now_ms, cfg);
-    if !batch_due && !health_due {
+    if !batch_due(&batch, &counters, harness, now_ms, cfg) {
         return "not_due";
     }
-    let batch_result = batch_due.then(|| {
-        try_lane(
-            paths,
-            Lane::Batch,
-            harness,
-            now_ms,
-            min_interval_ms(&batch, harness, cfg),
-            spawner,
-        )
-    });
-    let health_result = health_due.then(|| {
-        try_lane(
-            paths,
-            Lane::Health,
-            harness,
-            now_ms,
-            cfg.health_interval_ms,
-            spawner,
-        )
-    });
-    match (batch_result, health_result) {
-        (Some(KickResult::Spawned), Some(KickResult::Spawned)) => "spawned_both",
-        (Some(KickResult::Spawned), _) => "spawned_batch",
-        (_, Some(KickResult::Spawned)) => "spawned_health",
-        (Some(KickResult::SpawnFailed), _) | (_, Some(KickResult::SpawnFailed)) => "spawn_failed",
-        (Some(KickResult::StampFailed), _) | (_, Some(KickResult::StampFailed)) => "stamp_failed",
-        (Some(KickResult::Busy), _) | (_, Some(KickResult::Busy)) => "busy",
-        _ => "throttled",
+    match try_spawn(
+        paths,
+        harness,
+        now_ms,
+        min_interval_ms(&batch, harness, cfg),
+        spawner,
+    ) {
+        KickResult::Spawned => "spawned_batch",
+        KickResult::SpawnFailed => "spawn_failed",
+        KickResult::StampFailed => "stamp_failed",
+        KickResult::Busy => "busy",
+        KickResult::Throttled => "throttled",
     }
 }
 
@@ -235,11 +200,9 @@ pub struct CollectConfig {
     pub max_interval_ms: i64,
     pub batch_rows: i64,
     pub idle_due_ms: i64,
-    pub health_interval_ms: i64,
     pub net_timeout_ms: u64,
     pub run_deadline_ms: u64,
     pub manual_wait_ms: u64,
-    pub root_timeout_ms: u64,
 }
 
 impl CollectConfig {
@@ -277,11 +240,9 @@ impl CollectConfig {
                 .and_then(|rows| i64::try_from(rows).ok())
                 .unwrap_or(2_000),
             idle_due_ms: secs_i64(&get, "CORT_COLLECT_IDLE_SECS", 900),
-            health_interval_ms: secs_i64(&get, "CORT_HEALTH_INTERVAL_SECS", 600),
             net_timeout_ms: secs_u64(&get, "CORT_COLLECT_NET_TIMEOUT_SECS", 120),
             run_deadline_ms: secs_u64(&get, "CORT_COLLECT_DEADLINE_SECS", 600),
             manual_wait_ms: secs_u64(&get, "CORT_COLLECT_MANUAL_WAIT_SECS", 60),
-            root_timeout_ms: secs_u64(&get, "CORT_HEALTH_ROOT_TIMEOUT_SECS", 30),
         }
     }
 }
@@ -308,45 +269,29 @@ pub struct CollectState {
     pub progress_path: Option<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
-pub struct HealthState {
-    pub instance_id: Option<String>,
-    pub health_cursor: i64,
-    pub last_run_ms: Option<i64>,
-    pub unmapped_count: u64,
-    pub unmapped_recent: Vec<String>,
-}
-
 pub fn collect_state_path() -> PathBuf {
     data_dir().join("measure-collect-state.json")
 }
 
-pub fn health_state_path() -> PathBuf {
-    data_dir().join("measure-health-state.json")
-}
-
-/// One state file as status reads it. The workers' `load` folds a broken file into the default
-/// (a fresh lane that simply runs again); status must not, or a corrupt file would print as a
+/// The state file as status reads it. The worker's `load` folds a broken file into the default
+/// (a fresh batch that simply runs again); status must not, or a corrupt file would print as a
 /// machine that never collected -- the whole history pending, never run, no failures -- and hide
 /// both the corruption and whatever failures it recorded.
-fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, &'static str> {
+fn read_state(path: &Path) -> Result<CollectState, &'static str> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|_| "state_unparseable"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CollectState::default()),
         Err(_) => Err("state_unreadable"),
     }
 }
 
-/// A read-only view of both lanes. Missing or unreadable usage data leaves pending unknown; a
-/// state file that cannot be read leaves its whole lane unknown and names why.
+/// A read-only view of the batch. Missing or unreadable usage data leaves pending unknown; a
+/// state file that cannot be read leaves the whole batch unknown and names why.
 pub fn collection_status(paths: &KickPaths) -> Value {
     let batch_path = paths.data_dir.join("measure-collect-state.json");
-    let health_path = paths.data_dir.join("measure-health-state.json");
-    let no_local_state = !batch_path.exists() && !health_path.exists();
+    let no_local_state = !batch_path.exists();
     let counters = crate::usage::kick_counters_within(&paths.usage_db, crate::usage::WORKER_BUSY);
-    let pending_error = counters.is_none().then_some("usage_db_unreadable");
-    let batch = match read_state::<CollectState>(&batch_path) {
+    let batch = match read_state(&batch_path) {
         Ok(mut batch) => {
             batch.progress_path = Some(paths.data_dir.join("measure-progress.json"));
             if batch.upload_pending {
@@ -354,39 +299,24 @@ pub fn collection_status(paths: &KickPaths) -> Value {
                     .pending_since_ms
                     .get_or_insert_with(crate::usage::now_ms);
             }
-            json!({
+            let mut value = json!({
                 "pending": counters.as_ref().map(|c| batch_pending(&batch, c)),
-                "pending_error": pending_error,
                 "last_run_ms": batch.last_run_ms,
                 "last_ok_ms": batch.last_ok_ms,
                 "upload_pending": batch.upload_pending,
                 "pending_since_ms": batch.pending_since_ms,
                 "upload_stalled_days": batch.stalled_days(crate::usage::now_ms()),
                 "failures": batch.failures,
-            })
-        }
-        Err(error) => json!({"pending": null, "state_error": error}),
-    };
-    let health = match read_state::<HealthState>(&health_path) {
-        Ok(health) => json!({
-            "pending": counters.as_ref().map(|c| health_pending(&health, c)),
-            "pending_error": pending_error,
-            "last_run_ms": health.last_run_ms,
-            "unmapped_count": health.unmapped_count,
-            "unmapped_recent": health.unmapped_recent,
-        }),
-        Err(error) => json!({"pending": null, "state_error": error}),
-    };
-    let mut value = json!({"no_local_state": no_local_state, "batch": batch, "health": health,
-        "pruned_unuploaded_rows": crate::usage::pruned_unuploaded_rows_at(&paths.usage_db).unwrap_or(0)});
-    for lane in ["batch", "health"] {
-        if value[lane]["pending_error"].is_null() {
-            if let Some(map) = value[lane].as_object_mut() {
-                map.remove("pending_error");
+            });
+            if counters.is_none() {
+                value["pending_error"] = json!("usage_db_unreadable");
             }
+            value
         }
-    }
-    value
+        Err(error) => json!({"pending": null, "state_error": error}),
+    };
+    json!({"no_local_state": no_local_state, "batch": batch,
+        "pruned_unuploaded_rows": crate::usage::pruned_unuploaded_rows_at(&paths.usage_db).unwrap_or(0)})
 }
 
 impl CollectState {
@@ -867,7 +797,7 @@ fn run_collect_inner(
                     .with_error(format!("measure_collect_lock_unavailable: {e:?}"))
             }
         };
-    // Checked, not held, as in the health pass. An admission lock file that cannot be opened is
+    // Checked, not held. An admission lock file that cannot be opened is
     // not an upgrade -- no upgrader could hold it either -- so it does not stop the run.
     if let Err(crate::upgrade::LockError::AdmissionBusy) =
         crate::upgrade::try_protected_entry(&paths.cache_dir)
@@ -1014,21 +944,6 @@ fn run_collect_inner(
     }
 }
 
-impl HealthState {
-    pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = serde_json::to_string(self).map_err(|error| error.to_string())?;
-        write_atomic(path, &text)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))
-    }
-}
-
 pub fn batch_cursors(state: &CollectState, counters: &KickCounters) -> (i64, i64) {
     if state.instance_id.as_deref() != Some(counters.instance_id.as_str()) {
         return (0, 0);
@@ -1063,26 +978,11 @@ pub fn batch_cursors(state: &CollectState, counters: &KickCounters) -> (i64, i64
     )
 }
 
-pub fn health_cursor(state: &HealthState, counters: &KickCounters) -> i64 {
-    // Also against every row, and the two maxima still answer different questions: the comparison
-    // here is the rewind test (a restored older `usage.db`), not a pending count. What the health
-    // worker stores is `touched_project_ids_at`'s maximum **non-`measure`** id -- the pass never
-    // reads `measure` rows, so its cursor names the last row it actually considered and never
-    // exceeds `max_command_id <= max_any_command_id`.
-    if state.instance_id.as_deref() != Some(counters.instance_id.as_str())
-        || state.health_cursor > counters.max_any_command_id
-    {
-        0
-    } else {
-        state.health_cursor
-    }
-}
-
-/// Time since `last_run_ms`, or `None` when the lane has never run. A `last_run_ms` in the future
+/// Time since `last_run_ms`, or `None` when the batch has never run. A `last_run_ms` in the future
 /// (the clock was set back, or a state file came from a clock that ran ahead) also reads as `None`:
-/// treating it as "just ran" would stall the lane for as long as the clock is behind. The
+/// treating it as "just ran" would stall the batch for as long as the clock is behind. The
 /// subtraction saturates: a hand-edited or restored state file can hold any i64, and a wrapped
-/// negative elapsed would keep the lane under its interval forever.
+/// negative elapsed would keep the batch under its interval forever.
 fn since_last_run(last_run_ms: Option<i64>, now_ms: i64) -> Option<i64> {
     last_run_ms
         .filter(|last| *last <= now_ms)
@@ -1120,30 +1020,13 @@ pub fn batch_pending(state: &CollectState, counters: &KickCounters) -> i64 {
     let (command_cursor, health_cursor) = batch_cursors(state, counters);
     // The clamp is not defensive: a cursor may legitimately sit past `max_command_id`, because the
     // rows it already copied include the `measure` rows that `max_command_id` excludes. Without the
-    // floor that negative would eat into `health_pending`.
+    // floor that negative would eat into the health rows still waiting.
     let command_pending = counters
         .max_command_id
         .saturating_sub(command_cursor)
         .max(0);
     let health_pending = counters.max_health_id.saturating_sub(health_cursor).max(0);
     command_pending.saturating_add(health_pending)
-}
-
-pub fn health_pending(state: &HealthState, counters: &KickCounters) -> i64 {
-    counters
-        .max_command_id
-        .saturating_sub(health_cursor(state, counters))
-        .max(0)
-}
-
-pub fn health_due(
-    state: &HealthState,
-    counters: &KickCounters,
-    now_ms: i64,
-    cfg: &CollectConfig,
-) -> bool {
-    let elapsed = since_last_run(state.last_run_ms, now_ms).unwrap_or(i64::MAX);
-    health_pending(state, counters) > 0 && elapsed >= cfg.health_interval_ms
 }
 
 #[cfg(test)]
@@ -1165,7 +1048,7 @@ mod watchdog_tests {
             &crate::usage::CommandRecord {
                 now_ms: 1_800_000_000_000,
                 project_id: None,
-                command: "impact".into(),
+                command: "memory".into(),
                 args_summary: "{}".into(),
                 status: "ok".into(),
                 error_code: None,

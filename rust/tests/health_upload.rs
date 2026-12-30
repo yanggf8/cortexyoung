@@ -1,12 +1,15 @@
+mod support;
+
 use cort::measure_progress::{self, Load};
 use cort::measure_store::{MeasureStore, SqliteStore};
 use cort::telemetry::{
     health_event_id, health_events, upload_events, upload_health_events, EventsReport,
     UploadInputs, SOURCE_HEALTH,
 };
-use cort::usage::{insert_health_row_at, record_command_at, CommandRecord, HealthRow};
+use cort::usage::{record_command_at, CommandRecord, HealthRow};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use support::insert_health_row;
 
 const DAY: i64 = 1_793_145_600_000;
 const MACHINE: &str = "health-machine";
@@ -40,7 +43,7 @@ fn db(dir: &tempfile::TempDir, name: &str) -> PathBuf {
 }
 
 fn put(path: &Path, ts: i64, status: &str) {
-    insert_health_row_at(path, &row(ts, status)).unwrap();
+    insert_health_row(path, &row(ts, status)).unwrap();
 }
 
 fn store(dir: &tempfile::TempDir) -> SqliteStore {
@@ -405,7 +408,7 @@ fn null_root_is_the_empty_string() {
         root: None,
         ..row(DAY, "unreadable")
     };
-    insert_health_row_at(&old, &rootless).unwrap();
+    insert_health_row(&old, &rootless).unwrap();
     let event = health_events(&old, 0, 1).unwrap().remove(0);
     let mut value: Value = serde_json::from_str(&event.payload).unwrap();
     assert_eq!(value["root"], Value::Null);
@@ -454,7 +457,7 @@ fn null_root_is_the_empty_string() {
         1,
     );
     // The same rootless state re-observed later that day in a replaced database is one event.
-    insert_health_row_at(
+    insert_health_row(
         &new,
         &HealthRow {
             root: None,

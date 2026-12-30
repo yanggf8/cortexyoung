@@ -60,7 +60,7 @@ impl NotesSpawner for DetachedNotesSpawner {
         command
             .args(["memory", "notes", "upload", "--background"])
             .env(TRIGGER_ENV, trigger);
-        crate::heal::spawn_detached(command)
+        crate::detach::spawn_detached(command)
     }
 }
 

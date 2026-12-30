@@ -1,26 +1,14 @@
 //! CLI dispatch with clap; `--help`/`-h`/`help` are side-effect free.
 
 use clap::{CommandFactory, Parser, Subcommand};
-use cort::ast_grep::{assert_ast_grep_version, resolve_ast_grep_bin};
-use cort::coverage;
-use cort::db::{
-    cache_dir, db_path_for, delete_project, ensure_schema, list_projects, open_db, project_id_for,
-    project_root_for_path, with_busy_retry, Db, ProjectEntry, SqliteErrorCode, WithBusyRetryError,
-};
+use cort::db::project_id_for;
 use cort::errors::CortError;
 use cort::gate::{self, GateConfig};
-use cort::impact::{impact_command, DEFAULT_DEPTH};
-use cort::incremental::{incremental_index, RebuildPolicy};
-use cort::indexer::{
-    canonicalize_root, full_index, git_head_of, status_of, CanonicalRoot, IndexError,
-};
 use cort::render::{parse_format, render, render_error, ErrorOutput, Format};
 use cort::settings;
 use cort::settings_kimi;
 use cort::settings_toml;
-use cort::staleness::compute_stale;
 use cort::usage::{self, CommandRecord};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,16 +17,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 // `hook-suggest` is here so its rows are recorded under their own name rather than `_unknown`:
-// whether the harness hook fires, and whether a fire is followed by an `impact` call, is the one
-// measurement that has a numerator -- and since the thin trigger landed the row says only that a
-// fire happened, so that pairing is now read from the rows rather than inferred from a verdict.
+// since the thin trigger landed the row says only that a fire happened.
 // It is not a verb anyone types.
-const KNOWN_COMMANDS: [&str; 30] = [
-    "index",
-    "status",
-    "projects",
-    "delete",
-    "impact",
+const KNOWN_COMMANDS: [&str; 24] = [
     "usage",
     "memory",
     "question",
@@ -62,7 +43,6 @@ const KNOWN_COMMANDS: [&str; 30] = [
     "hook-gate",
     "hook-install",
     "internal-shim",
-    "internal-ast-grep",
     "internal-manifest-keys",
 ];
 
@@ -70,11 +50,6 @@ fn usage_value() -> Value {
     json!({
         "usage": "cort <command> [options]",
         "commands": {
-            "index": "cort index [root] [--incremental]",
-            "status": "cort status [root]",
-            "projects": "cort projects [--verdict]",
-            "delete": "cort delete [root]",
-            "impact": "cort impact --symbol <name> [--depth <n>] [--coverage] [-f json|lean]",
             "usage": "cort usage [days] [-f json|lean]",
             "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|parent|tag|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
@@ -86,9 +61,9 @@ fn usage_value() -> Value {
             "wake": "cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check bind|check remove|check list|trust|run-checks> [options]  (prints the wake brief, read-only, and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|wake|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "afk": "cort afk <on|off|status> [options]  (whether the supervisor is away, one fleet-wide record in the memory database, not per project; cort afk --help lists each verb)",
-            "measure": "cort measure <configure|show|record|collect|health|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; health: observe recently used indexes and write local index_health_log, reading indexes only, with no network; --background appends the result to measure.log without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
+            "measure": "cort measure <configure|show|record|collect|status|cron|report> [options]  (uploads start at 2026-10-28 00:00 Taiwan time; collect: scan and upload the batch; --background appends at most one result to measure.log (none when skipped_busy) without stdout; status: read local collection state, -f json|lean; cron: manual install or removal of the legacy entry, no longer installed automatically; hook kick is the only automatic collection trigger; command_log and index_health_log keep uploaded rows 90 days and rows not yet uploaded 180 days, pruned when a new command is recorded; rows still not uploaded after 180 days are deleted and counted in measure status (pruned_unuploaded_rows) and measure.log)",
             "hook-suggest": "cort hook-suggest  (PreToolUse hook: records one fire row, kicks collection, and relays a configured gate's deny; not a verb to type)",
-            "hook-refresh": "cort hook-refresh  (PostToolUse hook: refreshes an existing index and records private-memory save classification; outputs {}; nudge removed 2026-12-07; not a verb to type)",
+            "hook-refresh": "cort hook-refresh  (PostToolUse hook: kicks the harness-note upload and collection and records private-memory save classification; outputs {}; not a verb to type)",
             "hook-recall": "cort hook-recall --harness <h>  (SessionStart hook: reads the shared memory database; not a verb to type)",
             "hook-remind": "cort hook-remind --harness <h>  (UserPromptSubmit hook: shows reminders from the local snapshot that entered their window since last shown, the stale-note nudge, and, while the supervisor is AFK, that they may be back; no network; not a verb to type)",
             "hook-wake": "cort hook-wake --harness <h>  (SessionStart hook: prints the bounded wake brief from the shared database; not a verb to type)",
@@ -98,11 +73,10 @@ fn usage_value() -> Value {
             "hook-gate": "cort hook-gate <set [--timeout-ms N] -- <argv...>|clear|status [-f json|lean]>",
             "hook-install": "cort hook-install [--all|--settings <path>] [--event pre|post|session|prompt|wake|snap|sleep] [--command <cmd>] [--remove|--status]  (installer-invoked hook wiring; not a verb to type)",
             "internal-shim": "cort internal-shim --cort-home <dir>  (installer-invoked: renders the $BIN_DIR/cort shim for a CORT_HOME; not a verb to type)",
-            "internal-ast-grep": "cort internal-ast-grep  (installer-invoked: prints the pinned ast-grep release and its checksums as lean TSV; not a verb to type)",
             "internal-manifest-keys": "cort internal-manifest-keys  (installer-invoked: prints known and legacy manifest keys as lean TSV; not a verb to type)",
         },
         "env": {
-            "CORT_CACHE_DIR": "where indexes live (default ~/.cache/cortex-ng)",
+            "CORT_CACHE_DIR": "where usage.db lives (default ~/.cache/cortex-ng)",
             "CORT_ZONEIN_BOARD_TIMEOUT_MS": "board call timeout in milliseconds (default 4000; unset, invalid or 0 uses default; capped by wake's remaining deadline, manual calls at 10000)",
             "CORT_AFK_DOT_RETURN": "set to 0 to opt out of the explicit `.` AFK return (a lone `.` then counts only as may-be-back)",
         },
@@ -364,126 +338,6 @@ fn wants_version(args: &[String]) -> bool {
     before_separator(args).any(|a| a == "--version" || a == "-V")
 }
 
-fn map_index(err: IndexError) -> CortError {
-    match err {
-        IndexError::Cort(c) => c,
-        IndexError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-            CortError::new("file_not_found", json!({ "message": io.to_string() }))
-        }
-        IndexError::Io(io) => {
-            CortError::new("file_not_found", json!({ "message": io.to_string() }))
-        }
-        IndexError::Sqlite(e) => cort::db::classify_sqlite(&e),
-        IndexError::FullRebuildRequired { reasons } => {
-            CortError::new("full_rebuild_required", json!({ "reasons": reasons }))
-        }
-    }
-}
-
-struct IdxWrap(IndexError);
-
-impl std::fmt::Display for IdxWrap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl SqliteErrorCode for IdxWrap {
-    fn sqlite_code(&self) -> Option<&str> {
-        match &self.0 {
-            IndexError::Sqlite(e) => e.sqlite_code(),
-            _ => None,
-        }
-    }
-}
-
-struct CortWrap(CortError);
-
-impl std::fmt::Display for CortWrap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl SqliteErrorCode for CortWrap {
-    fn sqlite_code(&self) -> Option<&str> {
-        // `classify_sqlite` folds the raw code into the detail payload precisely so it survives
-        // classification; reading it back here is what lets `with_busy_retry` keep retrying a
-        // BUSY that crossed a `CortError` boundary. Returning `None` unconditionally made the
-        // busy-retry wrappers retry nothing -- the loop only ever saw a codeless error.
-        self.0.detail.get("sqlite_code").and_then(Value::as_str)
-    }
-}
-
-fn unwrap_busy<T, E: SqliteErrorCode + std::fmt::Display>(
-    r: Result<T, WithBusyRetryError<E>>,
-    map_other: impl FnOnce(E) -> CortError,
-) -> Result<T, CortError> {
-    match r {
-        Ok(v) => Ok(v),
-        Err(WithBusyRetryError::Cort(c)) => Err(c),
-        Err(WithBusyRetryError::Other(e)) => Err(map_other(e)),
-    }
-}
-
-fn open_project_tracked(
-    root: &Path,
-    usage: &mut UsageEvent,
-) -> Result<(CanonicalRoot, Db), CortError> {
-    match canonicalize_root(root) {
-        Ok(canon) => {
-            usage.project_id = Some(canon.project_id.clone());
-            // `open_db` sets WAL before its own busy timeout, so the pragma itself can meet a
-            // concurrent writer and reports BUSY with nothing yet waiting it out. Retried here,
-            // raw, because `SqliteErrorCode` is already implemented for `rusqlite::Error`.
-            let db = unwrap_busy(
-                with_busy_retry(|| open_db(db_path_for(&canon.path_str))),
-                |e| cort::db::classify_sqlite(&e),
-            )?;
-            // The first statement of `ensure_schema` is the first write transaction on the open
-            // path, so it is exactly where a refresh hook's concurrent write is met. Foreground
-            // commands wait the contention out instead of reporting the store as occupied; the
-            // hook path stays as it is -- it opens unmigrated and quiet by contract. Re-running
-            // `ensure_schema` after a BUSY is safe: the batch is idempotent and a migration that
-            // lost the race rolled back, which is why it starts over rather than resumes.
-            unwrap_busy(
-                with_busy_retry(|| ensure_schema(&db).map_err(CortWrap)),
-                |w| w.0,
-            )?;
-            Ok((canon, db))
-        }
-        Err(e) => {
-            usage.project_id = Some("_unknown".into());
-            Err(map_index(e))
-        }
-    }
-}
-
-/// Open a project without migrating it.
-///
-/// `open_project_tracked` calls `ensure_schema`, which migrates and sets `graph_pending`
-/// (`db.rs:304-323`). That is right for a command a person ran and wrong for a hook: a migration is
-/// a table rebuild, the hook has a five-second budget, and its contract is to be silent and exit 0
-/// -- so it cannot report a migration it could not finish. It reads the stored version instead and
-/// leaves the database as it found it.
-fn open_project_unmigrated(
-    root: &Path,
-    usage: &mut UsageEvent,
-) -> Result<(CanonicalRoot, Db), CortError> {
-    match canonicalize_root(root) {
-        Ok(canon) => {
-            usage.project_id = Some(canon.project_id.clone());
-            let db =
-                open_db(db_path_for(&canon.path_str)).map_err(|e| cort::db::classify_sqlite(&e))?;
-            Ok((canon, db))
-        }
-        Err(e) => {
-            usage.project_id = Some("_unknown".into());
-            Err(map_index(e))
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct UsageEvent {
     command: String,
@@ -493,7 +347,6 @@ struct UsageEvent {
     requested_content_mode: Option<String>,
     effective_content_mode: Option<String>,
     receipt_hit: Option<bool>,
-    index_stale: Option<bool>,
     saved_bytes: i64,
 }
 
@@ -515,7 +368,6 @@ fn usage_from_args(args: &[String]) -> UsageEvent {
         requested_content_mode: None,
         effective_content_mode: None,
         receipt_hit: None,
-        index_stale: None,
         saved_bytes: 0,
     };
     if !known {
@@ -531,10 +383,6 @@ fn usage_from_args(args: &[String]) -> UsageEvent {
     ev
 }
 
-fn fill_stale(usage: &mut UsageEvent, payload: &Value) {
-    usage.index_stale = payload.get("index_is_stale").and_then(Value::as_bool);
-}
-
 fn finish_record(ev: &UsageEvent, status: &str, error_code: Option<&str>, bytes_out: usize) {
     let rec = CommandRecord {
         now_ms: usage::now_ms(),
@@ -547,7 +395,7 @@ fn finish_record(ev: &UsageEvent, status: &str, error_code: Option<&str>, bytes_
         requested_content_mode: ev.requested_content_mode.clone(),
         effective_content_mode: ev.effective_content_mode.clone(),
         receipt_hit: ev.receipt_hit,
-        index_stale: ev.index_stale,
+        index_stale: None,
         bytes_out: bytes_out as i64,
         saved_bytes: ev.saved_bytes,
     };
@@ -760,12 +608,6 @@ fn render_emit(emit: &Emit) -> String {
 fn resolve_fmt(raw: Option<&str>) -> Result<Format, CortError> {
     parse_format(raw)
         .ok_or_else(|| CortError::new("unknown_format", json!({ "hint": "--format json|lean" })))
-}
-
-fn parse_i64_flag(raw: Option<&str>, default: i64) -> i64 {
-    raw.and_then(|s| s.parse::<f64>().ok())
-        .map(|n| n as i64)
-        .unwrap_or(default)
 }
 
 /// `--also` takes words: a blank value would be a second query that selects everything.
@@ -1016,37 +858,6 @@ fn cwd() -> PathBuf {
     disable_help_flag = true,
     disable_version_flag = true
 )]
-struct IndexArgs {
-    root: Option<PathBuf>,
-    #[arg(long)]
-    incremental: bool,
-    /// Spawned by the self-heal path (`heal.rs`), never typed by a person: take the project's
-    /// heal lock first so two stale queries cannot rebuild twice, and mark the usage row so
-    /// the census can say a background heal happened. Exits quietly when the lock is busy.
-    #[arg(long = "heal-background")]
-    heal_background: bool,
-    #[arg(short = 'f', long = "format")]
-    format: Option<String>,
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    no_binary_name = true,
-    disable_help_flag = true,
-    disable_version_flag = true
-)]
-struct RootArgs {
-    root: Option<PathBuf>,
-    #[arg(short = 'f', long = "format")]
-    format: Option<String>,
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    no_binary_name = true,
-    disable_help_flag = true,
-    disable_version_flag = true
-)]
 struct HookSuggestArgs {
     /// Which harness wired this hook. Recorded on the usage row so the adoption mining can tell
     /// one harness's fires from another's -- they all call this one binary and write to one
@@ -1075,7 +886,7 @@ struct HookInstallArgs {
     #[arg(long = "remove")]
     remove: bool,
     /// Which of the two hooks to act on: `pre` (the thin trigger on the matched tool) or `post`
-    /// (the index refresh). Defaults to `pre`, so every existing caller keeps its meaning.
+    /// (`hook-refresh`, after an edit). Defaults to `pre`, so every existing caller keeps its meaning.
     /// `--remove` ignores it and takes both out, because uninstalling is one act.
     #[arg(long = "event")]
     event: Option<String>,
@@ -1125,42 +936,9 @@ struct FormatOnlyArgs {
     disable_help_flag = true,
     disable_version_flag = true
 )]
-struct ProjectsArgs {
-    #[arg(short = 'f', long = "format")]
-    format: Option<String>,
-    /// One lean line for a caller that wants the compatibility answer and not the population.
-    #[arg(long)]
-    verdict: bool,
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    no_binary_name = true,
-    disable_help_flag = true,
-    disable_version_flag = true
-)]
 struct InternalShimArgs {
     #[arg(long = "cort-home")]
     cort_home: String,
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    no_binary_name = true,
-    disable_help_flag = true,
-    disable_version_flag = true
-)]
-struct ImpactArgs {
-    #[arg(long)]
-    symbol: Option<String>,
-    #[arg(long)]
-    depth: Option<String>,
-    #[arg(short = 'f', long = "format")]
-    format: Option<String>,
-    /// Report what the enumeration may have missed, not just what it found: `dependents=0` and "no
-    /// caller was ever extracted" look identical without this.
-    #[arg(long)]
-    coverage: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -2266,12 +2044,6 @@ enum NotesAction {
     },
 }
 
-fn pin_bin() -> Result<String, CortError> {
-    let bin = resolve_ast_grep_bin()?;
-    assert_ast_grep_version(&bin)?;
-    Ok(bin)
-}
-
 fn gate_arg_error(message: &str) -> CortError {
     CortError::new("gate_invalid_args", json!({ "message": message }))
 }
@@ -2379,11 +2151,6 @@ fn cmd_hook_gate(args: &[String]) -> Result<Emit, CortError> {
 fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result<Emit, CortError> {
     let command = args.first().map(String::as_str);
     match command {
-        Some("index") => cmd_index(&args[1..], usage),
-        Some("status") => cmd_status(&args[1..], usage),
-        Some("projects") => cmd_projects(&args[1..], usage),
-        Some("delete") => cmd_delete(&args[1..], usage),
-        Some("impact") => cmd_impact(&args[1..], usage),
         Some("usage") => cmd_usage(&args[1..], usage),
         Some("memory") => cmd_memory(&args[1..], usage),
         Some("question") => cmd_question(&args[1..], usage),
@@ -2407,7 +2174,6 @@ fn dispatch(args: &[String], usage: &mut UsageEvent, started: Instant) -> Result
         Some("hook-gate") => cmd_hook_gate(&args[1..]),
         Some("hook-install") => cmd_hook_install(&args[1..], usage),
         Some("internal-shim") => cmd_internal_shim(&args[1..], usage),
-        Some("internal-ast-grep") => cmd_internal_ast_grep(usage),
         Some("internal-manifest-keys") => cmd_internal_manifest_keys(usage),
         other => Err(CortError::new(
             "unknown_command",
@@ -2571,52 +2337,25 @@ fn harness_of(payload: &Value, declared: &str) -> (String, Option<String>) {
     }
 }
 
-/// A `PostToolUse` hook on the edit tools, not a verb anyone types. It brings this project's index
-/// up to the tree it now describes and records private-memory save classification. It always
-/// outputs `{}`; the private-memory nudge was removed on 2026-12-07.
+/// A `PostToolUse` hook on the edit tools, not a verb anyone types. It kicks the harness-note
+/// upload and collection, and records private-memory save classification. Until 2026-12-30 it also
+/// kept the local code index level with the tree; the index went out with `cort impact`, and the
+/// subcommand keeps its name because every installed harness entry spells it.
 ///
-/// Why it exists. The `PreToolUse` hook could already tell that the index was behind, and all it
-/// could do was say so -- and measured, saying so is worth almost nothing: 19 `cort index` runs
-/// against 2,700+ hook fires in 90 days on this machine, and in the one live run where a model read
-/// the warning it re-ran its grep instead. Worse, the staleness that hook reported compared git
-/// heads, so the window in which a file is edited and not yet committed -- most of the time anyone
-/// is working -- reads as fresh while the answers are already wrong. That window is where the
-/// 2026-09-02 `impact` run put a caller at line 467 that was really at 482.
-///
-/// Three rules, and each one is a refusal:
-///
-/// * **It never creates an index.** No row in `projects` means this tree was never indexed on
-///   purpose, and a hook that starts indexing whatever directory an agent edited in would be a
-///   side effect nobody asked for. Bootstrapping stays an explicit `cort index`.
-/// * **It gives up rather than wait.** Another refresh, or a real `cort index`, may hold the write
-///   lock; a busy database is a reason to do nothing, not to block the agent's next tool call.
-///   Nothing is lost -- the next edit refreshes it.
-/// * **It always succeeds.** Exit 0, and it prints `{}`. (Until 2026-12-07 a qualifying
-///   private-memory save also got one capture line; see `notes_kick::capture`.) A
-///   `PostToolUse` hook that reports failure would put an error in front of the user for a cache
-///   they did not ask about, on a tool call that already succeeded.
-///
-/// The cost was measured before it was built: 23-37ms when nothing changed (the common case, since
-/// most edits touch one file that is already current by the time a second tool call lands), ~206ms
-/// after one edited file. `incremental_index` does its work in transactions, so the harness killing
-/// this at its timeout rolls back rather than leaving a half-written graph.
+/// It always succeeds: exit 0, and it prints `{}`. (Until 2026-12-07 a qualifying private-memory
+/// save also got one capture line; see `notes_kick::capture`.) A `PostToolUse` hook that reports
+/// failure would put an error in front of the user on a tool call that already succeeded.
 fn cmd_hook_refresh(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    // Same `--harness` the installer already passes on this entry's command line (`install.sh`
-    // builds both events' commands from one template), and the same row shape `hook-suggest`
-    // writes (`hook_row`, now `v: 6`). It was being discarded: the argument list arrived as
-    // `_args` and the summary was a bare `outcome=`, so once three harnesses were wired every
-    // reindex became an anonymous row and "is Kimi's post-hook actually firing?" had no answer
-    // in the data. That is the defect
-    // `f3cb567f` fixed for the pre-event and never carried across to this one.
+    // Same `--harness` the installer already passes on this entry's command line, and the same
+    // row shape `hook-suggest` writes (`hook_row`): without it, once three harnesses were wired
+    // "is Kimi's post-hook actually firing?" had no answer in the data.
     let declared = HookSuggestArgs::try_parse_from(args.iter())
         .ok()
         .and_then(|a| a.harness)
         .unwrap_or_else(|| "unspecified".to_string());
-    // The payload is read for two fields only. Which file changed is `incremental_index`'s
-    // question, not ours -- but `transcript_path` is the harness naming its own session file and it
-    // outranks the flag for the reason `harness_of` documents (Grok runs the entry installed as
-    // `claude-code`), and `model` is the only thing that separates a router's session from the
-    // harness it is wearing.
+    // `transcript_path` is the harness naming its own session file and it outranks the flag for
+    // the reason `harness_of` documents (Grok runs the entry installed as `claude-code`), and
+    // `model` is the only thing that separates a router's session from the harness it is wearing.
     let mut payload = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut payload);
     let parsed = serde_json::from_str::<Value>(&payload).ok();
@@ -2624,150 +2363,51 @@ fn cmd_hook_refresh(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
         Some(v) => harness_of(v, &declared),
         None => (declared, None),
     };
-    let model = parsed
+    let model = parsed.as_ref().and_then(model_of_payload);
+    let base = parsed
         .as_ref()
-        .and_then(model_of_payload)
-        .map(str::to_string);
+        .and_then(|v| v.get("cwd"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(cwd);
+    // A relative path resolves against the directory the harness asserts before the one this
+    // process merely inherited; `join` leaves an absolute path as it is.
     let edited = parsed
         .as_ref()
         .and_then(|v| v.get("tool_input"))
         .and_then(|i| i.get("file_path"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let stated_cwd = parsed
-        .as_ref()
-        .and_then(|v| v.get("cwd"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let edited_for_notes = edited.as_ref().map(|p| {
-        if p.is_relative() {
-            stated_cwd.clone().unwrap_or_else(cwd).join(p)
-        } else {
-            p.clone()
-        }
-    });
-    let notes = cort::notes_kick::kick(edited_for_notes.as_deref());
+        .map(|p| base.join(p));
+    // The directory the hook ran in, canonicalised and hashed: the id `hook-suggest` records.
+    usage.project_id = std::fs::canonicalize(&base)
+        .ok()
+        .and_then(|path| path.to_str().map(project_id_for));
+    let outcome = if parsed.is_some() {
+        "fired"
+    } else {
+        "no_payload"
+    };
+    let row = hook_args(outcome, &harness, declared_differs.as_deref(), model);
+    let notes = cort::notes_kick::kick(edited.as_deref());
     let capture = cort::notes_kick::capture(
         &cort::notes_kick::NotesKickPaths::current(),
         &harness,
-        edited_for_notes.as_deref(),
+        edited.as_deref(),
     );
-    let output = || Emit {
+    let row = hook_args_tag(&row, "collect", cort::collect::kick(&harness));
+    let row = hook_args_tag(&row, "notes", notes);
+    usage.args_summary = hook_args_tag(&row, "capture", capture);
+    Ok(Emit {
         payload: json!({}),
         format: Format::Lean,
         render_command: Some("hook-refresh"),
-    };
-    // Every return from here on knows its harness, so every one kicks collection; `kick`
-    // does its own upgrade check, which is why the stand-down below kicks too.
-    let quiet = |outcome: &str, usage: &mut UsageEvent| {
-        let row = hook_args_tag(
-            &hook_args(
-                outcome,
-                &harness,
-                declared_differs.as_deref(),
-                model.as_deref(),
-            ),
-            "collect",
-            cort::collect::kick(&harness),
-        );
-        let row = hook_args_tag(&row, "notes", notes);
-        usage.args_summary = hook_args_tag(&row, "capture", capture);
-        Ok(output())
-    };
-
-    // Upgrade stand-down (spec §3b). An upgrade holding admission exclusive is publishing a
-    // new generation; refreshing an index against the old pack mid-flip would stamp it with a
-    // dead extractor identity. The contract already says give up rather than wait, and an
-    // upgrade in flight is exactly "rather than wait" — so: record the cause (unattributable
-    // silences cannot be tuned, same rule as the decline tags) and go quiet. This branch sits
-    // before any pack read or database open; only the payload was read, for attribution.
-    let _guard = match cort::upgrade::try_protected_entry(&cache_dir()) {
-        Ok(g) => g,
-        Err(_) => return quiet("upgrade_stood_down", usage),
-    };
-
-    // Which project to repair comes from the edited file, not from the shell's working directory.
-    // The comment above says which *file* changed is `incremental_index`'s question -- true, and
-    // only once the right project is open. An agent that runs `cd rust && cargo test` used to take
-    // every later edit's repair with it: measured at 79 `no_index` rows in four hours of editing
-    // this repository, while the index drifted two lines behind and `status` still said fresh.
-    //
-    // `tool_input.file_path` is what Claude Code's Write and Edit send, absolute, captured rather
-    // than assumed (`docs/2026-09-05-posttooluse-payloads.md`). `Bash` sends no path, and Codex,
-    // Kimi, MultiEdit and NotebookEdit were never captured -- all of those fall through to the
-    // payload's own `cwd`, which the harness asserts, and then to the process's, which it merely
-    // inherited.
-    // A path decides on its own. Falling back to cwd when an explicit path owns no index would
-    // refresh a project that was never edited.
-    //
-    // A *relative* path still needs a base, and the base is the payload's `cwd` before the
-    // process's, for the same reason the no-path arm below prefers it: one the harness asserts, one
-    // it merely inherited. Claude Code sends absolute paths, so this arm is unexercised there --
-    // but the two uncaptured harnesses are exactly where a relative path would arrive, and
-    // resolving it against a directory the harness never claimed would repair the wrong project
-    // with every test still green.
-    let base = || stated_cwd.clone().unwrap_or_else(cwd);
-    let resolved = match edited {
-        Some(p) if p.is_relative() => project_root_for_path(&base().join(p)),
-        Some(p) => project_root_for_path(&p),
-        None => project_root_for_path(&base()),
-    };
-    let root = match resolved {
-        Ok(Some(root)) => root,
-        Ok(None) => return quiet("no_index", usage),
-        // A candidate database exists and would not answer. Guessing an outer project instead
-        // would repair the wrong index; the outcome for "could not do the work" already exists.
-        Err(_) => return quiet("db_unavailable", usage),
-    };
-    // The same helpers `cmd_index` uses, deliberately: opening the database by anything other than
-    // `db_path_for` silently addresses a different file, which is exactly how the first version of
-    // this function reported success while refreshing nothing.
-    let Ok(bin) = pin_bin() else {
-        return quiet("no_ast_grep", usage);
-    };
-    let Ok((canon, mut db)) = open_project_unmigrated(&root, usage) else {
-        return quiet("db_unavailable", usage);
-    };
-    match incremental_index(&mut db, &bin, &canon.path, RebuildPolicy::Forbid) {
-        Ok(r) if r.files_reindexed > 0 || r.files_removed > 0 => {
-            // The counts stay, but inside the object rather than beside it: this row used to be a
-            // bare `outcome=refreshed reindexed=N removed=M`, which is not the JSON shape
-            // `hook_args` documents for the whole column, so one parser could not read it.
-            let mut row = hook_row(
-                "refreshed",
-                &harness,
-                declared_differs.as_deref(),
-                model.as_deref(),
-            );
-            row["reindexed"] = json!(r.files_reindexed);
-            row["removed"] = json!(r.files_removed);
-            let row = hook_args_tag(&row.to_string(), "collect", cort::collect::kick(&harness));
-            let row = hook_args_tag(&row, "notes", notes);
-            usage.args_summary = hook_args_tag(&row, "capture", capture);
-            Ok(output())
-        }
-        Ok(_) => quiet("already_current", usage),
-        Err(cort::indexer::IndexError::FullRebuildRequired { reasons }) => {
-            let mut row = hook_row(
-                "rebuild_required",
-                &harness,
-                declared_differs.as_deref(),
-                model.as_deref(),
-            );
-            row["reasons"] = json!(reasons);
-            let row = hook_args_tag(&row.to_string(), "collect", cort::collect::kick(&harness));
-            let row = hook_args_tag(&row, "notes", notes);
-            usage.args_summary = hook_args_tag(&row, "capture", capture);
-            Ok(output())
-        }
-        Err(_) => quiet("busy_or_failed", usage),
-    }
+    })
 }
 
 /// A `PreToolUse` hook, not a verb anyone types. It records one row per fire and kicks the
-/// collection lanes. Its own judgment stays silent; a configured external gate's exit 75
+/// collection. Its own judgment stays silent; a configured external gate's exit 75
 /// is the only path that sends a deny to the agent.
 ///
 /// This is what is left of the suggestion. The announcement was measured worthless -- 409 searches
@@ -2807,12 +2447,8 @@ fn cmd_hook_suggest(args: &[String], usage: &mut UsageEvent) -> Result<Emit, Cor
     }
     let (harness, declared_differs) = harness_of(&v, &declared);
     let model = model_of_payload(&v);
-    // The project is the directory the hook ran in, canonicalised and hashed -- the same id
-    // `cort index` will take for it, so a fire row joins the projects table without a second
-    // derivation. No git and no database: the old probe opened the project's index and read its
-    // head to decide whether to suggest, and none of that decision is left to make. Not
-    // `canonicalize_root`: it `expect`s a UTF-8 path, and a hook must never panic, so a directory
-    // that is not UTF-8 simply has no project on its row.
+    // The project is the directory the hook ran in, canonicalised and hashed. A hook must never
+    // panic, so a directory that is not UTF-8 simply has no project on its row.
     usage.project_id = std::fs::canonicalize(cwd())
         .ok()
         .and_then(|path| path.to_str().map(project_id_for));
@@ -3682,33 +3318,6 @@ fn cmd_hook_recall(
     })
 }
 
-/// How long `cort projects` will wait for git before deciding it cannot tell.
-///
-/// `git rev-parse HEAD` is milliseconds on a warm local checkout and can be seconds on a network
-/// mount or a cold worktree. The screen walks every project on the machine, and a `rev-parse` that
-/// hangs would hold the whole report behind one unreachable checkout. Timing out is neither fresh
-/// nor stale -- the row says `stale: null`, because a project that cannot be checked is not a
-/// project that is fresh. The hooks no longer use this: `hook-suggest` stopped probing the index
-/// when its suggestion was removed, and `hook-refresh` reaches git only through
-/// `incremental_index`'s candidate set.
-const HOOK_GIT_BUDGET_MS: u64 = 400;
-
-/// `git rev-parse HEAD`, abandoned if it does not answer inside the budget.
-///
-/// The worker thread is left running when it times out. That is deliberate and bounded: the caller
-/// (`cort projects`) is a one-shot command whose output does not depend on the abandoned thread,
-/// and the alternative -- killing a child mid-`rev-parse` -- buys nothing.
-fn git_head_quickly(root: &Path) -> Option<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let root = root.to_path_buf();
-    std::thread::spawn(move || {
-        let _ = tx.send(git_head_of(&root));
-    });
-    rx.recv_timeout(std::time::Duration::from_millis(HOOK_GIT_BUDGET_MS))
-        .ok()
-        .flatten()
-}
-
 /// Wiring the PreToolUse hook into a Claude Code `settings.json`. `install.sh` calls this so the
 /// hook ships with the skill instead of being a separate thing to remember per agent home; it is
 /// not a verb anyone types either. `--remove` is what `install.sh --uninstall` calls.
@@ -4080,20 +3689,6 @@ fn cmd_internal_shim(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, C
     })
 }
 
-fn cmd_internal_ast_grep(_usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let prov = cort::install::ast_grep_provenance();
-    Ok(Emit {
-        render_command: Some("internal-ast-grep"),
-        format: Format::Lean,
-        payload: json!({
-            "version": prov.version,
-            "repo": prov.repo,
-            "crate": prov.crate_name,
-            "assets": prov.assets.iter().map(|(a, s)| json!([a, s])).collect::<Vec<_>>(),
-        }),
-    })
-}
-
 fn cmd_internal_manifest_keys(_usage: &mut UsageEvent) -> Result<Emit, CortError> {
     Ok(Emit {
         render_command: Some("internal-manifest-keys"),
@@ -4215,393 +3810,6 @@ fn cmd_hook_install(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, Co
             "change": out.change.as_str(),
             "backup": out.backup.map(|b| b.to_string_lossy().into_owned()),
         }),
-    })
-}
-
-fn cmd_index(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = IndexArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("index", args, &IndexArgs::command(), e))?;
-    let bin = pin_bin()?;
-    let root = a.root.unwrap_or_else(cwd);
-    // Unlike the hooks, a foreground index WAITS (spec §3c: killing user foreground work
-    // ranks worse than deferring — "前景動作等鎖,並告知原因"). Bounded retry with the same
-    // 30s deadline the upgrader's drain uses; the two deadlines race, and whichever times
-    // out first is the one that stands down — both directions are safe. On timeout the
-    // index REFUSES (never proceeds unlocked: indexing through a migration mid-flip is the
-    // mixed-generation read this whole protocol exists to prevent) with a structured error
-    // naming why, so a human reruns instead of guessing.
-    //
-    // The cache dir is created first so the loop cannot spend 30s retrying a mere
-    // missing-directory (open_lock does not mkdir). A cache dir that STILL cannot host a
-    // lock file is not an upgrade — the storage layer names it right after, and masking
-    // that with `upgrade_in_flight` would be the wrong-diagnosis sin; so that one error
-    // proceeds without the guard (today's behavior, and the db open fails immediately).
-    let cache = cache_dir();
-    let _ = std::fs::create_dir_all(&cache);
-    // The background self-healer claims the project's heal lock before anything else, so two
-    // stale queries on a big repo cannot rebuild twice: the loser of the flock exits quietly
-    // with the row that says it stood down. Held to the end of the function, like the upgrade
-    // guard below -- dropping it early would let a second healer race a half-written graph.
-    let _heal_guard: Option<std::fs::File> = if a.heal_background {
-        match canonicalize_root(&root) {
-            Ok(canon) => {
-                usage.project_id = Some(canon.project_id.clone());
-                let lock = cache.join(format!(".heal-{}.lock", canon.project_id));
-                match cort::upgrade::try_exclusive_lock(&lock) {
-                    Ok(guard) => {
-                        usage.args_summary = json!({"v": 1, "heal": "background"}).to_string();
-                        Some(guard)
-                    }
-                    Err(_) => {
-                        usage.args_summary =
-                            json!({"v": 1, "heal": "background", "skipped": "busy"}).to_string();
-                        return Ok(Emit {
-                            render_command: None,
-                            format: Format::Json,
-                            payload: json!({"heal": "background", "skipped": "busy"}),
-                        });
-                    }
-                }
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    // `_guard` reads as unused but is load-bearing: the activity flock releases when this
-    // binding drops, at function end. An underscore-prefixed name keeps that lifetime while
-    // telling the compiler the value is never read.
-    let _guard: Option<cort::upgrade::ActivityGuard> = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            match cort::upgrade::try_protected_entry(&cache) {
-                Ok(g) => break Some(g),
-                Err(cort::upgrade::LockError::LockFileUnavailable) => break None,
-                Err(_) if std::time::Instant::now() >= deadline => {
-                    return Err(CortError::new(
-                        "upgrade_in_flight",
-                        json!({
-                            "message": "a cort upgrade is in progress and holds the index locks",
-                            "next": "re-run `cort index` once the upgrade finishes",
-                        }),
-                    ));
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            }
-        }
-    };
-    // `guard` is held from here to the end of the function: across the db open and the index
-    // work. There is no early drop — dropping it before `incremental_index` would index
-    // through an upgrade that started in the gap.
-    let (canon, mut db) = open_project_tracked(&root, usage)?;
-    let stats = unwrap_busy(
-        with_busy_retry(|| {
-            if a.incremental {
-                incremental_index(&mut db, &bin, &canon.path, RebuildPolicy::Allow).map_err(IdxWrap)
-            } else {
-                full_index(&mut db, &bin, &canon.path)
-                    .map(|s| cort::incremental::IncrementalIndexResult {
-                        mode: "full".into(),
-                        files: s.files,
-                        chunks: s.chunks,
-                        unparsed: s.unparsed,
-                        files_examined: 0,
-                        files_reindexed: 0,
-                        files_skipped: 0,
-                        files_removed: 0,
-                        relationships: s.relationships,
-                        elapsed_ms: s.elapsed_ms,
-                    })
-                    .map_err(IdxWrap)
-            }
-        }),
-        |w| map_index(w.0),
-    )?;
-    let payload = if a.incremental && stats.mode == "incremental" {
-        json!({
-            "mode": "incremental",
-            "files_examined": stats.files_examined,
-            "files_reindexed": stats.files_reindexed,
-            "files_skipped": stats.files_skipped,
-            "files_removed": stats.files_removed,
-            "relationships": stats.relationships,
-            "elapsed_ms": stats.elapsed_ms,
-        })
-    } else if a.incremental {
-        json!({
-            "mode": "full",
-            "files": stats.files,
-            "chunks": stats.chunks,
-            "unparsed": stats.unparsed,
-            "relationships": stats.relationships,
-            "elapsed_ms": stats.elapsed_ms,
-        })
-    } else {
-        json!({
-            "files": stats.files,
-            "chunks": stats.chunks,
-            "unparsed": stats.unparsed,
-            "relationships": stats.relationships,
-            "elapsed_ms": stats.elapsed_ms,
-        })
-    };
-    Ok(Emit {
-        render_command: None,
-        format: Format::Json,
-        payload,
-    })
-}
-
-fn cmd_status(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = RootArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("status", args, &RootArgs::command(), e))?;
-    let root = a.root.unwrap_or_else(cwd);
-    let canon = match canonicalize_root(&root) {
-        Ok(c) => c,
-        Err(e) => {
-            usage.project_id = Some("_unknown".into());
-            return Err(map_index(e));
-        }
-    };
-    usage.project_id = Some(canon.project_id.clone());
-    let db_path = db_path_for(&canon.path_str);
-    if !db_path.exists() {
-        return Ok(Emit {
-            render_command: None,
-            format: Format::Json,
-            payload: json!({
-                "project_id": canon.project_id,
-                "path": canon.path_str,
-                "indexed": false,
-            }),
-        });
-    }
-    let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| cort::db::classify_sqlite(&e))?;
-    // Spec §10 item 1, third instance: this read-only open ran with no busy timeout, so a
-    // status poll under a concurrent refresh-hook write reported `storage_busy` for what is
-    // contention, not corruption — six in one quarter's log, at ~1,500 refreshes a day.
-    // Same 5s the rest of db.rs waits; contention now waits instead of lying.
-    db.busy_timeout(std::time::Duration::from_millis(5000))
-        .map_err(|e| cort::db::classify_sqlite(&e))?;
-    let st = status_of(&db, &canon.path).map_err(map_index)?;
-    if !st.indexed {
-        return Ok(Emit {
-            render_command: None,
-            format: Format::Json,
-            payload: json!({
-                "project_id": st.project_id,
-                "path": st.path,
-                "indexed": false,
-            }),
-        });
-    }
-    let bin = pin_bin()?;
-    let stale = compute_stale(&db, &bin, &canon.path, &st.project_id).map_err(map_index)?;
-    usage.index_stale = Some(stale.index_is_stale);
-    Ok(Emit {
-        render_command: None,
-        format: Format::Json,
-        payload: json!({
-            "project_id": st.project_id,
-            "path": st.path,
-            "indexed": true,
-            "files": st.files,
-            "chunks": st.chunks,
-            "relationships": st.relationships,
-            "extractor_version": st.extractor_version,
-            "git_head": st.git_head,
-            "last_indexed_at": st.last_indexed_at,
-            "index_is_stale": stale.index_is_stale,
-            "deleted_files": stale.deleted_files,
-            "changed_files": stale.changed_files,
-            // `deleted_files` and `changed_files` already say why a *tree* moved. This says why the
-            // *index* is owed a full rebuild, which the other two cannot express: an extractor or
-            // schema this binary no longer uses leaves both of them empty. Without it a person who
-            // runs the obvious command learns that the index is stale and never learns that
-            // re-indexing is what fixes it -- which is the whole point of the screen.
-            "rebuild_required": stale.rebuild_required,
-            // The narrowing fact raw, never folded into `rebuild_required`: it is a property of
-            // the working tree and git, so a non-git index whose hashes all match must not read
-            // as owed a rebuild. Beside the reasons, this is what the repair hook would decide.
-            "candidates_narrowed": stale.candidates_narrowed,
-        }),
-    })
-}
-
-fn cmd_projects(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = ProjectsArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("projects", args, &ProjectsArgs::command(), e))?;
-
-    let mut n_drifted = 0u64;
-    let mut n_unreadable = 0u64;
-    let mut rows: Vec<Value> = Vec::new();
-
-    for entry in list_projects() {
-        match entry {
-            ProjectEntry::Unreadable { db_path, reason } => {
-                n_unreadable += 1;
-                rows.push(json!({ "db_path": db_path, "unreadable": reason }));
-            }
-            ProjectEntry::Indexed(r) => {
-                // `stale` is what an installer or a person actually wants to know, and it is only
-                // answerable here: the row stores the head it was built at, and the tree knows the
-                // head it is on now. `null`, never `false`, when the two cannot be compared -- the
-                // directory is gone, it is not a git tree, or `rev-parse` did not answer inside the
-                // budget. A project that cannot be checked is not a project that is fresh.
-                let exists = Path::new(&r.path).is_dir();
-                let stale = match (r.git_head.as_deref(), git_head_quickly(Path::new(&r.path))) {
-                    (Some(stored), Some(now)) => Some(stored != now),
-                    _ => None,
-                };
-                let drifted = !cort::indexer::rebuild_reasons_of(
-                    r.schema_version.as_deref(),
-                    r.extractor_version.as_deref(),
-                    r.graph_pending,
-                )
-                .map_err(map_index)?
-                .is_empty();
-                // Counted whether or not the directory still exists: the index is readable and
-                // it does not match, and that is true regardless of whether anyone can act on it.
-                if drifted {
-                    n_drifted += 1;
-                }
-                rows.push(json!({
-                    "project_id": r.project_id,
-                    "name": r.name,
-                    "path": r.path,
-                    "git_head": r.git_head,
-                    "last_indexed_at": r.last_indexed_at,
-                    "db_path": r.db_path,
-                    "exists": exists,
-                    "stale": stale,
-                    "schema_version": r.schema_version,
-                    "extractor_version": r.extractor_version,
-                    "drifted": drifted,
-                }));
-            }
-        }
-    }
-
-    if a.verdict {
-        // Drift is a fact; unreadable is the absence of one. A population with both is reported as
-        // drifted, because that names the half we know -- and the other number is printed beside it
-        // rather than folded into it.
-        let word = if n_drifted > 0 {
-            "drifted"
-        } else if n_unreadable > 0 {
-            "unknown"
-        } else {
-            "compatible"
-        };
-        return Ok(Emit {
-            render_command: Some("projects"),
-            format: Format::Lean,
-            payload: json!({
-                "indexes": word,
-                "drifted": n_drifted,
-                "unreadable": n_unreadable,
-            }),
-        });
-    }
-
-    Ok(Emit {
-        render_command: None,
-        format: Format::Json,
-        payload: Value::Array(rows),
-    })
-}
-
-fn cmd_delete(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = RootArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("delete", args, &RootArgs::command(), e))?;
-    let root = a.root.unwrap_or_else(cwd);
-    let canon = match canonicalize_root(&root) {
-        Ok(c) => c,
-        Err(e) => {
-            // A row whose directory is gone is the one most worth deleting, and it is precisely
-            // the one whose path cannot be canonicalised. The registry is a scan of the cache
-            // directory, so it can still name the row and its database by the path recorded
-            // inside it -- fall back to that before refusing.
-            let want = root.to_string_lossy().trim_end_matches('/').to_string();
-            if let Some(row) = cort::db::list_projects()
-                .into_iter()
-                .filter_map(|e| match e {
-                    ProjectEntry::Indexed(r) => Some(r),
-                    ProjectEntry::Unreadable { .. } => None,
-                })
-                .find(|r| r.path.trim_end_matches('/') == want)
-            {
-                usage.project_id = Some(row.project_id.clone());
-                let r = cort::db::delete_project_db(std::path::Path::new(&row.db_path));
-                return Ok(Emit {
-                    render_command: None,
-                    format: Format::Json,
-                    payload: json!({
-                        "deleted": r.deleted,
-                        "db_path": r.db_path,
-                        "path": row.path,
-                        "note": "resolved from the project registry: the directory no longer exists",
-                    }),
-                });
-            }
-            usage.project_id = Some("_unknown".into());
-            return Err(map_index(e));
-        }
-    };
-    usage.project_id = Some(canon.project_id.clone());
-    let r = delete_project(&canon.path_str);
-    Ok(Emit {
-        render_command: None,
-        format: Format::Json,
-        payload: json!({ "deleted": r.deleted, "db_path": r.db_path }),
-    })
-}
-
-fn cmd_impact(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError> {
-    let a = ImpactArgs::try_parse_from(args.iter())
-        .map_err(|e| clap_fail("impact", args, &ImpactArgs::command(), e))?;
-    let symbol = a.symbol.filter(|s| !s.is_empty()).ok_or_else(|| {
-        CortError::new(
-            "missing_symbol",
-            json!({ "hint": "cort impact --symbol <name>" }),
-        )
-    })?;
-    let format = resolve_fmt(a.format.as_deref())?;
-    let bin = pin_bin()?;
-    let (canon, mut db) = open_project_tracked(&cwd(), usage)?;
-    // 查詢即自癒: answer from a cache that is fresh by construction, never assign a rebuild
-    // to the caller. See `heal.rs` for the measured reasons and the boundaries.
-    let heal = cort::heal::ensure_fresh(&mut db, &bin, &canon.path, &canon.project_id);
-    let depth = parse_i64_flag(a.depth.as_deref(), DEFAULT_DEPTH);
-    // The busy-retry wrapper: a refresh hook's write can outlive the connection's busy
-    // timeout, and `impact` alone used to surface that as `storage_busy` instead of waiting
-    // it out.
-    let mut out = unwrap_busy(
-        with_busy_retry(|| {
-            impact_command(&db, &bin, &canon.path, &canon.project_id, &symbol, depth)
-                .map_err(CortWrap)
-        }),
-        |w| w.0,
-    )?;
-    // Recall is a separate question from cost, so it is opt-in: the default payload stays the small
-    // answer the eval priced, and `--coverage` pays for a walk of the indexed files.
-    if a.coverage {
-        unwrap_busy(
-            with_busy_retry(|| {
-                coverage::attach(&db, &canon.project_id, Path::new(&canon.path), &mut out)
-                    .map_err(CortWrap)
-            }),
-            |w| w.0,
-        )?;
-    }
-    heal.attach_to(&mut out);
-    fill_stale(usage, &out);
-    usage.args_summary = heal.summarize(usage::args_summary(Some(&symbol), None, None, None));
-    Ok(Emit {
-        render_command: Some("impact"),
-        format,
-        payload: out,
     })
 }
 
@@ -6907,12 +6115,6 @@ enum MeasureAction {
         #[arg(long)]
         background: bool,
     },
-    /// Observe recently used indexes, read-only, and write local index_health_log; no network.
-    Health {
-        /// For the kicked child: append the result to measure.log without stdout.
-        #[arg(long)]
-        background: bool,
-    },
     /// Manually install or remove the legacy cron entry; hooks' kick is the only automatic trigger.
     Cron {
         #[arg(long, group = "cron_action")]
@@ -7207,50 +6409,6 @@ fn cmd_measure(args: &[String], _usage: &mut UsageEvent) -> Result<Emit, CortErr
             };
             run.summary
         }
-        MeasureAction::Health { background } => {
-            let now_ms = usage::now_ms();
-            let result = cort::collect::KickPaths::current()
-                .ok_or_else(|| "cannot locate usage.db".to_string())
-                .and_then(|paths| {
-                    cort::health::run_health(
-                        &paths,
-                        usage::machine_id(),
-                        usage::machine_id_source(),
-                        now_ms,
-                        &cort::collect::CollectConfig::from_env(),
-                        &mut cort::collect::DetachedSpawner,
-                    )
-                });
-            // Every worker Err means this pass did not finish and did not advance its cursor.
-            let (summary, error) = match result {
-                Ok(run) => (
-                    json!({"lane":"health","ts_ms":now_ms,"observed":run.observed,
-                        "written":run.written,"unmapped":run.unmapped,
-                        "skipped_busy":run.skipped_busy}),
-                    None,
-                ),
-                Err(message) => (
-                    json!({"lane":"health","ts_ms":now_ms,"error":message}),
-                    Some(message),
-                ),
-            };
-            if background {
-                cort::collect::append_measure_log(
-                    &cort::data_dir::data_dir(),
-                    &summary.to_string(),
-                )
-                .map_err(|message| {
-                    CortError::new("measure_health_failed", json!({"message":message}))
-                })?;
-            }
-            if let Some(message) = error {
-                return Err(CortError::new(
-                    "measure_health_failed",
-                    json!({"message":message}),
-                ));
-            }
-            summary
-        }
         MeasureAction::Report {
             days,
             compaction_days,
@@ -7538,10 +6696,10 @@ fn main() {
                 std::process::exit(0);
             });
     }
-    // A kicked `measure {health,collect} --background` child prints nothing on any path, the early
+    // A kicked `measure collect --background` child prints nothing on any path, the early
     // `--help`/`--version` returns included: its stdio is null and `measure.log` is its only output.
     let background_measure = args.first().is_some_and(|a| a == "measure")
-        && args.get(1).is_some_and(|a| a == "health" || a == "collect")
+        && args.get(1).is_some_and(|a| a == "collect")
         && args
             .iter()
             .any(|a| a == "--background" || a.starts_with("--background="));

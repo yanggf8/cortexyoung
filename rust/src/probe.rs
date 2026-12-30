@@ -167,7 +167,7 @@ use std::os::raw::c_int;
 
 #[cfg(unix)]
 extern "C" {
-    /// Kill every process in a group. Same minimal-FFI style as `heal.rs`'s `setsid`: one
+    /// Kill every process in a group. Same minimal-FFI style as `detach.rs`'s `setsid`: one
     /// function, no libc crate.
     fn kill(pid: c_int, sig: c_int) -> c_int;
 }

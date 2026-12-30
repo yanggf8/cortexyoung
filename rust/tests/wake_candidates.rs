@@ -151,10 +151,6 @@ impl World {
         Inputs {
             data_dir: self.data.clone(),
             claudecat_dir: self.claudecat.clone(),
-            indexed: vec![
-                (self.repo_a.to_string_lossy().into_owned(), "alpha".into()),
-                (self.repo_b.to_string_lossy().into_owned(), "beta".into()),
-            ],
             tmux_target: None,
             host: "test-host".into(),
             now_ns: now_ns(),
@@ -331,7 +327,7 @@ fn a_recorded_root_that_became_another_project_is_never_the_candidates_root() {
         vec![w.fleet_row_dir("s", None, &moved.to_string_lossy())],
     );
     inputs.tmux_target = Some("s:codex".into());
-    let resolution = project_candidates::resolve_local_hook("sess-1", &inputs);
+    let resolution = project_candidates::resolve("sess-1", &inputs);
     let resolved = resolution.trusted_unique_project().unwrap();
     assert_eq!(resolved.root, moved.to_string_lossy());
     assert_eq!(
@@ -702,23 +698,14 @@ fn a_normal_brief_carries_no_resolved_project() {
 }
 
 #[test]
-fn no_candidates_keeps_the_old_message_with_indexed_roots_appended() {
+fn no_candidates_keeps_the_plain_message() {
     let w = World::new();
-    // A session nothing names, and an indexed root whose origin does not resolve.
-    let gone = w.base.join("gone");
-    fs::create_dir(&gone).unwrap();
-    let mut inputs = w.inputs();
-    inputs.indexed = vec![(gone.to_string_lossy().into_owned(), "gone".into())];
-
-    let error = project_candidates::unresolved_error("sess-1", &w.bare, &inputs);
+    let error = project_candidates::unresolved_error("sess-1", &w.bare, &w.inputs());
     match error {
-        LedgerError::Message(message) => {
-            assert!(
-                message.starts_with("project needs an origin remote or CORT_MEMORY_PROJECT"),
-                "{message}"
-            );
-            assert!(message.contains(&gone.display().to_string()), "{message}");
-        }
+        LedgerError::Message(message) => assert!(
+            message.starts_with("project needs an origin remote or CORT_MEMORY_PROJECT"),
+            "{message}"
+        ),
         other => panic!("expected the plain message, got {other:?}"),
     }
 }

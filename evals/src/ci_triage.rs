@@ -3823,7 +3823,7 @@ Failed log counts: failed tests 2, panics 2, compile errors 0, lint errors 0, fo
     // -- the real runner, against platform binaries only -------------------------------------------
 
     fn platform(bin: &str) -> Option<String> {
-        crate::arms::resolve_binary(bin)
+        crate::which::resolve_binary(bin)
     }
 
     fn cmd(

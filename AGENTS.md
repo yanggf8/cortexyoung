@@ -2,61 +2,22 @@
 
 Instructions for any coding agent working in this repository (Codex reads `AGENTS.md`; Claude Code reads `CLAUDE.md`, which is a symlink to this file so the two can never drift).
 
-This repo builds `cort`: local code intelligence over `ast-grep` + SQLite, plus an explicit
-cross-machine project memory client backed by TursoDB.
+This repo builds `cort`: an explicit cross-session, cross-machine project memory client backed by
+TursoDB, the hooks that carry it into Claude Code, Codex and Kimi, and the measurement of how it is used.
 
 Every tool is agent-first: agents drive it directly, and a rule that makes an agent take detours is
 what gets simplified (user, 2026-10-30).
 
-**The repository's long-term product goal is durable project memory for Claude Code,
+**The repository's product goal is durable project memory for Claude Code,
 source-checkable where a source exists and explicitly labelled `unsourced` where none does, across
 sessions: an agent should recover the right project fact or correction, know its scope and source,
 and detect when it was superseded.** `cort memory` now supplies an explicit reviewed
 decision ledger across machines, and since 2026-10-27 Claude Code's `SessionStart` hook pushes its active
 entries into each session; automatic conversation capture remains open.
-The shipped code-intelligence CLI has its own measurable goal: make the caller-set enumeration an
-agent already performs — and often gets wrong — cheap, checkable edge by edge, and able to say
-whether the set is complete. The third clause was promoted from a property of
-the second to a goal in its own right on 2026-09-01, because the two are answered by different
-machinery and one of them is done: `verify-impact` grades a printed edge against its call site
-(soundness, "is this row real"), while `impact --coverage` is the only thing that speaks to
-completeness ("is any caller missing"), and completeness is where the tool is currently weakest — see
-the receiver-gate and 62-of-63 numbers below. A caller set nobody can bound is not evidence, however
-cheap it was to produce. Two scope facts to state rather than imply: the screen answers for
-**callers** only (`impact` emits `dependents`; there is no callee/`dependencies` direction anywhere in
-the product as of 2026-09-01), and it is a text-and-index screen, so it can be honest about what it
-did not read but can never be a compiler.
 
-Do not justify graph work by saying users ask relationship questions. They do not: on the
-surviving local corpus (`cort-evals demand`, `docs/2026-08-31-demand-recheck.md`) 1,214 genuine user
-instructions held **one** relational question (0.08%), and 4-7 (0.33-0.58%) were instructions that
-cannot be done correctly without a call-site set - all of them on the delete / refactor / review path.
-The same corpus shows 42% of what arrives as a "user message" is a pasted agent report being fact-checked,
-which is the real surface: the agent does this work unprompted, gets multi-hop answers wrong in 6 of 10
-cells (`evals/runs/2026-08-30-graph{,-sample2}/`), and is then asked to prove it. Cost per use is already
-settled (7.7x smaller tool payload — ~6.7x since schema v4 added two columns to the lean row — at ~4x
-fewer turns, same venue, same task set; README's cost section carries both figures). **Checkability is the
-open half.** Its first piece landed on 2026-08-31 (schema v4): `relationships` stores `call_site_line`
-and `call_form`, `impact` prints `@<line> <form>` beside each dependent's definition line, and
-`cort-evals verify-impact` grades an edge against that single line (117/117 dependents on the 5 cct
-chains, 64/64 on 4 chains in this repo). The rest of that half is still open and it is the *other*
-direction of the same claim: `enumeration_may_be_incomplete` now has two causes and no more (a named
-gap row, or a file the screen never read -- `unparsed` became advisory on 2026-08-31, coverage-v2, after
-two chunk-less files in this repo were flipping all 60 sampled seeds), and skill + README + the report's
-own `reading` field say what `false` does and does not entitle anyone to conclude. Still open: the
-receiver gate attaches 9 of 4,833 receiver call sites at `a0269cda` and 12 of 5,843 at `dbc971f7`
-(was 12 of 5,212 at `d4637150` -- this line moves with the tree, quote it with its commit; all
-correct in every graded run; the refusals are where recall still leaks, each one a `--coverage`
-row -- `cort-evals recall-exp` re-derives the population, so quote it with its commit). Since
-2026-09-17 `cort-evals gate-audit` cuts those refusals by the gate's own reasons: on this repo at
-`d6ea1991`, 34 of 9,971 raw receiver edges attached -- 9,586 zero-candidate (the std/dependency
-frontier by construction), 185 multi-candidate, 145 ownerless, and 21 binding-refused, which is
-the type-directed-dispatch candidate population and the number that decides whether trait-dispatch
-edges are ever proposed -- and on a
-hub-dense venue like cct the boolean is still true
-for 62 of 63 sampled seeds -- which is why the instruction is *read the rows*, not *watch the flag*. A
-change that makes an answer cheaper to verify is on the main line; a feature that only makes answers
-more numerous is not.
+The local code index and `cort impact` were removed on 2026-12-30 (supervisor: "impact先拿掉"; issue #50):
+49 calls in 30 days on six machines, 37 without a full answer, and agents did not ask for it on their
+own. The measurements are in the dated files under `docs/` and `evals/runs/`.
 
 **`PreToolUse` is a thin trigger since 2026-10-25; cort's own judgment stays silent.** It is deployed by
 `install.sh` in the same run as the skill and runs `cort hook-suggest`, which reads the payload and
@@ -72,10 +33,7 @@ so a census can still attribute the v≤5 rows the judging hook left behind. The
 the delivery experiment followed 409 searches in skill-bearing sessions with zero `cort` calls, and
 the rule behind the suggestion was one decision across plural parsers -- a second copy of a
 *parser* was just code, a second copy of the *decision* made `cort-evals hook-probe`'s calibration
-describe something other than what shipped. A hand-rolled approximation of that rule, tried on
-2026-09-02, over-counted its own corpus by 48% and 4x on the two surfaces
-(`docs/2026-09-02-hook-wiring-correction.md` §15, §16); `hook-probe` itself was removed on
-2026-10-24.
+describe something other than what shipped (`docs/2026-09-02-hook-wiring-correction.md` §15, §16).
 
 **A parser may be plural; the table may not.** `cort hook-install` owns the settings merge for the
 same reason a `jq` pipeline would not -- preserving other people's hooks, collapsing duplicates, and
@@ -174,9 +132,8 @@ uptake is not enough to quote it as established (§16).
 **The repo is pure Rust. No JavaScript, TypeScript, Python or other scripting language may exist as executable code** — not as a product entry point, not as tooling, not as tests. The eval harness that used to be six `.mjs` files was ported into the `evals/` crate for exactly this reason. Bash stays only where the platform requires it (`install.sh`, `tests/install-smoke.sh`); it is not a place to put logic. If a task seems to need a script, add a Rust subcommand to `evals/` or `rust/` instead.
 
 **No absolute paths from any developer's machine, and no Node-installed toolchain paths, anywhere in
-the repo — including test fixtures and fallbacks.** `ast-grep` is provisioned by `install.sh` from the
-pinned native release asset (or `cargo install`); a test that cannot find it prints `SKIP:` instead of
-reaching for a host-specific binary.
+the repo — including test fixtures and fallbacks.** A test that cannot find a tool it needs prints
+`SKIP:` instead of reaching for a host-specific binary.
 
 **A `skills/<name>/SKILL.md` is deployed byte-for-byte.** Nothing — not an ownership marker, not a
 comment, not a banner — may be inserted into it, because two third-party parsers own that format and
@@ -185,20 +142,17 @@ file, recording the SHA-256 of the bytes it wrote; `rust/tests/skill_format.rs` 
 and `tests/install-smoke.sh` gates the deployed shape.
 
 Everything executable is Rust except two files bash actually requires: `install.sh` and
-`tests/install-smoke.sh`. The ast-grep test double is a Rust bin (`fake_ast_grep`, declared in
-`rust/Cargo.toml` and covered by `rust/tests/fixture.rs`), always built so `cargo test` needs no
-special feature and never installed — `tests/install-smoke.sh` asserts the payload ships nothing
-but `cort` and the pack.
+`tests/install-smoke.sh`. The test doubles are Rust bins (`fake_*`, declared in `rust/Cargo.toml`),
+always built so `cargo test` needs no special feature and never installed — `tests/install-smoke.sh`
+asserts the payload ships nothing but `cort`.
 
-**Two hook events, and the second one repairs rather than reports.** `PreToolUse` on `Bash` (and
-Kimi's `Grep`) records one row in `usage.db` and, for a `fired` row, kicks collection, speaking
-nothing to the agent unless a gate configured with `cort hook-gate` denies a `Bash` call;
-`PostToolUse` on edit tools runs `cort index --incremental`. The second exists because the first,
-while it still judged, could only ever *say* the index was behind and
-that was measured at 19 re-index runs against 2,700+ fires in 90 days -- and because the staleness it compared was git
-heads, so an edited-but-uncommitted tree read as fresh while its answers were already wrong.
-`hook-refresh` never creates an index, gives up rather than wait on a busy database, and exits 0
-whatever happens, and it is silent. From 2026-10-30 to 2026-12-07 it also printed one capture line on a
+**The two tool-use hooks.** `PreToolUse` on `Bash` (and Kimi's `Grep`) records one row in `usage.db` and,
+for a `fired` row, kicks collection, speaking nothing to the agent unless a gate configured with
+`cort hook-gate` denies a `Bash` call; `PostToolUse` on edit tools runs `cort hook-refresh`, which records
+one row, classifies a private-memory save, and kicks the harness-note upload and collection. It exits 0
+whatever happens, and it is silent. Until 2026-12-30 it also repaired the code index, which is where its
+name comes from; the entry was kept as it was, because a rewritten entry makes Codex ask for trust again.
+From 2026-10-30 to 2026-12-07 it printed one capture line on a
 qualifying Claude Code private-memory save (`docs/superpowers/specs/2026-10-30-memory-capture-nudge-design.md`);
 the line was removed when its kill criterion held -- the private-only share of memory-writing turns
 read 48% (45 of 93, every project on NUC11i5) and 2 of 4 in this repo, against a 44% baseline (4 of
@@ -465,9 +419,8 @@ in the shared database; display-only until `Sleep` hands it over; details in `do
 A session started in a bare directory (no origin, no `CORT_MEMORY_PROJECT`) resolves no project
 (#28): `hook-wake`/`hook-recall` record each payload session's resolved project in a local
 `session-projects/` registry, and at a bare directory `cort wake` lists candidate projects from
-that registry (validated against the root's current origin, ≤30d), claudecat's `fleet-sessions.json`
-cache read-if-present (tmux-pane match or sole project for the host), and the local index
-registry (untrusted) — merged as `unique|ambiguous|conflict|untrusted` with each basis. Since #30 (issue: a tmux session launched from $HOME registered with a
+that registry (validated against the root's current origin, ≤30d) and claudecat's `fleet-sessions.json`
+cache read-if-present (tmux-pane match or sole project for the host) — merged as `unique|ambiguous|conflict|untrusted` with each basis. Since #30 (issue: a tmux session launched from $HOME registered with a
 literal `~/` dir and a NULL window), claudecat dirs expand a leading `~/` (or bare `~`)
 against `$HOME` before the existence/origin checks (no home: such rows do not resolve), and
 its tmux match prefers an exact session+window row, else same-session rows whose window cell
@@ -484,39 +437,14 @@ wires only payloads it has intercepted (Codex's `SessionStart` on 2026-10-29; no
 detached `cort afk status --background` at most once per 5 minutes per session. Details: `docs/memory.md`
 "Session wake".
 
-**Both staleness checks are one-sided, and they lean opposite ways.** The head comparison
-(`main.rs`, what `hook-suggest` read while it still judged) missed an edited-but-uncommitted tree;
-the content comparison (`staleness.rs`, the `index_is_stale` printed beside every `impact` row)
-missed everything that moves HEAD *without* dirtying the tree -- `pull`, `checkout`, `rebase`,
-`reset`, a teammate's commit -- because its candidate set was `git diff HEAD` and after a pull that
-diff is empty. Fixed on 2026-09-03 by giving `git_candidates` the head the index was built from and
-diffing against it too (`docs/2026-09-03-installer-dedup-and-attribution.md` §9). The half worth
-remembering is the second one: `index --incremental` shared that candidate set, so it re-extracted
-nothing and then stamped the new head on anyway, which means
-the `PostToolUse` repair hook was not merely failing to repair a pulled tree -- on the next edit it
-*erased the one signal* saying repair was needed. Measured on this repo at `70e228f5..0d51e55b`:
-`index_is_stale: false` over 17 changed files and a 5-commit-old graph. **A candidate set that
-cannot be narrowed honestly must widen to everything**, never quietly to nothing, which is what
-`narrowed: false` now means for a missing git *and* for a stored head git cannot resolve.
+**A candidate set that cannot be narrowed honestly must widen to everything**, never quietly to nothing.
+The code index broke this on 2026-09-03: after a `git pull` its diff was empty, so it re-read nothing and
+then stamped the new head on, erasing the one signal that said repair was needed
+(`docs/2026-09-03-installer-dedup-and-attribution.md` §9).
 
-**The index is a cache, and the query is the one who heals it.** Telling the agent to reindex was
-measured worthless twice — stale suggestions ignored 6 of 6, then a copy-pasteable chained command
-adopted once in four days — while the edit hook refused 905 rebuilds in 7 days it was forbidden to
-attempt. So since 2026-09-14 `impact` runs the repair itself (`rust/src/heal.rs`)
-before answering: milliseconds when an incremental suffices, the full 1-2s rebuild inline when it
-does not, and a single-flight background rebuilder (`flock`, kernel-released on death, never a pid
-file) for trees past `CORT_HEAL_MAX_FILES`. A foreground command a person chose to run has the
-budget a hook never will; the `PreToolUse` hook reads no index at all -- since 2026-10-25 it only records
-a row and kicks collection, and since 2026-10-28 hands a `Bash` payload to a configured gate under a
-time limit -- and the edit hook only repairs an existing index. What the payload
-owes the reader is unchanged: `self_healed`/`heal_deferred` name what the query did about
-staleness, and every disclosure field still means what it meant — they describe the answer's
-basis, they never assign the caller maintenance work. One arm of that contract had to learn to
-speak on 2026-09-24: the never-create boundary no-opped **silently** on an empty index, so the husk
-a sandboxed create left behind on travel-2026 answered `repair=rebuild_required` with no heal
-marker and two separate agents read that as "the heal never fired" — the index was simply never
-bootstrapped on that machine. That arm now answers
-`heal_deferred: "empty_index_never_creates"`; the bootstrap lever remains an explicit `cort index`.
+**Telling an agent to do maintenance is worth almost nothing.** Suggestions to re-index were ignored 6 of
+6 times, then a copy-pasteable chained command was adopted once in four days. A tool that owns a cache
+repairs it itself; what it prints describes the answer, never a chore for the caller.
 
 **CI's first gate is `rustfmt`, and a gate that fails is a gate that hides the ones behind it.** Both
 jobs run fmt, then clippy with warnings as errors, then `cargo test --locked --all-targets`; a
@@ -545,7 +473,7 @@ is claudecat → cort. `cort memory` owns the reviewed claim ledger in the share
 the local file-reading store (`cort read`/`recall`) was removed on 2026-10-23. See `docs/memory.md` for
 configuration and `docs/2026-10-18-cross-agent-memory-baseline.md` for the correction.
 
-The local `cort` index stays local. All measurement collection is cort's (user, 2026-10-27):
+All measurement collection is cort's (user, 2026-10-27):
 `cort measure`, kicked in the background from cort's own hooks, uploads to cort's own database;
 ClaudeCat collects nothing, and its `claudecat telemetry sync` is retired.
 `cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness, and a forgetting section with per-host hit/use/mark-wrong/review/candidate counts from usage rows only (nonzero counters only in lean; an empty host or period still prints its one line). Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
@@ -614,7 +542,7 @@ missing or invalid, an upload reads this machine's rows from the shared database
 **claudecat lives in its own repo ([yanggf8/claudecat](https://github.com/yanggf8/claudecat)) — do
 not merge it in.** It was merged here once (`3cda23ea`, 2026-09-23) and backed out the same day:
 two copies of one tool drift on the first commit to either side, the daily audit rows split
-between two `CORT-AUDIT.md` files, and its symbols pollute this repo's cort index. Changes to
+between two `CORT-AUDIT.md` files, and its code confuses searches here. Changes to
 claudecat, its skill, and the cort-audit findings go to that repo; this repo ships `cort` and
 its memory implementation. ClaudeCat may depend on `cort`; its memory implementation must not
 become a second owner of the ledger.

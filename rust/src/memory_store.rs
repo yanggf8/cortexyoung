@@ -991,7 +991,7 @@ pub fn session_project_ids(root: &Path) -> Result<(String, String), SessionProje
     Ok((origin.clone(), origin))
 }
 
-/// Resolve an indexed project's identity from its own origin, ignoring the process-wide
+/// Resolve a directory's project identity from its own origin, ignoring the process-wide
 /// override that applies only to the current memory command's chosen project.
 pub fn project_from_git_origin(root: &Path) -> Result<String, String> {
     resolve_git_origin(root).map_err(|error| match error {

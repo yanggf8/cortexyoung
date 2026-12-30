@@ -4,7 +4,6 @@
 use crate::errors::CortError;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,68 +94,6 @@ fn open_health_read(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-/// Insert an observation; the database allocates its id.
-pub fn insert_health_row_at(path: &Path, row: &HealthRow) -> Result<i64, String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    let conn = open_rw(path).map_err(|e| e.to_string())?;
-    ensure_schema(&conn, path).map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO index_health_log
-         (ts, machine_id, machine_source, root, local_project_id, project_id, status,
-          error, fresh, chunks, relationships, not_chunked, real_gap, fts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            row.ts,
-            row.machine_id,
-            row.machine_source,
-            row.root,
-            row.local_project_id,
-            row.project_id,
-            row.status,
-            row.error,
-            row.fresh,
-            row.chunks,
-            row.relationships,
-            row.not_chunked,
-            row.real_gap,
-            row.fts,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Read this machine's newest observation for each local project.
-///
-/// Scoped to `machine_id` because a `usage.db` carried from another machine keeps that machine's
-/// rows: borrowing them would skip this machine's own observation as "same state, same day", or
-/// map a deleted index back to the other machine's root.
-pub fn last_health_rows_at(
-    path: &Path,
-    machine_id: &str,
-) -> Result<HashMap<String, HealthRow>, String> {
-    let conn = open_health_read(path)?;
-    let sql = format!(
-        "SELECT {HEALTH_COLUMNS} FROM index_health_log
-         WHERE id IN (SELECT MAX(id) FROM index_health_log WHERE machine_id = ?1
-                      GROUP BY local_project_id)"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([machine_id], read_health_row)
-        .map_err(|e| e.to_string())?;
-    let mut latest = HashMap::new();
-    for row in rows {
-        let row = row.map_err(|e| e.to_string())?;
-        latest.insert(row.local_project_id.clone(), row);
-    }
-    Ok(latest)
-}
-
 /// Page health observations by id, oldest first.
 pub fn health_rows_after_at(
     path: &Path,
@@ -176,37 +113,6 @@ pub fn health_rows_after_at(
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())
-}
-
-/// Return distinct projects touched since a command id and the last non-measure id read.
-///
-/// Both reads share one transaction: the caller stores the returned id as its cursor, so a prune
-/// committing between them would advance the cursor past rows the second read never saw.
-pub fn touched_project_ids_at(path: &Path, after_id: i64) -> Result<(Vec<String>, i64), String> {
-    let mut conn = open_health_read(path)?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let max_id: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(id), ?1) FROM command_log
-             WHERE id > ?1 AND command <> 'measure'",
-            [after_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let mut stmt = tx
-        .prepare(
-            "SELECT DISTINCT project_id FROM command_log
-             WHERE id > ?1 AND id <= ?2 AND command <> 'measure'
-               AND project_id IS NOT NULL AND project_id <> '_unknown'
-             ORDER BY project_id",
-        )
-        .map_err(|e| e.to_string())?;
-    let ids = stmt
-        .query_map(params![after_id, max_id], |row| row.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(|e| e.to_string())?;
-    Ok((ids, max_id))
 }
 
 /// Read the two watermarks without creating or migrating a database. This is the hook's read, so
@@ -707,8 +613,7 @@ pub fn hook_outcomes_at(
 ///
 /// Two events ship (`hook-suggest` before the matched tool, `hook-refresh` after an edit) and
 /// they answer different questions -- one records a fire of the matched tool surface (every
-/// `Bash` call, plus Kimi's `Grep`, search or not), the other is whether the index stayed level
-/// with the tree -- so they are never summed. They do share one row shape (`hook_row` in
+/// `Bash` call, plus Kimi's `Grep`, search or not), the other a call of an edit tool -- so they are never summed. They do share one row shape (`hook_row` in
 /// `main.rs`) and therefore this reader: a second copy of the harness-attribution rule is how one
 /// of them would quietly start counting `unspecified` differently from the other.
 pub fn outcomes_of_hook_at(
@@ -859,9 +764,9 @@ pub fn hook_models_at(
 ///   command's shape to attribute, so it surfaces as `unknown/no_shape` instead.
 /// * every `crate::hook::SUGGEST_OUTCOMES` (suggest) or `crate::hook::REFRESH_OUTCOMES` (refresh)
 ///   value -- verbatim; the vocabulary is the writing command's own, and the decline split below
-///   is suggest's contract alone. For suggest that means the current vocabulary *plus*
-///   `crate::hook::LEGACY_SUGGEST_OUTCOMES`: what is written now and what old rows say, so the
-///   census stays closed across the thin trigger rather than reporting history as `unknown/`.
+///   is suggest's contract alone. For both that means the current vocabulary *plus* its
+///   `LEGACY_*` list: what is written now and what old rows say, so the census stays closed
+///   rather than reporting history as `unknown/`.
 /// * `unknown/<value>` -- anything else, verbatim under a prefix that makes it impossible to
 ///   mistake for a known outcome. A vocabulary that grew without its constant grows here first.
 ///
@@ -872,8 +777,8 @@ pub fn hook_census_at(
     command: &str,
     since_ms: i64,
 ) -> Result<Map<String, Value>, CortError> {
-    // suggest's known set is the current vocabulary plus the judging hook's, because both are real
-    // rows in the same table; refresh has only ever had one vocabulary and needs no union.
+    // suggest's known set is the current vocabulary plus the judging hook's, and refresh's the
+    // current one plus the index-repairing hook's, because all are real rows in the same table.
     let suggest_known: Vec<&str> = crate::hook::SUGGEST_OUTCOMES
         .iter()
         .chain(crate::hook::LEGACY_SUGGEST_OUTCOMES.iter())
@@ -884,10 +789,15 @@ pub fn hook_census_at(
         .chain(crate::hook::LEGACY_RECALL_OUTCOMES.iter())
         .copied()
         .collect();
+    let refresh_known: Vec<&str> = crate::hook::REFRESH_OUTCOMES
+        .iter()
+        .chain(crate::hook::LEGACY_REFRESH_OUTCOMES.iter())
+        .copied()
+        .collect();
     let (known, splits_decline): (&[&str], bool) = if command == "hook-recall" {
         (&recall_known, false)
     } else if command == "hook-refresh" {
-        (&crate::hook::REFRESH_OUTCOMES, false)
+        (&refresh_known, false)
     } else if command == "hook-remind" {
         (&crate::hook::REMIND_OUTCOMES, false)
     } else {

@@ -1,12 +1,12 @@
 //! Demand side: how often does a real session need a caller set at all?
 //!
-//! The cost side is measured (`run-agents`, `summarize`): when a multi-hop relationship walk is
-//! asked for, an agent holding `cort` reaches the labelled answer for roughly a seventh of the
-//! tool payload of an agent holding a shell, and the shell arm gets it wrong in six cells out of
-//! ten. Cost per use is settled. What was never measured on data that still exists is **how often
-//! the walk is wanted** — and the earlier answer to that ("zero relational questions out of 1,565
-//! real prompts") was computed from transcripts Claude Code's retention has since deleted, so it
-//! cannot be re-checked.
+//! The cost side was measured by `run-agents` and `summarize`, removed on 2026-12-30 with the code
+//! index: when a multi-hop relationship walk was asked for, an agent holding `cort impact` reached
+//! the labelled answer for roughly a seventh of the tool payload of an agent holding a shell, and
+//! the shell arm got it wrong in six cells out of ten. What was never measured on data that still
+//! exists is **how often the walk is wanted** — and the earlier answer to that ("zero relational
+//! questions out of 1,565 real prompts") was computed from transcripts Claude Code's retention has
+//! since deleted, so it cannot be re-checked.
 //!
 //! This module is that re-check, made repeatable. It reads the local agent transcripts of both
 //! drivers and counts genuine user instructions, because a count of *questions* is the wrong

@@ -13,7 +13,7 @@ use cort::install::render_shim;
 #[test]
 fn the_shim_has_exactly_the_shape_the_installer_ships() {
     let expected = format!(
-        "#!/usr/bin/env bash\nCORT_PACK_DIR=\"{dir}/pack\" exec \"{dir}/cort\" \"$@\"\n",
+        "#!/usr/bin/env bash\nexec \"{dir}/cort\" \"$@\"\n",
         dir = "/home/someone/.local/share/cortexyoung/cort"
     );
     let shim = render_shim("/home/someone/.local/share/cortexyoung/cort");
@@ -45,68 +45,6 @@ fn the_shim_intercepts_nothing_and_forwards_every_argument() {
     );
 }
 
-/// Everything install_ast_grep needs to decide *which* ast-grep to fetch lives in the one home
-/// (`install.rs::ast_grep_provenance`) — version, repo, and checksum table together.
-#[test]
-fn ast_grep_provenance_names_the_pinned_release_and_its_checksums() {
-    let prov = cort::install::ast_grep_provenance();
-    assert_eq!(prov.version, "0.45.3");
-    assert_eq!(prov.repo, "ast-grep/ast-grep");
-    assert_eq!(prov.crate_name, "ast-grep");
-    // Exact values, not mere presence: `checksum_for(asset).is_some()` accepts a changed checksum,
-    // an empty checksum, even a constant `Some("")` — a break that keeps every assertion green
-    // while shipping a lie.
-    for (asset, sha) in [
-        (
-            "app-x86_64-unknown-linux-gnu.zip",
-            "f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8",
-        ),
-        (
-            "app-aarch64-unknown-linux-gnu.zip",
-            "b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f",
-        ),
-        (
-            "app-x86_64-apple-darwin.zip",
-            "b2ffd26f42810340326a9e8a084bdc3647a8795c1a3f21fc06bd7bef3c7c5b2c",
-        ),
-        (
-            "app-aarch64-apple-darwin.zip",
-            "6d2279dea5bea2ad79c66ea93f5fe54ba926e398a8a26de76c56db68fe59eac6",
-        ),
-    ] {
-        assert_eq!(
-            prov.checksum_for(asset),
-            Some(sha),
-            "wrong or missing checksum for {asset}"
-        );
-    }
-}
-
-/// install.sh must not name a version, a repo, or a checksum. It queries all three from the
-/// just-built binary. Grep is the enforcement: these strings may appear in install.sh only inside
-/// comments. Every literal the old code held is a needle here — checking one hash while three
-/// remain is a test that passes around the defect. The crate name (`ast-grep`) is deliberately
-/// absent: it is also the binary name and appears legitimately throughout the script.
-#[test]
-fn install_sh_names_no_ast_grep_version_repo_or_checksum() {
-    let installer = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../install.sh"));
-    for line in installer.lines() {
-        let code = line.split('#').next().unwrap_or("");
-        for needle in [
-            "0.45.3",
-            "ast-grep/ast-grep",
-            "f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8",
-            "b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f",
-            "b2ffd26f42810340326a9e8a084bdc3647a8795c1a3f21fc06bd7bef3c7c5b2c",
-            "6d2279dea5bea2ad79c66ea93f5fe54ba926e398a8a26de76c56db68fe59eac6",
-        ] {
-            assert!(
-                !code.contains(needle),
-                "install.sh names {needle} in code: {line}"
-            );
-        }
-    }
-}
 /// test in this file while the old heredoc keeps shipping — the home exists but nobody lives in
 /// it. This asserts the call, not the shape.
 #[test]

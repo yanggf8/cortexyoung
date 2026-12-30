@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# cortexyoung — cort + ast-grep installer + skill deploy
-# Pinned: ast-grep v0.45.3 from https://github.com/ast-grep/ast-grep
-# Upstream publishes NO checksums; SHA-256 is repo-maintained (verified 2026-09-17) and comes from
-# the cort binary's own provenance table, not from a second copy here.
+# cortexyoung — cort installer + skill deploy
 # Usage: ./install.sh [--check] [--uninstall] [--force] [--with-rustup]
-#        ./install.sh [--keep-mine] [--defer] [--ack NAME]...   (installed machine: hands off to cort_upgrade)
+#        ./install.sh [--keep-mine] [--ack NAME]...   (installed machine: hands off to cort_upgrade)
 
 CORT_VERSION="0.1.0"
 # Ownership text, written into a stamp file NEXT TO a deployed SKILL.md. It is deliberately not
@@ -28,15 +25,11 @@ CORT_SKILL_SRC_REL="skills/cort/SKILL.md"
 CORT_SKILL_DEST="${CLAUDE_SKILL_HOME:-$HOME/.claude}/skills/cort/SKILL.md"
 LEGACY_AST_GREP_SKILL_DEST="${CLAUDE_SKILL_HOME:-$HOME/.claude}/skills/ast-grep/SKILL.md"
 # The same routing guidance is deployed for Codex (it reads $CODEX_HOME/skills, default
-# ~/.codex/skills). One source of truth in the repo, two agent homes — an agent that never sees the
-# skill routes ordinary lookups into the graph and re-reads whole files.
+# ~/.codex/skills). One source of truth in the repo, two agent homes.
 CODEX_CORT_SKILL_DEST="${CODEX_HOME:-$HOME/.codex}/skills/cort/SKILL.md"
 LEGACY_CODEX_AST_GREP_SKILL_DEST="${CODEX_HOME:-$HOME/.codex}/skills/ast-grep/SKILL.md"
-# The PreToolUse hook ships with the skill rather than being a second thing to wire per agent home.
-# The skill is prospective ("before you rename X, run impact") and measured over the sessions that
-# carried it, it never fired: 409 searches, zero cort calls. The hook is the retrospective half of
-# the same routing, and a routing half that has to be installed by hand is a routing half that is
-# not installed.
+# The hooks ship with the skill rather than being a second thing to wire per agent home: a half that
+# has to be installed by hand is a half that is not installed.
 #
 # Which harnesses ship, which file each one reads, which dialect it speaks and which subcommand each
 # event runs are all `HOOK_TARGETS` in rust/src/main.rs, reached through `hook-install --all`; the
@@ -65,7 +58,6 @@ while [ $# -gt 0 ]; do
     --gen) [ $# -ge 2 ] || { echo "--gen needs a value (see --help)" >&2; exit 2; }; GEN_ID_ARG="$2"; GEN_GIVEN=1; shift ;;
     --gen=*) GEN_ID_ARG="${1#--gen=}"; GEN_GIVEN=1 ;;
     --keep-mine) UPGRADE_ARGS+=("--keep-mine") ;;
-    --defer)     UPGRADE_ARGS+=("--defer") ;;
     --ack) [ $# -ge 2 ] || { echo "--ack needs a value (see --help)" >&2; exit 2; }; UPGRADE_ARGS+=("--ack" "$2"); shift ;;
     --ack=*) UPGRADE_ARGS+=("--ack" "${1#--ack=}") ;;
     --force)     FORCE=1 ;;
@@ -79,7 +71,6 @@ Usage: ./install.sh [OPTIONS]
                   Also bypasses the installed-machine hand-off below and
                   really reinstalls over it.
   --keep-mine     Upgrade only: keep edited skills (forwarded to cort_upgrade)
-  --defer         Upgrade only: record index debt, do not rebuild (forwarded)
   --ack NAME      Upgrade only: accept one drifted component; repeatable (forwarded)
   --with-rustup   If cargo missing, bootstrap rustup via https://sh.rustup.rs
   --no-hook       Do not wire the PreToolUse/PostToolUse hooks into any harness
@@ -97,9 +88,9 @@ Usage: ./install.sh [OPTIONS]
 With no mode flag on a machine that already has a cort_bin manifest entry,
 install.sh says so and hands off to this tree's rust/target/release/cort_upgrade
 (building it first if needed): full installs do not own upgrades, so
-cort_upgrade's output and exit status are the result. --keep-mine, --defer and
---ack are forwarded to it and are an error (exit 2) anywhere else; --no-hook
-and --gen do not apply to an upgrade and are an error (exit 2) there. --force
+cort_upgrade's output and exit status are the result. --keep-mine and --ack
+are forwarded to it and are an error (exit 2) anywhere else; --no-hook and
+--gen do not apply to an upgrade and are an error (exit 2) there. --force
 reinstalls over the existing installation instead.
 EOF
       exit 0 ;;
@@ -109,68 +100,12 @@ EOF
 done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# The fresh binary every installer-invoked verb is queried from. Defined once here so the build
-# step and the provisioning step cannot disagree about which artifact they mean.
+# The fresh binary every installer-invoked verb is queried from.
 CRATE_BIN="$SCRIPT_DIR/rust/target/release/cort"
 
 # ── helpers ──────────────────────────────────────────────────────────
 die()  { echo "error: $*" >&2; exit 1; }
 info() { echo "info: $*"; }
-
-# Unified download helper — tries curl then wget; returns 0 on success.
-download() {
-  local url="$1" dest="$2"
-  if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL "$url" -o "$dest"; then return 0; fi
-  fi
-  if command -v wget >/dev/null 2>&1; then
-    if wget -q "$url" -O "$dest"; then return 0; fi
-  fi
-  return 1
-}
-
-# Fail-closed SHA-256 verification. The expected digest is the caller's to supply; ast-grep's comes
-# from the cort binary's provenance table, so this script keeps no checksum of its own.
-verify_sha() {
-  local file="$1" expected="$2"
-  [ -n "$expected" ] || die "no checksum on record for $file"
-  local actual
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$file" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
-  else
-    die "need sha256sum or shasum to verify download"
-  fi
-  if [ "$actual" != "$expected" ]; then
-    echo "error: SHA-256 mismatch for $file" >&2
-    echo "  expected: $expected" >&2
-    echo "  actual:   $actual" >&2
-    die "refusing to install an unverified binary"
-  fi
-  info "SHA-256 verified"
-}
-
-detect_platform() {
-  local os arch
-  os="$(uname -s)"; arch="$(uname -m)"
-  case "$os" in
-    Linux)  OS="linux" ;;
-    Darwin) OS="darwin" ;;
-    *) die "unsupported OS: $os (only Linux and macOS are supported)" ;;
-  esac
-  case "$arch" in
-    x86_64|amd64) ARCH="x86_64" ;;
-    aarch64|arm64) ARCH="aarch64" ;;
-    *) die "unsupported arch: $arch (only x86_64 and aarch64 are supported)" ;;
-  esac
-  # TARGET maps directly to Rust target triple suffix
-  if [ "$OS" = "linux" ]; then
-    TARGET="${ARCH}-unknown-linux-gnu"
-  else
-    TARGET="${ARCH}-apple-darwin"
-  fi
-}
 
 resolve_bin_dir() {
   if [ -n "${CARGO_HOME:-}" ]; then
@@ -278,13 +213,10 @@ skill_hash() {
   sha256sum "$1" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$1" 2>/dev/null | awk '{print $1}' || echo ""
 }
 
-# payload_id: one name for a binary plus a pack. The pack is read at runtime, so a pack-only change
-# must produce a different generation even though the binary is byte-identical.
+# payload_id: the generation's name, from the binary's own hash (a hash of the hash, so it is never
+# mistaken for a prefix of the binary's SHA-256).
 payload_id() {
-  local bin="$1" pack="$2"
-  { skill_hash "$bin"
-    find "$pack" -name '*.yml' | sort | while IFS= read -r f; do skill_hash "$f"; done
-  } | skill_hash /dev/stdin | cut -c1-12
+  skill_hash "$1" | skill_hash /dev/stdin | cut -c1-12
 }
 
 # swap_symlink: point "$2" at "$1", replacing an existing symlink rather than following it into its
@@ -297,7 +229,7 @@ payload_id() {
 # this never depends on the answer: if neither flag works it falls back to `ln -sfn`, which unlinks
 # and recreates. That is a window of microseconds in which `$CORT_HOME` does not resolve, and it is
 # disclosed rather than hidden. It is still enormously better than what it replaces -- `rm -rf` of a
-# whole directory tree, a window of *seconds*, during which a hook reads a half-copied pack.
+# whole directory tree, a window of *seconds*, during which a hook finds no binary.
 #
 # What it must never do is `die`. A refusal here, after the caller has removed a pre-symlink
 # `$CORT_HOME`, leaves a machine with no payload at all and a rerun that fails identically.
@@ -715,12 +647,9 @@ EOF
 }
 
 # ═══════════════════════════════════════════════════════════════════
-# install helpers: ast-grep / cort
+# install helpers: cort
 # ═══════════════════════════════════════════════════════════════════
 # build_cort: compile the release binary every installer-invoked verb is queried from.
-# Called before anything that queries it. install_cort calls it again below; the second run is
-# cargo's documented no-op on an up-to-date tree (a fraction of a second), kept so install_cort
-# stays self-sufficient when read on its own.
 build_cort() {
   # Always ask cargo to build. Cargo owns freshness: an up-to-date tree costs a fraction of a
   # second, while "does the artifact exist?" does not — `git pull` leaves rust/target/ (ignored)
@@ -748,55 +677,6 @@ build_cort() {
   [ -x "$CRATE_BIN" ] || die "cort binary missing after build: $CRATE_BIN"
 }
 
-install_ast_grep() {
-  # Provenance comes from the just-built binary (`rust/src/install.rs`), never from a string in
-  # this script and never from the installed cort, which may be the generation being replaced.
-  local prov prov_version prov_repo prov_crate
-  prov="$("$CRATE_BIN" internal-ast-grep 2>/dev/null)" \
-    || die "fresh cort binary cannot report ast-grep provenance"
-  prov_version="$(printf '%s\n' "$prov" | awk -F'\t' '$1=="version" {print $2}')"
-  prov_repo="$(printf '%s\n' "$prov" | awk -F'\t' '$1=="repo" {print $2}')"
-  prov_crate="$(printf '%s\n' "$prov" | awk -F'\t' '$1=="crate" {print $2}')"
-  [ -n "$prov_version" ] && [ -n "$prov_repo" ] && [ -n "$prov_crate" ] \
-    || die "fresh cort binary reported unusable ast-grep provenance"
-  if command -v ast-grep >/dev/null 2>&1 \
-     && [ "$(ast-grep --version | awk '{print $2}')" = "$prov_version" ]; then
-    info "ast-grep $prov_version already present"
-    # Deliberately NO record_manifest here: ast_grep_bin is the OWNED-asset ledger — uninstall
-    # rm's exactly the path it names. This branch's ast-grep is the machine's, not ours, and
-    # recording it would make an uninstall delete a binary we never installed (found the hard
-    # way while deploying: the recorded fake was eaten by a later uninstall's cleanup). A
-    # reader that wants the machine's ast-grep resolves it the way the product does — PATH.
-    return 0
-  fi
-  if command -v sg >/dev/null 2>&1 && ! grep -q '^ast-grep ' < <(sg --version 2>/dev/null); then
-    info "ignoring unrelated 'sg' on PATH (not ast-grep)"
-  fi
-  local asset="app-${TARGET}.zip"
-  local url="https://github.com/${prov_repo}/releases/download/${prov_version}/${asset}"
-  local expected
-  expected="$(printf '%s\n' "$prov" | awk -F'\t' -v a="$asset" '$1=="asset" && $2==a {print $3}')"
-  [ -n "$expected" ] || die "no checksum on record for $asset"
-  local tmpdir; tmpdir="$(mktemp -d)"
-  if download "$url" "$tmpdir/$asset"; then
-    verify_sha "$tmpdir/$asset" "$expected"
-    command -v unzip >/dev/null 2>&1 || die "need unzip to extract $asset"
-    unzip -q "$tmpdir/$asset" -d "$tmpdir"
-    [ -x "$tmpdir/ast-grep" ] || die "$asset did not contain an ast-grep binary"
-    mkdir -p "$BIN_DIR"
-    install -m 755 "$tmpdir/ast-grep" "$BIN_DIR/ast-grep"
-    record_manifest "ast_grep_bin" "$BIN_DIR/ast-grep"
-  else
-    command -v cargo >/dev/null 2>&1 || die "download failed and cargo not found; ast-grep $prov_version needs Rust 1.88+"
-    cargo install "$prov_crate" --version "$prov_version" --locked \
-      || die "cargo install $prov_crate failed; ast-grep $prov_version requires Rust 1.88+"
-    record_manifest "ast_grep_bin" "$(command -v ast-grep)"
-  fi
-  rm -rf "$tmpdir"
-  [ "$(ast-grep --version | awk '{print $2}')" = "$prov_version" ] \
-    || die "ast-grep version mismatch after install"
-}
-
 install_cort() {
   build_cort
   local gid
@@ -813,12 +693,8 @@ install_cort() {
 stage_generation() {
   local crate_bin="$CRATE_BIN"
 
-  # The generation is named by the binary AND the pack, because the pack is read from the runtime
-  # directory rather than compiled in (`rust/src/pack.rs`): a pack-only change keeps the binary hash
-  # identical, and naming the generation after the binary alone would make two different payloads
-  # collide on one name.
   local gen_id gen_dir staging
-  gen_id="$(payload_id "$crate_bin" "$SCRIPT_DIR/src/pack")"
+  gen_id="$(payload_id "$crate_bin")"
   case "$gen_id" in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) : ;;
     *) die "cannot compute a payload id (need sha256sum or shasum): got '$gen_id'" ;;
@@ -829,21 +705,15 @@ stage_generation() {
   rm -rf "$staging"
   mkdir -p "$staging"
   cp "$crate_bin" "$staging/cort"
-  cp -R "$SCRIPT_DIR/src/pack" "$staging/pack"
   chmod 755 "$staging/cort"
 
-  # Validate before activating. A generation missing part of its pack would stamp indexes with a
-  # hash over a shortened file list, which is the failure that looks most like success -- so the
-  # check is the pack's own identity, not a file count. A count passes a staged pack with one rule
-  # deleted and one substituted.
+  # Validate before activating: the staged copy must be the binary it was made from.
   [ -x "$staging/cort" ] || die "staged generation has no executable: $staging/cort"
-  [ -f "$staging/pack/sgconfig.yml" ] || die "staged generation has no pack: $staging/pack"
-  local staged_id source_id
-  staged_id="$(payload_id "$staging/cort" "$staging/pack")"
-  source_id="$(payload_id "$crate_bin" "$SCRIPT_DIR/src/pack")"
-  if [ "$staged_id" != "$source_id" ]; then
+  local staged_id
+  staged_id="$(payload_id "$staging/cort")"
+  if [ "$staged_id" != "$gen_id" ]; then
     rm -rf "$staging"
-    die "staged payload does not match its source ($staged_id != $source_id)"
+    die "staged payload does not match its source ($staged_id != $gen_id)"
   fi
 
   # Promote. The live generation is NEVER removed: on an identical rebuild `$gen_dir` already exists
@@ -859,7 +729,7 @@ stage_generation() {
 }
 
 # Flip one staged generation live: validate it, swap the symlink, write the shim, record the
-# single cort_bin manifest entry. Deliberately NOTHING else — no skills, no hooks, no ast-grep:
+# single cort_bin manifest entry. Deliberately NOTHING else — no skills, no hooks:
 # upgrade policy (keep-mine, hook shape) lives in cort-upgrade, and calling this from a full
 # install must not redeploy what do_install deploys separately below.
 activate_generation() {
@@ -869,8 +739,9 @@ activate_generation() {
   # trusted by construction, but a previous crash can have left one incomplete; and two
   # stagers computing the same id can race -- the loser's `mv "$staging" "$gen_dir"` would
   # nest rather than replace (measured: `mv staging gen` with `gen` present leaves
-  # `gen/staging`). Both land a directory here that the flip would publish.
-  if [ ! -x "$gen_dir/cort" ] || [ ! -f "$gen_dir/pack/sgconfig.yml" ]; then
+  # `gen/staging`). Both land a directory here that the flip would publish. A generation from
+  # before 2026-12-30 also carries a `pack/` its own binary reads; it stays a valid target.
+  if [ ! -x "$gen_dir/cort" ]; then
     die "generation $gen_dir is incomplete; remove it and re-run"
   fi
 
@@ -893,7 +764,6 @@ activate_generation() {
   chmod 755 "$shim.tmp"
   mv "$shim.tmp" "$shim"
   record_manifest "cort_bin" "$shim"
-  ( cd / && "$shim" status >/dev/null 2>&1 || true )
   info "installed cort $CORT_VERSION (rust) -> $shim ($gen_dir)"
 }
 
@@ -905,11 +775,9 @@ do_check() {
   local ok=1
   echo "=== cortexyoung --check ==="
   # The manifest is the record of what was installed; resolve_bin_dir is the fallback before
-  # there is one. Resolved once up here (rather than where the hooks are checked) because the
-  # ast-grep pin below is also queried from this binary. An absolute path, so on a machine
-  # carrying two copies -- a newer one earlier in PATH -- the PATH copy would answer for a hook
-  # that fires the other one, and --check would print OK about a binary it never asked. That
-  # divergence is the thing this line exists to catch.
+  # there is one. An absolute path: on a machine carrying two copies -- a newer one earlier in
+  # PATH -- the PATH copy would answer for a hook that fires the other one, and --check would print
+  # OK about a binary it never asked. That divergence is the thing this line exists to catch.
   local managed_cort
   managed_cort="$(manifest_get cort_bin)"
   if [ -z "$managed_cort" ]; then
@@ -939,35 +807,9 @@ do_check() {
     echo "cort: NOT FOUND in PATH"
     ok=0
   fi
-  # ast-grep
-  if command -v ast-grep >/dev/null 2>&1; then
-    local ver
-    ver="$(ast-grep --version 2>&1 | head -1)"
-    echo "ast-grep: $ver ($(command -v ast-grep))"
-    # The pin lives in Rust now; --check never runs the build, so it asks the installed binary.
-    # A binary predating the verb cannot answer -- that is reported, not compared against a string
-    # that no longer exists anywhere.
-    local pin_out pin
-    if pin_out="$("$managed_cort" internal-ast-grep 2>/dev/null)" \
-      && pin="$(printf '%s\n' "$pin_out" | awk -F'\t' '$1=="version" {print $2}')" \
-      && [ -n "$pin" ]; then
-      if grep -qF "$pin" <<< "$ver"; then
-        echo "  pinned version $pin: OK"
-      else
-        echo "  pinned version $pin: MISMATCH (expected $pin)"
-        ok=0
-      fi
-    else
-      echo "  pinned version cannot be verified (installed cort predates internal-ast-grep)"
-    fi
-  else
-    echo "ast-grep: NOT FOUND in PATH"
-    ok=0
-  fi
   # Read-only: --status never writes. A skill deployed without the hook is half the routing, and
   # --check is the only place that can say so before the numbers go missing.
-  # Ask the binary this installation owns, not whatever `cort` PATH resolves to. `deploy_hook` wires
-  # (managed_cort was resolved at the top of do_check, where the ast-grep pin also needs it.)
+  # Ask the binary this installation owns, not whatever `cort` PATH resolves to.
   if [ -x "$managed_cort" ]; then
     # One query, one answer per shipped entry, and the same table the deploy used -- so --check cannot disagree with
     # the installer about which files exist, which is a way this pair has been wrong before. Every
@@ -1018,71 +860,6 @@ do_check() {
     ok=0
   fi
   if [ -f "$MANIFEST_FILE" ]; then
-  # Indexes. An index built on an older commit still answers, and says `stale=true` when it does --
-  # but the hook that used to be the only thing saying so was measured at 19 re-index runs against
-  # 2,700+ fires, so it is named here too, where somebody is already reading. `cort projects` owns
-  # the comparison (it has the head the row was built at and the head the tree is on now); this is
-  # a report, not a decision, so a stale index is listed and never fails the check -- the refresh
-  # hook closes the gap on its own from the next edit onward.
-  local proj_json stale_names gone_names
-  if proj_json="$("$managed_cort" projects 2>/dev/null)"; then
-    stale_names="$(printf '%s' "$proj_json" | awk -F'"' '/"name":/{n=$4} /"stale": true/{print "    "n}')"
-    # Keys come out in alphabetical order, so `exists` is read before the `name` it belongs to and
-    # the flag has to be held until the object's last field. Keying off `name` alone named the
-    # previous project.
-    gone_names="$(printf '%s' "$proj_json" | awk -F'"' '/"exists": false/{e=1} /"exists": true/{e=0} /"name":/{n=$4} /"stale"/{if (e) print "    "n}')"
-    if [ -n "$stale_names" ]; then
-      echo "indexes: STALE — re-run \`cort index\` in each (or let the refresh hook catch up):"
-      printf '%s\n' "$stale_names"
-    else
-      echo "indexes: all current"
-    fi
-    if [ -n "$gone_names" ]; then
-      echo "  directories gone (candidates for \`cort delete\`):"
-      printf '%s\n' "$gone_names"
-    fi
-  else
-    echo "indexes: could not query \`cort projects\` — no index report"
-  fi
-  # A second axis, and the one that was missing on 2026-09-05: `stale` compares git heads, and no
-  # head had moved. `--verdict` answers whether the index was built by the schema and extractor this
-  # binary uses. It is a report, not a decision -- there is no repair to run yet -- so it never sets
-  # ok=0. Fail closed on a line we cannot parse: anything but the three known words is `unknown`.
-  # Two counts, because one number cannot stand behind both words: saying "3 built by a superseded
-  # extractor" when two of the three are databases we could not open is a false statement about them.
-  # And the word is "owe a full rebuild" rather than a cause: since 2026-09-06 the count also
-  # includes an index whose graph is incomplete, whose schema and extractor are perfectly current.
-  # `cort projects` carries the per-row reasons for anyone who needs the cause.
-  # Fail closed means checking the whole line, not its first two fields. A truncated
-  # `indexes<TAB>compatible` read as "current" is the same class of lie as the one this axis was
-  # added to remove -- so the arity, both counts being numbers, and the word agreeing with those
-  # numbers are all verified before anything is printed. Anything else is `unknown`.
-  local verdict_line vfield vword vdrift vunread vok
-  if verdict_line="$("$managed_cort" projects --verdict 2>/dev/null)"; then
-    vfield=""; vword=""; vdrift=""; vunread=""; vok=1
-    if [ "$(printf '%s' "$verdict_line" | wc -l)" -ne 0 ]; then vok=0; fi
-    IFS=$'\t' read -r vfield vword vdrift vunread <<<"$verdict_line"
-    if [ "$vfield" != "indexes" ]; then vok=0; fi
-    case "$vdrift" in ''|*[!0-9]*) vok=0 ;; esac
-    case "$vunread" in ''|*[!0-9]*) vok=0 ;; esac
-    case "$vword" in
-      compatible) if [ "$vdrift" != 0 ] || [ "$vunread" != 0 ]; then vok=0; fi ;;
-      drifted)    if [ "$vdrift" = 0 ]; then vok=0; fi ;;
-      unknown)    if [ "$vdrift" != 0 ] || [ "$vunread" = 0 ]; then vok=0; fi ;;
-      *)          vok=0 ;;
-    esac
-    if [ "$vok" = 1 ]; then
-      case "$vword" in
-        compatible) echo "indexes: schema and extractor current" ;;
-        drifted)    echo "indexes: $vdrift owe a full rebuild, $vunread unreadable" ;;
-        unknown)    echo "indexes: compatibility unknown ($vunread could not be read)" ;;
-      esac
-    else
-      echo "indexes: compatibility unknown (unparsable verdict)"
-    fi
-  else
-    echo "indexes: compatibility unknown — installed cort predates \`cort projects --verdict\`"
-  fi
   # Manifest keys no release knows. The authoritative set lives in Rust
   # (`rust/src/install.rs::MANIFEST_KEYS`); an unknown key is information, never a failure --
   # failing here would strand machines whose manifests predate this release.
@@ -1304,7 +1081,7 @@ do_stage_only() {
 }
 
 # --activate-only --gen <id>: flip a staged generation live. Installer flock KEPT (it mutates
-# the live link + manifest); skills/hooks/ast-grep untouched by design.
+# the live link + manifest); skills/hooks untouched by design.
 do_activate_only() {
   [ -n "${GEN_ID_ARG:-}" ] || die "--activate-only needs --gen <id>"
   take_installer_lock
@@ -1317,7 +1094,6 @@ do_install() {
 
   take_installer_lock
 
-  detect_platform
   resolve_bin_dir
 
   # Preflight every destination (claude + codex skill) before any mutation
@@ -1325,13 +1101,6 @@ do_install() {
   preflight_skill_at "$SCRIPT_DIR/$CORT_SKILL_SRC_REL" "$CODEX_CORT_SKILL_DEST"
   migrate_manifest_v2
 
-  # Build before provisioning: every installer-invoked verb below is queried from this binary, so
-  # it must exist before anything asks it anything. A doomed build now fails before the network
-  # download and before activation — not before all mutation (the manifest migration above already
-  # ran), and a later provisioning failure still leaves the new generation activated, which
-  # assert_ast_grep_version reports loudly rather than silently.
-  build_cort
-  install_ast_grep
   install_cort
   deploy_skill_at "$SCRIPT_DIR/$CORT_SKILL_SRC_REL" "$CORT_SKILL_DEST" "skill_cort"
   deploy_skill_at "$SCRIPT_DIR/$CORT_SKILL_SRC_REL" "$CODEX_CORT_SKILL_DEST" "skill_cort_codex"
@@ -1343,7 +1112,7 @@ do_install() {
   record_manifest "manifest_version" "2"
 
   echo ""
-  echo "Done. Verify with: cort --version && ast-grep --version && cat $CORT_SKILL_DEST | head -5"
+  echo "Done. Verify with: cort --version && cat $CORT_SKILL_DEST | head -5"
   echo "Skill also deployed for Codex: $CODEX_CORT_SKILL_DEST"
   echo "If cort not in PATH, restart your shell or: export PATH=\"$BIN_DIR:\$PATH\""
 }
@@ -1357,7 +1126,7 @@ fi
 
 # ── dispatch ───────────────────────────────────────────────────────
 
-# --keep-mine / --defer / --ack mean something only to cort_upgrade, so they are legal on exactly
+# --keep-mine / --ack mean something only to cort_upgrade, so they are legal on exactly
 # one path: a bare install that finds an existing installation and hands off (below). Everywhere
 # else they would be silently ignored, which is how a user believes an edited skill is protected
 # when nothing read the flag -- refuse instead.
@@ -1375,10 +1144,10 @@ case "$MODE" in
   activate)  reject_upgrade_flags; do_activate_only ;;
   install)
     # A machine that already has a cort_bin manifest entry is owned by cort_upgrade: reinstalling
-    # over it would redeploy skills ahead of upgrade policy (no --keep-mine here) and skip index
-    # migration and the verdict. So say so and hand off -- build the tree's release binaries
+    # over it would redeploy skills ahead of upgrade policy (no --keep-mine here) and skip the
+    # verdict. So say so and hand off -- build the tree's release binaries
     # (cargo owns freshness) and exec cort_upgrade, whose output and exit status are the user's.
-    # No drift, skill or index logic lives here; that all stays in cort_upgrade. --force (explicit
+    # No drift or skill logic lives here; that all stays in cort_upgrade. --force (explicit
     # insistence) still reinstalls.
     if [ "$FORCE" -eq 0 ] && manifest_has "cort_bin"; then
       # Flags cort_upgrade has no counterpart for must not be silently dropped on the way in.

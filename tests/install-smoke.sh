@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Offline smoke test for install.sh — mocked download/cargo, temp HOME
+# Offline smoke test for install.sh — mocked cargo, temp HOME
 # Covers: first-install, identical rerun, managed update, unmanaged-collision
-#         refusal, unsupported OS/arch, wrong version detection, profile
-#         idempotency, uninstall, SHA fail-closed, cargo-install fallback,
-#         manifest v2 migration,
-#         sg≠ast-grep, two-skill rollback, uninstall v2, DB interrupt recovery.
+#         refusal, wrong version detection, profile idempotency, uninstall,
+#         manifest v2 migration, two-skill rollback, uninstall v2,
+#         upgrade from a generation that carried a pack.
 # No network is used. Run: bash tests/install-smoke.sh
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -95,11 +94,13 @@ MOCKXG
 chmod +x "$HOME/.cargo/bin/xg"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# ── offline fakes: ast-grep (pinned), npm, cargo ─────────────────
+# ── offline fakes: ast-grep, npm, cargo ─────────────────
 mkdir -p "$TMPHOME/fakebin"
+# The machine's own ast-grep. Nothing installs or checks it since 2026-12-30; the uninstall and
+# upgrade tests assert that it is never removed.
 cat > "$TMPHOME/fakebin/ast-grep" <<'FAKEAG'
 #!/usr/bin/env bash
-if [ "$1" = "--version" ]; then echo "ast-grep 0.45.3"; else echo "ast-grep 0.45.3"; fi
+echo "ast-grep 0.45.3"
 FAKEAG
 chmod +x "$TMPHOME/fakebin/ast-grep"
 cat > "$TMPHOME/fakebin/npm" <<'FAKENPM'
@@ -127,11 +128,6 @@ exit 1
 FAKEWGET_STUB
 chmod +x "$TMPHOME/fakebin/wget"
 export PATH="$TMPHOME/fakebin:$PATH"
-
-# Mock curl/wget to avoid network: intercept install.sh download path by
-# pre-creating a fake asset? Instead we test the skill/profile/manifest
-# paths directly — binary install is skipped because mock xg already matches
-# and mock ast-grep already matches.
 
 # Never the real crontab: the cron step of every install below reads and writes this file.
 CORT_CRONTAB_FILE="$(mktemp)"
@@ -179,12 +175,10 @@ assert_file_not_exists "$HOME/.claude/skills/xgrep/SKILL.md" "retired xgrep skil
 # is a routing half that stays unwired, which is what the 2026-09-01 mining window measured (745
 # grep/rg triggers recorded by the harness, zero rows in usage.db, because nothing was wired).
 assert_file_exists "$HOME/.claude/settings.json" "settings.json written by the hook deploy"
-# The already-present ast-grep is the MACHINE's binary, not an installer asset: ast_grep_bin is
-# the owned-asset ledger uninstall rm's exactly the path of, so claiming a pre-provisioned
-# ast-grep here would make a later uninstall delete someone else's binary (found the hard way
-# while deploying — the recorded fake was eaten by a later uninstall's cleanup). Unclaimed is
-# the contract; the upgrader resolves the machine's ast-grep the way the product does.
-assert_not_contains "$HOME/.local/share/cortexyoung/manifest" "ast_grep_bin:" "already-present ast-grep is never claimed as an installer asset"
+# ast_grep_bin is the owned-asset ledger: uninstall rm's exactly the path it names. This installer
+# provisions no ast-grep, so an install that claimed one would make a later uninstall delete the
+# machine's own binary.
+assert_not_contains "$HOME/.local/share/cortexyoung/manifest" "ast_grep_bin:" "an install claims no ast-grep"
 assert_contains "$HOME/.claude/settings.json" "hook-suggest" "PreToolUse hook wired in the same run as the skill"
 assert_contains "$HOME/.claude/settings.json" '"matcher": "Bash"' "the hook is matched to Bash, not to every tool"
 assert_contains "$HOME/.local/share/cortexyoung/manifest" "hook_settings:" "hook_settings recorded in the manifest"
@@ -250,8 +244,7 @@ fi
 assert_contains "$SK_DIR/$STAMP_NAME" "skill_sha256:" "the stamp still names the hash"
 rm -rf "$SK_DIR"
 # rename(2) cannot replace a non-empty directory, so swapping CORT_HOME in place is two renames
-# with a gap where $CORT_HOME/pack does not exist. A hook firing in that gap reads a missing or
-# half-copied pack, and a hash over a shortened file list looks perfectly legitimate. Renaming a
+# with a gap where $CORT_HOME/cort does not exist, and a hook firing in that gap fails. Renaming a
 # symlink over a symlink is atomic; that is the whole mechanism.
 CORT_HOME_PATH="$HOME/.local/share/cortexyoung/cort"
 if [ -L "$CORT_HOME_PATH" ]; then
@@ -263,7 +256,7 @@ fi
 # RED run this line would abort the suite instead of letting the assertion above be reported.
 gen1="$(readlink "$CORT_HOME_PATH" 2>/dev/null || echo "NOT-A-LINK")"
 assert_file_exists "$CORT_HOME_PATH/cort" "the active generation carries the binary"
-assert_file_exists "$CORT_HOME_PATH/pack/sgconfig.yml" "the active generation carries the pack"
+assert_file_not_exists "$CORT_HOME_PATH/pack/sgconfig.yml" "the active generation carries no pack"
 
 # A second install must leave a usable installation. `|| true` here would let "the install failed
 # before touching anything" pass every assertion below, because the first installation is still
@@ -282,7 +275,6 @@ else
   fail "a generation link was missing (gen1=$gen1 gen2=$gen2)"
 fi
 assert_file_exists "$CORT_HOME_PATH/cort" "the binary survived the reinstall"
-assert_file_exists "$CORT_HOME_PATH/pack/sgconfig.yml" "the pack survived the reinstall"
 # The reinstall is byte-identical, so it lands on the same generation id. That is the case an
 # earlier draft got wrong: it did `rm -rf "$gen_dir"` while the live link still pointed there, so a
 # failure between the removal and the move left the shim pointing at nothing.
@@ -291,17 +283,12 @@ if [ "$gen1" = "$gen2" ]; then
 else
   fail "an identical rebuild changed generation (gen1=$gen1 gen2=$gen2)"
 fi
-# `fake_ast_grep` is a test double that cargo builds alongside cort; shipping it would be a
+# The `fake_*` binaries are test doubles that cargo builds alongside cort; shipping one would be a
 # second executable in the payload that nobody owns. `cort-upgrade` is repo-local for the same
-# reason. Both are asserted DIRECTLY through the generation symlink (`test -e` follows it):
+# reason. Each is asserted DIRECTLY through the generation symlink (`test -e` follows it):
 # `find <symlink> -name ...` does NOT descend (measured: empty result on a populated tree), so
 # the old shape passed whether or not the file was there — a guard that cannot fail is not a
 # guard.
-if [ -e "$HOME/.local/share/cortexyoung/cort/fake_ast_grep" ]; then
-  fail "dev-only fixture stays out of the installed payload"
-else
-  pass "dev-only fixture stays out of the installed payload"
-fi
 if [ -e "$HOME/.local/share/cortexyoung/cort/fake_gate" ]; then
   fail "fake_gate stays out of the installed payload"
 else
@@ -353,11 +340,6 @@ if [ "$GEN_OK" -eq 1 ] && [ -x "$MANIFEST_D/$GEN/cort" ]; then
   pass "staged generation carries the binary"
 else
   fail "staged generation missing executable ($MANIFEST_D/$GEN/cort)"
-fi
-if [ "$GEN_OK" -eq 1 ] && [ -f "$MANIFEST_D/$GEN/pack/sgconfig.yml" ]; then
-  pass "staged generation carries the pack"
-else
-  fail "staged generation missing pack ($MANIFEST_D/$GEN/pack)"
 fi
 echo "--- Task 0: stage-only takes no installer lock ---"
 LOCKFILE="$MANIFEST_D/.install.lock"
@@ -492,7 +474,7 @@ echo "--- Task 0: upgrade flags are an error on a fresh install ---"
 FLAGS_SAVED_HOME="$HOME"; FLAGS_SAVED_XDG="$XDG_DATA_HOME"
 HOME="$(mktemp -d)"; export HOME; export XDG_DATA_HOME="$HOME/.local/share"
 mkdir -p "$HOME/.claude/skills" "$HOME/.local/share"
-for flagset in "--keep-mine" "--defer" "--ack skill_cort" "--ack=skill_cort"; do
+for flagset in "--keep-mine" "--ack skill_cort" "--ack=skill_cort"; do
   set +e
   # shellcheck disable=SC2086
   bash "$INSTALL_SH" $flagset >/tmp/smoke_flag.log 2>&1
@@ -702,49 +684,19 @@ if ls "$HOME/.claude/skills/cort/SKILL.md.bak."* >/dev/null 2>&1; then pass "bac
 assert_pristine_skill "$HOME/.claude/skills/cort/SKILL.md" "$REPO_ROOT/skills/cort/SKILL.md" "skill is the repo source after --force"
 assert_skill_claimed "$HOME/.claude/skills/cort/SKILL.md" "--force deploy records the new bytes in the stamp"
 
-# ── 6. unsupported OS/arch detection (inject via PATH shim) ───────
-echo "--- Test 6: unsupported arch handling ---"
-# No install here: the arch probe must fail before any manifest exists, and a bare install
-# on an installed machine declines before probing. Fresh HOME, install IS the test.
-fresh_home
-# Test that install.sh fails on unknown arch by shimming uname
-cat > "$TMPHOME/fakebin/uname" <<'FAKEUNAME'
-#!/usr/bin/env bash
-if [ "$1" = "-s" ]; then echo "Linux"; else echo "riscv64"; fi
-FAKEUNAME
-chmod +x "$TMPHOME/fakebin/uname"
-set +e
-PATH="$TMPHOME/fakebin:$PATH" bash "$INSTALL_SH" --check > /tmp/smoke6.log 2>&1 || true
-# --check doesn't call detect_platform, so test via a fresh install with fake uname
-# Remove managed skill to force preflight path that calls detect_platform
-# Instead just verify the shim would trigger if install attempted
-PATH="$TMPHOME/fakebin:$PATH" bash "$INSTALL_SH" > /tmp/smoke6b.log 2>&1; EC6=$?
-set -e
-if [ "$EC6" -ne 0 ] && grep -q "unsupported arch" /tmp/smoke6b.log 2>/dev/null; then pass "unsupported arch rejected"; else fail "unsupported arch rejected (exit=$EC6)"; cat /tmp/smoke6b.log | sed 's/^/    /'; fi
-# Cleanup fake uname and restore PATH with fakebin preserved
-rm -f "$TMPHOME/fakebin/uname"
-export PATH="$TMPHOME/fakebin:$HOME/.cargo/bin:$ORIGINAL_PATH"
-
 # ── 7. wrong version detection via --check ────────────────────────
 echo "--- Test 7: wrong version detection ---"
-# --check compares against an installation, so this needs an installed machine first (the
-# 0.44.0 plant below would fail a fresh install at provisioning instead).
 fresh_home_with_install
-cat > "$TMPHOME/fakebin/ast-grep" <<'WRONGAG'
+cat > "$TMPHOME/fakebin/cort" <<'WRONGCORT'
 #!/usr/bin/env bash
-echo "ast-grep 0.44.0"
-WRONGAG
-chmod +x "$TMPHOME/fakebin/ast-grep"
+echo "cort 0.0.9 (rust)"
+WRONGCORT
+chmod +x "$TMPHOME/fakebin/cort"
 set +e
 bash "$INSTALL_SH" --check > /tmp/smoke7.log 2>&1; EC7=$?
 set -e
-if [ "$EC7" -ne 0 ] && grep -q "MISMATCH" /tmp/smoke7.log 2>/dev/null; then pass "wrong version flagged by --check"; else fail "wrong version flagged by --check (exit=$EC7)"; cat /tmp/smoke7.log | sed 's/^/    /'; fi
-# Restore correct mock
-cat > "$TMPHOME/fakebin/ast-grep" <<'MOCKAG2'
-#!/usr/bin/env bash
-echo "ast-grep 0.45.3"
-MOCKAG2
-chmod +x "$TMPHOME/fakebin/ast-grep"
+rm -f "$TMPHOME/fakebin/cort"
+if [ "$EC7" -ne 0 ] && grep -q "MISMATCH" /tmp/smoke7.log 2>/dev/null; then pass "wrong version flagged by --check"; else fail "wrong version flagged by --check (exit=$EC7)"; sed 's/^/    /' /tmp/smoke7.log; fi
 # Also keep xg correct
 cat > "$HOME/.cargo/bin/xg" <<'MOCKXG2'
 #!/usr/bin/env bash
@@ -777,101 +729,63 @@ else
   pass "PreToolUse hook unwired on uninstall (settings.json absent)"
 fi
 
-# ── 9. SHA mismatch is fatal ─────────────────────────────────────
-echo "--- Test 9: SHA mismatch is fatal ---"
-# Fresh HOME, no install: reaching the download path IS the test, and a bare install on an
-# installed machine would decline before downloading.
-fresh_home
-# Force download path by making ast-grep report wrong version
-cat > "$TMPHOME/fakebin/ast-grep" <<'FAKEAG_WRONG'
+# ── 9. upgrade from a generation that carried a pack ─────────────
+# Until 2026-12-30 a generation was `cort` plus `pack/`, its shim exported CORT_PACK_DIR, and the
+# installer could own an ast-grep. Built by hand, because nothing here can make one any more.
+plant_pack_generation() {
+  local data="$HOME/.local/share/cortexyoung" shim="$HOME/.cargo/bin/cort"
+  OLD_GEN="$data/cort-0123456789ab"
+  mkdir -p "$OLD_GEN/pack"
+  printf 'ruleDirs: [rules]\n' > "$OLD_GEN/pack/sgconfig.yml"
+  cat > "$OLD_GEN/cort" <<'OLDCORT'
 #!/usr/bin/env bash
-echo "ast-grep 0.44.0"
-FAKEAG_WRONG
-chmod +x "$TMPHOME/fakebin/ast-grep"
-cat > "$TMPHOME/fakebin/curl" <<'FAKECURL'
-#!/usr/bin/env bash
-# Emit a payload that cannot match any recorded checksum.
-for a in "$@"; do case "$a" in -o) next=out;; *) [ "${next:-}" = out ] && { printf 'corrupt' > "$a"; next=; };; esac; done
-exit 0
-FAKECURL
-chmod +x "$TMPHOME/fakebin/curl"
+if [ "$1" = "internal-shim" ]; then
+  printf '#!/usr/bin/env bash\nexport CORT_PACK_DIR="%s/pack"\nexec "%s/cort" "$@"\n' "$3" "$3"
+  exit 0
+fi
+echo "cort 0.1.0 (old, pack=${CORT_PACK_DIR:-unset})"
+OLDCORT
+  chmod +x "$OLD_GEN/cort"
+  rm -f "$data/cort"
+  ln -s "$OLD_GEN" "$data/cort"
+  "$OLD_GEN/cort" internal-shim --cort-home "$data/cort" > "$shim"
+  chmod 755 "$shim"
+}
+echo "--- Test 9: upgrade from a generation that carried a pack ---"
+fresh_home_with_install
+plant_pack_generation
+MF="$HOME/.local/share/cortexyoung/manifest"
+OWNED_AG="$HOME/.cargo/bin/ast-grep"
+printf '#!/usr/bin/env bash\necho "ast-grep 0.45.3"\n' > "$OWNED_AG"
+chmod +x "$OWNED_AG"
+printf 'ast_grep_bin:%s\n' "$OWNED_AG" >> "$MF"
+if grep -q "old, pack=$HOME" <<< "$("$HOME/.cargo/bin/cort" --version)"; then pass "the planted old generation is live"; else fail "the planted old generation is not live"; fi
 set +e
-PATH="$TMPHOME/fakebin:$PATH" bash "$INSTALL_SH" > /tmp/smoke9.log 2>&1
-EC9=$?
+bash "$INSTALL_SH" > /tmp/smoke9.log 2>&1; EC9=$?
 set -e
-if [ "$EC9" -ne 0 ] && grep -q "SHA-256 mismatch" /tmp/smoke9.log; then
-  pass "SHA mismatch is fatal"
-else
-  fail "SHA mismatch is fatal (exit=$EC9)"; sed 's/^/    /' /tmp/smoke9.log
-fi
-assert_not_contains /tmp/smoke9.log "proceeding anyway" "no proceed-anyway path remains"
-# Restore correct fakes
-cat > "$TMPHOME/fakebin/ast-grep" <<'FAKEAG_RESTORED'
-#!/usr/bin/env bash
-echo "ast-grep 0.45.3"
-FAKEAG_RESTORED
-chmod +x "$TMPHOME/fakebin/ast-grep"
-cat > "$TMPHOME/fakebin/curl" <<'FAKECURL_STUB2'
-#!/usr/bin/env bash
-exit 1
-FAKECURL_STUB2
-chmod +x "$TMPHOME/fakebin/curl"
-
-# ── 9b. download failure falls back to cargo install at the provenance crate ──
-echo "--- Test 9b: download failure falls back to cargo install ---"
-# The default fakes never reach the fallback branch: curl/wget exit 1 (download fails) but the
-# fake ast-grep already matches the pin, so install_ast_grep returns at "already present" and
-# the crate name, version and --locked flag the fallback would use go unasserted. Force the
-# branch the same way Test 9 forces the download branch: wrong version at the resolved path.
-# The fake cargo then stands in for a successful install — overwriting the resolved ast-grep
-# with the pinned version, which is what a real `cargo install` does to the binary.
-fresh_home
-cat > "$TMPHOME/fakebin/ast-grep" <<'FAKEAG_WRONG2'
-#!/usr/bin/env bash
-echo "ast-grep 0.44.0"
-FAKEAG_WRONG2
-chmod +x "$TMPHOME/fakebin/ast-grep"
-export FAKE_CARGO_INSTALL_LOG="$TMPHOME/cargo-install.log"
-cat > "$TMPHOME/fakebin/cargo" <<'FAKECARGO_INSTALL'
-#!/usr/bin/env bash
-echo "cargo 1.88.0"
-if [ "$1" = "install" ]; then
-  printf 'cargo %s\n' "$*" >> "${FAKE_CARGO_INSTALL_LOG:-/dev/null}"
-  printf '#!/usr/bin/env bash\necho "ast-grep 0.45.3"\n' > "$(dirname "$0")/ast-grep"
-  chmod +x "$(dirname "$0")/ast-grep"
-fi
-exit 0
-FAKECARGO_INSTALL
-chmod +x "$TMPHOME/fakebin/cargo"
+if [ "$EC9" -eq 0 ]; then pass "the upgrade from a pack generation exits 0"; else fail "the upgrade exited $EC9"; sed 's/^/    /' /tmp/smoke9.log; fi
+assert_not_contains "$HOME/.cargo/bin/cort" "CORT_PACK_DIR" "the upgraded shim no longer exports a pack"
+assert_file_not_exists "$HOME/.local/share/cortexyoung/cort/pack/sgconfig.yml" "the live generation carries no pack"
+if grep -q "old, pack=" <<< "$("$HOME/.cargo/bin/cort" --version)"; then fail "the shim still runs the old generation"; else pass "the shim runs the new generation"; fi
+assert_file_exists "$OWNED_AG" "the upgrade leaves an owned ast-grep in place"
+assert_contains "$MF" "ast_grep_bin:$OWNED_AG" "the owned ast-grep stays in the manifest"
+bash "$INSTALL_SH" --check > /tmp/smoke9check.log 2>&1 || true
+assert_not_contains /tmp/smoke9check.log "keys no release knows" "--check still knows the ast_grep_bin key"
+# Rollback: an old generation, pack and all, is still a valid activation target.
+plant_pack_generation
 set +e
-PATH="$TMPHOME/fakebin:$PATH" bash "$INSTALL_SH" > /tmp/smoke9b.log 2>&1
-EC9B=$?
+bash "$INSTALL_SH" --activate-only --gen cort-0123456789ab > /tmp/smoke9roll.log 2>&1; EC9R=$?
 set -e
-if [ "$EC9B" -eq 0 ]; then
-  pass "install survives when only cargo can provision ast-grep"
+if [ "$EC9R" -eq 0 ] && grep -q "old, pack=$HOME" <<< "$("$HOME/.cargo/bin/cort" --version)"; then
+  pass "an old generation activates with its own shim and pack"
 else
-  fail "install survives when only cargo can provision ast-grep (exit=$EC9B)"; sed 's/^/    /' /tmp/smoke9b.log
+  fail "an old generation does not activate (exit=$EC9R)"; sed 's/^/    /' /tmp/smoke9roll.log
 fi
-# The exact argv is the guard: crate name, pinned version and --locked all originate in the
-# provenance table; a pin bump or rename that breaks any one of them shows up on this line.
-assert_contains "$FAKE_CARGO_INSTALL_LOG" "cargo install ast-grep --version 0.45.3 --locked" "cargo fallback installs the provenance crate at the pinned version"
-assert_not_contains "$FAKE_CARGO_INSTALL_LOG" "ast-grep-cli" "fallback never names a crate the registry does not have"
-assert_contains "$HOME/.local/share/cortexyoung/manifest" "ast_grep_bin:" "cargo-installed ast-grep is claimed in the manifest"
-# Restore correct fakes (both the binary the fake cargo rewrote and the default cargo stub)
-cat > "$TMPHOME/fakebin/ast-grep" <<'FAKEAG_RESTORED2'
-#!/usr/bin/env bash
-echo "ast-grep 0.45.3"
-FAKEAG_RESTORED2
-chmod +x "$TMPHOME/fakebin/ast-grep"
-cat > "$TMPHOME/fakebin/cargo" <<'FAKECARGO_STUB3'
-#!/usr/bin/env bash
-echo "cargo 1.88.0"
-if [ -n "${FAKE_CARGO_LOG:-}" ] && [ "$1" = "build" ]; then
-  printf 'cargo %s\n' "$*" >> "$FAKE_CARGO_LOG"
-fi
-exit 0
-FAKECARGO_STUB3
-chmod +x "$TMPHOME/fakebin/cargo"
+bash "$INSTALL_SH" --force > /dev/null 2>&1
+bash "$INSTALL_SH" --uninstall > /tmp/smoke9un.log 2>&1
+assert_file_not_exists "$OWNED_AG" "uninstall removes an ast-grep the manifest owns"
+assert_file_exists "$TMPHOME/fakebin/ast-grep" "uninstall leaves the machine's own ast-grep"
+if [ -e "$OLD_GEN" ]; then fail "uninstall removes the old generation"; else pass "uninstall removes the old generation"; fi
 
 # ── 10. manifest v1 -> v2 migration ───────────────────────────────
 echo "--- Test 10: manifest v1 -> v2 migration ---"
@@ -886,17 +800,6 @@ assert_contains "$MF" "skill_xgrep:" "skill migrated to skill_xgrep"
 assert_contains "$MF" "cort_bin:" "cort_bin recorded"
 assert_not_contains "$MF" "^xg_bin:" "old xg_bin key removed"
 assert_file_exists "$HOME/.cargo/bin/xg" "migration never deletes the pre-existing xg"
-
-# ── 11. sg is not ast-grep ───────────────────────────────────────
-echo "--- Test 11: an unrelated sg on PATH is not mistaken for ast-grep ---"
-cat > "$TMPHOME/fakebin/sg" <<'FAKESG'
-#!/usr/bin/env bash
-echo "sg from shadow-utils"
-FAKESG
-chmod +x "$TMPHOME/fakebin/sg"
-PATH="$TMPHOME/fakebin:$PATH" bash "$INSTALL_SH" --check > /tmp/smoke11.log 2>&1 || true
-assert_not_contains /tmp/smoke11.log "ast-grep: $TMPHOME/fakebin/sg" "sg is never adopted as ast-grep"
-rm -f "$TMPHOME/fakebin/sg"
 
 # ── 12. two-skill rollback ───────────────────────────────────────
 # The two destinations used to be the ast-grep skill and the xgrep skill; xgrep was retired on
@@ -957,71 +860,6 @@ fresh_home_with_files_but_no_manifest
 bash "$INSTALL_SH" --force > /dev/null 2>&1
 bash "$INSTALL_SH" --check > /tmp/smoke13c.log 2>&1 || true
 assert_not_contains /tmp/smoke13c.log "xgrep" "--check is silent about xgrep on a machine that never had it"
-
-# ── 14. DB interrupt recovery ────────────────────────────────────
-echo "--- Test 14: an interrupted index leaves the previous db readable ---"
-PROJ="$TMPHOME/proj"; mkdir -p "$PROJ/src"
-# A Rust fixture: this repo indexes Rust, and the test must not need a TypeScript grammar to prove
-# that a killed index leaves the previous database readable.
-printf 'fn a() -> i32 { 1 }\n' > "$PROJ/src/a.rs"
-# Use the real ast-grep and the real (Rust) cort — remove fakebin from PATH here
-REAL_PATH="$ORIGINAL_PATH"
-HOST_AG_EXPECTED="0.45.3"
-CORT_BIN_UNDER_TEST="$REPO_ROOT/rust/target/release/cort"
-if [ ! -x "$CORT_BIN_UNDER_TEST" ]; then
-  echo "  SKIP: rust/target/release/cort not built (run cargo build --release first)"
-  CORT_BIN_UNDER_TEST=""
-fi
-# Resolve the real ast-grep the same way the product does — through PATH, minus the fakes this
-# script put there. No host-specific absolute paths: an installer-provisioned binary is the only
-# thing that may be used here, and if it is absent the test says SKIP rather than guessing.
-HOST_AG="$(PATH="$REAL_PATH" command -v ast-grep 2>/dev/null || true)"
-if [ ! -x "$HOST_AG" ]; then
-  echo "  SKIP: no real ast-grep on PATH (run ./install.sh); Test 14 needs a working parser"
-  HOST_AG=""
-fi
-T14_RUNS=1
-if [ -z "$CORT_BIN_UNDER_TEST" ] || [ -z "$HOST_AG" ]; then T14_RUNS=0; fi
-if [ -n "$HOST_AG" ] && [ -n "$CORT_BIN_UNDER_TEST" ]; then
-  AG_VER="$("$HOST_AG" --version 2>/dev/null | awk '{print $2}')"
-  if [ "$AG_VER" != "$HOST_AG_EXPECTED" ]; then
-    fail "real ast-grep on PATH is $AG_VER, not the pinned $HOST_AG_EXPECTED ($HOST_AG)"
-  else
-    pass "real ast-grep is the pinned version ($AG_VER)"
-  fi
-fi
-# Index the fixture project with the host ast-grep (fakebin must not shadow it)
-if [ "$T14_RUNS" = "1" ]; then
-  ( cd "$PROJ" && PATH="$REAL_PATH" CORT_AST_GREP_BIN="$HOST_AG" "$CORT_BIN_UNDER_TEST" index . > /dev/null 2>&1 )
-fi
-chunk_count() {
-  [ "$T14_RUNS" = "1" ] || { echo ""; return; }
-  ( cd "$PROJ" && PATH="$REAL_PATH" CORT_AST_GREP_BIN="$HOST_AG" \
-      "$CORT_BIN_UNDER_TEST" status . 2>/dev/null ) \
-    | sed -n 's/.*"chunks": *\([0-9][0-9]*\).*/\1/p' | head -1
-}
-BEFORE="$(chunk_count)"
-if [ "$T14_RUNS" != "1" ]; then
-  pass "baseline index readable (skipped: cort binary or pinned ast-grep unavailable)"
-elif [ -n "$BEFORE" ] && [ "$BEFORE" -gt 0 ]; then
-  pass "baseline index readable ($BEFORE chunks)"
-else
-  fail "baseline index readable (got '$BEFORE')"
-fi
-for i in $(seq 1 40); do printf 'fn f%d() -> i32 { %d }\n' "$i" "$i" > "$PROJ/src/f$i.rs"; done
-if [ "$T14_RUNS" = "1" ]; then
-  ( cd "$PROJ" && PATH="$REAL_PATH" CORT_AST_GREP_BIN="$HOST_AG" "$CORT_BIN_UNDER_TEST" index . > /dev/null 2>&1 & IDX=$!; sleep 0.2; kill -9 $IDX 2>/dev/null; wait $IDX 2>/dev/null ) || true
-fi
-AFTER="$(chunk_count)"
-# A killed full index either rolled back (AFTER == BEFORE) or had already committed
-# (AFTER > BEFORE). What must never happen is an unreadable or truncated database.
-if [ "$T14_RUNS" != "1" ]; then
-  pass "db intact after a killed index (skipped: cort binary or pinned ast-grep unavailable)"
-elif [ -n "$AFTER" ] && [ "$AFTER" -ge "$BEFORE" ]; then
-  pass "db intact after a killed index (before=$BEFORE after=$AFTER)"
-else
-  fail "db intact after a killed index (before=$BEFORE after='$AFTER')"
-fi
 
 echo "--- Test 15: install rebuilds even though a release binary already exists (F-02) ---"
 # Fresh HOME, no install: the install below IS the test (it must run, not decline).
@@ -1095,10 +933,7 @@ assert_skill_claimed "$CODEX_DEST" "--force on the codex home re-claims the new 
 bash "$INSTALL_SH" --uninstall > /tmp/smoke16d.log 2>&1; cat /tmp/smoke16d.log | sed 's/^/    /' > /dev/null
 if [ -f "$CODEX_DEST" ]; then fail "codex skill removed on uninstall"; else pass "codex skill removed on uninstall"; fi
 assert_file_not_exists "$(dirname "$CODEX_DEST")/$STAMP_NAME" "no orphan stamp left behind on uninstall"
-# The fake ast-grep on PATH was already present — never an installer asset. An installer that
-# claims it in the manifest makes THIS uninstall delete it (found the hard way while deploying:
-# install -> uninstall -> reinstall then died at `ast-grep version mismatch` because the fake
-# had been eaten). Surviving the uninstall is the contract.
+# The ast-grep on PATH is the machine's own; surviving the uninstall is the contract.
 assert_file_exists "$TMPHOME/fakebin/ast-grep" "uninstall never deletes an ast-grep it did not install"
 # The directory itself may legitimately survive: --force in the test above left a .bak of the
 # user's own file there, and uninstall must not eat backups it did not make.
@@ -1274,74 +1109,6 @@ if grep -q "hook: could not read" /tmp/smoke19.log; then
 else
   pass "--check no longer blames settings.json for a stale-binary failure"
 fi
-assert_contains /tmp/smoke19.log "indexes: compatibility unknown (unparsable verdict)" \
-  "--check reads an unparsable verdict as unknown, never as current"
-assert_not_contains /tmp/smoke19.log "schema and extractor current" \
-  "--check must not claim compatibility it could not establish"
-
-# The three positive arms were reachable by no test at all: an unconditional
-# `echo "compatibility unknown (unparsable verdict)"` in do_check passed the whole suite. A double
-# that speaks the real four-field contract pins the parse as well as the message -- if `read` split
-# the fields wrongly the counts would come out swapped or empty.
-cat > "$MANAGED_CORT" <<'FAKEVERDICTCORT'
-#!/usr/bin/env bash
-if [ "$1" = "hook-install" ]; then
-  echo '{"detail":{"command":"hook-install"},"error":"unknown_command"}' >&2
-  exit 2
-fi
-if [ "$1" = "projects" ] && [ "$2" = "--verdict" ]; then
-  printf 'indexes\tdrifted\t2\t1\n'
-  exit 0
-fi
-echo "cort 0.1.0 (rust)"
-FAKEVERDICTCORT
-chmod +x "$MANAGED_CORT"
-bash "$INSTALL_SH" --check > /tmp/smoke19b.log 2>&1 || true
-assert_contains /tmp/smoke19b.log "indexes: 2 owe a full rebuild, 1 unreadable" \
-  "--check parses all four verdict fields and reports both counts"
-
-# A truncated line keeps a valid two-field prefix. Reading that as "current" is the same class of
-# lie this axis exists to remove, so it must fail closed.
-cat > "$MANAGED_CORT" <<'FAKETRUNCCORT'
-#!/usr/bin/env bash
-if [ "$1" = "hook-install" ]; then
-  echo '{"detail":{"command":"hook-install"},"error":"unknown_command"}' >&2
-  exit 2
-fi
-if [ "$1" = "projects" ] && [ "$2" = "--verdict" ]; then
-  printf 'indexes\tcompatible\n'
-  exit 0
-fi
-echo "cort 0.1.0 (rust)"
-FAKETRUNCCORT
-chmod +x "$MANAGED_CORT"
-bash "$INSTALL_SH" --check > /tmp/smoke19c.log 2>&1 || true
-assert_contains /tmp/smoke19c.log "indexes: compatibility unknown (unparsable verdict)" \
-  "a truncated verdict with a valid prefix fails closed"
-assert_not_contains /tmp/smoke19c.log "schema and extractor current" \
-  "a truncated verdict must never be read as current"
-
-# Counts that are not numbers. The word/count consistency check alone lets these through -- it only
-# compares against 0 -- so without the numeric guard `--check` prints "x built by a superseded
-# schema or extractor, y unreadable" as though it were a measurement.
-cat > "$MANAGED_CORT" <<'FAKEJUNKCOUNTCORT'
-#!/usr/bin/env bash
-if [ "$1" = "hook-install" ]; then
-  echo '{"detail":{"command":"hook-install"},"error":"unknown_command"}' >&2
-  exit 2
-fi
-if [ "$1" = "projects" ] && [ "$2" = "--verdict" ]; then
-  printf 'indexes\tdrifted\tx\ty\n'
-  exit 0
-fi
-echo "cort 0.1.0 (rust)"
-FAKEJUNKCOUNTCORT
-chmod +x "$MANAGED_CORT"
-bash "$INSTALL_SH" --check > /tmp/smoke19d.log 2>&1 || true
-assert_contains /tmp/smoke19d.log "indexes: compatibility unknown (unparsable verdict)" \
-  "counts that are not numbers fail closed"
-assert_not_contains /tmp/smoke19d.log "x owe a full rebuild" \
-  "--check must not print a non-numeric count as a measurement"
 
 # The key-set verb needs a real caller today, not just a future one: --check reports manifest keys
 # no release knows, advisory only. Back the manifest up first — the unknown key is a probe, not

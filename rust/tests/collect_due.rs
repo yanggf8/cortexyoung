@@ -1,6 +1,5 @@
 use cort::collect::{
-    batch_cursors, batch_due, batch_pending, health_cursor, health_due, min_interval_ms,
-    CollectConfig, CollectState, Failure, HealthState,
+    batch_cursors, batch_due, batch_pending, min_interval_ms, CollectConfig, CollectState, Failure,
 };
 use cort::measure_progress::Progress;
 use cort::usage::KickCounters;
@@ -46,11 +45,9 @@ fn defaults_match_spec() {
     assert_eq!(c.max_interval_ms, 3_600_000);
     assert_eq!(c.batch_rows, 2_000);
     assert_eq!(c.idle_due_ms, 900_000);
-    assert_eq!(c.health_interval_ms, 600_000);
     assert_eq!(c.net_timeout_ms, 120_000);
     assert_eq!(c.run_deadline_ms, 600_000);
     assert_eq!(c.manual_wait_ms, 60_000);
-    assert_eq!(c.root_timeout_ms, 30_000);
 }
 
 #[test]
@@ -92,12 +89,10 @@ fn missing_and_corrupt_progress_reset_cursors() {
 fn garbage_env_keeps_default() {
     let c = CollectConfig::from_lookup(|key| match key {
         "CORT_COLLECT_BASE_SECS" => Some("abc".into()),
-        "CORT_HEALTH_INTERVAL_SECS" => Some(" 7 ".into()),
         "CORT_COLLECT_NET_TIMEOUT_SECS" => Some(" 7 ".into()),
         _ => None,
     });
     assert_eq!(c.base_interval_ms, 300_000);
-    assert_eq!(c.health_interval_ms, 7_000);
     assert_eq!(c.net_timeout_ms, 7_000);
 }
 
@@ -226,19 +221,6 @@ fn instance_change_resets_cursors() {
         NOW,
         &CollectConfig::from_lookup(|_| None)
     ));
-    let h = HealthState {
-        instance_id: Some("db-old".into()),
-        health_cursor: 40,
-        last_run_ms: Some(NOW - 600_000),
-        ..Default::default()
-    };
-    assert_eq!(health_cursor(&h, &c), 0);
-    assert!(health_due(
-        &h,
-        &c,
-        NOW,
-        &CollectConfig::from_lookup(|_| None)
-    ));
 }
 
 #[test]
@@ -251,19 +233,6 @@ fn rewind_resets_cursors() {
         &s,
         &c,
         "codex",
-        NOW,
-        &CollectConfig::from_lookup(|_| None)
-    ));
-    let h = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 101,
-        last_run_ms: Some(NOW - 600_000),
-        ..Default::default()
-    };
-    assert_eq!(health_cursor(&h, &c), 0);
-    assert!(health_due(
-        &h,
-        &c,
         NOW,
         &CollectConfig::from_lookup(|_| None)
     ));
@@ -286,13 +255,6 @@ fn extreme_past_last_run_is_due_not_stalled() {
     let mut s = state(0);
     s.last_run_ms = Some(i64::MIN);
     assert!(batch_due(&s, &counters(2_000, 0), "codex", NOW, &cfg));
-    let health = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 1,
-        last_run_ms: Some(i64::MIN),
-        ..Default::default()
-    };
-    assert!(health_due(&health, &counters(2, 0), NOW, &cfg));
 }
 
 /// The normal state after a batch: the last rows are `measure`'s own, so the command cursor sits
@@ -341,73 +303,9 @@ fn cursor_past_every_row_is_still_a_rewind() {
 }
 
 #[test]
-fn health_cursor_past_trailing_measure_rows_is_not_a_rewind() {
-    let h = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 13,
-        last_run_ms: Some(NOW - 3_600_000),
-        ..Default::default()
-    };
-    let c = KickCounters {
-        instance_id: "db-a".into(),
-        max_command_id: 10,
-        max_any_command_id: 13,
-        max_health_id: 0,
-    };
-    assert_eq!(health_cursor(&h, &c), 13);
-    assert!(!health_due(
-        &h,
-        &c,
-        NOW,
-        &CollectConfig::from_lookup(|_| None)
-    ));
-}
-
-#[test]
-fn health_cursor_past_every_row_is_still_a_rewind() {
-    let h = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 20,
-        last_run_ms: Some(NOW - 600_000),
-        ..Default::default()
-    };
-    let c = KickCounters {
-        instance_id: "db-a".into(),
-        max_command_id: 10,
-        max_any_command_id: 13,
-        max_health_id: 0,
-    };
-    assert_eq!(health_cursor(&h, &c), 0);
-    assert!(health_due(
-        &h,
-        &c,
-        NOW,
-        &CollectConfig::from_lookup(|_| None)
-    ));
-}
-
-#[test]
-fn health_due_rules() {
-    let cfg = CollectConfig::from_lookup(|_| None);
-    let mut h = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 4,
-        last_run_ms: Some(NOW - 600_000),
-        ..Default::default()
-    };
-    assert!(health_due(&h, &counters(5, 0), NOW, &cfg));
-    h.last_run_ms = Some(NOW - 599_999);
-    assert!(!health_due(&h, &counters(5, 0), NOW, &cfg));
-    h.last_run_ms = None;
-    assert!(health_due(&h, &counters(5, 0), NOW, &cfg));
-    assert!(!health_due(&h, &counters(4, 0), NOW, &cfg));
-}
-
-#[test]
 fn state_roundtrip_and_corrupt_file_is_default() {
     let dir = tempfile::tempdir().unwrap();
     let collect_path = dir.path().join("measure-collect-state.json");
-    let health_path = dir.path().join("measure-health-state.json");
     let mut s = state(900_000);
     s.failures.insert(
         "codex".into(),
@@ -419,28 +317,15 @@ fn state_roundtrip_and_corrupt_file_is_default() {
     );
     s.upload_pending = true;
     let _progress = cursors(&mut s, 8, 9);
-    let h = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 3,
-        last_run_ms: Some(NOW),
-        unmapped_count: 6,
-        unmapped_recent: vec!["p1".into(), "p2".into()],
-    };
     assert!(!CollectState::load(&collect_path).upload_pending);
-    assert_eq!(HealthState::load(&health_path), HealthState::default());
     s.save(&collect_path).unwrap();
-    h.save(&health_path).unwrap();
     let saved = CollectState::load(&collect_path);
     assert_eq!(saved.instance_id, s.instance_id);
     assert_eq!(saved.failures, s.failures);
     assert_eq!(saved.upload_pending, s.upload_pending);
-    assert_eq!(HealthState::load(&health_path), h);
     std::fs::write(&collect_path, "{").unwrap();
-    std::fs::write(&health_path, "{").unwrap();
     assert!(!CollectState::load(&collect_path).upload_pending);
-    assert_eq!(HealthState::load(&health_path), HealthState::default());
     assert!(s.save(dir.path()).is_err());
-    assert!(h.save(dir.path()).is_err());
 }
 
 #[test]
@@ -463,18 +348,11 @@ fn zero_or_negative_env_keeps_default() {
 }
 
 #[test]
-fn future_last_run_does_not_stall_either_lane() {
+fn future_last_run_does_not_stall_the_batch() {
     let cfg = CollectConfig::from_lookup(|_| None);
     let ahead = state(-3_600_000);
     assert!(batch_due(&ahead, &counters(2_000, 0), "codex", NOW, &cfg));
     let mut pushing = state(-3_600_000);
     pushing.upload_pending = true;
     assert!(batch_due(&pushing, &counters(0, 0), "codex", NOW, &cfg));
-    let health = HealthState {
-        instance_id: Some("db-a".into()),
-        health_cursor: 1,
-        last_run_ms: Some(NOW + 3_600_000),
-        ..Default::default()
-    };
-    assert!(health_due(&health, &counters(2, 0), NOW, &cfg));
 }
