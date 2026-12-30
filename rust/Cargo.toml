@@ -11,13 +11,9 @@ path = "src/lib.rs"
 name = "cort"
 path = "src/main.rs"
 
-# Dev-only stand-in for the ast-grep CLI, so the pathological parser tests do not need a scripting
-# runtime (the repo is pure Rust). Always built — `cargo test` must work with no special feature —
-# but never installed: install.sh copies `cort` and the pack only.
-[[bin]]
-name = "fake_ast_grep"
-path = "src/bin/fake_ast_grep.rs"
-
+# Dev-only test doubles, so the tests need no scripting runtime (the repo is pure Rust). Always
+# built -- `cargo test` must work with no special feature -- but never installed: install.sh copies
+# `cort` only.
 # Dev-only resource gate fixture; never copied into the installed payload.
 [[bin]]
 name = "fake_gate"
@@ -64,17 +60,8 @@ webpki-roots = "1"
 rustls-native-certs = "0.8.5"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
-# `cort wake check --expect` is a regex. Already in the tree through ast-grep, so a direct
-# dependency adds no new compilation; pinned to the same major the lock already carries.
+# `cort wake check --expect` is a regex.
 regex = "1"
-# The scan hot path runs the rule pack in-process (src/scan.rs); the CLI stays only for
-# `struct --pattern` and as CORT_SCAN_BACKEND=cli. Pinned to the same minor the installed CLI
-# carries; `cargo update` moves these together with the pin check and the parity probe.
-ast-grep-config = "0.45.3"
-ast-grep-core = "0.45.3"
-ast-grep-language = "0.45.3"
-globset = "0.4"
-ignore = "0.4"
 # Codex's hook wiring lives in ~/.codex/config.toml (settings_toml.rs), not settings.json. toml_edit
 # over the plain `toml` crate because it round-trips a partial edit without reformatting or dropping
 # comments elsewhere in the file -- the same "everything else survives byte-identical" guarantee

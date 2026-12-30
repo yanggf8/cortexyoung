@@ -54,7 +54,7 @@ fn upgrade_retire_args_remove_only_own_cron_entry() {
     assert_eq!(fs::read(&crontab).unwrap(), foreign);
 }
 
-/// A minimal installed-shape root: manifest with cort_bin, a real shim file, a pack dir.
+/// A minimal installed-shape root: manifest with cort_bin, a real shim file, a cort dir.
 /// Returns ((root, home, bin) TempDirs alive, root path, home path, cort_home, bin path).
 /// The TempDir triple MUST be returned whole: `home` and `bin` dirs back the paths every
 /// test writes through, and dropping them deletes the fixture mid-test (first-draft defect
@@ -71,7 +71,7 @@ fn installed_root() -> (
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let cort_home = home.path().join("cortexyoung/cort");
-    fs::create_dir_all(cort_home.join("pack")).unwrap();
+    fs::create_dir_all(&cort_home).unwrap();
     let manifest_dir = home.path().join("cortexyoung");
     fs::write(
         manifest_dir.join("manifest"),
@@ -128,167 +128,6 @@ fn an_unreadable_manifest_is_unreadable_not_absent() {
     assert!(
         matches!(state, cort::upgrade::ComponentState::Unreadable),
         "{state:?}"
-    );
-}
-
-/// The payload identity check runs the installed binary, not the shim. The fixture is two
-/// payload dirs whose binaries agree on --version but whose packs differ by one byte — the
-/// exact weak-fixture spec §7 calls impossible to catch via --version.
-#[test]
-fn payload_identity_is_decided_by_the_binaries_extractor_not_the_version_string() {
-    // Two packs differing in one rule byte, two tiny "binaries" (shell scripts) that both
-    // print the same version. Diagnosis must diff extractor hashes, so the drifted-pack side
-    // is Drifted despite identical version strings.
-    let pack_a = tempfile::tempdir().unwrap();
-    let pack_b = tempfile::tempdir().unwrap();
-    fs::write(pack_a.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    fs::write(pack_b.path().join("r.yml"), "id: b\nlanguage: ts\n").unwrap();
-    // The check under test takes (installed_extracted, new_extracted) pairs, extracted via
-    // pack::pack_files over the given dir — so the unit seam is "hash this pack dir".
-    let ha = cort::upgrade::pack_identity(pack_a.path()).unwrap();
-    let hb = cort::upgrade::pack_identity(pack_b.path()).unwrap();
-    assert_ne!(ha, hb, "one differing rule byte must change the identity");
-    // The engine mix is load-bearing, not garnish: recompute the bytes-only hash inline and
-    // demand difference. If the impl drops the SCAN_ENGINE mix, an engine-only bump (ast-grep
-    // crate move, rules untouched) compares equal and the drift goes unseen — this assertion
-    // is the only test that observes the mix.
-    use sha2::{Digest, Sha256};
-    let mut raw = Sha256::new();
-    raw.update(b"id: a\nlanguage: ts\n");
-    assert_ne!(
-        ha,
-        cort::db::hex_lower(&raw.finalize()),
-        "bytes-only hash must differ from the identity"
-    );
-}
-
-/// diagnose() composes the checks: the test above proves the HASH moves, this one proves the
-/// VERDICT moves. A diagnose() that always reports Current passes every test above — without
-/// this test the whole component suite is theatre (review catch). Fixture: installed_root
-/// whose pack holds r.yml "id: b", new-pack dir holding r.yml "id: a", installed ast-grep
-/// reporting the tree pin. Expect: the pack component Drifted with both identities named.
-/// Then the mirror: identical packs + matching shim → pack Current (the shim stays Drifted
-/// in this fixture — bin/cort is "#!/bin/sh", not a real shim — and the test asserts ONLY
-/// the pack component, so it cannot pass by accident of the shim).
-#[test]
-fn diagnose_reports_a_drifted_pack_and_a_current_one() {
-    use cort::upgrade::{ComponentState, DiagnoseInputs};
-    let ((_r, _h, _b), _root, home, cort_home, _bin) = installed_root();
-    // install_root is the dir holding `manifest` + `cort/` (the fixture nests both under
-    // home/cortexyoung); _root itself is an unrelated scratch dir.
-    let install_root = home.join("cortexyoung");
-    let new_pack = tempfile::tempdir().unwrap();
-    fs::write(new_pack.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    fs::write(cort_home.join("pack/r.yml"), "id: b\nlanguage: ts\n").unwrap();
-    let pin = cort::install::AST_GREP_PINNED;
-    let comps = cort::upgrade::diagnose(&DiagnoseInputs {
-        install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: pin,
-        // No skills dir in this fixture: the skill components all read Absent, which is what
-        // the pack assertions below ignore on purpose.
-        new_tree: &_root,
-        home: &home,
-        keep_mine: false,
-        new_binary: &_root.join("nonexistent-new-binary"),
-    });
-    let pack = comps.iter().find(|c| c.name == "pack").unwrap();
-    assert!(matches!(pack.state, ComponentState::Drifted), "{pack:?}");
-    // Mirror: same byte both sides → Current.
-    fs::write(cort_home.join("pack/r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    let comps = cort::upgrade::diagnose(&DiagnoseInputs {
-        install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: pin,
-        new_tree: &_root,
-        home: &home,
-        keep_mine: false,
-        new_binary: &_root.join("nonexistent-new-binary"),
-    });
-    let pack = comps.iter().find(|c| c.name == "pack").unwrap();
-    assert!(matches!(pack.state, ComponentState::Current), "{pack:?}");
-}
-
-/// Every remaining component check returns a fully-formed `Component` (name included), not a
-/// bare state — Task 5's verdict must never invent names for components it did not examine.
-/// All three are pure comparisons: installed value(s) in, `Component` out. No subprocess, no
-/// filesystem beyond what the caller hands in.
-#[test]
-fn version_pin_comparison_is_equality_not_presence() {
-    // ast-grep: the installed CLI reports "0.45.2", the tree pins "0.45.2" → Current.
-    let c = cort::upgrade::check_version_pin("0.45.2", "0.45.2");
-    assert_eq!(c.name, "ast_grep");
-    assert!(matches!(c.state, cort::upgrade::ComponentState::Current));
-    // Installed CLI reports "0.44.0" → Drifted, and the detail names both sides: a bare
-    // boolean is unactionable ("update what, to what?").
-    let c = cort::upgrade::check_version_pin("0.44.0", "0.45.2");
-    assert!(
-        matches!(c.state, cort::upgrade::ComponentState::Drifted),
-        "{c:?}"
-    );
-    assert!(
-        c.detail.contains("0.44.0") && c.detail.contains("0.45.2"),
-        "{c:?}"
-    );
-    // Unparseable installed output (empty string, "ast-grep bogus") → Unreadable, never
-    // Current and never silently Drifted: we could not read it, so we claim nothing about it.
-    let c = cort::upgrade::check_version_pin("", "0.45.2");
-    assert!(
-        matches!(c.state, cort::upgrade::ComponentState::Unreadable),
-        "{c:?}"
-    );
-}
-
-/// The refusal is an answer too: `resolve_ast_grep_bin` fails closed on a pin mismatch and its
-/// Err's `found` is a version the resolver's own probe read off a binary that exists. cort_upgrade
-/// used to drop that with `.ok()`, so a machine with no `ast_grep_bin` ledger entry — ast-grep
-/// provisioned before this installer ran, found live 2026-09-18 on the 0.45.2→0.45.3 bump — read
-/// Unreadable ("no version output to read", nothing named to inspect) instead of Drifted naming
-/// both versions. Only the mismatch arm carries a version: missing and unparsable claim nothing,
-/// which is check_version_pin's Unreadable arm above.
-#[test]
-fn a_pin_mismatch_refusal_carries_the_version_the_probe_read() {
-    let mismatch = |found: serde_json::Value| {
-        cort::errors::CortError::new(
-            "ast_grep_version_mismatch",
-            serde_json::json!({"found": found, "expected": "0.45.3", "candidate": "/bin/ast-grep"}),
-        )
-    };
-    assert_eq!(
-        cort::upgrade::ast_grep_mismatch_found(&mismatch("0.45.2".into())).as_deref(),
-        Some("0.45.2")
-    );
-    // The resolver's own "ran but could not read" word is not a version; neither is an absent
-    // field — both stay None so the verdict claims nothing it did not read.
-    assert_eq!(
-        cort::upgrade::ast_grep_mismatch_found(&mismatch("unparsable".into())),
-        None
-    );
-    assert_eq!(
-        cort::upgrade::ast_grep_mismatch_found(&mismatch(serde_json::Value::Null)),
-        None
-    );
-    // And only the mismatch code carries one: a binary that is not there names no version.
-    assert_eq!(
-        cort::upgrade::ast_grep_mismatch_found(&cort::errors::CortError::new(
-            "ast_grep_missing",
-            serde_json::json!({"candidate": "ast-grep"}),
-        )),
-        None
-    );
-    // Composition, the shape the bin owes diagnose: a refusal-with-a-version judges Drifted
-    // with both sides named — the exact verdict the ledger-less machine was owed.
-    let c = cort::upgrade::check_version_pin(
-        &cort::upgrade::ast_grep_mismatch_found(&mismatch("0.45.2".into())).unwrap_or_default(),
-        "0.45.3",
-    );
-    assert!(
-        matches!(c.state, cort::upgrade::ComponentState::Drifted),
-        "{c:?}"
-    );
-    assert!(
-        c.detail.contains("0.45.2") && c.detail.contains("0.45.3"),
-        "both sides named: {c:?}"
     );
 }
 
@@ -932,12 +771,8 @@ fn a_matcher_rewrite_with_identical_command_is_drifted() {
     );
 }
 
-// ── Task 4: index migration — eager for live directories, deferred for gone ones ──
-//
-// Env isolation: CORT_CACHE_DIR is process-global and migrate_indexes reads it in-process,
-// so these tests serialize on a lock. Copy of rust/tests/context.rs's ENV_LOCK + with_vars
-// (cross-crate import is impossible — each integration target is its own crate — and a
-// `set_var` without the lock flakes under parallel threads).
+// Env isolation: the skill-home overrides are process-global, so the tests that set them
+// serialize on a lock (a `set_var` without it flakes under parallel threads).
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -973,178 +808,6 @@ fn with_vars(pairs: &[(&str, Option<&str>)], f: impl FnOnce()) {
     }
 }
 
-/// Real indexed project in a TEMP cache dir: lib-level full_index into db_path_for(root),
-/// so list_projects (which reads CORT_CACHE_DIR) finds exactly this one project. The `cache`
-/// argument is documentation only — the function reads the dir from CORT_CACHE_DIR, set by
-/// the caller's `with_vars`.
-fn indexed_project_in(_cache: &std::path::Path) -> (tempfile::TempDir, std::path::PathBuf, String) {
-    let dir = tempfile::Builder::new()
-        .prefix("cort-upg-proj-")
-        .tempdir()
-        .unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
-    fs::write(root.join("a.ts"), "export function aaa() { return 1; }\n").unwrap();
-    let bin = cort::ast_grep::resolve_ast_grep_bin().expect("ast-grep on PATH");
-    let db_path = cort::db::db_path_for(root.to_str().unwrap());
-    let mut db = cort::db::open_db(&db_path).unwrap();
-    cort::db::ensure_schema(&db).unwrap();
-    cort::indexer::full_index(&mut db, &bin, &root).unwrap();
-    (dir, root, db_path.to_string_lossy().into_owned())
-}
-
-/// An index whose stored extractor is superseded gets rebuilt (directory exists, no --defer),
-/// and afterwards its reasons are empty. This is the spec §4 eager default, and it is the test
-/// that proves the upgrader is the missing ACTOR for the debt plan 2 made visible.
-#[test]
-fn a_drifted_index_with_a_live_directory_is_rebuilt() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            let (_dir, root, db_path) = indexed_project_in(cache.path());
-            // Supersede the extractor stamp, then prove the precondition (reasons non-empty) —
-            // without it the test passes on an index that was never drifted.
-            let db = cort::db::open_db(&db_path).unwrap();
-            cort::db::set_meta(&db, "extractor_version", "superseded").unwrap();
-            drop(db);
-            let db = cort::db::open_db(&db_path).unwrap();
-            assert!(
-                !cort::indexer::rebuild_reasons(&db).unwrap().is_empty(),
-                "precondition: drifted"
-            );
-            drop(db);
-            let comps = cort::upgrade::migrate_indexes(false);
-            let c = comps
-                .iter()
-                .find(|c| c.name == format!("index:{}", root.display()))
-                .unwrap();
-            assert!(
-                matches!(c.state, cort::upgrade::ComponentState::Current),
-                "{c:?}"
-            );
-            let db = cort::db::open_db(&db_path).unwrap();
-            assert!(
-                cort::indexer::rebuild_reasons(&db).unwrap().is_empty(),
-                "rebuilt means no debt left"
-            );
-        },
-    );
-}
-
-/// The same drift with the directory GONE must NOT attempt a rebuild — it records the debt and
-/// moves on as Absent (never Drifted: Task 5 maps unacked Drifted to Partial and "gone never
-/// fails"). Attempting would mean extraction over a missing tree.
-#[test]
-fn a_drifted_index_whose_directory_is_gone_is_marked_not_rebuilt() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            let (dir, root, db_path) = indexed_project_in(cache.path());
-            let db = cort::db::open_db(&db_path).unwrap();
-            cort::db::set_meta(&db, "extractor_version", "superseded").unwrap();
-            drop(db);
-            let root_str = root.to_string_lossy().into_owned();
-            drop(dir); // the directory is gone now
-            assert!(
-                !std::path::Path::new(&root_str).exists(),
-                "precondition: gone"
-            );
-            let comps = cort::upgrade::migrate_indexes(false);
-            let c = comps
-                .iter()
-                .find(|c| c.name == format!("index:{root_str}"))
-                .unwrap();
-            assert!(
-                matches!(c.state, cort::upgrade::ComponentState::Absent),
-                "{c:?}"
-            );
-            assert!(
-                c.detail.contains("extractor"),
-                "debt recorded, not dropped: {c:?}"
-            );
-            assert!(
-                !std::path::Path::new(&root_str).exists(),
-                "no rebuild recreated the tree"
-            );
-        },
-    );
-}
-
-/// An unreadable index is reported Unreadable and is NOT a verdict failure (spec §6: unreadable
-/// never passes, but gone never fails; unreadable is reported). The verdict aggregation in
-/// Task 5 decides what it does to the exit code — here we only pin the component state.
-#[test]
-fn an_unreadable_index_is_unreadable_and_reported() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            // A junk *.db in the cache dir; list_projects already reports it Unreadable (plan 1).
-            fs::write(cache.path().join("junk.db"), b"not a database").unwrap();
-            let comps = cort::upgrade::migrate_indexes(false);
-            let c = comps.iter().find(|c| c.name == "index_unreadable").unwrap();
-            assert!(
-                matches!(c.state, cort::upgrade::ComponentState::Unreadable),
-                "{c:?}"
-            );
-        },
-    );
-}
-
-/// --defer records the debt without rebuilding, even when the directory is live.
-#[test]
-fn defer_marks_without_rebuilding() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            let (_dir, root, db_path) = indexed_project_in(cache.path());
-            let db = cort::db::open_db(&db_path).unwrap();
-            cort::db::set_meta(&db, "extractor_version", "superseded").unwrap();
-            drop(db);
-            let comps = cort::upgrade::migrate_indexes(true);
-            let c = comps
-                .iter()
-                .find(|c| c.name == format!("index:{}", root.display()))
-                .unwrap();
-            assert!(
-                matches!(c.state, cort::upgrade::ComponentState::Drifted),
-                "{c:?}"
-            );
-            assert!(c.detail.contains("extractor"), "{c:?}");
-            let db = cort::db::open_db(&db_path).unwrap();
-            assert!(
-                !cort::indexer::rebuild_reasons(&db).unwrap().is_empty(),
-                "deferred means debt kept"
-            );
-        },
-    );
-}
-
-/// A database that becomes unreadable BETWEEN rebuild and re-read must NOT read Current.
-/// The deterministic seam is the primitive itself: a path that was readable and is now
-/// garbage reads None, never Some(vec![]).
-#[test]
-fn a_post_rebuild_unreadable_db_is_not_empty_reasons() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            let (_dir, _root, db_path) = indexed_project_in(cache.path());
-            assert!(
-                cort::upgrade::read_reasons_readonly(&db_path).is_some(),
-                "precondition: readable"
-            );
-            fs::write(&db_path, b"garbage").unwrap();
-            assert!(
-                cort::upgrade::read_reasons_readonly(&db_path).is_none(),
-                "garbage is not empty debt"
-            );
-        },
-    );
-}
-
 // ── Task 5: the binary's library half — verdict, acks, marker, deadline, check path ──
 
 fn comp(name: &str, state: cort::upgrade::ComponentState) -> cort::upgrade::Component {
@@ -1173,16 +836,10 @@ fn drifted_components_are_partial_never_fatal() {
     );
 }
 
-/// A gone directory is NOT a failure (spec §6: gone never fails) even though its reasons are
-/// recorded. This test feeds Absent BY HAND — and it is a real assertion (not the vacuous one
-/// the first draft shipped) because Task 4's gone-directory test proves the pipeline really
-/// emits Absent for gone dirs; the two tests compose.
+/// Absent is NOT a failure: a machine with no usage.db yet has nothing to repair.
 #[test]
-fn deferred_and_gone_indexes_do_not_fail_the_verdict() {
-    let comps = vec![comp(
-        "index:/gone/project",
-        cort::upgrade::ComponentState::Absent,
-    )];
+fn an_absent_component_does_not_fail_the_verdict() {
+    let comps = vec![comp("usage_db", cort::upgrade::ComponentState::Absent)];
     let v = cort::upgrade::verdict(comps, &[]);
     assert!(matches!(v.exit, cort::upgrade::UpgradeExit::Ok));
 }
@@ -1191,10 +848,7 @@ fn deferred_and_gone_indexes_do_not_fail_the_verdict() {
 /// Partial, not Fatal.
 #[test]
 fn unreadable_counts_as_partial() {
-    let comps = vec![comp(
-        "index_unreadable",
-        cort::upgrade::ComponentState::Unreadable,
-    )];
+    let comps = vec![comp("usage_db", cort::upgrade::ComponentState::Unreadable)];
     let v = cort::upgrade::verdict(comps, &[]);
     assert!(matches!(v.exit, cort::upgrade::UpgradeExit::Partial));
 }
@@ -1279,12 +933,9 @@ fn check_mode_reports_drift_it_cannot_repair() {
     let bad =
         "claude-code\tpre\twired\t/s\ttrusted=true\t/foreign hook-suggest --harness claude-code\n";
     let install_root = tempfile::tempdir().unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
     let comps = cort::upgrade::diagnose_for_check(
         &cort::upgrade::DiagnoseInputs {
             install_root: install_root.path(),
-            new_pack: new_pack.path(),
-            installed_ast_grep_version: cort::install::AST_GREP_PINNED,
             new_tree: install_root.path(),
             home: install_root.path(),
             keep_mine: false,
@@ -1308,12 +959,9 @@ fn check_mode_completes_while_an_upgrade_holds_the_locks() {
         cort::upgrade::acquire_upgrade_locks(cache.path(), std::time::Duration::from_secs(5))
             .unwrap();
     let install_root = tempfile::tempdir().unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
     let comps = cort::upgrade::diagnose_for_check(
         &cort::upgrade::DiagnoseInputs {
             install_root: install_root.path(),
-            new_pack: new_pack.path(),
-            installed_ast_grep_version: cort::install::AST_GREP_PINNED,
             new_tree: install_root.path(),
             home: install_root.path(),
             keep_mine: false,
@@ -1324,48 +972,6 @@ fn check_mode_completes_while_an_upgrade_holds_the_locks() {
     );
     assert!(!comps.is_empty());
     drop(locks);
-}
-
-/// `diagnose()` (the `--check` path) applies the same gone policy as `migrate_indexes`:
-/// a drifted index whose directory no longer exists reads Absent with the debt recorded,
-/// never Drifted — spec §6's "gone never fails" has no mutating-route exception. A
-/// diagnose that classified gone as Drifted would fail `--check` on every machine that
-/// ever deleted an indexed project (Grok review round).
-#[test]
-fn a_gone_index_reads_absent_in_diagnose_too() {
-    let cache = tempfile::tempdir().unwrap();
-    with_vars(
-        &[("CORT_CACHE_DIR", Some(cache.path().to_str().unwrap()))],
-        || {
-            let (dir, root, db_path) = indexed_project_in(cache.path());
-            let db = cort::db::open_db(&db_path).unwrap();
-            cort::db::set_meta(&db, "extractor_version", "superseded").unwrap();
-            drop(db);
-            let root_str = root.to_string_lossy().into_owned();
-            drop(dir); // the directory is gone now
-                       // DiagnoseInputs need paths for the OTHER components; those components are not
-                       // what this test observes — only the per-project index entry.
-            let scratch = tempfile::tempdir().unwrap();
-            let comps = cort::upgrade::diagnose(&cort::upgrade::DiagnoseInputs {
-                install_root: scratch.path(),
-                new_pack: scratch.path(),
-                installed_ast_grep_version: cort::install::AST_GREP_PINNED,
-                new_tree: scratch.path(),
-                home: scratch.path(),
-                keep_mine: false,
-                new_binary: &scratch.path().join("nonexistent-new-binary"),
-            });
-            let c = comps
-                .iter()
-                .find(|c| c.name == format!("index:{root_str}"))
-                .unwrap();
-            assert!(
-                matches!(c.state, cort::upgrade::ComponentState::Absent),
-                "gone must not fail --check either: {c:?}"
-            );
-            assert!(c.detail.contains("extractor"), "debt recorded: {c:?}");
-        },
-    );
 }
 
 // ── Codex review round: repair targets the OWNED skill at the path diagnosis looked ──
@@ -1468,27 +1074,21 @@ fn skill_repair_honours_the_skill_home_overrides() {
 
 // ── binary content: the component that notices when the PAYLOAD CODE changed ──
 
-/// Hook copy lives in the cort binary, not in the pack or the shim. Without this component a
+/// Hook copy lives in the cort binary, not in the shim. Without this component a
 /// code-only change (copy, judgement, bugfix) produced a new tree binary while diagnose read
-/// shim/pack/version all Current and exited 0 - the new copy could never reach the machine
+/// every other component Current and exited 0 - the new copy could never reach the machine
 /// (found deploying the P2/P4 hook copy: generation did not flip, installed and tree binaries
 /// hashed differently, and the upgrade declared everything current).
 #[test]
-fn a_binary_content_drift_is_drifted_even_when_shim_and_pack_match() {
+fn a_binary_content_drift_is_drifted_even_when_the_shim_matches() {
     use cort::upgrade::{ComponentState, DiagnoseInputs};
     let ((_r, _h, _b), _root, home, cort_home, _bin) = installed_root();
     let install_root = home.join("cortexyoung");
-    // Pack identical both sides; only the binary bytes differ.
-    fs::write(cort_home.join("pack/r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
-    fs::write(new_pack.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
     fs::write(cort_home.join("cort"), "#!/bin/sh\nold payload\n").unwrap();
     let new_bin = tempfile::tempdir().unwrap();
     fs::write(new_bin.path().join("cort"), "#!/bin/sh\nnew payload\n").unwrap();
     let comps = cort::upgrade::diagnose(&DiagnoseInputs {
         install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: cort::install::AST_GREP_PINNED,
         new_tree: &_root,
         home: &home,
         keep_mine: false,
@@ -1509,16 +1109,11 @@ fn an_identical_binary_is_current() {
     use cort::upgrade::{ComponentState, DiagnoseInputs};
     let ((_r, _h, _b), _root, home, cort_home, _bin) = installed_root();
     let install_root = home.join("cortexyoung");
-    fs::write(cort_home.join("pack/r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
-    fs::write(new_pack.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
     fs::write(cort_home.join("cort"), "#!/bin/sh\nsame payload\n").unwrap();
     let new_bin = tempfile::tempdir().unwrap();
     fs::write(new_bin.path().join("cort"), "#!/bin/sh\nsame payload\n").unwrap();
     let comps = cort::upgrade::diagnose(&DiagnoseInputs {
         install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: cort::install::AST_GREP_PINNED,
         new_tree: &_root,
         home: &home,
         keep_mine: false,
@@ -1541,9 +1136,6 @@ fn a_new_binary_older_than_its_sources_is_drifted_even_when_bytes_match_the_inst
     use cort::upgrade::{ComponentState, DiagnoseInputs};
     let ((_r, _h, _b), _root, home, cort_home, _bin) = installed_root();
     let install_root = home.join("cortexyoung");
-    fs::write(cort_home.join("pack/r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
-    fs::write(new_pack.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
     // Binary first, sources second: the target dir holds the previous build. The sleep is
     // load-bearing — filesystem timestamps are coarser than two back-to-back writes, and the
     // comparison this test exists to drive is strict (`src > bin`), so the two sides must not
@@ -1559,8 +1151,6 @@ fn a_new_binary_older_than_its_sources_is_drifted_even_when_bytes_match_the_inst
     fs::write(cort_home.join("cort"), "#!/bin/sh\nsame payload\n").unwrap();
     let comps = cort::upgrade::diagnose(&DiagnoseInputs {
         install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: cort::install::AST_GREP_PINNED,
         new_tree: tree.path(),
         home: &home,
         keep_mine: false,
@@ -1585,9 +1175,6 @@ fn a_new_binary_newer_than_its_sources_still_reads_current_when_bytes_match() {
     use cort::upgrade::{ComponentState, DiagnoseInputs};
     let ((_r, _h, _b), _root, home, cort_home, _bin) = installed_root();
     let install_root = home.join("cortexyoung");
-    fs::write(cort_home.join("pack/r.yml"), "id: a\nlanguage: ts\n").unwrap();
-    let new_pack = tempfile::tempdir().unwrap();
-    fs::write(new_pack.path().join("r.yml"), "id: a\nlanguage: ts\n").unwrap();
     // Sources first, binary second: this is a build of the tree as it stands.
     let tree = tempfile::tempdir().unwrap();
     let src = tree.path().join("rust/src");
@@ -1599,8 +1186,6 @@ fn a_new_binary_newer_than_its_sources_still_reads_current_when_bytes_match() {
     fs::write(cort_home.join("cort"), "#!/bin/sh\nsame payload\n").unwrap();
     let comps = cort::upgrade::diagnose(&DiagnoseInputs {
         install_root: &install_root,
-        new_pack: new_pack.path(),
-        installed_ast_grep_version: cort::install::AST_GREP_PINNED,
         new_tree: tree.path(),
         home: &home,
         keep_mine: false,
@@ -1862,7 +1447,6 @@ fn unknown_acks_reports_only_names_the_diagnosis_does_not_have() {
     let comps = vec![
         comp("shim", ComponentState::Drifted),
         comp("skill_cort", ComponentState::Current),
-        comp("index:/abs/proj", ComponentState::Drifted),
     ];
     let req = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert!(unknown_acks(&req(&["shim", "skill_cort"]), &comps).is_empty());
@@ -1874,11 +1458,5 @@ fn unknown_acks_reports_only_names_the_diagnosis_does_not_have() {
     assert_eq!(
         unknown_acks(&req(&["bogus", "shim", "nope"]), &comps),
         vec!["bogus".to_string(), "nope".to_string()]
-    );
-    // a dynamic index name is known only when this run's diagnosis produced it
-    assert!(unknown_acks(&req(&["index:/abs/proj"]), &comps).is_empty());
-    assert_eq!(
-        unknown_acks(&req(&["index:/gone"]), &comps),
-        vec!["index:/gone".to_string()]
     );
 }

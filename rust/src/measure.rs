@@ -1074,7 +1074,7 @@ pub fn report(store: &mut dyn MeasureStore, input: &ReportInputs) -> Result<Valu
     }))
 }
 
-/// Two nonempty lines shared by `measure status -f lean` and the report's first section.
+/// One nonempty line shared by `measure status -f lean` and the report's first section.
 pub fn render_collection_status(value: &Value) -> String {
     let field = |lane: &Value, key: &str| {
         lane[key]
@@ -1082,7 +1082,7 @@ pub fn render_collection_status(value: &Value) -> String {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unknown".into())
     };
-    // A person reads these two lines, so times are UTC, without the spaces `format_utc` puts in
+    // A person reads this line, so times are UTC, without the spaces `format_utc` puts in
     // (one token per field); the JSON keeps milliseconds.
     let when = |lane: &Value, key: &str| {
         lane[key].as_i64().map_or_else(
@@ -1091,8 +1091,7 @@ pub fn render_collection_status(value: &Value) -> String {
         )
     };
     let batch = &value["batch"];
-    let health = &value["health"];
-    // Appended to a lane's line when its pending count is unknown, so `pending=unknown` always
+    // Appended to the line when the pending count is unknown, so `pending=unknown` always
     // says why.
     let why = |lane: &Value| {
         lane["pending_error"]
@@ -1100,7 +1099,7 @@ pub fn render_collection_status(value: &Value) -> String {
             .map(|e| format!(" pending_error={e}"))
             .unwrap_or_default()
     };
-    // A lane whose state file could not be read knows nothing but that.
+    // A batch whose state file could not be read knows nothing but that.
     let broken = |name: &str, lane: &Value| {
         lane["state_error"]
             .as_str()
@@ -1123,18 +1122,7 @@ pub fn render_collection_status(value: &Value) -> String {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "none".into());
-    let recent = health["unmapped_recent"]
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "none".into());
-    let batch_line = broken("batch", batch).unwrap_or_else(|| {
+    broken("batch", batch).unwrap_or_else(|| {
         format!(
             "batch pending={} last_run={} last_ok={} upload_pending={} failures={failures}{}\n",
             field(batch, "pending"),
@@ -1143,20 +1131,10 @@ pub fn render_collection_status(value: &Value) -> String {
             batch["upload_pending"].as_bool().unwrap_or(false),
             why(batch),
         )
-    });
-    let health_line = broken("health", health).unwrap_or_else(|| {
-        format!(
-            "health pending={} last_run={} unmapped_count={} unmapped_recent={recent}{}\n",
-            field(health, "pending"),
-            when(health, "last_run_ms"),
-            field(health, "unmapped_count"),
-            why(health),
-        )
-    });
-    batch_line + &health_line
+    })
 }
 
-/// The `status` lean text: the collection lines, then local progress and the remote index check.
+/// The `status` lean text: the collection line, then local progress and the remote index check.
 pub fn render_status(value: &Value) -> String {
     let mut out = render_collection_status(value);
     out.push_str(&format!(

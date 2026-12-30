@@ -1,6 +1,4 @@
-use cort::collect::{
-    self, CollectConfig, CollectState, HealthState, KickPaths, Lane, Spawner, HARNESS_ENV,
-};
+use cort::collect::{self, CollectConfig, CollectState, KickPaths, Spawner, HARNESS_ENV};
 use cort::usage::{record_command_at, CommandRecord};
 use std::ffi::OsStr;
 use std::fs;
@@ -12,10 +10,10 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 const NOW: i64 = 1_800_000_000_000;
 
 #[derive(Default)]
-struct FakeSpawner(Vec<Lane>);
+struct FakeSpawner(usize);
 impl Spawner for FakeSpawner {
-    fn spawn(&mut self, lane: Lane, _: &str) -> std::io::Result<()> {
-        self.0.push(lane);
+    fn spawn(&mut self, _: &str) -> std::io::Result<()> {
+        self.0 += 1;
         Ok(())
     }
 }
@@ -53,15 +51,6 @@ fn fixture(dir: &Path) -> KickPaths {
     paths
 }
 
-fn health_not_due(paths: &KickPaths) {
-    HealthState {
-        last_run_ms: Some(NOW),
-        ..Default::default()
-    }
-    .save(&paths.data_dir.join("measure-health-state.json"))
-    .unwrap();
-}
-
 fn batch_not_due(paths: &KickPaths) {
     CollectState {
         last_run_ms: Some(NOW),
@@ -83,20 +72,19 @@ fn not_configured_touches_nothing() {
         "not_configured"
     );
     assert_eq!(fs::read_dir(&p.data_dir).unwrap().count(), before);
-    assert!(spawn.0.is_empty());
+    assert_eq!(spawn.0, 0);
 }
 
 #[test]
 fn due_batch_spawns_once_and_writes_stamp() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let mut spawn = FakeSpawner::default();
     assert_eq!(
         collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
         "spawned_batch"
     );
-    assert_eq!(spawn.0, [Lane::Batch]);
+    assert_eq!(spawn.0, 1);
     assert_eq!(
         fs::read_to_string(p.data_dir.join("measure-batch.spawned")).unwrap(),
         NOW.to_string()
@@ -107,7 +95,6 @@ fn due_batch_spawns_once_and_writes_stamp() {
 fn throttled_within_interval() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let mut spawn = FakeSpawner::default();
     let cfg = CollectConfig::from_env();
     assert_eq!(
@@ -118,14 +105,13 @@ fn throttled_within_interval() {
         collect::kick_at(&p, "codex", NOW + 1, &cfg, &mut spawn),
         "throttled"
     );
-    assert_eq!(spawn.0.len(), 1);
+    assert_eq!(spawn.0, 1);
 }
 
 #[test]
 fn concurrent_kicks_spawn_once() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let barrier = Arc::new(Barrier::new(2));
     let results = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..2)
@@ -137,7 +123,7 @@ fn concurrent_kicks_spawn_once() {
                     b.wait();
                     (
                         collect::kick_at(p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
-                        spawn.0.len(),
+                        spawn.0,
                     )
                 })
             })
@@ -156,7 +142,7 @@ struct BlockingSpawner {
     release: std::sync::mpsc::Receiver<()>,
 }
 impl Spawner for BlockingSpawner {
-    fn spawn(&mut self, _: Lane, _: &str) -> std::io::Result<()> {
+    fn spawn(&mut self, _: &str) -> std::io::Result<()> {
         self.entered.send(()).unwrap();
         // Bounded: if the test body panics before releasing, the scope must still join.
         let _ = self.release.recv_timeout(Duration::from_secs(10));
@@ -172,7 +158,6 @@ impl Spawner for BlockingSpawner {
 fn kick_while_another_holds_the_lane_is_busy() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -191,7 +176,7 @@ fn kick_while_another_holds_the_lane_is_busy() {
         let second = collect::kick_at(p, "codex", NOW, &CollectConfig::from_env(), &mut spawn);
         release_tx.send(()).unwrap();
         assert_eq!(second, "busy");
-        assert!(spawn.0.is_empty());
+        assert_eq!(spawn.0, 0);
         assert_eq!(first.join().unwrap(), "spawned_batch");
     });
 }
@@ -202,7 +187,6 @@ fn kick_while_another_holds_the_lane_is_busy() {
 fn extreme_past_stamp_does_not_stall_the_lane() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     fs::write(
         p.data_dir.join("measure-batch.spawned"),
         i64::MIN.to_string(),
@@ -213,7 +197,7 @@ fn extreme_past_stamp_does_not_stall_the_lane() {
         collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
         "spawned_batch"
     );
-    assert_eq!(spawn.0, [Lane::Batch]);
+    assert_eq!(spawn.0, 1);
 }
 
 #[cfg(unix)]
@@ -230,7 +214,6 @@ fn stamp_write_failure_spawns_nothing() {
     }
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     // Both locks must open, so the stamp write is the step that fails.
     fs::write(p.data_dir.join("measure-collect.lock"), "").unwrap();
     fs::write(p.data_dir.join("measure-batch.kick.lock"), "").unwrap();
@@ -239,21 +222,20 @@ fn stamp_write_failure_spawns_nothing() {
     let result = collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn);
     fs::set_permissions(&p.data_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result, "stamp_failed");
-    assert!(spawn.0.is_empty());
+    assert_eq!(spawn.0, 0);
 }
 
 #[test]
 fn busy_lane_lock_spawns_nothing() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let lock = cort::upgrade::try_exclusive_lock(&p.data_dir.join("measure-collect.lock")).unwrap();
     let mut spawn = FakeSpawner::default();
     assert_eq!(
         collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
         "busy"
     );
-    assert!(spawn.0.is_empty());
+    assert_eq!(spawn.0, 0);
     drop(lock);
 }
 
@@ -261,25 +243,12 @@ fn busy_lane_lock_spawns_nothing() {
 fn kick_releases_lane_lock() {
     let d = tempfile::tempdir().unwrap();
     let p = fixture(d.path());
-    health_not_due(&p);
     let mut spawn = FakeSpawner::default();
     assert_eq!(
         collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
         "spawned_batch"
     );
     assert!(cort::upgrade::try_exclusive_lock(&p.data_dir.join("measure-collect.lock")).is_ok());
-}
-
-#[test]
-fn both_lanes_due_spawn_both() {
-    let d = tempfile::tempdir().unwrap();
-    let p = fixture(d.path());
-    let mut spawn = FakeSpawner::default();
-    assert_eq!(
-        collect::kick_at(&p, "codex", NOW, &CollectConfig::from_env(), &mut spawn),
-        "spawned_both"
-    );
-    assert_eq!(spawn.0, [Lane::Batch, Lane::Health]);
 }
 
 #[test]
@@ -296,7 +265,6 @@ fn kick_median_cost() {
     }
     tx.commit().unwrap();
     batch_not_due(&p);
-    health_not_due(&p);
     let mut samples = Vec::new();
     let mut spawn = FakeSpawner::default();
     let cfg = CollectConfig::from_env();
@@ -315,35 +283,19 @@ fn kick_median_cost() {
 }
 
 #[test]
-fn spawn_args_are_stable() {
-    assert_eq!(
-        collect::spawn_args(Lane::Batch),
-        ["measure", "collect", "--background"]
-    );
-    assert_eq!(
-        collect::spawn_args(Lane::Health),
-        ["measure", "health", "--background"]
-    );
-}
-
-#[test]
-fn detached_command_carries_lane_and_harness() {
+fn detached_command_carries_the_verb_and_the_harness() {
+    assert_eq!(collect::SPAWN_ARGS, ["measure", "collect", "--background"]);
     let exe = std::path::Path::new("cort-test-exe");
-    for lane in [Lane::Batch, Lane::Health] {
-        let command = collect::detached_command(exe, lane, "codex");
-        assert_eq!(command.get_program(), exe.as_os_str());
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            collect::spawn_args(lane)
-                .iter()
-                .map(OsStr::new)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            command.get_envs().find(|(key, _)| *key == HARNESS_ENV),
-            Some((OsStr::new(HARNESS_ENV), Some(OsStr::new("codex"))))
-        );
-    }
+    let command = collect::detached_command(exe, "codex");
+    assert_eq!(command.get_program(), exe.as_os_str());
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        collect::SPAWN_ARGS.map(OsStr::new)
+    );
+    assert_eq!(
+        command.get_envs().find(|(key, _)| *key == HARNESS_ENV),
+        Some((OsStr::new(HARNESS_ENV), Some(OsStr::new("codex"))))
+    );
 }
 
 #[test]

@@ -147,7 +147,7 @@ fn background_repeats_when_a_pending_edit_arrives_during_upload() {
 }
 
 #[test]
-fn hook_refresh_kicks_memory_edit_without_an_index_and_records_tag() {
+fn hook_refresh_kicks_memory_edit_and_records_tag() {
     let f = Fixture::new();
     fs::write(f.data.join("turso-memory.json"), "invalid").unwrap();
     fs::write(f.data.join("notes-opt-in"), "project\n").unwrap();
@@ -268,6 +268,6 @@ fn hook_refresh_capture_output_and_tags() {
         let row: String = db.query_row("SELECT args_summary FROM command_log WHERE command='hook-refresh' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
         let row: Value = serde_json::from_str(&row).unwrap();
         assert_eq!(row["capture"], tag);
-        assert_eq!(row["hook"], "no_index");
+        assert_eq!(row["hook"], "fired");
     }
 }

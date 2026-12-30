@@ -2,7 +2,7 @@
 //!
 //! When `hook-wake` or `cort wake` runs in a directory with no git origin and no
 //! `CORT_MEMORY_PROJECT`, there is no project to read — but the session may still be
-//! recognizably attached to one. This module gathers candidates from four sources,
+//! recognizably attached to one. This module gathers candidates from three sources,
 //! strongest first: it merges by project, marks each basis trusted or not, and
 //! reports `unique`, `ambiguous`, `conflict` or `untrusted`. Nothing here writes to
 //! the shared database. Since #30 exactly one trusted project with a local root
@@ -16,7 +16,7 @@
 //! for leases/events naming this session (nothing writes new ones);
 //! (c) claudecat's own `fleet-sessions.json` cache
 //! (read-if-present only — absence is a silent no-op, and cort never reads
-//! claudecat's database); (d) this machine's local index registry, untrusted.
+//! claudecat's database).
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -106,7 +106,6 @@ fn basis_label(b: &Basis) -> String {
         "claudecat_unique_host" => {
             "claudecat session registration: the only project registered for this host"
         }
-        "index_registry" => "indexed on this machine, not linked to this session",
         other => other,
     };
     let age = b.age_s.map(|s| {
@@ -122,8 +121,7 @@ fn basis_label(b: &Basis) -> String {
 }
 
 /// Everything the resolvers need from the environment, as plain values so tests can
-/// drive the merge without touching the host's data directories. `indexed` is
-/// `(path, name)` from `db::list_projects()`; `tmux_target` is the resolved
+/// drive the merge without touching the host's data directories. `tmux_target` is the resolved
 /// `session:window` string, already looked up by the caller. `home` expands a
 /// leading `~/` (or bare `~`) in a claudecat cache dir (#30); empty means no home,
 /// so such rows simply do not resolve.
@@ -131,7 +129,6 @@ fn basis_label(b: &Basis) -> String {
 pub struct Inputs {
     pub data_dir: PathBuf,
     pub claudecat_dir: PathBuf,
-    pub indexed: Vec<(String, String)>,
     pub tmux_target: Option<String>,
     pub host: String,
     pub now_ns: i128,
@@ -206,24 +203,11 @@ fn run_tmux_display(pane: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Production inputs: this machine's real directories and index registry. `indexed`
-/// is skipped when false (the hook path never opens every index database).
-pub fn production_inputs(with_index: bool) -> Inputs {
-    let indexed = if with_index {
-        crate::db::list_projects()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                crate::db::ProjectEntry::Indexed(row) => Some((row.path, row.name)),
-                crate::db::ProjectEntry::Unreadable { .. } => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+/// Production inputs: this machine's real directories.
+pub fn production_inputs() -> Inputs {
     Inputs {
         data_dir: crate::data_dir::data_dir(),
         claudecat_dir: claudecat_data_dir(),
-        indexed,
         tmux_target: tmux_target(),
         host: crate::measure::host_name(),
         now_ns: crate::afk_snapshot::now_ns(),
@@ -535,31 +519,6 @@ fn claudecat_raws(inputs: &Inputs) -> Vec<Raw> {
     Vec::new()
 }
 
-// ---- (e) the local index registry -------------------------------------------------
-
-fn index_raws(inputs: &Inputs) -> (Vec<Raw>, Vec<String>) {
-    let mut raws = Vec::new();
-    let mut unresolved_roots = Vec::new();
-    for (path, name) in &inputs.indexed {
-        let p = Path::new(path);
-        match crate::memory_store::project_from_git_origin(p) {
-            Ok(project_id) => raws.push(Raw {
-                project_id,
-                root: Some(path.clone()),
-                name: Some(name.clone()),
-                basis: Basis {
-                    source: "index_registry".into(),
-                    trusted: false,
-                    age_s: None,
-                    note: Some("indexed on this machine, not linked to this session".into()),
-                },
-            }),
-            Err(_) => unresolved_roots.push(path.clone()),
-        }
-    }
-    (raws, unresolved_roots)
-}
-
 // ---- the merge ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -570,9 +529,6 @@ pub struct Resolution {
     /// `checked` when the shared database answered, `unchecked` when it could not
     /// be read (or was not configured) and only local sources spoke.
     pub database: String,
-    /// Indexed roots whose own origin does not resolve: shown in the message, never
-    /// promoted to candidates.
-    pub indexed_roots: Vec<String>,
     /// Project components in the database that did not decode and were isolated.
     pub unreadable_components: usize,
 }
@@ -645,7 +601,6 @@ impl Resolution {
             "database": self.database,
             "candidates": self.candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
             "suggested_commands": self.suggested_commands(),
-            "indexed_roots": self.indexed_roots,
             "unreadable_components": self.unreadable_components,
         })
     }
@@ -679,10 +634,7 @@ pub fn resolve(
             },
         });
     }
-    let claudecat = claudecat_raws(inputs);
-    raws.extend(claudecat);
-    let (index_raws, indexed_roots) = index_raws(inputs);
-    raws.extend(index_raws);
+    raws.extend(claudecat_raws(inputs));
 
     let mut by_project: BTreeMap<String, Candidate> = BTreeMap::new();
     for raw in raws {
@@ -736,14 +688,13 @@ pub fn resolve(
         status: status.to_string(),
         candidates,
         database: database.to_string(),
-        indexed_roots,
         unreadable_components,
     }
 }
 
 /// The error `cort wake` exits with when no project resolves at `cwd`: the
 /// `project_unresolved` refusal carrying the candidates when there are any, else
-/// today's message with the indexed roots appended. Read-only: this never writes
+/// today's message. Read-only: this never writes
 /// to the ledger and never suggests a claim.
 /// Resolve with the shared-database session matches when `ledger` answered:
 /// the one read every bare-directory surface shares (#28 candidates, #30's
@@ -771,14 +722,9 @@ pub fn unresolved_error(
 ) -> LedgerError {
     let resolution = resolve_with_ledger(session, inputs, ledger);
     if resolution.candidates.is_empty() {
-        let mut message = "project needs an origin remote or CORT_MEMORY_PROJECT".to_string();
-        if !resolution.indexed_roots.is_empty() {
-            message.push_str(&format!(
-                "; indexed projects on this machine: {}",
-                resolution.indexed_roots.join(", ")
-            ));
-        }
-        return LedgerError::Message(message);
+        return LedgerError::Message(
+            "project needs an origin remote or CORT_MEMORY_PROJECT".to_string(),
+        );
     }
     let message = match resolution.status.as_str() {
         "unique" => {
@@ -821,12 +767,10 @@ pub fn unresolved_error(
     }
 }
 
-/// Local-only resolution for `hook-wake`'s no-project arm: no database read, no
-/// index registry — registry and claudecat only.
+/// Local-only resolution for `hook-wake`'s no-project arm: registry and claudecat, no database
+/// read.
 pub fn resolve_local_hook(session: &str, inputs: &Inputs) -> Resolution {
-    let mut local = inputs.clone();
-    local.indexed = Vec::new();
-    resolve(session, &local, &[], "unchecked", 0)
+    resolve(session, inputs, &[], "unchecked", 0)
 }
 
 /// The project a session's end or compaction writes to (a note of another project goes there on its

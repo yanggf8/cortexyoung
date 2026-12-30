@@ -13,7 +13,7 @@ pub const RETIRE_MEASURE_CRON_ARGS: [&str; 3] = ["measure", "cron", "--uninstall
 
 // ── the two flocks: admission closes the gate, activity drains the room (spec §3b) ──
 //
-// The FFI follows the `send_sigterm` precedent (`ast_grep.rs`): a three-line extern, no new
+// The FFI follows the `send_sigterm` precedent below: a three-line extern, no new
 // crate. Imports: this file already has `fs` and `Path` — add only what locking needs.
 
 use std::fs::{File, OpenOptions};
@@ -45,8 +45,7 @@ pub enum LockError {
     /// The lock file itself could not be opened (cache dir missing, unwritable, or a plain
     /// file where the dir belongs). Distinct from AdmissionBusy on purpose: contention means
     /// "someone is mid-upgrade", while this means "this machine's cache is broken" — and
-    /// reporting the first for the second is the wrong-diagnosis sin (`cort index` must name
-    /// the storage problem, not invent an upgrade). Workers stand down on it exactly as on
+    /// reporting the first for the second is the wrong-diagnosis sin. Workers stand down on it exactly as on
     /// AdmissionBusy — the quiet direction is safe either way.
     LockFileUnavailable,
     /// Non-unix platform: flock(2) does not exist. Workers run unguarded (today's behavior);
@@ -80,8 +79,8 @@ fn flock_fd(file: &File, op: i32) -> bool {
 /// the activity guard. Err means admission busy — the caller selects the quiet path, not this
 /// function. There is deliberately NO "run the body either way" helper: a helper that runs
 /// f() on both branches cannot select the quiet path, and the first draft's
-/// `with_protected_locks` wrapped `incremental_index` so it indexed straight through an
-/// upgrade holding exclusive locks (critical defect, caught in review).
+/// `with_protected_locks` ran its body straight through an upgrade holding exclusive locks
+/// (critical defect, caught in review).
 #[cfg(unix)]
 pub fn try_protected_entry(cache: &Path) -> Result<ActivityGuard, LockError> {
     let adm = open_lock(&cache.join(".upgrade-admission.lock"))
@@ -119,8 +118,8 @@ pub fn try_protected_entry(_cache: &Path) -> Result<ActivityGuard, LockError> {
     Ok(ActivityGuard { _file: None })
 }
 
-/// Take an exclusive flock on an arbitrary lock file, or report contention. The self-heal
-/// path uses this for `.heal-<project>.lock`; as with the upgrade locks the bytes are never
+/// Take an exclusive flock on an arbitrary lock file, or report contention. Collection and the
+/// note upload use this for their run and kick locks; as with the upgrade locks the bytes are never
 /// read or written (see `open_lock`), and release is close(2) when the returned file drops —
 /// which the kernel turns into a release even when the holder is SIGKILLed.
 #[cfg(unix)]
@@ -209,40 +208,9 @@ pub enum ComponentState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Component {
-    // Owned: per-project index components carry the project path, which is never 'static.
     pub name: String,
     pub state: ComponentState,
     pub detail: String,
-}
-
-/// Pack identity for a directory: same construction as `pack::extractor_version` but over an
-/// arbitrary dir, so tests can build two packs that differ by one byte. Sorted file list, hashed
-/// contents, MIXED WITH the scan engine identity — exactly like `extractor_version` does:
-/// the same bytes through a different engine are a different extractor.
-pub fn pack_identity(dir: &Path) -> std::io::Result<String> {
-    let mut files: Vec<_> = walk_yaml(dir)?;
-    files.sort();
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for f in files {
-        h.update(&fs::read(&f)?);
-    }
-    h.update(crate::scan::SCAN_ENGINE.as_bytes());
-    Ok(crate::db::hex_lower(&h.finalize()))
-}
-
-fn walk_yaml(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() {
-            out.extend(walk_yaml(&p)?);
-        } else if p.extension().map(|e| e == "yml").unwrap_or(false) {
-            out.push(p);
-        }
-    }
-    Ok(out)
 }
 
 /// The shim check: read the manifest, resolve cort_bin, diff against render_shim. Unreadable
@@ -266,57 +234,6 @@ pub fn check_shim(manifest: &Path, cort_home: &Path) -> ComponentState {
     } else {
         ComponentState::Drifted
     }
-}
-
-/// Installed ast-grep CLI output vs the tree pin. Pure string comparison: the caller (Task 5
-/// sequencing the installed binary's `--version`) owns subprocess policy; this function only
-/// judges. Empty or unparseable installed output is Unreadable — an empty string never equals
-/// the pin, so without this arm a missing binary would read as Drifted and demand an update to
-/// a parser that was never there.
-pub fn check_version_pin(installed: &str, pinned: &str) -> Component {
-    let name = "ast_grep".to_string();
-    let installed = installed.trim();
-    if installed.is_empty() {
-        return Component {
-            name,
-            state: ComponentState::Unreadable,
-            detail: "no version output to read".into(),
-        };
-    }
-    if installed == pinned {
-        Component {
-            name,
-            state: ComponentState::Current,
-            detail: String::new(),
-        }
-    } else {
-        Component {
-            name,
-            state: ComponentState::Drifted,
-            detail: format!("installed reports {installed}, tree pins {pinned}"),
-        }
-    }
-}
-
-/// The version `resolve_ast_grep_bin`'s own probe read off a reachable-but-unpinned ast-grep,
-/// taken from the very error that refused it. The resolver fails closed on a pin mismatch, and
-/// that Err is the machine's answer as surely as an Ok would be: its `found` field came from
-/// running `--version` on a binary that exists. cort_upgrade used to flatten it with `.ok()`,
-/// so a machine with no `ast_grep_bin` ledger entry (ast-grep provisioned before this installer
-/// ran) read Unreadable — "no version output to read", nothing named to inspect — instead of
-/// Drifted naming both versions (found live 2026-09-18 on the 0.45.2→0.45.3 bump). Every other
-/// refusal names no version: `ast_grep_missing` means nothing was reachable, and the resolver's
-/// literal `unparsable` (or an absent field) means the probe ran but could not read — those
-/// still claim nothing, which is check_version_pin's Unreadable arm.
-pub fn ast_grep_mismatch_found(err: &crate::errors::CortError) -> Option<String> {
-    if err.code != "ast_grep_version_mismatch" {
-        return None;
-    }
-    let found = err.detail.get("found").and_then(|v| v.as_str())?;
-    if !found.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(found.to_string())
 }
 
 /// Live manifest key set vs the tree authority. `live` is every `xxx:` key prefix present in the
@@ -369,156 +286,9 @@ pub fn check_usage_schema(stored: Option<&str>, current: &str) -> Component {
     }
 }
 
-/// Read-only reasons for one project db: open WITHOUT migrating (no `ensure_schema` — the
-/// upgrader must not migrate schema as a side effect of looking) and run plan 2's shared
-/// reader. `None` = could not read = Unreadable downstream, never empty-debt.
-pub fn read_reasons_readonly(db_path: &str) -> Option<Vec<String>> {
-    let conn =
-        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    // Spec §10 item 1: the scan connection used to be opened with no busy timeout, so one
-    // transient SQLITE_BUSY under a concurrent refresh-hook write reported a healthy index
-    // Unreadable. Same 5s the rest of db.rs uses; contention now waits instead of lying.
-    conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
-    crate::indexer::rebuild_reasons(&conn).ok()
-}
-
-// ── Task 4: index migration — eager for live directories, deferred for gone ones ──
-
-/// The eager/deferred/gone/unreadable policy of spec §4, one `Component` per project from
-/// `crate::db::list_projects`. Runs INSIDE the upgrader's held locks (Task 2), so hooks are
-/// stood down and there is no concurrent writer. Every project keeps its durable reasons —
-/// plan 2 already persists them; nothing here writes new state.
-///
-/// States: Current (rebuilt or already-current) / Drifted (deferred, or a rebuild that did
-/// not take, or a rebuild that errored) / Absent (directory gone; reasons recorded, never a
-/// failure — Task 5 maps unacked Drifted to Partial, and "gone never fails" would be a lie
-/// otherwise) / Unreadable (db would not open, or the post-rebuild re-read failed — NOT a
-/// pass, never silently Current).
-pub fn migrate_indexes(defer: bool) -> Vec<Component> {
-    let mut out = Vec::new();
-    for entry in crate::db::list_projects() {
-        match entry {
-            crate::db::ProjectEntry::Unreadable { db_path, reason } => {
-                out.push(Component {
-                    name: "index_unreadable".to_string(),
-                    state: ComponentState::Unreadable,
-                    detail: format!("{db_path}: {reason}"),
-                });
-            }
-            crate::db::ProjectEntry::Indexed(row) => {
-                let gone = !Path::new(&row.path).is_dir();
-                let name = format!("index:{}", row.path);
-                // Open WITHOUT migrating (open-project-unmigrated discipline — a structural
-                // migration inside the upgrader is Task 0/5's install.sh path, and doing it
-                // here would hide it). Read reasons through Task 1's read-only primitive.
-                let reasons = match read_reasons_readonly(&row.db_path) {
-                    Some(r) => r,
-                    None => {
-                        out.push(Component {
-                            name,
-                            state: ComponentState::Unreadable,
-                            detail: format!("{}: metadata unreadable", row.db_path),
-                        });
-                        continue;
-                    }
-                };
-                if reasons.is_empty() {
-                    out.push(Component {
-                        name,
-                        state: ComponentState::Current,
-                        detail: String::new(),
-                    });
-                    continue;
-                }
-                if gone {
-                    out.push(Component {
-                        name,
-                        state: ComponentState::Absent,
-                        detail: format!("directory gone, debt kept: {}", reasons.join(", ")),
-                    });
-                    continue;
-                }
-                if defer {
-                    out.push(Component {
-                        name,
-                        state: ComponentState::Drifted,
-                        detail: format!("deferred: {}", reasons.join(", ")),
-                    });
-                    continue;
-                }
-                // Eager: foreground rebuild through the crate's own index path — the upgrader
-                // IS a foreground actor. `row` is owned; `name` was cloned from it up front.
-                match rebuild_project(&row) {
-                    Ok(()) => {
-                        // Re-read, and a FAILED re-read is Unreadable ("re-read failed"),
-                        // NEVER Current: an unreadable-between-rebuild-and-verify db must not
-                        // read as empty reasons and a pass.
-                        match read_reasons_readonly(&row.db_path) {
-                            Some(after) if after.is_empty() => {
-                                out.push(Component {
-                                    name,
-                                    state: ComponentState::Current,
-                                    detail: String::new(),
-                                });
-                            }
-                            Some(after) => {
-                                out.push(Component {
-                                    name,
-                                    state: ComponentState::Drifted,
-                                    detail: format!("rebuild did not take: {}", after.join(", ")),
-                                });
-                            }
-                            None => {
-                                out.push(Component {
-                                    name,
-                                    state: ComponentState::Unreadable,
-                                    detail: format!(
-                                        "{}: re-read failed after rebuild",
-                                        row.db_path
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => out.push(Component {
-                        name,
-                        state: ComponentState::Drifted,
-                        detail: format!("rebuild failed: {e}"),
-                    }),
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The foreground rebuild for one project row: open read-write through `open_db` +
-/// `ensure_schema` (the structural migration IS part of repaying `schema_changed`), then
-/// `incremental_index` with `RebuildPolicy::Allow`. A `FullRebuildRequired` here is a BUG
-/// (foreground policy forbids nothing); it surfaces as the Err string and reads Drifted
-/// rather than panicking, same as any other failure.
-fn rebuild_project(row: &crate::db::ProjectListRow) -> Result<(), crate::indexer::IndexError> {
-    let mut db = crate::db::open_db(&row.db_path)?;
-    crate::db::ensure_schema(&db)?;
-    let bin = crate::ast_grep::resolve_ast_grep_bin()?;
-    crate::incremental::incremental_index(
-        &mut db,
-        &bin,
-        &row.path,
-        crate::incremental::RebuildPolicy::Allow,
-    )
-    .map(|_| ())
-}
-
 pub struct DiagnoseInputs<'a> {
-    /// Dir holding `manifest` + `cort/` (cort_home = install_root/cort, pack = cort_home/pack).
+    /// Dir holding `manifest` + `cort/` (cort_home = install_root/cort).
     pub install_root: &'a Path,
-    /// The staged new generation's pack dir (Task 0 produces it).
-    pub new_pack: &'a Path,
-    /// Installed ast-grep `--version` stdout, gathered by the CALLER (Task 5 owns subprocess
-    /// policy incl. deadlines; this function only judges — same seam as check_version_pin).
-    pub installed_ast_grep_version: &'a str,
     /// Source tree (`skills/*/SKILL.md` live here).
     pub new_tree: &'a Path,
     /// Agent home — the skill-destination defaults root here exactly as install.sh resolves
@@ -526,7 +296,7 @@ pub struct DiagnoseInputs<'a> {
     pub home: &'a Path,
     pub keep_mine: bool,
     /// The new tree's cort binary. Hook copy, judgement and fixes live in the binary, not
-    /// in the pack or the shim — without this component a code-only change produced a new
+    /// in the shim — without this component a code-only change produced a new
     /// binary while diagnose read everything Current and the upgrade did nothing (found
     /// deploying the P2/P4 hook copy; Kimi/Codex rounds missed it, the machine caught it).
     pub new_binary: &'a Path,
@@ -574,33 +344,7 @@ pub fn diagnose(inputs: &DiagnoseInputs) -> Vec<Component> {
         state: check_shim(&manifest, &cort_home),
         detail: String::new(),
     });
-    out.push(
-        match (
-            pack_identity(&cort_home.join("pack")),
-            pack_identity(inputs.new_pack),
-        ) {
-            (Ok(a), Ok(b)) if a == b => Component {
-                name: "pack".into(),
-                state: ComponentState::Current,
-                detail: String::new(),
-            },
-            (Ok(a), Ok(b)) => Component {
-                name: "pack".into(),
-                state: ComponentState::Drifted,
-                detail: format!("installed pack {a}, new pack {b}"),
-            },
-            _ => Component {
-                name: "pack".into(),
-                state: ComponentState::Unreadable,
-                detail: "a pack dir could not be hashed".into(),
-            },
-        },
-    );
-    out.push(check_version_pin(
-        inputs.installed_ast_grep_version,
-        crate::install::AST_GREP_PINNED,
-    ));
-    // Binary content: the pack can be identical and the shim pristine while the CODE changed
+    // Binary content: the shim can be pristine while the CODE changed
     // (hook copy, judgement, fixes all live in the cort binary). Hash both sides — same
     // construction as the shim's content check, one level down. But the content comparison
     // only means something when the new side is a build of THIS tree: `rust/target/release/cort`
@@ -684,59 +428,7 @@ pub fn diagnose(inputs: &DiagnoseInputs) -> Vec<Component> {
             detail: "no usage.db yet".into(),
         },
     });
-    // Indexes, read-only: empty reasons → Current; non-empty → Drifted WITH the reasons named
-    // (Task 4 repays them; diagnosis only names them). Unreadable db → Unreadable.
     out.extend(check_skills(inputs.new_tree, inputs.home, inputs.keep_mine));
-    for entry in crate::db::list_projects() {
-        match entry {
-            crate::db::ProjectEntry::Unreadable { db_path, reason } => {
-                out.push(Component {
-                    name: "index_unreadable".into(),
-                    state: ComponentState::Unreadable,
-                    detail: format!("{db_path}: {reason}"),
-                });
-            }
-            crate::db::ProjectEntry::Indexed(row) => {
-                let name = format!("index:{}", row.path);
-                match read_reasons_readonly(&row.db_path) {
-                    None => out.push(Component {
-                        name,
-                        state: ComponentState::Unreadable,
-                        detail: format!("{}: metadata unreadable", row.db_path),
-                    }),
-                    Some(reasons) if reasons.is_empty() => out.push(Component {
-                        name,
-                        state: ComponentState::Current,
-                        detail: String::new(),
-                    }),
-                    Some(reasons) => {
-                        // Same gone policy as `migrate_indexes`, because `--check` reads
-                        // through THIS path and spec §6's "gone never fails" has no
-                        // mutating-route exception: a directory that no longer exists
-                        // reads Absent with its debt recorded, never Drifted — otherwise
-                        // `--check` would fail every machine that ever deleted an indexed
-                        // project (review catch, Grok round).
-                        if !Path::new(&row.path).is_dir() {
-                            out.push(Component {
-                                name,
-                                state: ComponentState::Absent,
-                                detail: format!(
-                                    "directory gone, debt kept: {}",
-                                    reasons.join(", ")
-                                ),
-                            });
-                        } else {
-                            out.push(Component {
-                                name,
-                                state: ComponentState::Drifted,
-                                detail: format!("needs: {}", reasons.join(", ")),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
     out
 }
 
@@ -1118,8 +810,7 @@ pub struct Verdict {
 }
 
 /// Spec §6, verbatim: Partial for any Drifted/Unreadable component not acked; Ok otherwise.
-/// `Absent` never counts (gone never fails — the verdict test feeds Absent by hand, and Task
-/// 4's gone-directory test proves the pipeline really emits it). `Fatal` is never derived
+/// `Absent` never counts (absent never fails). `Fatal` is never derived
 /// here: it is set by the binary only, for locks-unobtainable and staging-failed, and the
 /// type system keeps that one-directional on purpose. Acked components stay in the list —
 /// they print as info lines, they just stop failing the exit.
@@ -1208,6 +899,19 @@ pub fn write_first_upgrade_marker(cache: &Path) -> std::io::Result<()> {
     fs::write(cache.join(".upgraded_once"), b"")
 }
 
+/// SIGTERM a child we spawned and have not reaped yet.
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // SAFETY: pid is the child we spawned and have not reaped yet.
+    unsafe {
+        kill(pid as i32, SIGTERM);
+    }
+}
+
 /// Run `<bin> <args>` capturing stdout with a deadline; SIGTERM on timeout. The one
 /// subprocess runner every upgrader invocation shares — `--check` and the mutating run
 /// alike — so a hanging child can wedge a status poll but never the upgrade.
@@ -1271,7 +975,7 @@ pub fn run_capture_with_deadline(
         Ok(Err(e)) => Err(format!("{}: {e}", bin.display())),
         Err(_) => {
             #[cfg(unix)]
-            crate::ast_grep::send_sigterm(pid);
+            send_sigterm(pid);
             let _ = rx.recv_timeout(Duration::from_secs(2));
             let _ = drain(out_h, err_h);
             Err(format!(
@@ -1327,7 +1031,7 @@ pub fn diagnose_for_check(
 // Every upgrade stages a new `cort-<12hex>` generation and nothing removed the
 // superseded ones -- the live symlink moved on and the old directories stayed, so the
 // install root grew without bound (measured on the machine this shipped from: five dead
-// generations, ~85MB, each a full binary + pack). `install.sh --uninstall` sweeps them,
+// generations, ~85MB, each a full payload). `install.sh --uninstall` sweeps them,
 // but that is the one verb a healthy machine never runs.
 //
 // What survives is exactly two generations: the live one and the one it replaced, which

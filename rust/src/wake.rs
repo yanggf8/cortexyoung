@@ -1246,7 +1246,7 @@ pub fn run(
             );
         }
         Err(SessionProjectError::NoProject) => {
-            let inputs = crate::project_candidates::production_inputs(false);
+            let inputs = crate::project_candidates::production_inputs();
             let resolution = crate::project_candidates::resolve_local_hook(session, &inputs);
             let auto = resolution.local_trusted_unique().and_then(|c| {
                 c.root.clone().map(|root| {
@@ -1670,7 +1670,7 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
                 return Err(crate::project_candidates::unresolved_error(
                     &session,
                     root,
-                    &crate::project_candidates::production_inputs(true),
+                    &crate::project_candidates::production_inputs(),
                     None,
                 ));
             }
@@ -1681,7 +1681,7 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
     let auto = auto_resolved_project(
         root,
         &session,
-        &crate::project_candidates::production_inputs(true),
+        &crate::project_candidates::production_inputs(),
         &ledger,
     );
     let (effective_root, resolved_project) = match &auto {
@@ -1718,7 +1718,7 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
             Err(crate::project_candidates::unresolved_error(
                 &session,
                 root,
-                &crate::project_candidates::production_inputs(true),
+                &crate::project_candidates::production_inputs(),
                 Some(&ledger),
             ))
         }

@@ -1,10 +1,9 @@
 //! D-42..D-47 — the Rust port kept the case ids (audit F-12).
-//! Plus plan §7 B-gap canonicalize-before-hash, format errors, CORT_CACHE_DIR.
+//! Plus format errors and CORT_CACHE_DIR.
 
 use cort::db::project_id_for;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,18 +11,6 @@ const SAMPLE: &[(&str, &str)] = &[
     (
         "src/helper.ts",
         "export function helper(n: number) { return n * 2; }\n",
-    ),
-    (
-        "src/alpha.ts",
-        "import { helper } from './helper';\n\
-export function alpha(a: number) { return helper(a) + 1; }\n\
-export class Beta {\n\
-  go() { return alpha(2); }\n\
-}\n",
-    ),
-    (
-        "node_modules/pkg/index.ts",
-        "export function shouldBeIgnored() {}\n",
     ),
     ("README.md", "# not a source file\n"),
 ];
@@ -155,9 +142,8 @@ fn run_cort_env(args: &[&str], cwd: &Path, cache: &Path, envs: &[(&str, &str)]) 
     }
 }
 
-/// The newest usage row for a command, with its `args_summary` parsed. The heal fields ride in
-/// that summary, so "did this query repair the cache" is readable straight out of the db the
-/// same way the census reads it -- not from a transcript.
+/// The newest usage row for a command, with its `args_summary` parsed, read straight out of the db the same
+/// way the census reads it.
 fn latest_command_row(usage_db: &Path, command: &str) -> Value {
     let conn =
         rusqlite::Connection::open_with_flags(usage_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -243,13 +229,13 @@ fn sandbox() -> (tempfile::TempDir, PathBuf, tempfile::TempDir, PathBuf) {
 #[test]
 fn asking_a_command_for_help_explains_it_instead_of_running_it() {
     let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["index", "--help"], &cwd, &cache);
+    let r = run_cort(&["usage", "--help"], &cwd, &cache);
     assert_eq!(r.code, 0);
     let p = payload(&r);
-    assert!(p["commands"]["index"]
+    assert!(p["commands"]["usage"]
         .as_str()
         .unwrap()
-        .starts_with("cort index"));
+        .starts_with("cort usage"));
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
 }
 
@@ -290,6 +276,20 @@ fn the_binary_answers_for_its_own_version_in_the_shape_check_parses() {
     }
 }
 
+/// The file-reading verbs went on 2026-10-23, the local code index on 2026-12-30.
+const REMOVED_VERBS: [&str; 10] = [
+    "context",
+    "struct",
+    "read",
+    "recall",
+    "index",
+    "impact",
+    "projects",
+    "status",
+    "delete",
+    "internal-ast-grep",
+];
+
 /// D-43
 #[test]
 fn every_spelling_of_help_reaches_the_same_usage_and_none_of_them_is_an_error() {
@@ -298,10 +298,8 @@ fn every_spelling_of_help_reaches_the_same_usage_and_none_of_them_is_an_error() 
         vec!["help"],
         vec!["--help"],
         vec!["-h"],
-        vec!["impact", "-h"],
-        vec!["delete", "--help"],
-        vec!["status", "-h"],
-        vec!["projects", "--help"],
+        vec!["usage", "-h"],
+        vec!["measure", "--help"],
     ] {
         let r = run_cort(&args, &cwd, &cache);
         assert_eq!(r.code, 0, "{} should exit 0", args.join(" "));
@@ -310,8 +308,8 @@ fn every_spelling_of_help_reaches_the_same_usage_and_none_of_them_is_an_error() 
         assert!(p["env"]["CORT_ZONEIN_BOARD_TIMEOUT_MS"]
             .as_str()
             .is_some_and(|text| text.contains("4000") && text.contains("10000")));
-        // Removed 2026-10-23 (zero invocations in 30 days); the map must not advertise them.
-        for gone in ["context", "struct", "read", "recall"] {
+        // Removed 2026-10-23 and 2026-12-30; the map must not advertise them.
+        for gone in REMOVED_VERBS {
             assert!(p["commands"].get(gone).is_none(), "{gone} is still listed");
         }
         assert_eq!(
@@ -347,7 +345,7 @@ fn help_for_one_command_answers_with_that_command_alone() {
         keys(&["memory", "alias", "--help"]),
         ["alias", "alias add", "alias list", "alias remove"]
     );
-    assert_eq!(keys(&["impact", "--symbol", "x", "--help"]), ["impact"]);
+    assert_eq!(keys(&["usage", "7", "--help"]), ["usage"]);
     assert_eq!(keys(&["zoneout", "--help"]), ["zoneout"]);
     assert_eq!(keys(&["afk", "on", "--help"]), ["on"]);
     assert_eq!(
@@ -678,30 +676,12 @@ fn an_argument_error_is_invalid_argument_with_the_command_path() {
     );
 }
 
-/// D-46
-#[test]
-fn index_without_help_still_indexes_so_the_guard_did_not_swallow_the_command() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["index"], &cwd, &cache);
-    assert_eq!(r.code, 0, "stderr={}", r.stderr);
-    let p = payload(&r);
-    assert!(p["chunks"].as_i64().unwrap() > 0);
-    let names: Vec<String> = fs::read_dir(&cache)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        names.iter().any(|n| n.ends_with(".db") && n != "usage.db"),
-        "index must write a project db, names={names:?}"
-    );
-}
-
 /// `context`, `struct`, `read` and `recall` were removed on 2026-10-23 (zero invocations in 30 days
 /// on both machines). A caller still typing one gets the structured unknown-command error.
 #[test]
 fn the_removed_verbs_are_unknown_commands() {
     let (_p, cwd, _c, cache) = sandbox();
-    for verb in ["context", "struct", "read", "recall"] {
+    for verb in REMOVED_VERBS {
         let r = run_cort(&[verb, "helper"], &cwd, &cache);
         assert_eq!(r.code, 1, "{verb} stdout={}", r.stdout);
         let p = payload(&r);
@@ -713,136 +693,21 @@ fn the_removed_verbs_are_unknown_commands() {
 #[test]
 fn unknown_format_is_a_structured_error_and_format_is_case_insensitive() {
     let (_p, cwd, _c, cache) = sandbox();
-    assert_eq!(run_cort(&["index"], &cwd, &cache).code, 0);
-    let bad = run_cort(
-        &["impact", "--symbol", "helper", "-f", "yaml"],
-        &cwd,
-        &cache,
-    );
+    let bad = run_cort(&["usage", "-f", "yaml"], &cwd, &cache);
     assert_eq!(bad.code, 1);
     let p = payload(&bad);
     assert_eq!(p["error"], "unknown_format");
-    let lean = run_cort(
-        &["impact", "--symbol", "helper", "-f", "LEAN"],
-        &cwd,
-        &cache,
-    );
+    let lean = run_cort(&["usage", "-f", "LEAN"], &cwd, &cache);
     assert_eq!(lean.code, 0, "stderr={}", lean.stderr);
-    assert!(
-        lean.stdout.starts_with("# impact helper"),
-        "{}",
-        lean.stdout
-    );
+    assert!(lean.stdout.starts_with("# usage"), "{}", lean.stdout);
 }
 
 #[test]
 fn cort_cache_dir_is_honoured() {
     let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["index"], &cwd, &cache);
+    let r = run_cort(&["usage"], &cwd, &cache);
     assert_eq!(r.code, 0);
-    let entries: Vec<_> = fs::read_dir(&cache)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(entries.iter().any(|n| n.ends_with(".db")), "{entries:?}");
-}
-
-/// Plan §7 B-gap: CLI canonicalizes root before project_id_for.
-#[test]
-fn cli_canonicalizes_root_before_project_id_for() {
-    let tmp = tempfile::Builder::new()
-        .prefix("cort-proj-")
-        .tempdir()
-        .unwrap();
-    let real = tmp.path().join("real_root");
-    fs::create_dir(&real).unwrap();
-    fs::write(real.join("a.ts"), "export function a() { return 1; }\n").unwrap();
-    let link = tmp.path().join("link_root");
-    symlink(&real, &link).unwrap();
-    let cache = tempfile::Builder::new()
-        .prefix("cort-cache-")
-        .tempdir()
-        .unwrap();
-    let r = run_cort(&["index", link.to_str().unwrap()], tmp.path(), cache.path());
-    assert_eq!(r.code, 0, "stderr={}", r.stderr);
-    let canon = fs::canonicalize(&real).unwrap();
-    let expected = format!("{}.db", project_id_for(canon.to_str().unwrap()));
-    let names: Vec<_> = fs::read_dir(cache.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        names.contains(&expected),
-        "names={names:?} expected={expected}"
-    );
-    let hashed_link = format!("{}.db", project_id_for(link.to_str().unwrap()));
-    assert_ne!(expected, hashed_link);
-}
-
-#[test]
-fn missing_symbol_is_a_structured_error_not_a_panic() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let impact = run_cort(&["impact"], &cwd, &cache);
-    assert_eq!(impact.code, 1);
-    assert_eq!(payload(&impact)["error"], "missing_symbol");
-    // Round 2: the detail carries no message, so the lean line keeps its scalar fields instead
-    // of dropping to the bare code -- the hint is the whole diagnosis here.
-    let lean = run_cort(&["impact", "--format", "lean"], &cwd, &cache);
-    assert_eq!(lean.code, 1);
-    assert_eq!(lean.stdout, "", "stdout must stay empty");
-    assert_eq!(
-        lean.stderr, "error: missing_symbol hint='cort impact --symbol <name>'\n",
-        "stderr={:?}",
-        lean.stderr
-    );
-}
-
-/// The coverage screen reached only through its `attach()` unit tests until now -- the audit noted
-/// no test drove the flag through the CLI itself. This is that test: `--coverage` on the binary must
-/// attach the screen, and lean must print the method line and the seed row the skill tells agents
-/// to read.
-#[test]
-fn coverage_flows_through_the_cli_in_lean() {
-    let body = [
-        "fn helper(x: u8) -> u8 { x }",
-        "fn caller() -> u8 { helper(1) }",
-        "",
-    ]
-    .join("\n");
-    let (proj, cwd) = make_project(&[("src/util.rs", &body)]);
-    let cache_dir = tempfile::Builder::new()
-        .prefix("cort-cov-cli-")
-        .tempdir()
-        .unwrap();
-    let cache = cache_dir.path().to_path_buf();
-    let idx = run_cort(&["index", "."], &cwd, &cache);
-    assert_eq!(idx.code, 0, "{}", idx.stdout);
-    let r = run_cort(
-        &[
-            "impact",
-            "--symbol",
-            "helper",
-            "--depth",
-            "1",
-            "--coverage",
-            "-f",
-            "lean",
-        ],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let out = r.stdout;
-    assert!(
-        out.contains("# coverage coverage-v2"),
-        "the screen must attach through the CLI: {out}"
-    );
-    assert!(out.contains("seed\thelper\tmentions="), "{out}");
-    assert!(
-        !out.contains("truncated"),
-        "an uncut gap list must not announce a cut: {out}"
-    );
-    let _ = proj;
+    assert!(cache.join("usage.db").is_file());
 }
 
 /// A call-site search that the rule fires on.
@@ -916,13 +781,11 @@ fn cort_suggest_no_longer_makes_the_hook_speak() {
     }
 }
 
-/// Every `fired` row names the project it fired in, and that id is the one a later `cort index`
-/// of the same directory takes -- so a fire joins the projects table without a second derivation.
+/// Every `fired` row names the project it fired in.
 ///
 /// The live db carried 13,233 hook-suggest rows and not one named a project, which made "did the
-/// project this hook fired in ever get indexed" a question only transcripts could answer. The id
-/// comes from the directory the hook ran in, canonicalised and hashed; nothing about the index is
-/// needed to state it, so this holds whether or not the project was ever indexed.
+/// hook fire in this project" a question only transcripts could answer. The id comes from the directory
+/// the hook ran in, canonicalised and hashed.
 ///
 /// The other direction is just as deliberate: a payload that was never read is not attributed. A
 /// `no_payload` row keeps `project_id` NULL, because the harness has not said where it is.
@@ -933,7 +796,6 @@ fn every_fired_row_names_the_project_it_fired_in() {
     let canon = fs::canonicalize(&cwd).unwrap();
     let expected = project_id_for(canon.to_str().unwrap());
 
-    // No index is built: the fire row no longer depends on one.
     let fire = run_hook_suggest_payload(
         serde_json::json!({
             "tool_name": "Bash",
@@ -1050,142 +912,6 @@ fn row_project_id(usage_db: &Path, outcome: &str) -> String {
     hits.into_iter().next().unwrap().unwrap_or_default()
 }
 
-/// A file-exclusive lock on the project database is contention that clears, not a store that
-/// is occupied. `impact` used to report `storage_busy` one busy timeout into such a lock --
-/// from the open path's WAL pragma or first schema statement, before any retry could apply --
-/// which read to the caller as "the index database is in use, the command is unavailable".
-/// Open, schema and query each retry now; the lock below outlasts one timeout (5s) but not
-/// the retry budget, so the run must survive a BUSY round and answer once it lifts.
-#[test]
-fn impact_waits_out_an_exclusive_db_lock_instead_of_reporting_the_store_occupied() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db = cort::db::db_path_for(cwd.to_str().unwrap());
-    let db = cache.join(db.file_name().unwrap());
-    let lock = rusqlite::Connection::open(&db).unwrap();
-    lock.busy_timeout(std::time::Duration::from_millis(0))
-        .unwrap();
-    lock.pragma_update(None, "locking_mode", "EXCLUSIVE")
-        .unwrap();
-    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let holder = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(7));
-        drop(lock);
-    });
-    let r = run_cort(&["impact", "--symbol", "helper"], &cwd, &cache);
-    holder.join().unwrap();
-    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
-}
-
-/// An index built before the current schema is not a busy database. `cort status` opens read-only
-/// and so cannot migrate on the way past, which made the one command whose job is to audit indexes
-/// the only one that failed on an old one -- reporting `storage_busy`, which says "retry and it
-/// will clear", about a condition that never clears.
-#[test]
-fn an_index_predating_the_schema_is_reported_as_outdated_not_busy() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    // The observed shape was a database from before `reading_notes` existed. Since `read`/`recall`
-    // were removed `status` no longer reads that table, so its absence must now be harmless. The
-    // file is located by scanning the sandbox cache -- `db_path_for` reads CORT_CACHE_DIR from
-    // *this* process, which does not have it, and would silently create a stray database in the
-    // real one.
-    let db_file = fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.extension().is_some_and(|x| x == "db") && p.file_name().unwrap() != "usage.db")
-        .expect("index wrote a database into the sandbox cache");
-    let db = rusqlite::Connection::open(&db_file).unwrap();
-    db.execute_batch("DROP TABLE reading_notes;").unwrap();
-    drop(db);
-    let ok = run_cort(&["status"], &cwd, &cache);
-    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
-    assert_eq!(payload(&ok)["indexed"], true, "stdout={}", ok.stdout);
-
-    // A table `status` does read, missing, is still an outdated schema and not contention.
-    let db = rusqlite::Connection::open(&db_file).unwrap();
-    db.execute_batch("DROP TABLE relationships;").unwrap();
-    drop(db);
-
-    let r = run_cort(&["status"], &cwd, &cache);
-    let code = payload(&r)["error"].as_str().unwrap_or("").to_string();
-    assert_eq!(code, "schema_outdated", "stdout={}", r.stdout);
-    assert!(
-        payload(&r)["detail"]["hint"]
-            .as_str()
-            .unwrap_or("")
-            .contains("cort index"),
-        "the error has to name the fix: {}",
-        r.stdout
-    );
-}
-
-/// The row most worth deleting is the one whose directory is gone, and that is exactly the row
-/// whose path cannot be canonicalised into the database name. Two of these were left in the cache
-/// by the install smoke test and `cort delete` refused both.
-#[test]
-fn a_project_whose_directory_is_gone_can_still_be_deleted() {
-    let (proj, cwd, _c, cache) = sandbox();
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let gone = fs::canonicalize(&cwd).unwrap();
-    let elsewhere = tempfile::Builder::new()
-        .prefix("cort-cwd-")
-        .tempdir()
-        .unwrap();
-    drop(proj); // the project directory no longer exists
-
-    let r = run_cort(
-        &["delete", gone.to_str().unwrap()],
-        elsewhere.path(),
-        &cache,
-    );
-    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
-    assert_eq!(payload(&r)["deleted"], true, "stdout={}", r.stdout);
-
-    let after = run_cort(&["projects"], elsewhere.path(), &cache);
-    assert_eq!(
-        payload(&after).as_array().map(Vec::len),
-        Some(0),
-        "the row survived the delete: {}",
-        after.stdout
-    );
-}
-
-/// A path that names no row and no directory is still an error -- the fallback must not turn a
-/// typo into a silent success.
-#[test]
-fn deleting_a_path_that_is_neither_a_directory_nor_a_row_still_fails() {
-    let (_p, _cwd, _c, cache) = sandbox();
-    let elsewhere = tempfile::Builder::new()
-        .prefix("cort-cwd-")
-        .tempdir()
-        .unwrap();
-    let r = run_cort(
-        &["delete", "/nonexistent/never/indexed"],
-        elsewhere.path(),
-        &cache,
-    );
-    assert_ne!(r.code, 0, "stdout={}", r.stdout);
-    assert_eq!(
-        payload(&r)["error"],
-        "file_not_found",
-        "stdout={}",
-        r.stdout
-    );
-}
-
 /// Every harness that wires this hook calls one binary and writes to one usage.db, and the mining
 /// compares those rows against a single harness's transcripts. A row that cannot say which harness
 /// wrote it cannot be counted on either side, and one from a different harness must not be folded
@@ -1193,8 +919,7 @@ fn deleting_a_path_that_is_neither_a_directory_nor_a_row_still_fails() {
 ///
 /// The count is taken from the rows themselves, not from a verdict word: what the removed judge
 /// concluded about a search was a different question from who fired the hook, and this attribution
-/// outlived that vocabulary. No index is built on purpose -- the thin trigger writes one row per
-/// fire whatever the project's index state.
+/// outlived that vocabulary. The thin trigger writes one row per fire.
 #[test]
 fn a_usage_row_records_which_harness_fired_the_hook() {
     let (_p, cwd, _c, cache) = sandbox();
@@ -1371,54 +1096,6 @@ fn run_hook_suggest_payload(
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
-}
-
-/// A disk that will not cooperate is an error, never a panic — and never a noisy hook.
-///
-/// `ensure_schema` and `open_db` used to `expect` on four storage failures, one of them carrying a
-/// message inherited from the JavaScript version this crate replaced. On 2026-09-03 a macOS CI
-/// runner returned `SQLITE_IOERR_FSYNC` for a few seconds and eight tests died reporting a panic
-/// instead of a disk problem. The cost grew when `hook-refresh` arrived: it reaches both functions
-/// and promises to be silent and exit 0 whatever happens, which a panic would break on every edit
-/// for as long as the disk misbehaved.
-#[test]
-#[cfg(unix)]
-fn a_cache_directory_that_cannot_be_created_is_an_error_not_a_panic() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let d = tempfile::Builder::new()
-        .prefix("cort-ro-cache-")
-        .tempdir()
-        .unwrap();
-    let readonly = d.path().join("readonly");
-    std::fs::create_dir(&readonly).unwrap();
-    let cache = readonly.join("nested");
-    std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o500)).unwrap();
-
-    let r = run_cort(&["index"], d.path(), &cache);
-    // Restore before asserting, so a failure cannot leave an undeletable tempdir behind.
-    std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let v = payload(&r);
-    assert_eq!(
-        v["error"].as_str(),
-        Some("storage_busy"),
-        "expected a structured error, got: {}",
-        r.stdout
-    );
-    assert!(
-        v["detail"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("could not create the cache directory"),
-        "the message has to name what failed: {}",
-        r.stdout
-    );
-    assert!(
-        !r.stderr.contains("panicked"),
-        "storage failures must not panic: {}",
-        r.stderr
-    );
 }
 
 /// The same disk, through the hook that must never say anything.
@@ -1637,11 +1314,6 @@ fn edit_payload(transcript: Option<&str>) -> serde_json::Value {
 #[test]
 fn a_refresh_row_says_which_harness_wrote_it_and_is_never_summed_with_the_suggest_rows() {
     let (_p, cwd, _c, cache) = sandbox();
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
     let usage_db = cache.join("usage.db");
     let refresh = |h: Option<&str>| match h {
         Some(h) => {
@@ -1837,8 +1509,7 @@ fn a_model_breakdown_never_splits_the_harness_total() {
     fire(None); // the harness named no model
 
     // The primary number is the row count, and it never mentions `model`: one fire is one row
-    // however many models sat behind the harness. No index is built on purpose -- both the current
-    // binary and the thin trigger that replaces it write exactly one row per fire.
+    // however many models sat behind the harness. Exactly one row per fire.
     let conn = rusqlite::Connection::open(&usage_db).expect("open usage db");
     let fired: i64 = conn
         .query_row(
@@ -2274,1089 +1945,6 @@ fn all_remove_sweeps_ours_from_the_sidecars_and_leaves_the_imports() {
         );
     }
 }
-fn git_in_fixture(root: &Path) {
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.email", "test@example.com"],
-        vec!["config", "user.name", "test"],
-        vec!["add", "-A"],
-        vec!["commit", "-qm", "init"],
-    ] {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(&args)
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-    }
-}
-
-fn refresh_outcomes(cache: &Path) -> serde_json::Map<String, Value> {
-    cort::usage::outcomes_of_hook_at(&cache.join("usage.db"), "hook-refresh", 0, None, None)
-        .expect("read usage db")
-}
-
-/// The bug, as a test -- and the fixture is built so that **cwd and the edited file resolve to
-/// different projects**. That is the whole point. A fixture where both walk up to the same root
-/// cannot tell an implementation that reads the payload from one that ignores it and resolves from
-/// cwd, which is the only property this change exists to establish and the way it will regress.
-///
-/// Here cwd is an unindexed scratch directory: resolving from cwd yields nothing and the hook would
-/// refuse. A `refreshed` therefore proves the payload path was read.
-#[test]
-fn a_refresh_resolves_the_project_from_the_payload_not_the_shell() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let elsewhere = tempfile::tempdir().unwrap();
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 3; }\nexport function extra() { return 1; }\n",
-    )
-    .unwrap();
-
-    let payload = format!(
-        r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}"}}}}"#,
-        p.path().join("src/helper.ts").display()
-    );
-    let r = run_hook_refresh_with(
-        &[],
-        serde_json::from_str(&payload).unwrap(),
-        elsewhere.path(),
-        &cache,
-    );
-    assert_eq!(r.code, 0, "the hook always exits 0: {}", r.stderr);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("refreshed").and_then(Value::as_i64),
-        Some(1),
-        "cwd owns no index, so a `refreshed` here can only come from the payload path: {counts:?}"
-    );
-}
-
-/// The shape the reproduction actually used: a **relative** path, from a subdirectory. Claude Code
-/// sends absolute paths (`docs/2026-09-05-posttooluse-payloads.md`), but Codex and Kimi were never
-/// captured, and a harness that sends a relative one would fail silently in production with the
-/// absolute-path test green.
-#[test]
-fn a_relative_path_in_the_payload_resolves_against_the_directory_the_hook_runs_in() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 5; }\n",
-    )
-    .unwrap();
-    let sub = cwd.join("src");
-    let r = run_hook_refresh_with(
-        &[],
-        serde_json::json!({"tool_name":"Edit","tool_input":{"file_path":"helper.ts"}}),
-        &sub,
-        &cache,
-    );
-    assert_eq!(r.code, 0);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("refreshed").and_then(Value::as_i64),
-        Some(1),
-        "a relative path resolves against the directory the hook runs in: {counts:?}"
-    );
-}
-
-/// A relative path needs a base, and the payload's `cwd` is the base -- not the directory the hook
-/// process happens to have inherited. The no-path arm already applied that precedence; this pins
-/// the same rule for the path arm, which is where a review found it missing.
-///
-/// The fixture makes the two bases resolve to **different projects**: the process runs in an
-/// unindexed scratch directory, the payload asserts the indexed one. Reading the process cwd yields
-/// `no_index`, so a `refreshed` here can only come from the payload's `cwd`.
-#[test]
-fn a_relative_path_resolves_against_the_payload_cwd_before_the_process_cwd() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 7; }\n",
-    )
-    .unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    let r = run_hook_refresh_with(
-        &[],
-        serde_json::json!({
-            "tool_name": "Edit",
-            "cwd": cwd.to_str().unwrap(),
-            "tool_input": {"file_path": "src/helper.ts"},
-        }),
-        elsewhere.path(),
-        &cache,
-    );
-    assert_eq!(r.code, 0, "the hook always exits 0: {}", r.stderr);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("refreshed").and_then(Value::as_i64),
-        Some(1),
-        "the process cwd owns no index, so a `refreshed` proves the payload cwd was the base: {counts:?}"
-    );
-}
-
-/// No usable path -- `Bash` carries none, confirmed by interception. cwd stays the answer, which is
-/// the whole of the behaviour before this change for that shape.
-#[test]
-fn a_refresh_with_no_path_in_the_payload_still_uses_the_working_directory() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let r = run_hook_refresh_with(
-        &[],
-        serde_json::json!({"tool_name":"Bash","tool_input":{}}),
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("already_current").and_then(Value::as_i64),
-        Some(1),
-        "{counts:?}"
-    );
-}
-
-/// An explicit path owning no index is a finding, not a reason to repair something else. Falling
-/// back to cwd here would refresh a project that was never edited.
-#[test]
-fn an_edited_path_outside_every_index_refuses_rather_than_repairing_cwd() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let elsewhere = tempfile::tempdir().unwrap();
-    let outside = elsewhere.path().join("stray.ts");
-    std::fs::write(&outside, "export function stray() { return 1; }\n").unwrap();
-    let payload = format!(
-        r#"{{"tool_name":"Write","tool_input":{{"file_path":"{}"}}}}"#,
-        outside.display()
-    );
-    let r = run_hook_refresh_with(&[], serde_json::from_str(&payload).unwrap(), &cwd, &cache);
-    assert_eq!(r.code, 0);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("no_index").and_then(Value::as_i64),
-        Some(1),
-        "an explicit path under nothing indexed must not repair cwd's project: {counts:?}"
-    );
-}
-
-/// A schema-only database at cwd is not an index, and the repair hook must not turn it into one.
-/// This pins a bug the rewrite fixes as a side effect: `index_state()` passed a db file that merely
-/// existed, `open_project_tracked` does not check for the row, and `incremental_index` falls through
-/// to `full_index`, which INSERTS it -- the hook creating an index nobody asked for.
-#[test]
-fn a_schema_only_database_at_cwd_is_not_refreshed_into_an_index() {
-    let (_p, cwd, _c, cache) = sandbox();
-    // Any command that opens the project writes the schema without indexing anything.
-    run_cort(&["impact", "--symbol", "helper"], &cwd, &cache);
-    let r = run_hook_refresh_with(
-        &[],
-        serde_json::json!({"tool_name":"Bash","tool_input":{}}),
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("no_index").and_then(Value::as_i64),
-        Some(1),
-        "an empty index is not an index: {counts:?}"
-    );
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(db_file).unwrap();
-    let rows: i64 = db
-        .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 0, "the hook must not have created a project row");
-}
-
-/// The incident in one assertion: an index whose stored extractor is not the one this binary uses
-/// must say so, while `stale` stays false because no git head moved -- which is exactly the shape
-/// that read as "all current" on 2026-09-05.
-#[test]
-fn projects_reports_extractor_drift_while_git_says_fresh() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    // The healthy answer, asserted before anything is tampered with. Nothing else pins it: the
-    // shape test runs on an empty population and accepts any of the three words, so an
-    // implementation that can never say `compatible` passes every other test in this file and
-    // tells a fully repaired machine that its compatibility is unknown, forever.
-    let ok = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(
-        ok.stdout, "indexes\tcompatible\t0\t0\n",
-        "a freshly indexed project is compatible: {:?}",
-        ok.stdout
-    );
-
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-
-    let r = run_cort(&["projects"], &cwd, &cache);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let rows: Value = serde_json::from_str(&r.stdout).expect("projects emits json");
-    let row = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v.get("path").and_then(Value::as_str) == Some(cwd.to_str().unwrap()))
-        .expect("our project is listed");
-    assert_eq!(
-        row.get("extractor_version").and_then(Value::as_str),
-        Some("not-the-one-that-ships")
-    );
-    assert_eq!(
-        row.get("drifted").and_then(Value::as_bool),
-        Some(true),
-        "{row}"
-    );
-    assert_eq!(
-        row.get("stale").and_then(Value::as_bool),
-        Some(false),
-        "git head did not move: {row}"
-    );
-
-    let v = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(v.code, 0, "{}", v.stderr);
-    assert_eq!(
-        v.stdout, "indexes\tdrifted\t1\t0\n",
-        "verdict was {:?}",
-        v.stdout
-    );
-}
-
-/// Schema drift is a second, independent axis. A `drifted` computed only from the extractor passes
-/// the test above and fails this one.
-#[test]
-fn projects_reports_schema_drift_independently_of_the_extractor() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "SCHEMA_VERSION", "3").unwrap();
-    drop(db);
-
-    let r = run_cort(&["projects"], &cwd, &cache);
-    let rows: Value = serde_json::from_str(&r.stdout).unwrap();
-    let row = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v.get("path").and_then(Value::as_str) == Some(cwd.to_str().unwrap()))
-        .expect("our project is listed");
-    assert_eq!(row.get("schema_version").and_then(Value::as_str), Some("3"));
-    assert_eq!(
-        row.get("drifted").and_then(Value::as_bool),
-        Some(true),
-        "{row}"
-    );
-
-    let v = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(
-        v.stdout, "indexes\tdrifted\t1\t0\n",
-        "verdict was {:?}",
-        v.stdout
-    );
-}
-
-/// An unreadable index is an absence of facts, not a version mismatch. Reporting it as `drifted`
-/// would claim knowledge the binary does not have (spec §2).
-#[test]
-fn an_unreadable_index_makes_the_verdict_unknown_not_drifted() {
-    let (_p, cwd, _c, cache) = sandbox();
-    std::fs::create_dir(cache.join("adirectory.db")).unwrap();
-    let v = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(v.code, 0, "{}", v.stderr);
-    assert_eq!(
-        v.stdout, "indexes\tunknown\t0\t1\n",
-        "verdict was {:?}",
-        v.stdout
-    );
-
-    // The row shape itself, which only the verdict counted above. A future consumer reads these
-    // keys, and nothing else in the suite would notice them being renamed.
-    let r = run_cort(&["projects"], &cwd, &cache);
-    let rows: Value = serde_json::from_str(&r.stdout).expect("projects emits json");
-    let row = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v.get("unreadable").is_some())
-        .expect("the unreadable entry is listed, not dropped");
-    assert!(
-        row.get("db_path")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.ends_with("adirectory.db")),
-        "the unreadable row names the database it could not read: {row}"
-    );
-    assert!(
-        row.get("stale").is_none() && row.get("drifted").is_none(),
-        "an unreadable entry claims neither staleness nor drift: {row}"
-    );
-}
-
-/// Drift and unreadable together: the word names the half we know, and each number stands only for
-/// its own fact. An implementation that lets any unreadable entry force `unknown` passes all three
-/// tests above while violating the spec's rule that drift is a fact and must be named.
-#[test]
-fn drift_outranks_unreadable_and_each_count_stands_alone() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    std::fs::create_dir(cache.join("adirectory.db")).unwrap();
-    std::fs::write(cache.join("junk.db"), b"not a sqlite file").unwrap();
-
-    let v = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(v.code, 0, "{}", v.stderr);
-    assert_eq!(
-        v.stdout, "indexes\tdrifted\t1\t2\n",
-        "one drifted and two unreadable: the word names the drift, and neither count absorbs the \
-         other: {:?}",
-        v.stdout
-    );
-}
-
-/// A drifted index whose directory is gone is still a drifted index. Excluding it from the count
-/// and denying the fact are different decisions; only the first would be defensible, and this
-/// pins that the fact is not denied.
-#[test]
-fn a_drifted_index_whose_directory_is_gone_is_still_counted_as_drift() {
-    let (_p, _cwd, _c, cache) = sandbox();
-    let gone = tempfile::tempdir().unwrap();
-    // Canonicalize like `make_project` does: the CLI canonicalizes root before hashing it into
-    // a project id, and on macOS the temp dir arrives through a symlink (`/var` -> `/private/var`).
-    // Hashing the raw path opens a db file that was never written -- an empty file sqlite creates
-    // on open, so `set_meta` dies on `no such table` instead of testing anything.
-    let gone_path = fs::canonicalize(gone.path()).unwrap();
-    std::fs::write(
-        gone_path.join("a.ts"),
-        "export function a() { return 1; }\n",
-    )
-    .unwrap();
-    git_in_fixture(&gone_path);
-    let idx = run_cort(&["index"], &gone_path, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(gone_path.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    drop(gone);
-
-    let elsewhere = tempfile::tempdir().unwrap();
-    let v = run_cort(&["projects", "--verdict"], elsewhere.path(), &cache);
-    assert_eq!(
-        v.stdout, "indexes\tdrifted\t1\t0\n",
-        "the index is readable and does not match, whether or not its tree still exists: {:?}",
-        v.stdout
-    );
-}
-
-/// `install.sh --check` parses this line with `read`, so its shape is a contract: exactly one line,
-/// four tab-separated non-empty fields, and two numeric counts.
-#[test]
-fn the_verdict_line_is_one_line_of_four_non_empty_fields() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.stdout.lines().count(), 1, "stdout was {:?}", r.stdout);
-    let fields: Vec<&str> = r.stdout.trim_end_matches('\n').split('\t').collect();
-    assert_eq!(fields.len(), 4, "stdout was {:?}", r.stdout);
-    assert!(
-        fields.iter().all(|f| !f.is_empty()),
-        "stdout was {:?}",
-        r.stdout
-    );
-    assert_eq!(fields[0], "indexes");
-    assert!(
-        matches!(fields[1], "compatible" | "drifted" | "unknown"),
-        "stdout was {:?}",
-        r.stdout
-    );
-    assert!(
-        fields[2].parse::<u64>().is_ok(),
-        "stdout was {:?}",
-        r.stdout
-    );
-    assert!(
-        fields[3].parse::<u64>().is_ok(),
-        "stdout was {:?}",
-        r.stdout
-    );
-}
-
-/// An index whose incremental was killed mid-run has current versions and an incomplete graph.
-/// `cort status` calls that stale; `--verdict` must not call it compatible. Two answers to one
-/// question, disagreeing on a population that exists, is the defect this plan is about.
-#[test]
-fn the_verdict_and_staleness_agree_about_an_incomplete_graph() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "graph_pending", "1").unwrap();
-    drop(db);
-
-    let st = run_cort(&["status"], &cwd, &cache);
-    let status: Value = serde_json::from_str(&st.stdout).expect("status emits json");
-    assert_eq!(
-        status.get("index_is_stale").and_then(Value::as_bool),
-        Some(true),
-        "an incomplete graph is staleness: {status}"
-    );
-
-    let v = run_cort(&["projects", "--verdict"], &cwd, &cache);
-    assert_eq!(
-        v.stdout, "indexes\tdrifted\t1\t0\n",
-        "the verdict must not call compatible what status calls stale: {:?}",
-        v.stdout
-    );
-}
-
-/// The treadmill, as a test. An index whose extractor is superseded used to make every edit hook
-/// attempt a full rebuild inside a five-second budget; killed before commit, it advanced nothing
-/// and tried again on the next edit, forever and silently.
-#[test]
-fn the_refresh_hook_refuses_a_full_rebuild_and_says_so() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 11; }\n",
-    )
-    .unwrap();
-
-    let payload = format!(
-        r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}"}}}}"#,
-        p.path().join("src/helper.ts").display()
-    );
-    let r = run_hook_refresh_with(&[], serde_json::from_str(&payload).unwrap(), &cwd, &cache);
-    assert_eq!(r.code, 0, "the hook always exits 0: {}", r.stderr);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("rebuild_required").and_then(Value::as_i64),
-        Some(1),
-        "the hook records the debt instead of attempting it: {counts:?}"
-    );
-
-    // And it records *which* debt. Asserting only the counter lets an implementation write an
-    // empty reason vector, or one hardcoded name for every refusal, and still pass -- the name of
-    // this test says "and says so", so the "so" has to be checked.
-    let st = run_cort(&["status"], &cwd, &cache);
-    let status: Value = serde_json::from_str(&st.stdout).expect("status emits json");
-    let reasons = status
-        .get("rebuild_required")
-        .and_then(Value::as_array)
-        .expect("status names why a rebuild is owed");
-    assert!(
-        reasons
-            .iter()
-            .any(|r| r.as_str() == Some("extractor_changed")),
-        "the extractor is the reason here, and nothing else is: {status}"
-    );
-    assert!(
-        !reasons.iter().any(|r| r.as_str() == Some("schema_changed")),
-        "the schema was untouched: {status}"
-    );
-
-    // And the stored extractor is untouched: a refusal must not look like a repair.
-    let db = cort::db::open_db(&db_file).unwrap();
-    assert_eq!(
-        cort::db::get_meta(&db, "extractor_version")
-            .unwrap()
-            .as_deref(),
-        Some("not-the-one-that-ships"),
-        "refusing must not stamp a version it did not build"
-    );
-}
-
-/// 查詢即自癒: the query that finds the index behind is itself the cheapest actor to heal it.
-///
-/// Measured before this was built (2026-09-14): the edit hook refused 905 rebuilds in 7 days
-/// while the chained-command suggestion converted 1 time in 4 days, and a full pipeline costs
-/// 1.4-2.3s on these hundred-file projects. So `impact` answers only after repairing the cache,
-/// and the payload says so. A full heal here means the extractor was superseded -- the exact
-/// debt the treadmill fixture above creates and the hook refuses.
-#[test]
-fn impact_heals_a_drifted_index_instead_of_answering_stale() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 11; }\n",
-    )
-    .unwrap();
-
-    let r = run_cort(
-        &["impact", "--symbol", "helper", "--depth", "1", "-f", "json"],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert_eq!(v["self_healed"], json!(true), "{v}");
-    assert_eq!(v["heal_mode"], json!("full"), "{v}");
-    // The answer is post-heal fresh, by construction: nothing is owed anymore, so the
-    // payload's own honesty fields say so and no maintenance instruction remains.
-    assert_eq!(v["index_is_stale"], json!(false), "{v}");
-    assert_eq!(v["repair"], json!("none"), "{v}");
-    // The measurement rides in the usage row, not in a transcript.
-    let row = latest_command_row(&cache.join("usage.db"), "impact");
-    assert_eq!(row["self_healed"], json!(true), "{row}");
-    assert_eq!(row["heal_mode"], json!("full"), "{row}");
-
-    // And the second query has nothing to heal, so it adds no keys at all: the green-path
-    // payload stays byte-identical to the pre-heal contract.
-    let r2 = run_cort(
-        &["impact", "--symbol", "helper", "-f", "json"],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r2.code, 0, "{} {}", r2.stdout, r2.stderr);
-    let v2 = payload(&r2);
-    assert!(
-        v2.get("self_healed").is_none() && v2.get("heal_mode").is_none(),
-        "a fresh index must add no heal keys: {v2}"
-    );
-}
-
-/// The common staleness -- an edited-but-uncommitted tree -- is healed by the same entry, and
-/// the answer reflects the edit the index never saw.
-#[test]
-fn impact_heals_uncommitted_edits_before_answering() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    std::fs::write(
-        cwd.join("src/helper.ts"),
-        "export function helper(n: number) { return n * 2; }\n\
-         export function healedFn() { return helper(1); }\n",
-    )
-    .unwrap();
-
-    // Control: with healing off, the new symbol is not in the index and no seed resolves.
-    let ctl = run_cort_env(
-        &["impact", "--symbol", "healedFn", "-f", "json"],
-        &cwd,
-        &cache,
-        &[("CORT_NO_HEAL", "1")],
-    );
-    assert_eq!(ctl.code, 0, "{} {}", ctl.stdout, ctl.stderr);
-    assert_eq!(
-        payload(&ctl)["seed_count"],
-        json!(0),
-        "the control must show the staleness the heal then fixes"
-    );
-
-    let r = run_cort(
-        &["impact", "--symbol", "healedFn", "-f", "json"],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert_eq!(v["self_healed"], json!(true), "{v}");
-    assert_eq!(v["heal_mode"], json!("incremental"), "{v}");
-    assert!(
-        v["seed_count"].as_i64().unwrap_or(0) >= 1,
-        "the healed answer resolves the symbol the edit added: {v}"
-    );
-}
-
-/// A tree too big to heal inline must not block the answer behind a rebuild: it answers with
-/// the honest disclosure and hands the repair to a single-flight background rebuilder.
-#[test]
-fn a_repo_past_the_heal_threshold_defers_to_a_background_healer() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 11; }\n",
-    )
-    .unwrap();
-
-    let r = run_cort_env(
-        &["impact", "--symbol", "helper", "-f", "json"],
-        &cwd,
-        &cache,
-        &[("CORT_HEAL_MAX_FILES", "1")],
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert_eq!(v["self_healed"], json!(false), "{v}");
-    assert!(
-        v["heal_deferred"].is_string(),
-        "the payload names why the heal was deferred: {v}"
-    );
-
-    // The background child inherits the cache dir and finishes in well under a second on
-    // this fixture; poll rather than sleep so the test stays as fast as the work allows.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let st = run_cort(&["status"], &cwd, &cache);
-        let status: Value = serde_json::from_str(&st.stdout).unwrap_or(Value::Null);
-        if status["rebuild_required"]
-            .as_array()
-            .is_some_and(|a| a.is_empty())
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the background healer never cleared the debt: {status}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-}
-
-/// An upgrade holding the locks is not a reason to block a read: the query stands down on the
-/// heal, answers from the index it has, and says so.
-#[test]
-fn an_upgrade_in_flight_defers_the_heal_instead_of_blocking_the_answer() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-
-    let _locks = cort::upgrade::acquire_upgrade_locks(&cache, std::time::Duration::from_secs(1))
-        .expect("the test holds the upgrade locks");
-    let r = run_cort(
-        &["impact", "--symbol", "helper", "-f", "json"],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert_eq!(v["self_healed"], json!(false), "{v}");
-    assert_eq!(
-        v["heal_deferred"],
-        json!("upgrade_in_flight"),
-        "the payload names the stand-down: {v}"
-    );
-    // Answered from the stale index, honestly: the disclosure survives the stand-down.
-    assert_eq!(v["index_is_stale"], json!(true), "{v}");
-}
-
-/// The never-create boundary is a refusal to bootstrap, not a malfunction — but a husk
-/// (schema present, `file_state` empty: what a create that died mid-run leaves behind) is
-/// exactly where silence was misread. On 2026-09-24 a sandboxed create left one on
-/// travel-2026, and `repair=rebuild_required` with no heal marker was read as "the heal
-/// never fired" for every query that touched it after. The boundary now names itself; the
-/// repair lever stays an explicit `cort index`.
-#[test]
-fn an_empty_index_names_the_never_create_boundary_instead_of_staying_silent() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    db.execute("DELETE FROM file_state", []).unwrap();
-    drop(db);
-
-    let r = run_cort(
-        &["impact", "--symbol", "helper", "-f", "json"],
-        &cwd,
-        &cache,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert_eq!(v["self_healed"], json!(false), "{v}");
-    assert_eq!(
-        v["heal_deferred"],
-        json!("empty_index_never_creates"),
-        "the boundary names itself: {v}"
-    );
-    // The refusal to bootstrap is not a staleness repair either: the disclosure survives.
-    assert_eq!(v["index_is_stale"], json!(true), "{v}");
-}
-
-/// `CORT_NO_HEAL=1` is the read-only consumer's escape hatch (evals run impact in parallel
-/// threads). It must restore today's behavior exactly: no heal, no heal keys, same disclosures.
-#[test]
-fn cort_no_heal_keeps_the_old_contract() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 11; }\n",
-    )
-    .unwrap();
-
-    let r = run_cort_env(
-        &["impact", "--symbol", "helper", "-f", "json"],
-        &cwd,
-        &cache,
-        &[("CORT_NO_HEAL", "1")],
-    );
-    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let v = payload(&r);
-    assert!(
-        v.get("self_healed").is_none() && v.get("heal_mode").is_none(),
-        "the opt-out must add no heal keys: {v}"
-    );
-    assert_eq!(v["index_is_stale"], json!(true), "{v}");
-    let st = run_cort(&["status"], &cwd, &cache);
-    let status: Value = serde_json::from_str(&st.stdout).unwrap_or(Value::Null);
-    assert!(
-        status["rebuild_required"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()),
-        "no heal happened, so the debt is still named: {status}"
-    );
-}
-
-/// The foreground keeps its rebuild. `cort index --incremental` is a typed command a person ran on
-/// purpose; refusing it would leave the debt with no actor at all, which this repository has
-/// measured as worthless (19 re-index runs against 2,700+ hook fires).
-#[test]
-fn a_foreground_incremental_still_rebuilds() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "not-the-one-that-ships").unwrap();
-    drop(db);
-
-    let r = run_cort(&["index", "--incremental"], &cwd, &cache);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let db = cort::db::open_db(&db_file).unwrap();
-    assert_eq!(
-        cort::db::get_meta(&db, "extractor_version").unwrap(),
-        Some(cort::pack::extractor_version().unwrap()),
-        "the foreground path repaid the debt"
-    );
-}
-
-/// The extractor is not the only reason a full rebuild is owed. An index whose incremental was
-/// killed mid-run has current versions and `graph_pending=1`, and rebuilding it is the same
-/// unbounded work under the same five-second budget.
-#[test]
-fn the_refresh_hook_refuses_an_incomplete_graph_too() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "graph_pending", "1").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 17; }\n",
-    )
-    .unwrap();
-
-    let payload = format!(
-        r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}"}}}}"#,
-        p.path().join("src/helper.ts").display()
-    );
-    let r = run_hook_refresh_with(&[], serde_json::from_str(&payload).unwrap(), &cwd, &cache);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("rebuild_required").and_then(Value::as_i64),
-        Some(1),
-        "graph_incomplete is a refusal too: {counts:?}"
-    );
-}
-
-/// `status` printed `extractor_version` from the `projects` column while `rebuild_required` was
-/// derived from the `_cortex_meta` copy, so one command's output contradicted itself: the version
-/// it named was the current one, beside a reason saying the version had changed. Two readers of one
-/// fact, and nothing keeping them in step.
-#[test]
-fn status_does_not_contradict_itself_about_the_extractor() {
-    let (_p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "extractor_version", "superseded").unwrap();
-    drop(db);
-
-    let r = run_cort(&["status"], &cwd, &cache);
-    let st: Value = serde_json::from_str(&r.stdout).expect("status emits json");
-    assert!(
-        st.get("rebuild_required")
-            .and_then(Value::as_array)
-            .is_some_and(|v| v.iter().any(|x| x.as_str() == Some("extractor_changed"))),
-        "the fixture drifted the extractor: {st}"
-    );
-    assert_eq!(
-        st.get("extractor_version").and_then(Value::as_str),
-        Some("superseded"),
-        "the version status names must be the one the decision was made from: {st}"
-    );
-    assert_eq!(
-        st.get("candidates_narrowed").and_then(Value::as_bool),
-        Some(true),
-        "the raw narrowing fact rides beside the reasons, in the git fixture it narrowed: {st}"
-    );
-}
-
-/// The third refusal reason has its own gate, because it is the only one not derived from stored
-/// metadata: a git candidate set that cannot be narrowed honestly widens to everything, which is a
-/// full re-extraction under the same five-second budget. Removing that gate left all 453 tests
-/// green while restoring the treadmill for every project git will not speak for.
-#[test]
-fn the_refresh_hook_refuses_when_git_cannot_narrow_the_candidates() {
-    let (p, cwd, _c, cache) = sandbox();
-    // Deliberately NOT a git repository: `git_candidates` cannot narrow, so it widens to
-    // everything rather than quietly to nothing (`incremental.rs`, `narrowed: false`).
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 19; }\n",
-    )
-    .unwrap();
-
-    let payload = format!(
-        r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}"}}}}"#,
-        p.path().join("src/helper.ts").display()
-    );
-    let r = run_hook_refresh_with(&[], serde_json::from_str(&payload).unwrap(), &cwd, &cache);
-    assert_eq!(r.code, 0, "the hook always exits 0: {}", r.stderr);
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("rebuild_required").and_then(Value::as_i64),
-        Some(1),
-        "a candidate set git will not narrow is a refusal, not a rebuild: {counts:?}"
-    );
-}
-
-/// A schema migration is a table rebuild. The edit hook has a five-second budget and no way to
-/// report failure, so it must not be the thing that performs one -- it records the debt and leaves
-/// the database exactly as it found it.
-#[test]
-fn the_refresh_hook_does_not_migrate_the_schema() {
-    let (p, cwd, _c, cache) = sandbox();
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    if idx.code != 0 {
-        eprintln!("SKIP: index failed (ast-grep unavailable?): {}", idx.stderr);
-        return;
-    }
-    let db_file = cache.join(
-        cort::db::db_path_for(cwd.to_str().unwrap())
-            .file_name()
-            .unwrap(),
-    );
-    let db = cort::db::open_db(&db_file).unwrap();
-    cort::db::set_meta(&db, "SCHEMA_VERSION", "4").unwrap();
-    drop(db);
-    std::fs::write(
-        p.path().join("src/helper.ts"),
-        "export function helper(n: number) { return n * 13; }\n",
-    )
-    .unwrap();
-
-    let payload = format!(
-        r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}"}}}}"#,
-        p.path().join("src/helper.ts").display()
-    );
-    let r = run_hook_refresh_with(&[], serde_json::from_str(&payload).unwrap(), &cwd, &cache);
-    assert_eq!(r.code, 0, "the hook always exits 0: {}", r.stderr);
-
-    let db = cort::db::open_db(&db_file).unwrap();
-    assert_eq!(
-        cort::db::get_meta(&db, "SCHEMA_VERSION")
-            .unwrap()
-            .as_deref(),
-        Some("4"),
-        "the hook migrated a schema it has no budget to migrate"
-    );
-
-    // Not migrating is half the property. A hook that bailed silently -- opened, gave up, wrote
-    // nothing -- would satisfy the assertion above and leave the debt unrecorded.
-    let counts = refresh_outcomes(&cache);
-    assert_eq!(
-        counts.get("rebuild_required").and_then(Value::as_i64),
-        Some(1),
-        "the hook records the schema debt it declined: {counts:?}"
-    );
-}
-
 /// The structural fix for a funnel that does not sum: the outcome vocabulary is a constant in the
 /// library, the census is the tool's own partition, and this test drives every branch the thin
 /// trigger has through the real binary and holds all three against each other.
@@ -3486,84 +2074,6 @@ fn an_unrecognisable_tool_name_is_recorded_as_unrecognised() {
         let row = latest_command_row(&cache.join("usage.db"), "hook-suggest");
         assert_eq!(row["tool"], expected, "{row}");
     }
-}
-
-/// The same closure for the other hook: `hook-refresh`'s outcomes are their own constant, and the
-/// census buckets them verbatim — which is why the first real run no longer reports
-/// `unknown/already_current=3947`. Representative branches, not all eight: an unindexed project
-/// (`no_index`), a current index (`already_current`), and a real edit repaired on the hook's own
-/// back (`refreshed`). The guard branches (`db_unavailable`, `no_ast_grep`,
-/// `upgrade_stood_down`, `busy_or_failed`, `rebuild_required`) need fault injection to reach;
-/// the unit census test holds their strings against the writer's shape instead.
-#[test]
-fn the_refresh_vocabulary_is_closed_and_the_census_sums_to_the_fires() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let usage_db = cache.join("usage.db");
-
-    // The index does not exist yet: the hook refuses rather than creating one.
-    let r = run_hook_refresh(&cwd, &cache);
-    assert_eq!(
-        r.code, 0,
-        "a refresh is always silent success: {}",
-        r.stderr
-    );
-    assert_eq!(r.stdout.trim(), "{}");
-
-    // With an index behind it, an edit to a current file changes nothing...
-    git_in_fixture(&cwd);
-    let idx = run_cort(&["index"], &cwd, &cache);
-    let indexed = idx.code == 0;
-    if indexed {
-        run_hook_refresh_with(&[], edit_payload(None), &cwd, &cache);
-        // ...and a real edit is repaired on the hook's own back.
-        std::fs::write(
-            cwd.join("src/helper.ts"),
-            "export function helper(n: number) { return n * 3; }\n",
-        )
-        .unwrap();
-        run_hook_refresh_with(&[], edit_payload(None), &cwd, &cache);
-    }
-
-    let conn = rusqlite::Connection::open(&usage_db).expect("open usage db");
-    let fires: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM command_log WHERE command = 'hook-refresh'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(fires >= 1, "{fires}");
-
-    let mut stmt = conn
-        .prepare("SELECT args_summary FROM command_log WHERE command = 'hook-refresh'")
-        .unwrap();
-    let rows: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    for raw in &rows {
-        let parsed: Value = serde_json::from_str(raw)
-            .unwrap_or_else(|e| panic!("every row the writer makes is JSON: {e} in {raw}"));
-        let hook = parsed.get("hook").and_then(Value::as_str).unwrap();
-        assert!(
-            cort::hook::REFRESH_OUTCOMES.contains(&hook),
-            "an unlisted outcome means the vocabulary const rotted: {hook}"
-        );
-    }
-
-    let census = cort::usage::hook_census_at(&usage_db, "hook-refresh", 0).expect("read usage db");
-    let total: i64 = census.values().filter_map(|v| v.as_i64()).sum();
-    assert_eq!(total, fires, "the census must close: {census:?}");
-    assert!(census.contains_key("no_index"), "{census:?}");
-    if indexed {
-        assert!(census.contains_key("already_current"), "{census:?}");
-        assert!(census.contains_key("refreshed"), "{census:?}");
-    }
-    assert!(
-        !census.keys().any(|k| k.starts_with("unknown/")),
-        "the refresh vocabulary must already cover what this binary emits: {census:?}"
-    );
 }
 
 /// `help` is a help request only where a command word can be: first, or right after `memory`.
@@ -3792,5 +2302,64 @@ fn recall_usage_row_names_also_keys_and_lean_only_when_given() {
     assert_eq!(
         raw_row(),
         r#"{"also":1,"harness_declared":"unknown","v":1}"#
+    );
+}
+
+/// The refresh hook names the project of the directory the payload states, before the one its
+/// process merely inherited, and records `no_payload` when stdin was not JSON.
+#[test]
+fn a_refresh_row_names_the_payload_directory_and_the_vocabulary_is_closed() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (_p, cwd, _c, cache) = sandbox();
+    let usage_db = cache.join("usage.db");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut payload = edit_payload(None);
+    payload["cwd"] = json!(cwd.to_str().unwrap());
+    let r = run_hook_refresh_with(&[], payload, elsewhere.path(), &cache);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "{}\n"), "{}", r.stderr);
+
+    let mut child = Command::new(cort_bin())
+        .arg("hook-refresh")
+        .current_dir(elsewhere.path())
+        .env("CORT_CACHE_DIR", &cache)
+        .env("CORT_MEMORY_DIR", cache.join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"not json").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), &b"{}\n"[..])
+    );
+
+    let conn = rusqlite::Connection::open(&usage_db).unwrap();
+    let project: String = conn
+        .query_row(
+            "SELECT project_id FROM command_log WHERE command = 'hook-refresh' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(project, project_id_for(cwd.to_str().unwrap()));
+    // A row an index-repairing version left behind is still named, not `unknown/`.
+    conn.execute(
+        "UPDATE command_log SET args_summary = '{\"hook\":\"already_current\",\"v\":6}' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let census = cort::usage::hook_census_at(&usage_db, "hook-refresh", 0).unwrap();
+    assert_eq!(
+        json!(census),
+        json!({"already_current": 1, "no_payload": 1}),
+        "the census must cover what this binary emits and what old ones did"
+    );
+    let r = run_hook_refresh_with(&[], edit_payload(None), &cwd, &cache);
+    assert_eq!(r.code, 0);
+    assert_eq!(
+        latest_command_row(&usage_db, "hook-refresh")["hook"],
+        "fired"
     );
 }

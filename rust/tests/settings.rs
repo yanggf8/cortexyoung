@@ -527,12 +527,8 @@ fn the_users_own_empty_group_survives_a_remove() {
 
 /// The refresh hook watches the shell too, not only the edit tools.
 ///
-/// An agent does not only edit through `Edit`/`Write`: a `python3 - <<PY` heredoc, a `sed -i`, a
-/// `git checkout` all change the tree and none of them is an edit tool. Measured on this repo on
-/// 2026-09-03 -- a session that wrote most of its changes through shell went two hours and three
-/// commits without firing this hook once, and the index sat at the head it held when the last
-/// `Write` happened, reporting `stale` on answers that were in fact correct and would have reported
-/// fresh on answers that were not.
+/// An agent does not only edit through `Edit`/`Write`: a heredoc or a `sed -i` changes files too,
+/// private-memory notes among them, and none of those is an edit tool.
 ///
 /// The negative half matters as much: the *pre* event must stay narrow. `hook-suggest` writes one
 /// `usage.db` row and kicks collection per fire, and its fire count is the per-`Bash`-call demand

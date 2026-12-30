@@ -1,13 +1,16 @@
+mod support;
+
 use cort::measure::{record_with_scan, RecordInputs, RecordOutcome};
 use cort::measure_progress::{self, Load};
 use cort::measure_store::{CompactionRow, MachineHost, MeasureStore, SqliteStore};
 use cort::telemetry::{
     row_fingerprint, TelemetryEvent, UploadInputs, SOURCE_COMMAND, SOURCE_HEALTH,
 };
-use cort::usage::{insert_health_row_at, record_command_at, CommandRecord, HealthRow};
+use cort::usage::{record_command_at, CommandRecord, HealthRow};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use support::insert_health_row;
 
 const MACHINE: &str = "progress-test";
 
@@ -106,7 +109,7 @@ fn command(path: &Path) {
 }
 
 fn health(path: &Path) {
-    insert_health_row_at(
+    insert_health_row(
         path,
         &HealthRow {
             id: 0,

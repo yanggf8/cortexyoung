@@ -1,6 +1,4 @@
-use cort::collect::{
-    batch_pending, collection_status, health_pending, CollectState, Failure, HealthState, KickPaths,
-};
+use cort::collect::{batch_pending, collection_status, CollectState, Failure, KickPaths};
 use cort::usage::{kick_counters_at, record_command_at, CommandRecord};
 use serde_json::Value;
 use std::fs;
@@ -66,7 +64,7 @@ fn command(path: &Path) {
 }
 
 #[test]
-fn status_reports_both_lanes() {
+fn status_reports_the_batch() {
     sandbox(|paths| {
         command(&paths.usage_db);
         let counters = kick_counters_at(&paths.usage_db).unwrap();
@@ -76,49 +74,26 @@ fn status_reports_both_lanes() {
             last_ok_ms: Some(120),
             ..Default::default()
         };
-        let health = HealthState {
-            instance_id: Some(counters.instance_id.clone()),
-            last_run_ms: Some(122),
-            unmapped_count: 2,
-            unmapped_recent: vec!["missing".into()],
-            ..Default::default()
-        };
         batch
             .save(&paths.data_dir.join("measure-collect-state.json"))
-            .unwrap();
-        health
-            .save(&paths.data_dir.join("measure-health-state.json"))
             .unwrap();
         let value = local_status(paths);
         assert_eq!(value["progress"], "missing");
         assert_eq!(value["batch"]["pending"], batch_pending(&batch, &counters));
-        assert_eq!(
-            value["health"]["pending"],
-            health_pending(&health, &counters)
-        );
         assert_eq!(value["batch"]["last_run_ms"], 123);
         assert_eq!(value["pruned_unuploaded_rows"], 0);
         // A readable usage.db leaves no error field behind, not even a null one.
         assert!(value["batch"].get("pending_error").is_none(), "{value}");
-        assert!(value["health"].get("pending_error").is_none(), "{value}");
-        assert_eq!(
-            value["health"]["unmapped_recent"],
-            serde_json::json!(["missing"])
-        );
         let lines = cort::measure::render_status(&value);
-        assert_eq!(lines.lines().count(), 4, "{lines}");
+        assert_eq!(lines.lines().count(), 3, "{lines}");
         assert!(lines.contains("progress=missing\n"), "{lines}");
         assert!(lines.contains("remote error="), "{lines}");
         assert!(
             lines.lines().next().unwrap().starts_with("batch "),
             "{lines}"
         );
-        assert!(
-            lines.lines().nth(1).unwrap().starts_with("health "),
-            "{lines}"
-        );
         assert!(!lines.contains("\t\t"), "{lines}");
-        // Times are for a person: UTC, one token each; a lane that never ran says so.
+        // Times are for a person: UTC, one token each; a batch that never ran says so.
         let utc = |ms| {
             cort::measure::format_utc(ms)
                 .replacen(' ', "T", 1)
@@ -217,8 +192,6 @@ fn broken_state_file_is_unknown_not_healthy() {
         // Nothing of the default state is passed off as fact.
         assert!(value["batch"].get("refused").is_none(), "{value}");
         assert!(value["batch"].get("failures").is_none(), "{value}");
-        // The other lane is unaffected.
-        assert!(value["health"]["pending"].is_i64(), "{value}");
         let lean = cort::measure::render_status(&value);
         assert!(
             lean.starts_with("batch pending=unknown state_error=state_unparseable\n"),

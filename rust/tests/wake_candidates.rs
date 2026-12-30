@@ -151,10 +151,6 @@ impl World {
         Inputs {
             data_dir: self.data.clone(),
             claudecat_dir: self.claudecat.clone(),
-            indexed: vec![
-                (self.repo_a.to_string_lossy().into_owned(), "alpha".into()),
-                (self.repo_b.to_string_lossy().into_owned(), "beta".into()),
-            ],
             tmux_target: None,
             host: "test-host".into(),
             now_ns: now_ns(),
@@ -212,12 +208,13 @@ fn refused(error: LedgerError) -> (String, Value) {
 }
 
 #[test]
-fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
+fn a_database_session_lease_with_a_registered_root_is_the_unique_candidate() {
     // #30: a trusted unique with a local root auto-reads read-only instead of
     // refusing; the candidate detail it used to carry is asserted through
     // `resolve`/`unresolved_error` in the tests below.
     let w = World::new();
     w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
+    project_candidates::record_session_project(&w.data, "sess-1", &w.project_a(), &w.repo_a);
     let before = w.role_rows();
 
     let cli = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
@@ -236,11 +233,10 @@ fn a_database_session_lease_in_one_indexed_project_is_the_unique_candidate() {
     );
     assert_eq!(cli.json["read_only"], true);
     let text = cli.result.text.as_deref().unwrap();
+    let project = format!("project: {} (via session registry", w.repo_a.display());
     assert!(
-        text.contains(&format!(
-            "project: {} (via shared database: this session appears",
-            w.repo_a.display()
-        )),
+        text.lines().any(|line| line.starts_with(&project)
+            && line.contains("; shared database: this session appears")),
         "{text}"
     );
     assert!(!text.contains("role:"), "{text}");
@@ -459,8 +455,7 @@ fn a_tmux_matched_claudecat_row_is_trusted() {
 fn a_database_only_candidate_without_a_local_root_says_so_instead_of_an_empty_command() {
     let w = World::new();
     w.insert_claim(&w.project_a(), "sess-1", "nuc-host");
-    let mut inputs = w.inputs();
-    inputs.indexed = vec![(w.repo_b.to_string_lossy().into_owned(), "beta".into())];
+    let inputs = w.inputs();
 
     let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &inputs)
         .err()
@@ -773,23 +768,14 @@ fn a_normal_brief_carries_no_resolved_project() {
 }
 
 #[test]
-fn no_candidates_keeps_the_old_message_with_indexed_roots_appended() {
+fn no_candidates_keeps_the_plain_message() {
     let w = World::new();
-    // A session nothing names, and an indexed root whose origin does not resolve.
-    let gone = w.base.join("gone");
-    fs::create_dir(&gone).unwrap();
-    let mut inputs = w.inputs();
-    inputs.indexed = vec![(gone.to_string_lossy().into_owned(), "gone".into())];
-
-    let error = project_candidates::unresolved_error("sess-1", &w.bare, &inputs, None);
+    let error = project_candidates::unresolved_error("sess-1", &w.bare, &w.inputs(), None);
     match error {
-        LedgerError::Message(message) => {
-            assert!(
-                message.starts_with("project needs an origin remote or CORT_MEMORY_PROJECT"),
-                "{message}"
-            );
-            assert!(message.contains(&gone.display().to_string()), "{message}");
-        }
+        LedgerError::Message(message) => assert!(
+            message.starts_with("project needs an origin remote or CORT_MEMORY_PROJECT"),
+            "{message}"
+        ),
         other => panic!("expected the plain message, got {other:?}"),
     }
 }

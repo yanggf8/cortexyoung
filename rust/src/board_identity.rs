@@ -308,7 +308,6 @@ pub(crate) fn live_inputs(project_id: Option<&str>) -> ResolveInputs {
     let inputs = crate::project_candidates::Inputs {
         data_dir: crate::data_dir::data_dir(),
         claudecat_dir: crate::project_candidates::claudecat_data_dir(),
-        indexed: Vec::new(),
         tmux_target: tmux_target.clone(),
         host: host.clone(),
         now_ns: crate::afk_snapshot::now_ns(),

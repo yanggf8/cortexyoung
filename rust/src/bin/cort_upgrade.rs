@@ -5,16 +5,16 @@
 //! The bin sequences and prints; every decision is a function in `cort::upgrade`, tested
 //! there — this file holds no logic worth unit-testing, only the order the plan fixes:
 //! diagnose (unlocked) → stage (unlocked, invisible) → locks → activate → re-verify →
-//! rewire → migrate → release → verdict. `--check` is step one plus the verdict, and takes
+//! rewire → release → verdict. `--check` is step one plus the verdict, and takes
 //! no lock and writes nothing by construction.
 
 use clap::Parser;
 use cort::upgrade::{
-    acquire_upgrade_locks, ast_grep_mismatch_found, check_hooks, check_skills, diagnose,
-    diagnose_for_check, first_upgrade_note, live_generation, load_acks, migrate_indexes,
-    prune_generations, repair_skill, retire_legacy_skills, run_capture_with_deadline,
-    run_status_with_deadline, save_ack, skill_repair_target, unknown_acks, verdict, Component,
-    ComponentState, DiagnoseInputs, LockError, UpgradeExit, RETIRE_MEASURE_CRON_ARGS,
+    acquire_upgrade_locks, check_hooks, check_skills, diagnose, diagnose_for_check,
+    first_upgrade_note, live_generation, load_acks, prune_generations, repair_skill,
+    retire_legacy_skills, run_capture_with_deadline, run_status_with_deadline, save_ack,
+    skill_repair_target, unknown_acks, verdict, Component, ComponentState, DiagnoseInputs,
+    LockError, UpgradeExit, RETIRE_MEASURE_CRON_ARGS,
 };
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -35,14 +35,11 @@ struct Args {
     /// Keep my edited skills (defer their redeploy; reported DeferredByUser).
     #[arg(long = "keep-mine")]
     keep_mine: bool,
-    /// Record index debt without rebuilding (passes --defer to the migration).
-    #[arg(long)]
-    defer: bool,
 }
 
 /// The repo this binary was built from, derived from the executable's own location
 /// (`<repo>/rust/target/<profile>/cort_upgrade` → four levels up: profile, target, rust,
-/// repo) and verified by the two directories staging needs. A moved or stripped copy
+/// repo) and verified by the installer and the skills directory staging needs. A moved or stripped copy
 /// refuses rather than guessing — measured live: a three-level climb lands on `rust/` and
 /// this check is what refused it instead of staging from the wrong tree.
 fn repo_root() -> Result<PathBuf, String> {
@@ -54,11 +51,11 @@ fn repo_root() -> Result<PathBuf, String> {
             .ok_or_else(|| "executable has no parent chain".to_string())?;
     }
     let root = cur.to_path_buf();
-    if root.join("src/pack/sgconfig.yml").is_file() && root.join("skills").is_dir() {
+    if root.join("install.sh").is_file() && root.join("skills").is_dir() {
         Ok(root)
     } else {
         Err(format!(
-            "{} does not look like the cortexyoung tree (no src/pack, no skills)",
+            "{} does not look like the cortexyoung tree (no install.sh, no skills)",
             root.display()
         ))
     }
@@ -92,24 +89,11 @@ fn state_word(s: &ComponentState) -> &'static str {
 }
 
 fn next_action(c: &Component) -> &'static str {
-    // ast_grep is the one drifted/unreadable component a rerun cannot repair: cort-upgrade
-    // judges it, install.sh provisions it — and on an installed machine that takes --force,
-    // because the bare installer hands off to this binary instead of provisioning. The
-    // generic advice sent this machine in a circle on 2026-09-18: two reruns, ast_grep
-    // unchanged both times.
-    if c.name == "ast_grep"
-        && matches!(
-            c.state,
-            ComponentState::Drifted | ComponentState::Unreadable
-        )
-    {
-        return " (run ./install.sh --force to provision the pinned ast-grep, or --ack to accept)";
-    }
     match c.state {
         ComponentState::Current => "",
         ComponentState::Drifted => " (rerun cort-upgrade, or --ack to accept)",
         ComponentState::Unreadable => " (inspect the named file — this never passes silently)",
-        ComponentState::Absent => " (debt recorded; nothing to do)",
+        ComponentState::Absent => " (nothing to do)",
         ComponentState::DeferredByUser => " (--keep-mine; drop the flag to redeploy)",
     }
 }
@@ -153,52 +137,14 @@ fn main() {
         Ok(r) => r,
         Err(e) => fatal(&e),
     };
-    let new_pack = root.join("src/pack");
     let new_binary = root.join("rust/target/release/cort");
     let new_tree = root.clone();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-
-    // The machine's ast-grep version, judged against the pin in diagnose. The manifest's
-    // ast_grep_bin is the installer's OWNED-asset ledger (uninstall deletes the path it
-    // names), so a machine that provisioned ast-grep before this installer ran has no key
-    // there — and recording one would hand uninstall someone else's binary. Resolve the way
-    // the product itself resolves at runtime, falling back to the ledger only when PATH has
-    // nothing (found deploying: the first draft read the ledger alone and reported a healthy
-    // pinned ast-grep as `unreadable` forever).
-    // `check_version_pin` compares pure version strings; the --version stdout is
-    // "ast-grep 0.45.2" — the caller extracts the token (install.sh's own convention,
-    // `awk '{print $2}'`; last token, so a one-token output survives too).
-    let version_of = |path: &Path| {
-        run_capture_with_deadline(path, &["--version"], Duration::from_secs(10))
-            .ok()
-            .and_then(|(out, _)| {
-                out.lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().last().map(str::to_string))
-            })
-    };
-    let resolved = cort::ast_grep::resolve_ast_grep_bin();
-    let resolved_version = match resolved.as_ref() {
-        Ok(bin) => version_of(Path::new(bin.as_str())),
-        // The refusal is an answer too: a pin mismatch names the version the resolver's own
-        // probe read off a reachable binary, and that judges Drifted with both versions named
-        // — never Unreadable with nothing to inspect, which is what flattening the Err with
-        // `.ok()` turned it into on every ledger-less machine behind a pin bump. Missing and
-        // unparsable name no version and stay the caller's empty string.
-        Err(e) => ast_grep_mismatch_found(e),
-    };
-    let installed_version = manifest_value(&manifest, "ast_grep_bin")
-        .map(PathBuf::from)
-        .and_then(|ag| version_of(&ag))
-        .or(resolved_version)
-        .unwrap_or_default();
 
     let cache = cort::db::cache_dir();
     // ── Step 1: diagnose, unlocked. --check stops here. ─────────────
     let inputs = DiagnoseInputs {
         install_root: &install_root,
-        new_pack: &new_pack,
-        installed_ast_grep_version: &installed_version,
         new_tree: &new_tree,
         home: &home,
         keep_mine: args.keep_mine,
@@ -351,11 +297,6 @@ fn main() {
         // Not fatal and not in the verdict, but the user must see that removal failed.
         eprintln!("warning: measure cron not removed: {e}");
     }
-
-    // Indexes: eager for live directories, deferred for gone ones (Task 4). The printed
-    // index states come from the final diagnosis, which re-reads reasons after this ran —
-    // the same post-rebuild re-read migrate_indexes itself performs.
-    migrate_indexes(args.defer);
 
     // Final re-verify: ONE post-repair snapshot is the verdict's input.
     let mut components = diagnose(&inputs);

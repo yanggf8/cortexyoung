@@ -96,10 +96,6 @@ fn usage_db(cache: &Path) -> PathBuf {
     cache.join("usage.db")
 }
 
-fn project_db(cache: &Path, root: &Path) -> PathBuf {
-    cache.join(format!("{}.db", project_id_for(root.to_str().unwrap())))
-}
-
 fn cache_names(cache: &Path) -> Vec<String> {
     if !cache.exists() {
         return Vec::new();
@@ -220,23 +216,7 @@ fn seed_schema(path: &Path) {
     let _ = db.execute("DELETE FROM _usage_meta WHERE key = 'LAST_PRUNE_DAY'", []);
 }
 
-// --- status / help side effects ------------------------------------------------
-
-/// §10 status read-only: unindexed cwd creates NO project DB.
-#[test]
-fn unindexed_cwd_status_creates_no_project_db() {
-    let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["status"], &cwd, &cache);
-    assert_eq!(r.code, 0, "stderr={}", r.stderr);
-    let p = payload(&r);
-    assert_eq!(p["indexed"], false);
-    assert_eq!(p["project_id"], project_id_for(cwd.to_str().unwrap()));
-    assert!(
-        !project_db(&cache, &cwd).exists(),
-        "status must not create a project DB; cache={:?}",
-        cache_names(&cache)
-    );
-}
+// --- help side effects ------------------------------------------------
 
 /// §10 help/--help/-h stays zero-side-effect: no cache dir, no usage.db.
 #[test]
@@ -248,8 +228,6 @@ fn help_and_version_create_no_files_at_all() {
         vec!["help"],
         vec!["usage", "--help"],
         vec!["usage", "-h"],
-        vec!["status", "-h"],
-        vec!["index", "--help"],
         // `--version` is answered by the binary (not the installer's shim) since 2026-09-10, so it
         // reaches this dispatcher and owes the same promise the help spellings do.
         vec!["--version"],
@@ -267,75 +245,43 @@ fn help_and_version_create_no_files_at_all() {
     }
 }
 
-/// §10 usage works from an unindexed cwd (no project DB created).
+/// §10 usage works from any cwd, and creates its own database only.
 #[test]
-fn usage_works_from_unindexed_cwd() {
+fn usage_creates_only_its_own_database() {
     let (_p, cwd, _c, cache) = sandbox();
     let r = run_cort(&["usage"], &cwd, &cache);
     assert_eq!(r.code, 0, "stderr={}", r.stderr);
     let p = payload(&r);
     assert_eq!(p["best_effort"], true);
     assert_eq!(p["days"], DEFAULT_USAGE_DAYS);
-    assert!(
-        !project_db(&cache, &cwd).exists(),
-        "usage must not create a project DB; cache={:?}",
-        cache_names(&cache)
-    );
+    assert_eq!(cache_names(&cache), ["usage.db"]);
 }
 
 /// §10 multi-project rows aggregate in one central report.
 #[test]
 fn multi_project_rows_aggregate_in_one_report() {
-    let cache_dir = tempfile::Builder::new()
-        .prefix("cort-usage-multi-")
-        .tempdir()
-        .unwrap();
-    let cache = cache_dir.path();
-    let (_a, root_a) = make_project(SAMPLE);
-    let (_b, root_b) = make_project(SAMPLE);
-    assert_eq!(run_cort(&["index"], &root_a, cache).code, 0);
-    assert_eq!(run_cort(&["index"], &root_b, cache).code, 0);
-    assert_eq!(run_cort(&["status"], &root_a, cache).code, 0);
-    assert_eq!(run_cort(&["status"], &root_b, cache).code, 0);
-    let r = run_cort(&["usage"], &root_a, cache);
+    let (_p, cwd, _c, cache) = sandbox();
+    let id_a = project_id_for("/projects/a");
+    let id_b = project_id_for("/projects/b");
+    for id in [&id_a, &id_b] {
+        let mut row = rec("hook-suggest");
+        row.now_ms = cort::usage::now_ms();
+        row.project_id = Some(id.clone());
+        record_command_at(&usage_db(&cache), &row);
+    }
+    let r = run_cort(&["usage"], &cwd, &cache);
     assert_eq!(r.code, 0, "stderr={}", r.stderr);
     let p = payload(&r);
-    let id_a = project_id_for(root_a.to_str().unwrap());
-    let id_b = project_id_for(root_b.to_str().unwrap());
     assert!(p["projects"][&id_a].is_object(), "missing {id_a} in {}", p);
     assert!(p["projects"][&id_b].is_object(), "missing {id_b} in {}", p);
     assert_ne!(id_a, id_b);
 }
 
-/// §10 deleted project's history survives `cort delete`; delete does not recreate its DB.
-#[test]
-fn deleted_project_history_survives_delete_and_delete_does_not_recreate_db() {
-    let (_p, cwd, _c, cache) = sandbox();
-    assert_eq!(run_cort(&["index"], &cwd, &cache).code, 0);
-    let pid = project_id_for(cwd.to_str().unwrap());
-    let pdb = project_db(&cache, &cwd);
-    assert!(pdb.exists());
-    let del = run_cort(&["delete"], &cwd, &cache);
-    assert_eq!(del.code, 0, "stderr={}", del.stderr);
-    assert!(!pdb.exists(), "delete must remove the project DB");
-    let r = run_cort(&["usage"], &cwd, &cache);
-    assert_eq!(r.code, 0, "stderr={}", r.stderr);
-    let p = payload(&r);
-    assert!(
-        p["projects"][&pid].is_object(),
-        "history for deleted project {pid} must survive; got {p}"
-    );
-    assert!(
-        !pdb.exists(),
-        "delete / usage must not recreate the project DB"
-    );
-}
-
 // --- recorder isolation -------------------------------------------------------
 
-fn projects_stdout_baseline(cwd: &Path, cache: &Path) -> Run {
-    let r = run_cort(&["projects"], cwd, cache);
-    assert_eq!(r.code, 0, "baseline projects failed: {}", r.stderr);
+fn stdout_baseline(cwd: &Path, cache: &Path) -> Run {
+    let r = run_cort(&["internal-manifest-keys"], cwd, cache);
+    assert_eq!(r.code, 0, "baseline failed: {}", r.stderr);
     r
 }
 
@@ -343,13 +289,13 @@ fn projects_stdout_baseline(cwd: &Path, cache: &Path) -> Run {
 #[test]
 fn recorder_isolation_busy_leaves_command_stdout_and_exit_unchanged() {
     let (_p, cwd, _c, cache) = sandbox();
-    let baseline = projects_stdout_baseline(&cwd, &cache);
-    record_command_at(&usage_db(&cache), &rec("projects"));
+    let baseline = stdout_baseline(&cwd, &cache);
+    record_command_at(&usage_db(&cache), &rec("internal-manifest-keys"));
     let lock = Connection::open(usage_db(&cache)).unwrap();
     lock.busy_timeout(std::time::Duration::from_millis(0))
         .unwrap();
     lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let r = run_cort(&["projects"], &cwd, &cache);
+    let r = run_cort(&["internal-manifest-keys"], &cwd, &cache);
     drop(lock);
     assert_eq!(r.code, baseline.code);
     assert_eq!(r.stdout, baseline.stdout);
@@ -359,12 +305,12 @@ fn recorder_isolation_busy_leaves_command_stdout_and_exit_unchanged() {
 #[test]
 fn recorder_isolation_read_only_leaves_command_stdout_and_exit_unchanged() {
     let (_p, cwd, _c, cache) = sandbox();
-    let baseline = projects_stdout_baseline(&cwd, &cache);
-    record_command_at(&usage_db(&cache), &rec("projects"));
+    let baseline = stdout_baseline(&cwd, &cache);
+    record_command_at(&usage_db(&cache), &rec("internal-manifest-keys"));
     let mut perms = fs::metadata(usage_db(&cache)).unwrap().permissions();
     perms.set_mode(0o444);
     fs::set_permissions(usage_db(&cache), perms).unwrap();
-    let r = run_cort(&["projects"], &cwd, &cache);
+    let r = run_cort(&["internal-manifest-keys"], &cwd, &cache);
     let mut restore = fs::metadata(usage_db(&cache)).unwrap().permissions();
     restore.set_mode(0o600);
     let _ = fs::set_permissions(usage_db(&cache), restore);
@@ -376,9 +322,9 @@ fn recorder_isolation_read_only_leaves_command_stdout_and_exit_unchanged() {
 #[test]
 fn recorder_isolation_corrupt_leaves_command_stdout_and_exit_unchanged() {
     let (_p, cwd, _c, cache) = sandbox();
-    let baseline = projects_stdout_baseline(&cwd, &cache);
+    let baseline = stdout_baseline(&cwd, &cache);
     fs::write(usage_db(&cache), b"not a sqlite database").unwrap();
-    let r = run_cort(&["projects"], &cwd, &cache);
+    let r = run_cort(&["internal-manifest-keys"], &cwd, &cache);
     assert_eq!(r.code, baseline.code);
     assert_eq!(r.stdout, baseline.stdout);
 }
@@ -424,7 +370,7 @@ fn recorder_isolation_sqlite_full_leaves_command_stdout_and_exit_unchanged() {
     let before: i64 = filler
         .query_row("SELECT COUNT(*) FROM command_log", [], |r| r.get(0))
         .unwrap_or(0);
-    let mut row = rec("projects");
+    let mut row = rec("internal-manifest-keys");
     row.bytes_out = 99;
     record_command_at(&path, &row);
     let after: i64 = filler
@@ -446,9 +392,9 @@ fn recorder_isolation_mkdir_fail_leaves_command_stdout_and_exit_unchanged() {
         .unwrap();
     let blocker = tmp.path().join("not-a-dir");
     fs::write(&blocker, b"file").unwrap();
-    let baseline = run_cort(&["projects"], &cwd, &blocker);
+    let baseline = run_cort(&["internal-manifest-keys"], &cwd, &blocker);
     assert_eq!(baseline.code, 0, "stderr={}", baseline.stderr);
-    let again = run_cort(&["projects"], &cwd, &blocker);
+    let again = run_cort(&["internal-manifest-keys"], &cwd, &blocker);
     assert_eq!(again.code, baseline.code);
     assert_eq!(again.stdout, baseline.stdout);
 }
@@ -914,15 +860,10 @@ fn clock_going_backwards_does_not_mass_prune() {
 #[test]
 fn bytes_out_is_exact_utf8_len_for_json_and_lean_including_multibyte_and_escaping() {
     let (_p, cwd, _c, cache) = sandbox();
-    assert_eq!(run_cort(&["index"], &cwd, &cache).code, 0);
-    let json_r = run_cort(&["impact", "--symbol", "helper"], &cwd, &cache);
+    let json_r = run_cort(&["usage"], &cwd, &cache);
     assert_eq!(json_r.code, 0, "stderr={}", json_r.stderr);
     let json_bytes = json_r.stdout.len() as i64;
-    let lean_r = run_cort(
-        &["impact", "--symbol", "helper", "-f", "lean"],
-        &cwd,
-        &cache,
-    );
+    let lean_r = run_cort(&["usage", "-f", "lean"], &cwd, &cache);
     assert_eq!(lean_r.code, 0, "stderr={}", lean_r.stderr);
     let lean_bytes = lean_r.stdout.len() as i64;
     let wide = "你好\"\\";
@@ -935,14 +876,14 @@ fn bytes_out_is_exact_utf8_len_for_json_and_lean_including_multibyte_and_escapin
     );
     let wide_bytes = wide_r.stdout.len() as i64;
     let rows = log_rows(&cache);
-    let impact_rows: Vec<&Value> = rows.iter().filter(|r| r["command"] == "impact").collect();
+    let usage_rows: Vec<&Value> = rows.iter().filter(|r| r["command"] == "usage").collect();
     assert!(
-        impact_rows.iter().any(|r| r["bytes_out"] == json_bytes),
-        "json bytes_out wanted {json_bytes}, rows={impact_rows:?}"
+        usage_rows.iter().any(|r| r["bytes_out"] == json_bytes),
+        "json bytes_out wanted {json_bytes}, rows={usage_rows:?}"
     );
     assert!(
-        impact_rows.iter().any(|r| r["bytes_out"] == lean_bytes),
-        "lean bytes_out wanted {lean_bytes}, rows={impact_rows:?}"
+        usage_rows.iter().any(|r| r["bytes_out"] == lean_bytes),
+        "lean bytes_out wanted {lean_bytes}, rows={usage_rows:?}"
     );
     assert!(
         rows.iter()
@@ -955,18 +896,18 @@ fn bytes_out_is_exact_utf8_len_for_json_and_lean_including_multibyte_and_escapin
 #[test]
 fn error_response_bytes_out_equals_rendered_error_bytes() {
     let (_p, cwd, _c, cache) = sandbox();
-    let r = run_cort(&["impact"], &cwd, &cache);
+    let r = run_cort(&["usage", "0"], &cwd, &cache);
     assert_eq!(r.code, 1);
     let p = payload(&r);
-    assert_eq!(p["error"], "missing_symbol");
+    assert_eq!(p["error"], "invalid_usage_days");
     let rows = log_rows(&cache);
-    let row = rows.iter().find(|r| r["command"] == "impact").unwrap();
+    let row = rows.iter().find(|r| r["command"] == "usage").unwrap();
     assert_eq!(row["status"], "error");
-    assert_eq!(row["error_code"], "missing_symbol");
+    assert_eq!(row["error_code"], "invalid_usage_days");
     assert_eq!(row["bytes_out"], r.stdout.len() as i64);
 }
 
-/// The four verbs removed on 2026-10-23 still have rows inside the 90-day window. Those rows are
+/// The verbs removed on 2026-10-23 and 2026-12-30 still have rows inside the 90-day window. Those rows are
 /// history, not errors: the report keeps aggregating them under the name they were recorded with
 /// (the golden below seeds `read` rows for the same reason), and only a *new* invocation is
 /// recorded as `unknown`.
@@ -979,11 +920,11 @@ fn rows_of_removed_verbs_still_aggregate_under_their_own_name() {
     let path = dir.path().join("usage.db");
     seed_schema(&path);
     let db = Connection::open(&path).unwrap();
-    for verb in ["context", "struct", "read", "recall"] {
+    for verb in ["context", "struct", "read", "recall", "impact", "index"] {
         insert_log(&db, NOW_MS, Some("p"), verb, "ok", 7, 0, None, None);
     }
     let report = query_usage_at(&path, 30, NOW_MS).unwrap();
-    for verb in ["context", "struct", "read", "recall"] {
+    for verb in ["context", "struct", "read", "recall", "impact", "index"] {
         assert_eq!(report["commands"][verb]["ok"], 1, "{verb}: {report}");
     }
     assert!(report["commands"].get("unknown").is_none(), "{report}");
@@ -1008,20 +949,6 @@ fn stale_tristate_true_false_and_null_not_evaluated_are_distinct() {
     assert_eq!(report["commands"]["status"]["ok"], 3);
 }
 
-/// §10 unindexed status does not count as stale.
-#[test]
-fn unindexed_status_does_not_count_as_stale() {
-    let (_p, cwd, _c, cache) = sandbox();
-    assert_eq!(run_cort(&["status"], &cwd, &cache).code, 0);
-    let rows = log_rows(&cache);
-    let row = rows.iter().find(|r| r["command"] == "status").unwrap();
-    assert_eq!(row["index_stale"], Value::Null);
-    let r = run_cort(&["usage"], &cwd, &cache);
-    let p = payload(&r);
-    assert_eq!(p["commands"]["status"]["stale_evaluated"], 0);
-    assert_eq!(p["commands"]["status"]["stale_true"], 0);
-}
-
 // --- privacy / distribution / golden ------------------------------------------
 
 /// §10 privacy: sentinel in a removed verb's arguments, an unknown flag, a clap error and an unparsed
@@ -1029,19 +956,14 @@ fn unindexed_status_does_not_count_as_stale() {
 #[test]
 fn privacy_sentinels_from_removed_verbs_unknown_flag_and_clap_error_are_absent_from_usage_db() {
     let (_p, cwd, _c, cache) = sandbox();
-    assert_eq!(run_cort(&["index"], &cwd, &cache).code, 0);
     // A removed verb is an unknown command now: its name is recorded as `rejected`, its arguments
     // never are.
     let _ = run_cort(&["context", SENTINEL], &cwd, &cache);
     let _ = run_cort(&["recall", SENTINEL], &cwd, &cache);
     let flag = format!("--{SENTINEL}");
-    let _ = run_cort(&["impact", flag.as_str()], &cwd, &cache);
-    let _ = run_cort(&["status", flag.as_str()], &cwd, &cache);
-    let _ = run_cort(
-        &["impact", "--symbol", "helper", "--depth", SENTINEL],
-        &cwd,
-        &cache,
-    );
+    let _ = run_cort(&["usage", flag.as_str()], &cwd, &cache);
+    let _ = run_cort(&["internal-shim", flag.as_str()], &cwd, &cache);
+    let _ = run_cort(&["usage", SENTINEL], &cwd, &cache);
     assert!(
         !usage_files_contain(&cache, SENTINEL),
         "sentinel leaked into usage db: {:?}",
@@ -1061,9 +983,7 @@ fn privacy_sentinels_from_removed_verbs_unknown_flag_and_clap_error_are_absent_f
             assert!(
                 matches!(
                     key.as_str(),
-                    "v" | "symbol" | "path" | "start" | "end" // heal keys: mechanical facts about
-                    | "self_healed" | "heal_mode" | "heal_ms" // the repair, never user content
-                    | "heal_deferred" | "heal" | "skipped" //
+                    "v" | "symbol" | "path" | "start" | "end" // the old allowlist
                     | "rejected" // an unknown command's name, and only its name
                 ),
                 "non-allowlisted key {key} in {summary}"
@@ -1310,13 +1230,16 @@ fn recorded_ts_is_utc_unix_ms() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    assert_eq!(run_cort(&["projects"], &cwd, &cache).code, 0);
+    assert_eq!(run_cort(&["internal-manifest-keys"], &cwd, &cache).code, 0);
     let after = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
     let rows = log_rows(&cache);
-    let row = rows.iter().find(|r| r["command"] == "projects").unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["command"] == "internal-manifest-keys")
+        .unwrap();
     let ts = row["ts"].as_i64().unwrap();
     assert!(
         ts >= before - 1000 && ts <= after + 1000,
@@ -1677,6 +1600,7 @@ fn the_refresh_census_speaks_the_refresh_vocabulary() {
     );
     row(r#"{"v":3,"hook":"no_index"}"#, "ok");
     row(r#"{"v":3,"hook":"upgrade_stood_down"}"#, "ok");
+    row(r#"{"v":6,"hook":"fired"}"#, "ok");
     // A suggest-shaped row on a refresh command: the decline layer must not follow the command
     // name — `no_shape` is not a refresh outcome, so this surfaces unnamed instead of split.
     row(
@@ -1688,12 +1612,13 @@ fn the_refresh_census_speaks_the_refresh_vocabulary() {
 
     let census = cort::usage::hook_census_at(&path, "hook-refresh", 0).unwrap();
     let total: i64 = census.values().filter_map(|v| v.as_i64()).sum();
-    assert_eq!(total, 6, "the partition must sum to the fires: {census:?}");
+    assert_eq!(total, 7, "the partition must sum to the fires: {census:?}");
     for known in [
         "refreshed",
         "already_current",
         "no_index",
         "upgrade_stood_down",
+        "fired",
     ] {
         assert_eq!(
             census.get(known).and_then(Value::as_i64),

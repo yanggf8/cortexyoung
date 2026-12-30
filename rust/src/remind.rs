@@ -263,7 +263,7 @@ use std::os::raw::{c_char, c_int, c_long};
 /// nine `c_int` fields `tm_sec..tm_isdst`, then `tm_gmtoff: c_long` and
 /// `tm_zone: *const c_char` (musl matches). Only the first nine are inputs here; the tail
 /// is zeroed so the struct is the size the ABI expects. One function, no libc crate --
-/// the same minimal-FFI style as `heal.rs`'s `setsid`.
+/// the same minimal-FFI style as `detach.rs`'s `setsid`.
 /// `remind_snapshot` reads local time through the same struct and `localtime_r`.
 #[cfg(unix)]
 #[repr(C)]
