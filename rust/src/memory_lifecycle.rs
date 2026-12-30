@@ -76,15 +76,25 @@ enum Row {
     Ignored,
 }
 
+/// A row of a removed kind ([`RETIRED_KINDS`]).
+pub(crate) fn is_retired(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+        value
+            .get("kind")
+            .and_then(|kind| kind.as_str())
+            .is_some_and(|kind| RETIRED_KINDS.contains(&kind))
+    })
+}
+
 fn classify(body: &str) -> Row {
+    if is_retired(body) {
+        return Row::Ignored;
+    }
     let value = serde_json::from_str::<serde_json::Value>(body).ok();
     let kind = value
         .as_ref()
         .and_then(|v| v.get("kind"))
         .and_then(|k| k.as_str());
-    if kind.is_some_and(|k| RETIRED_KINDS.contains(&k)) {
-        return Row::Ignored;
-    }
     let future_kind = kind.is_some_and(|k| !KNOWN_KINDS.contains(&k));
     if let (true, Some(value)) = (future_kind, value.as_ref()) {
         let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);

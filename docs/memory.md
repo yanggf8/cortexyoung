@@ -538,8 +538,9 @@ from the events, the ledger and the clock on every read.
   a no-op when it has an `id` and a `recorded_at`; without them it is skipped and not counted.
   `parent` and `tag` rows, which older builds wrote and may still write, are read as if they were
   not there: not counted, not listed, no effect. They are never deleted.
-- Memory tags and parent/child links were removed on 2026-12-30 (#50): no use in 2,993 `cort
-  memory` commands on six machines, 2026-12-14..12-30.
+- Memory tags and parent/child links were removed on 2026-12-30 (#50): in 2,993 `cort
+  memory` commands on six machines, 2026-12-14..12-30, tags were written but never used to search,
+  and no parent was ever set.
 - **Older builds** never read the lifecycle table: they keep showing archived, dropped and
   wrong entries as active (a `wrong` row decodes as inert history to them; the evidence stays
   readable in `review --all` on a current build), and an older build's review never queries

@@ -483,8 +483,12 @@ impl Ledger {
         let mut lifecycle: Vec<(String, Cell)> = Vec::new();
         for row in &results[lifecycle_at].rows {
             let project = text(row, 0)?;
-            namespaces.insert(project.clone());
             let cell = row.get(1).cloned().unwrap_or(Cell::Null);
+            // A retired row reads as absent: alone, it does not make a component either.
+            if matches!(&cell, Cell::Text(body) if crate::memory_lifecycle::is_retired(body)) {
+                continue;
+            }
+            namespaces.insert(project.clone());
             lifecycle.push((project, cell));
         }
         // The §7.1 enumeration proper: projects holding memory or lifecycle rows. Alias

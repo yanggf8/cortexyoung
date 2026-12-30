@@ -2790,11 +2790,16 @@ fn stored_parent_and_tag_rows_change_no_recall_list_or_review_answer() {
             f.project()
         ));
     }
+    // A project holding nothing else is not a component of the review either.
+    f.query(&format!(
+        "INSERT INTO project_memory_lifecycle VALUES ('only-retired', 'ta000006', '{}')",
+        json!({"id":"ta000006","kind":"tag","entry":"x","tag":"a","recorded_at":"1"})
+    ));
 
     let after = answers(&f);
     assert_eq!(before.len(), after.len());
     for (n, (before, after)) in before.iter().zip(&after).enumerate() {
         assert_eq!(before, after, "answer {n}");
     }
-    assert_eq!(f.count(), count + rows.len(), "no row is deleted");
+    assert_eq!(f.count(), count + rows.len() + 1, "no row is deleted");
 }
