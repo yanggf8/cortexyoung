@@ -260,9 +260,13 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn open() -> Result<Self, LedgerError> {
+        Self::open_with_timeout(Duration::from_millis(
+            crate::collect::CollectConfig::from_env().net_timeout_ms,
+        ))
+    }
+
+    pub(crate) fn open_with_timeout(timeout: Duration) -> Result<Self, LedgerError> {
         let config = config()?;
-        let timeout =
-            Duration::from_millis(crate::collect::CollectConfig::from_env().net_timeout_ms);
         Self::with_transport(
             &config.url,
             &config.token,

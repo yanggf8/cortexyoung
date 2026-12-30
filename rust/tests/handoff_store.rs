@@ -1005,3 +1005,102 @@ fn a_handoff_write_that_never_left_is_not_recorded_with_no_read_back() {
     assert_eq!(f.control.lock().unwrap().posts, before + 2);
     assert_eq!(f.rows(), 1);
 }
+
+fn insert_event(f: &Fixture, project: &str, body: &Value) {
+    let id = body["id"].as_str().unwrap();
+    f.query(&format!(
+        "INSERT INTO project_handoffs (project, id, body) VALUES ('{project}', '{id}', '{body}')"
+    ));
+}
+
+fn seed_event(id: &str, session: &str, at: i64, note: Value) -> Value {
+    let mut body = json!({
+        "v": 1, "id": id, "kind": "seed", "role": "(none)", "session": session,
+        "machine": "m", "recorded_at": at.to_string(), "items": [],
+    });
+    if !note.is_null() {
+        body["note"] = note;
+    }
+    body
+}
+
+fn read_notes(f: &Fixture, sessions: &[&str]) -> Result<Value, LedgerError> {
+    let sessions: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
+    handoff_store::notes_with(&sessions, &f.ledger)
+}
+
+const T: i64 = 1_798_600_000_000_000_000;
+
+#[test]
+fn note_reads_the_newest_note_of_each_session_in_any_project_and_writes_nothing() {
+    let f = Fixture::new();
+    f.snap("other", &["unrelated"]);
+    let old = json!({"doing": "old", "written_at_ns": T});
+    let new = json!({"doing": "new", "waiting": ["x"], "promised": ["p"], "written_at_ns": T + 5});
+    insert_event(&f, "p1", &seed_event("a1", "s1", T, old));
+    insert_event(&f, "p2", &seed_event("a2", "s1", T + 5, new));
+    let before = f.query("SELECT project, id, body FROM project_handoffs ORDER BY id");
+    let posts = f.control.lock().unwrap().posts;
+    let out = read_notes(&f, &["missing", "s1", "other"]).unwrap();
+    assert_eq!(f.control.lock().unwrap().posts, posts + 1);
+    assert_eq!(
+        out["notes"],
+        json!([
+            {"session": "missing", "found": false},
+            {"session": "s1", "found": true, "written_at": "2026-12-30T03:06:40Z",
+             "doing": "new", "next": null, "waiting": ["x"]},
+            {"session": "other", "found": false},
+        ])
+    );
+    assert_eq!(
+        f.query("SELECT project, id, body FROM project_handoffs ORDER BY id"),
+        before
+    );
+}
+
+#[test]
+fn a_cleared_or_ended_session_has_no_current_note() {
+    let f = Fixture::new();
+    f.snap("other", &["unrelated"]);
+    for (id, session) in [("b1", "cleared"), ("c1", "ended")] {
+        let note = json!({"doing": "x", "written_at_ns": T});
+        insert_event(&f, "p1", &seed_event(id, session, T, note));
+    }
+    insert_event(&f, "p1", &seed_event("b2", "cleared", T + 1, Value::Null));
+    let mut sleep = seed_event("c2", "ended", T + 1, Value::Null);
+    sleep["kind"] = json!("sleep");
+    insert_event(&f, "p2", &sleep);
+    let out = read_notes(&f, &["cleared", "ended"]).unwrap();
+    assert_eq!(out["notes"][0]["found"], false, "{out}");
+    assert_eq!(out["notes"][1]["found"], false, "{out}");
+}
+
+#[test]
+fn a_note_that_cannot_be_read_is_an_error_never_not_found() {
+    // A missing table is not created by a read.
+    let empty = Fixture::new();
+    assert!(read_notes(&empty, &["s1"]).is_err());
+    assert!(empty
+        .query("SELECT name FROM sqlite_master WHERE name = 'project_handoffs'")
+        .is_empty());
+
+    let f = Fixture::new();
+    f.snap("other", &["unrelated"]);
+    f.arm(1, Action::NeverSent);
+    assert!(matches!(
+        read_notes(&f, &["s1"]),
+        Err(LedgerError::Remote(_))
+    ));
+    let good = json!({"doing": "older", "written_at_ns": T});
+    insert_event(&f, "p1", &seed_event("d1", "s1", T, good));
+    insert_event(
+        &f,
+        "p1",
+        &seed_event("d2", "s1", T + 1, json!("not a note")),
+    );
+    let error = read_notes(&f, &["s1"]).unwrap_err();
+    assert!(
+        matches!(&error, LedgerError::Message(m) if m.contains("does not decode")),
+        "{error:?}"
+    );
+}

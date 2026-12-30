@@ -1592,6 +1592,7 @@ cort sleep --session S \
 cort handoff list [--role R] [--all]     # open items by default, oldest first; --role picks old rows
 cort handoff adopt <item-id> --session S # take an open item over
 cort handoff drop <item-id> [--why T]    # close it without taking it
+cort handoff note --session S [--session S]... [--timeout-ms N]  # read other sessions' notes
 ```
 
 - **Items.** `--item` repeats. `--probe`, `--until` and `--why` are parallel lists applied to the
@@ -1608,6 +1609,15 @@ cort handoff drop <item-id> [--why T]    # close it without taking it
   trailing space or `2026-02-30` is refused, `handoff_until_invalid`), and a date that has
   already ended is refused (`handoff_until_past`). The item expires at the next local midnight
   after that date; anything else is free text and never expires.
+- **`note`.** Reads the current `cort zoneout` note of up to 50 named sessions, in any project and
+  from any machine, for a reader such as claudecat's `fleet peek`. `-f json` answers
+  `{"read_at", "notes": [{"session", "found", "written_at", "doing", "next", "waiting"}]}` in the
+  order asked, times in UTC. `found: false` (the only other field is `session`) means no current
+  note: never written, cleared, or handed over when the session ended. An unreachable database, a
+  timeout (`--timeout-ms`, default 4000, at most 10000, name resolution included) or a row that does
+  not decode is an error and a non-zero exit, never `found: false`. It writes nothing to the shared
+  database. A note its writer could not upload is not visible here, so an older one may show: always
+  read `written_at`. The `promised` texts are not returned.
 - **Ids.** An item's id is `<event id>:<n>`; adopt and drop accept the event id as a unique
   lowercase hex prefix of at least 8 characters (`a1b2c3d4:0`).
 - **The fold.** A session's history is a sequence of *epochs* separated by sleeps (Claude Code

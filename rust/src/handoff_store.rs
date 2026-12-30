@@ -529,6 +529,86 @@ pub fn list_with(
     Ok(out)
 }
 
+/// `cort handoff note`: at most this many sessions in one call.
+pub const MAX_NOTE_SESSIONS: usize = 50;
+
+/// `cort handoff note`: the current note of each named session, whatever project it was written
+/// in. For a reader on another machine (claudecat #58): it reads the shared database only, in one
+/// request, and writes nothing there. The wait ends at `timeout` even while a name is still being
+/// resolved.
+pub fn notes(sessions: &[String], timeout: std::time::Duration) -> Result<Value, LedgerError> {
+    let sessions = sessions.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = Ledger::open_with_timeout(timeout).and_then(|l| notes_with(&sessions, &l));
+        let _ = tx.send(read);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(LedgerError::Remote(crate::remote::ErrorKind::Timeout))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(LedgerError::Message("the note read stopped early".into()))
+        }
+    }
+}
+
+/// A session's events are folded together across projects: its note, a clear and its end may be
+/// stored under different ones. A failed read, a missing table or a seed that does not decode is
+/// an error, never `found: false`. A plain pipeline, so a missing table is not created either.
+pub fn notes_with(sessions: &[String], ledger: &Ledger) -> Result<Value, LedgerError> {
+    let marks = vec!["?"; sessions.len()].join(",");
+    let sql = format!(
+        "SELECT body FROM project_handoffs WHERE json_extract(body, '$.session') IN ({marks})"
+    );
+    let args = sessions.iter().cloned().map(Cell::Text).collect();
+    let results = ledger
+        .db()
+        .pipeline(&[Stmt::new(sql, args)])
+        .map_err(|e| LedgerError::Remote(e.kind))?;
+    let rows = &results
+        .first()
+        .ok_or_else(|| LedgerError::Message("missing remote handoff result".into()))?
+        .rows;
+    let events = parse_rows(rows)?;
+    for (row, event) in rows.iter().zip(&events) {
+        // `parse_event` reads a seed it cannot decode as unknown, and the fold skips it: here
+        // that would show an older note, or none, as the current one.
+        let Some(Cell::Text(body)) = row.first() else {
+            continue;
+        };
+        let is_seed = serde_json::from_str::<Value>(body)
+            .is_ok_and(|value| value.get("kind").and_then(Value::as_str) == Some("seed"));
+        if is_seed && event.kind == EventKind::Unknown {
+            return Err(LedgerError::Message(format!(
+                "invalid remote handoff row: seed {} does not decode",
+                event.id
+            )));
+        }
+    }
+    let now = crate::remind_store::now_ns()?;
+    let folded = fold(events, now);
+    let notes: Vec<Value> = sessions
+        .iter()
+        .map(|session| {
+            let note = handoff::current_seed(&folded, session).and_then(|seed| seed.note);
+            match note {
+                Some(note) => json!({
+                    "session": session,
+                    "found": true,
+                    "written_at": crate::afk::rfc3339(i128::from(note.written_at_ns)),
+                    "doing": note.doing,
+                    "next": note.next,
+                    "waiting": note.waiting,
+                }),
+                None => json!({"session": session, "found": false}),
+            }
+        })
+        .collect();
+    Ok(json!({"read_at": crate::afk::rfc3339(now), "notes": notes}))
+}
+
 /// Why an item cannot be adopted or dropped: its state, and who closed it when a session did.
 fn closed_message(item: &FoldedItem) -> String {
     let who = match item.state {
@@ -722,6 +802,30 @@ pub fn render_lean(verb: &str, payload: &Value) -> String {
                 lean_field(payload["event"].as_str().unwrap_or("")),
                 payload["items_written"].as_u64().unwrap_or(0)
             ));
+        }
+        "note" => {
+            for note in payload["notes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let session = lean_field(note["session"].as_str().unwrap_or(""));
+                if note["found"] != true {
+                    out.push_str(&format!("{session}\tno_note\n"));
+                    continue;
+                }
+                let written = note["written_at"].as_str().unwrap_or("");
+                out.push_str(&format!("{session}\twritten {written}\n"));
+                for key in ["doing", "next"] {
+                    if let Some(text) = note[key].as_str() {
+                        out.push_str(&format!("{key}: {}\n", lean_field(text)));
+                    }
+                }
+                for text in note["waiting"].as_array().into_iter().flatten() {
+                    let text = text.as_str().unwrap_or("");
+                    out.push_str(&format!("waiting: {}\n", lean_field(text)));
+                }
+            }
         }
         "list" => {
             for item in payload["items"]

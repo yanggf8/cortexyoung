@@ -102,7 +102,7 @@ impl Fixture {
 }
 
 #[test]
-fn handoff_help_lists_three_verbs() {
+fn handoff_help_lists_its_verbs() {
     let f = Fixture::new();
     for args in [
         vec!["handoff", "--help"],
@@ -119,7 +119,7 @@ fn handoff_help_lists_three_verbs() {
             .map(String::as_str)
             .collect();
         verbs.sort();
-        assert_eq!(verbs, ["adopt", "drop", "list"], "{args:?}");
+        assert_eq!(verbs, ["adopt", "drop", "list", "note"], "{args:?}");
         let adopt = value["commands"]["adopt"].as_str().unwrap();
         assert!(adopt.contains("--session"), "{adopt}");
         let drop = value["commands"]["drop"].as_str().unwrap();
@@ -638,5 +638,29 @@ fn the_usage_row_of_adopt_and_drop_never_holds_why_or_session() {
         for secret in ["SECRET", "--why", "--session", "0011223344556677"] {
             assert!(!row.contains(secret), "{secret} in {row}");
         }
+    }
+}
+
+#[test]
+fn note_checks_its_arguments_before_the_config() {
+    let f = Fixture::new();
+    let mut many = vec!["handoff", "note"];
+    for _ in 0..51 {
+        many.extend(["--session", "s"]);
+    }
+    f.assert_refused(&many, "handoff_too_many_sessions");
+    f.assert_refused(
+        &["handoff", "note", "--session", " "],
+        "handoff_session_empty",
+    );
+    for args in [
+        vec!["handoff", "note"],
+        vec!["handoff", "note", "--session", "s", "--timeout-ms", "10001"],
+        vec!["handoff", "note", "--session", "s"],
+    ] {
+        let (output, value) = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(value["error"].is_string(), "{args:?}: {value}");
+        assert!(value["notes"].is_null(), "{args:?}: {value}");
     }
 }

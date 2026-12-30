@@ -57,7 +57,7 @@ fn usage_value() -> Value {
             "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event)",
             "zonein": "cort zonein [--session S] [--root P] [-f json|lean]  (prints this session's note and open background work after a compact, with their liveness and any pending board messages; --session defaults to CORT_SESSION; read-only)",
             "sleep": "cort sleep [--session S] [--item <text>]... --status <done|handed_over|abandoned|unhandled>... [--probe <cmd>]... [--until <date|text>]... [--why <text>]...  (the session ends; --session defaults to CORT_SESSION; --status needs one entry per --item and --probe, --until and --why, when given, need one each (an empty entry skips an item); handed_over/unhandled items stay open for the next session, done/abandoned close)",
-            "handoff": "cort handoff <list|adopt|drop> [options]  (open items across the project's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
+            "handoff": "cort handoff <list|adopt|drop|note> [options]  (open items across the project's sessions, kept per repo in the memory database; item ids are <event id>:<n> with the event id as a unique prefix of at least 8 characters; cort handoff --help lists each verb)",
             "wake": "cort wake [--session S] [--source startup|resume|clear|compact] [--root P] [-f json|lean] | cort wake <check add|check bind|check remove|check list|trust|run-checks> [options]  (prints the wake brief, read-only, and manages startup checks; cort wake --help lists each verb)",
             "remind": "cort remind <add|list|show|defer|close|edit|wake|note rm> [options]  (dated tasks that surface at session start from the day before, or from a time of day, kept per repo in the memory database; cort remind --help lists each verb)",
             "afk": "cort afk <on|off|status> [options]  (whether the supervisor is away, one fleet-wide record in the memory database, not per project; cort afk --help lists each verb)",
@@ -1871,6 +1871,17 @@ enum HandoffAction {
         harness: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
+        format: Option<String>,
+    },
+    /// The current notes (`cort zoneout`) of the named sessions, in any project and from any
+    /// machine. Read-only; `found: false` means no current note, and a failed read is an error.
+    Note {
+        #[arg(long, required = true)]
+        session: Vec<String>,
+        /// The whole wait, at most 10000.
+        #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+        timeout_ms: u64,
         #[arg(short = 'f', long = "format", value_parser = ["json", "lean"])]
         format: Option<String>,
     },
@@ -5216,6 +5227,8 @@ fn cmd_handoff(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortErro
     // As with remind: the row names the verb (and, for the write verbs, the item count) and
     // the declared harness only. Item ids are pointers into the shared database, not content,
     // but `cort handoff list` answers the same question the row would, so only the verb goes in.
+    // `note` reads every project; its usage row still names the one it was asked from.
+    let here = PathBuf::from(".");
     let (verb, harness, root, format) = match &a.action {
         HandoffAction::List { root, format, .. } => ("list", &None, root, format),
         HandoffAction::Adopt {
@@ -5230,8 +5243,13 @@ fn cmd_handoff(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortErro
             format,
             ..
         } => ("drop", harness, root, format),
+        HandoffAction::Note { format, .. } => ("note", &None, &here, format),
     };
-    usage.args_summary = handoff_row(verb, 0, harness.as_deref());
+    let count = match &a.action {
+        HandoffAction::Note { session, .. } => session.len(),
+        _ => 0,
+    };
+    usage.args_summary = handoff_row(verb, count, harness.as_deref());
     usage.project_id = cort::memory_store::project(root).ok();
     let format = resolve_fmt(format.as_deref())?;
     let (render_command, payload) = match a.action {
@@ -5276,6 +5294,29 @@ fn cmd_handoff(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortErro
                 "handoff-drop",
                 cort::handoff_store::drop_item(&root, &item_id, why, session, harness)
                     .map_err(handoff_error)?,
+            )
+        }
+        HandoffAction::Note {
+            session,
+            timeout_ms,
+            ..
+        } => {
+            if session.len() > cort::handoff_store::MAX_NOTE_SESSIONS {
+                return Err(memory_error(format!(
+                    "handoff_too_many_sessions: {} given; the limit is {}",
+                    session.len(),
+                    cort::handoff_store::MAX_NOTE_SESSIONS
+                )));
+            }
+            let sessions = session
+                .iter()
+                .map(|s| cort::handoff::normalize_identity("session", s))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(memory_error)?;
+            let timeout = std::time::Duration::from_millis(timeout_ms);
+            (
+                "handoff-note",
+                cort::handoff_store::notes(&sessions, timeout).map_err(memory_read_error)?,
             )
         }
     };
