@@ -8,7 +8,7 @@ same bytes; a matching hash is not proof that the claim follows from its source 
 
 Memory credentials, upload state, and locks live under `$CORT_MEMORY_DIR` or
 `${XDG_DATA_HOME:-$HOME/.local/share}/cortexyoung/memory`. This directory holds
-durable local data, separate from `CORT_CACHE_DIR`'s rebuildable code indexes. The ledger
+durable local data, separate from `CORT_CACHE_DIR`'s local `usage.db`. The ledger
 is read and written directly in the shared database. Each machine must configure the same Turso URL and token;
 `remote: ok` says this invocation read the shared database. `CORT_MEMORY_PROJECT` can override
 Git origin for a project without one; the earlier `CLAUDECAT_MEMORY_PROJECT` spelling is accepted during migration.
@@ -1087,7 +1087,7 @@ as `claudecat_session` only when they resolve to exactly one distinct project �
 different window is never a wildcard, and a pane no row names gets no claudecat basis at all.
 Without a tmux target, claudecat is trusted only when every fresh row for the host resolves to
 one project (`claudecat_unique_host`) — cort never reads claudecat's database, and a machine
-without claudecat simply has no such basis; and this machine's index registry, untrusted.
+without claudecat simply has no such basis.
 Candidates are merged by project with each basis and age. One
 trusted project is `unique`; several from one source are `ambiguous`; sources pointing at
 different projects are a `conflict`; none trusted is `untrusted`.
@@ -1101,8 +1101,7 @@ the full brief under the same caps and deadlines, with the same `project:` line.
 behaviour verbatim: `cort wake` exits non-zero as `project_unresolved` with `{cwd, status,
 database, candidates, suggested_commands}` — the suggestions are read-only
 `cort wake --root <root>` — or, with no candidates at all, keeps the old
-`project needs an origin remote or CORT_MEMORY_PROJECT` message with the indexed roots that do
-not resolve appended; `hook-wake` stays silent with outcome `no_project`. `cort memory recall`
+`project needs an origin remote or CORT_MEMORY_PROJECT` message; `hook-wake` stays silent with outcome `no_project`. `cort memory recall`
 keeps its error.
 
 | case | before compact / at the end | the next brief shows | the command for the gap |
@@ -1641,7 +1640,7 @@ re-read narrows that window but does not close it.
 ```sh
 cort snap --session S \
   --item "finish the gate" --item "re-read §5" \
-  --until 2026-12-31 --until "" --probe "" --probe 'cort status'
+  --until 2026-12-31 --until "" --probe "" --probe 'cort --version'
 cort sleep --session S \
   --item "finish the gate" --item "docs done" \
   --status unhandled --status done --why "" --why "merged"
