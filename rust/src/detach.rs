@@ -38,7 +38,8 @@ pub(crate) fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<
         .map(|_| ())
 }
 
-#[cfg(test)]
+// The probe reads /proc, so the whole module is Linux-only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -48,7 +49,6 @@ mod tests {
     /// descriptors are read before any redirection of its own. Known limit: when the test process's
     /// own stdin is already /dev/null (a backgrounded gate), the stdin assertion cannot tell a
     /// dropped `Stdio::null()` apart; stdout and stderr are the test harness's and still can.
-    #[cfg(target_os = "linux")]
     #[test]
     fn spawn_detached_gives_the_child_null_stdio_and_its_own_session() {
         let dir = tempfile::tempdir().unwrap();
