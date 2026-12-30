@@ -4,7 +4,7 @@
 //! Count usage once per id and tool results once per tool-use id. This is a descriptive census,
 //! not a counterfactual token-savings estimate.
 
-use crate::stream::estimate_tokens;
+use crate::tokens::estimate_tokens;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
