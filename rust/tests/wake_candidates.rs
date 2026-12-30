@@ -216,10 +216,13 @@ fn an_old_role_row_is_no_candidate_and_stays_untouched() {
     let error = cort::wake::run_cli_with_candidates(&w.ledger, &w.bare, "sess-1", &w.inputs())
         .err()
         .unwrap();
-    let (code, detail) = refused(error);
-    assert_eq!(code, "project_unresolved");
-    assert_eq!(detail["status"], "untrusted", "{detail}");
-    assert_eq!(detail["suggested_commands"], json!([]));
+    match error {
+        LedgerError::Message(message) => assert!(
+            message.starts_with("project needs an origin remote or CORT_MEMORY_PROJECT"),
+            "{message}"
+        ),
+        other => panic!("expected the plain message, got {other:?}"),
+    }
     assert_eq!(w.role_rows(), 1);
 }
 
