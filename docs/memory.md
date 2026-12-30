@@ -962,73 +962,17 @@ command creates it, so after deploying run `cort remind list` once on any machin
 provisions the table for the fleet. Until then session start drops the reminders read. A
 machine on an older cort never shows reminders, so upgrade every machine that should see them.
 
-## Role records (read-only)
+## Old role records
 
-`cort role` used to record which session played which role: cards, placements and one lease per
-role, as append-only rows in `project_roles`. Since 2026-12-29 (board #11407, step 4) nothing
-writes them any more. `define`, `undefine`, `assign`, `unassign`, `claim`, `release` and `renew`
-answer `role_disabled` and exit non-zero whatever follows them, and so does
-`cort wake --role`/`--claim`; no handoff, brief or hook needs a
-role. (A hand-run `cort wake` in a directory with no project still searches the old rows for this
-session, to suggest a project.) The old rows stay in
-the database and two verbs still read them:
+`cort role` recorded which session played which role, as append-only rows in `project_roles`. Its
+writes were switched off on 2026-12-29 (board #11407, step 4) and the command was removed on
+2026-12-30 (#50): `cort role` is now an unknown command, and `cort wake` takes no `--role` or
+`--claim`. No handoff, brief or hook needs a role.
 
-```sh
-cort role show [dev]                  # the cast list, or one role card
-cort role who                         # role, session, host, model, account, live|stale, drift
-```
-
-Every lease in them expires by itself (30 minutes after its last renew unless the card says
-otherwise), so on a fleet where every machine is updated `who` settles on `stale`. A machine that
-still runs an older cort can still write, and its rows are read like the others.
-
-**Machine-readable `who` (`-f json`, the default; #23).** Both verbs take `-f json|lean`; `who` without a flag already prints JSON, and `-f json` pins that form for a
-program consumer. The JSON payload is a stable contract — parse it, never the lean TSV (lean
-truncates the session id to 8 characters and prints `-` for an unknown field):
-
-```json
-{"project_id": "<project id>", "holders": [ <lease>, ... ]}
-```
-
-- `holders` is sorted by role name. A role with no standing lease — never claimed, released,
-  or not defined at all — is **absent** from it (an empty array when nothing is held anywhere);
-  `cort role show <role>` is the way to ask whether a card exists. Released leases never
-  appear. That absence is the "no holder" state; defined-ness is not `who`'s to say.
-- Each lease object has exactly these keys, always present (plus `drift`, below):
-  `role` (string), `session` (string, the full session id the claim or newest renew carried),
-  `host` (string | null — the claiming machine's hostname as that machine reported it),
-  `model` (string | null), `harness` (string | null), `account` (string | null),
-  `claimed_at` and `last_seen` (decimal-string nanoseconds since the epoch, as stored),
-  `expires_at` (decimal-string nanoseconds | null), `state` (`"live"` | `"stale"` in `who`),
-  and `ended_with_sleep` (boolean; always `false` in `who`, where no lease has ended — the key
-  is shared with the lease objects `show` prints).
-  A field cort does not know is `null`, never invented and never filled from another source:
-  `model` and `harness` are null unless the newest claim or renew carried them, `host` is null
-  unless it carried one. There is no tmux pane or session name in this data — cort knows the
-  harness session id and the hostname only, so a consumer can match a
-  lease by session id only.
-- **States.** `"live"`: held, and the read instant is before `expires_at`. `"stale"`: expired —
-  `expires_at` is `last_seen + stale_after` (the standing definition's `--stale-after`, default
-  30 minutes), judged at the read instant — but never released or taken over. `"released"` exists in the fold but `who` never
-  prints it. Judge expiry from `state`, not by comparing `expires_at` with your own clock:
-  the fold orders each writer's own wall clock, so clocks across machines skew.
-- `drift` is present only when non-empty: an array holding `"model"` and/or `"account"` when the
-  live lease disagrees with the role profile on a field the profile names. Absent means no
-  drift was found — including when the profile names nothing.
-- The contract is additive-only: a later cort may add keys, never rename, retype or remove
-  these, and consumers must ignore keys they do not know. `-f lean` output is unchanged.
-
-- **The fold.** Events are read in `(recorded_at, id)` order, each writer's own wall clock, as one
-  state machine, unchanged from when they were written: a claim takes the lease when there is no
-  holder, the claimant already holds it, or the holder is stale at the claim's instant; a renew or
-  release by a session that is not the holder is ignored; an agent-proposal event never overrides a
-  human's card or placement. `show` marks such a card or host `"as": "agent-proposal"`
-  (`(agent proposal)` in lean).
-
-**Deploy.** The table is still provisioned with the others, so an older cort in the fleet and the two
-read verbs both find it. `alias add` counts `project_roles`, `project_handoffs`
-and `project_wake_checks` rows alongside memory, question, reminder and lifecycle rows, and
-`alias remove` refuses (`alias_in_use`) when removing the link would split a role's, a lease
+The old rows stay in the database, and the table is still provisioned with the others, so an older
+cort in the fleet finds it. Only `cort memory alias` reads them. `alias add` counts `project_roles`,
+`project_handoffs` and `project_wake_checks` rows alongside memory, question, reminder and lifecycle
+rows, and `alias remove` refuses (`alias_in_use`) when removing the link would split a role's, a lease
 session's, or a wake check's history across components.
 
 ## Session wake
@@ -1073,10 +1017,7 @@ At a bare directory, `cort wake` gathers candidate projects — never choosing o
 across projects — from, strongest first: that registry record (≤30 days,
 root exists, and the root's current origin still digests to the recorded id; otherwise stale or
 conflict and untrusted, and a root that is no longer that project's is named in the note only, never
-taken as the candidate's root, #45); the shared database, where this session appears in a project's old role
-rows (nothing adds new ones; one full-table read grouped by project, undecodable components isolated; an
-unreachable or unconfigured database is reported as `database: "unchecked"` and the local
-sources still speak); claudecat's `fleet-sessions.json` cache,
+taken as the candidate's root, #45); claudecat's `fleet-sessions.json` cache,
 read-if-present only (fresh ≤7 days, this host's rows, dir exists and resolves; a leading `~/`
 or bare `~` in a cached dir expands against `$HOME` first — with no home such a row does not
 resolve — and the expanded absolute path is the candidate root). With this pane's tmux
@@ -1095,11 +1036,10 @@ different projects are a `conflict`; none trusted is `untrusted`.
 Since #30, a `unique` resolution whose candidate has a local root is auto-read instead of
 refusing. A hand-run `cort wake` prints that project's brief read-only, headed by `project: <root> (via <basis>)`, with
 an additive `resolved_project: {root, basis}` field in the JSON. `hook-wake`, given a
-locally-trusted unique (validated registry or claudecat — never the
-database-only source, which stays CLI-only), proceeds down its normal wake flow for that root:
+trusted unique (validated registry or claudecat), proceeds down its normal wake flow for that root:
 the full brief under the same caps and deadlines, with the same `project:` line. Every other status keeps today's
 behaviour verbatim: `cort wake` exits non-zero as `project_unresolved` with `{cwd, status,
-database, candidates, suggested_commands}` — the suggestions are read-only
+candidates, suggested_commands}` — the suggestions are read-only
 `cort wake --root <root>` — or, with no candidates at all, keeps the old
 `project needs an origin remote or CORT_MEMORY_PROJECT` message with the indexed roots that do
 not resolve appended; `hook-wake` stays silent with outcome `no_project`. `cort memory recall`

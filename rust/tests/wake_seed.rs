@@ -6,7 +6,6 @@
 use cort::handoff::{self, EventKind, HandoffEvent};
 use cort::memory_store::{self, Ledger};
 use cort::remote::{RemoteError, SqliteTransport, Transport};
-use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem, MAX_SEED_BYTES};
 use cort::wake::{self, SeedOpts, Source};
@@ -688,7 +687,7 @@ impl Fixture {
             Box::new(Shared(inner.clone())),
         )
         .unwrap();
-        role_store::who_with(temp.path(), &ledger).unwrap();
+        cort::handoff_store::list_with(temp.path(), None, true, &ledger).unwrap();
         let host = cort::measure::host_name();
         let seed_base = temp.path().join("seedbase");
         Fixture {
@@ -744,10 +743,11 @@ impl Fixture {
 
     /// Nothing renewed, released or added a role row beside [`Fixture::old_lease`]'s.
     fn assert_only_the_old_lease(&self, session: &str) {
-        assert_eq!(self.sql("SELECT id FROM project_roles").len(), 1);
-        let who = role_store::who_with(self.root(), &self.ledger).unwrap();
-        assert_eq!(who["holders"][0]["session"], session, "{who}");
-        assert_eq!(who["holders"][0]["state"], "live", "{who}");
+        let rows = self.sql("SELECT body FROM project_roles");
+        assert_eq!(rows.len(), 1);
+        let body: Value = serde_json::from_str(rows[0][0]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(body["kind"], "claim", "{body}");
+        assert_eq!(body["session"], session, "{body}");
     }
 
     fn events(&self) -> Vec<HandoffEvent> {

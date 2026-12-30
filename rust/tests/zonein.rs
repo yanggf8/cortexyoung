@@ -8,9 +8,8 @@
 //! never spawns. Binary tests drive the real verb, whose live scan thread runs against a
 //! transcript written under the temp dir.
 
-use cort::memory_store::{self, Ledger};
+use cort::memory_store::Ledger;
 use cort::remote::{SqliteTransport, Transport};
-use cort::role_store;
 use cort::seed_store;
 use cort::snap_seed::{ItemKind, Note, Seed, SeedItem};
 use cort::wake::{self, Source};
@@ -122,7 +121,7 @@ impl Fixture {
         let ledger =
             Ledger::with_transport("https://example.test", "test", Box::new(Shared(inner)))
                 .unwrap();
-        role_store::who_with(temp.path(), &ledger).unwrap();
+        cort::handoff_store::list_with(temp.path(), None, true, &ledger).unwrap();
         let seed_base = temp.path().join("seedbase");
         Fixture {
             _temp: temp,
@@ -802,7 +801,7 @@ impl Bin {
             Box::new(SqliteTransport::open(&self.db_path).unwrap()),
         )
         .unwrap();
-        cort::role_store::who_with(&self.root, &ledger).unwrap();
+        cort::handoff_store::list_with(&self.root, None, true, &ledger).unwrap();
         ledger
     }
 
@@ -970,7 +969,7 @@ fn zonein_without_a_database_prints_local_and_database_unavailable() {
 fn zonein_with_no_seed_says_so_and_writes_no_role() {
     let bin = Bin::new();
     bin.configure();
-    let ledger = bin.ledger();
+    bin.ledger();
     let out = bin.run(&["zonein", "--session", "s1", "-f", "json"]);
     assert_eq!(
         out.status.code(),
@@ -1017,10 +1016,11 @@ fn zonein_with_no_seed_says_so_and_writes_no_role() {
     assert!(counts.get("scan_outcome").is_none(), "{counts}");
     assert!(counts.get("note_age_s").is_none(), "{counts}");
     assert!(counts.get("finished").is_none(), "{counts}");
-    let project = memory_store::project(&bin.root).unwrap();
-    assert!(role_store::read_events_with(&ledger, &project)
+    let role_rows: i64 = rusqlite::Connection::open(&bin.db_path)
         .unwrap()
-        .is_empty());
+        .query_row("SELECT COUNT(*) FROM project_roles", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(role_rows, 0);
 }
 
 /// `cort zonein` with no database and no local seed (the degraded path): the lean output

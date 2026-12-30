@@ -1228,7 +1228,7 @@ pub fn run(
         Ok(None) => return with_source(unavailable("not_configured"), source),
         Err(_) => return unreadable("failed"),
     };
-    // #30: a bare directory with exactly one locally-trusted candidate reads
+    // #30: a bare directory with exactly one trusted candidate reads
     // that project's brief down the normal flow below (same claim rules: the
     // hook only ever claims a post nobody holds). Any other resolution — and
     // a candidate with no local root — stays the silent `no_project` return.
@@ -1248,7 +1248,7 @@ pub fn run(
         Err(SessionProjectError::NoProject) => {
             let inputs = crate::project_candidates::production_inputs(false);
             let resolution = crate::project_candidates::resolve_local_hook(session, &inputs);
-            let auto = resolution.local_trusted_unique().and_then(|c| {
+            let auto = resolution.trusted_unique().and_then(|c| {
                 c.root.clone().map(|root| {
                     (
                         c.project_id.clone(),
@@ -1626,22 +1626,19 @@ pub fn run_with_watchdog(
     }
 }
 
-/// #30's CLI auto-read gate: at a bare directory, the resolution over `inputs`
-/// (with the shared-database matches `ledger` answers) auto-reads only on
-/// `unique` with a local root. Every other status keeps the refusal.
+/// #30's CLI auto-read gate: at a bare directory, the resolution over `inputs` auto-reads
+/// only on `unique` with a local root. Every other status keeps the refusal.
 fn auto_resolved_project(
     root: &Path,
     session: &str,
     inputs: &crate::project_candidates::Inputs,
-    ledger: &Ledger,
 ) -> Option<(PathBuf, crate::project_candidates::ResolvedProject)> {
     if crate::memory_store::session_project_ids(root)
         != Err(crate::memory_store::SessionProjectError::NoProject)
     {
         return None;
     }
-    let resolved = crate::project_candidates::resolve_with_ledger(session, inputs, Some(ledger))
-        .trusted_unique_project()?;
+    let resolved = crate::project_candidates::resolve(session, inputs).trusted_unique_project()?;
     Some((PathBuf::from(&resolved.root), resolved))
 }
 
@@ -1671,7 +1668,6 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
                     &session,
                     root,
                     &crate::project_candidates::production_inputs(true),
-                    None,
                 ));
             }
             return Err(error);
@@ -1682,7 +1678,6 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
         root,
         &session,
         &crate::project_candidates::production_inputs(true),
-        &ledger,
     );
     let (effective_root, resolved_project) = match &auto {
         Some((resolved_root, resolved)) => (resolved_root.as_path(), Some(resolved)),
@@ -1719,7 +1714,6 @@ pub fn run_cli(root: &Path, session: Option<&str>, source: Source) -> Result<Cli
                 &session,
                 root,
                 &crate::project_candidates::production_inputs(true),
-                Some(&ledger),
             ))
         }
         other => other,
@@ -1746,7 +1740,7 @@ pub fn run_cli_with_candidates(
     inputs: &crate::project_candidates::Inputs,
 ) -> Result<CliWake, LedgerError> {
     let trust = Trust::empty();
-    let auto = auto_resolved_project(root, session, inputs, ledger);
+    let auto = auto_resolved_project(root, session, inputs);
     let (effective_root, resolved_project) = match &auto {
         Some((resolved_root, resolved)) => (resolved_root.as_path(), Some(resolved)),
         None => (root, None),
@@ -1769,7 +1763,7 @@ pub fn run_cli_with_candidates(
         resolved_project,
     ) {
         Err(error) if resolved_project.is_none() && is_no_project(root, &error) => Err(
-            crate::project_candidates::unresolved_error(session, root, inputs, Some(ledger)),
+            crate::project_candidates::unresolved_error(session, root, inputs),
         ),
         other => other,
     }

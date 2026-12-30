@@ -763,7 +763,7 @@ fn the_wake_json_gains_an_additive_board_object() {
         Box::new(cort::remote::SqliteTransport::new().unwrap()),
     )
     .unwrap();
-    cort::role_store::who_with(&root, &ledger).unwrap();
+    cort::handoff_store::list_with(&root, None, true, &ledger).unwrap();
     let seed_base = temp.path().join("seedbase");
     let run = run_exit0(&pending(json!([{"board": "ops", "receipt": 1, "pending": [
         wire(5, "To: cortred\nhello", 1),
@@ -901,7 +901,7 @@ fn the_wake_json_gains_an_additive_dispatches_object() {
         Box::new(cort::remote::SqliteTransport::new().unwrap()),
     )
     .unwrap();
-    cort::role_store::who_with(&root, &ledger).unwrap();
+    cort::handoff_store::list_with(&root, None, true, &ledger).unwrap();
     let seed_base = temp.path().join("seedbase");
     // The mail part answered one message; the dispatch part holds one accepted row of
     // ours, one open one, one taken by another name.
@@ -1023,7 +1023,7 @@ fn dedup_uses_only_displayed_seed_items() {
         Box::new(cort::remote::SqliteTransport::new().unwrap()),
     )
     .unwrap();
-    cort::role_store::who_with(&root, &ledger).unwrap();
+    cort::handoff_store::list_with(&root, None, true, &ledger).unwrap();
     let seed_base = temp.path().join("seedbase");
     // Ten items; the brief shows the first eight. Item 1 names one message (suppressed),
     // item 9 names another (beyond the cap: still listed).
@@ -1269,7 +1269,7 @@ impl Bin {
             Box::new(cort::remote::SqliteTransport::open(&self.db_path).unwrap()),
         )
         .unwrap();
-        cort::role_store::who_with(&self.root, &ledger).unwrap();
+        cort::handoff_store::list_with(&self.root, None, true, &ledger).unwrap();
     }
 
     fn write_cache(&self, rows: Vec<Vec<Value>>) {

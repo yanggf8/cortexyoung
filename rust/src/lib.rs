@@ -49,7 +49,6 @@ pub mod remind_store;
 pub mod remote;
 pub mod render;
 pub mod role;
-pub mod role_store;
 pub mod scan;
 pub mod seed_store;
 pub mod settings;
