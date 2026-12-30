@@ -115,27 +115,27 @@ fn background_repeats_when_a_pending_edit_arrives_during_upload() {
     let lock_path = f.data.join("turso-memory").join(hex).join("memory.lock");
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
     let memory_lock = cort::upgrade::try_exclusive_lock(&lock_path).unwrap();
+    // Every pass removes the marker before it scans, so its going says the child is inside its
+    // first pass. Probing the run lock instead would hold it for an instant, and a child that
+    // started then would find a sibling running and leave.
+    let pending = f.data.join("notes-upload.pending");
+    fs::write(&pending, "1").unwrap();
     let child = f
         .command(&["memory", "notes", "upload", "--background"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let run_lock_path = f.data.join("notes-upload.lock");
     let mut running = false;
-    for _ in 0..200 {
-        if matches!(
-            cort::upgrade::try_exclusive_lock(&run_lock_path),
-            Err(cort::upgrade::LockError::AdmissionBusy)
-        ) {
+    for _ in 0..1000 {
+        if !pending.exists() {
             running = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(running, "background child never acquired run lock");
-    std::thread::sleep(Duration::from_millis(100));
-    fs::write(f.data.join("notes-upload.pending"), "1").unwrap();
+    assert!(running, "background child never began its first pass");
+    fs::write(&pending, "1").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
