@@ -68,9 +68,7 @@ fn rust_lowercase_reaches_ascii_only_from_kelvin_and_dotted_i() {
 
 use cort::memory::{recall_selection_in, Haystack, MemoryEntry, MemoryLedger};
 use cort::memory_lifecycle::{decode_rows, fold, State};
-use cort::memory_search::{
-    archived_excluded, stage1, stage2, tree as tree_statement, Stage2, StageQuery, TREE_DEPTH,
-};
+use cort::memory_search::{archived_excluded, stage1, stage2, Stage2, StageQuery};
 use cort::remote::{Cell, RemoteDb, SqliteTransport, Stmt};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -216,122 +214,6 @@ fn s2(fx: &Fx, query: &str, h: Haystack, gate: Stage2) -> Option<Vec<String>> {
         },
     )
     .map(|s| fx.ids(s))
-}
-
-/// 2b §4.3: the tree statement's rows for one query (or, wide, every parent-event name).
-fn tree_ids(fx: &Fx, query: &str, archived: bool, wide: bool) -> Vec<String> {
-    let owned;
-    let terms: &[cort::memory_search::QueryTerms] = if wide {
-        &[]
-    } else {
-        owned = vec![query_terms(query, Haystack::KeyClaim)];
-        &owned
-    };
-    fx.ids(tree_statement(
-        PROJECT,
-        terms,
-        Haystack::KeyClaim,
-        archived,
-        wide,
-    ))
-}
-
-fn parent_event(fx: &Fx, id: &str, child: &str, parent: &str, at: u64) {
-    let body = json!({"id":id,"kind":"parent","entry":child,"parent":parent,
-        "recorded_at":at.to_string()});
-    fx.raw("project_memory_lifecycle", id, &body.to_string());
-}
-
-/// 2b §4.3/a12 at the SQL level: a declared parent superseded twice (P1→P2→P3) fetches the
-/// **full** chain for a seed that matches only the child — the fixture revision 1's one-step
-/// fetch got wrong.
-#[test]
-fn tree_fetches_the_full_two_step_supersession_chain() {
-    let fx = Fx::new();
-    fx.entry("p1", "parent-one", "first parent");
-    fx.entry_with(
-        "p2",
-        "parent-one",
-        "second parent",
-        json!({"supersedes":"p1"}),
-    );
-    fx.entry_with(
-        "p3",
-        "parent-one",
-        "third parent",
-        json!({"supersedes":"p2"}),
-    );
-    fx.entry("c1", "child-key", "needlechild unique claim");
-    fx.entry("x1", "unrelated", "nothing here");
-    parent_event(&fx, "pe1", "c1", "p1", 10);
-    let ids = tree_ids(&fx, "needlechild", false, false);
-    for want in ["c1", "p1", "p2", "p3"] {
-        assert!(ids.contains(&want.to_string()), "{want} in {ids:?}");
-    }
-    assert!(!ids.contains(&"x1".to_string()), "{ids:?}");
-}
-
-/// 2b §4.3 (2): children of a seed — and grandchildren below them — are fetched, so a child
-/// hidden under the seed still lets its own child be counted at the seed by the §2.3 walk.
-#[test]
-fn tree_fetches_children_and_grandchildren_of_a_seed() {
-    let fx = Fx::new();
-    fx.entry("h1", "hit-key", "needlehit unique claim");
-    fx.entry("c1", "mid-child", "middle child claim");
-    fx.entry("g1", "grandchild", "grandchild claim");
-    parent_event(&fx, "pe1", "c1", "h1", 10);
-    parent_event(&fx, "pe2", "g1", "c1", 11);
-    let ids = tree_ids(&fx, "needlehit", false, false);
-    for want in ["h1", "c1", "g1"] {
-        assert!(ids.contains(&want.to_string()), "{want} in {ids:?}");
-    }
-}
-
-/// 2b §4.3: the wide form seeds from every canonical parent event's two sides, query or not.
-#[test]
-fn tree_wide_seeds_from_parent_events_alone() {
-    let fx = Fx::new();
-    fx.entry("a1", "alpha-key", "alpha claim");
-    fx.entry("b1", "beta-key", "beta claim");
-    parent_event(&fx, "pe1", "a1", "b1", 10);
-    let ids = tree_ids(&fx, "", false, true);
-    assert!(ids.contains(&"a1".to_string()), "{ids:?}");
-    assert!(ids.contains(&"b1".to_string()), "{ids:?}");
-}
-
-/// 2b §4.3/D6: the recursion stops inside SQL at `TREE_DEPTH` edges — a chain longer than the
-/// bound terminates (no runaway), the ancestor exactly at the bound is fetched, the one
-/// beyond it is not.
-#[test]
-fn tree_recursion_stops_at_the_depth_bound() {
-    let fx = Fx::new();
-    let depth = TREE_DEPTH + 6;
-    for i in 0..=depth {
-        let claim = if i == depth {
-            "deepneedle unique claim"
-        } else {
-            "chain claim"
-        };
-        fx.entry(&format!("n{i:02}"), &format!("chain-{i}"), claim);
-    }
-    for i in 1..=depth {
-        parent_event(
-            &fx,
-            &format!("pe{i:02}"),
-            &format!("n{i:02}"),
-            &format!("n{:02}", i - 1),
-            10 + i as u64,
-        );
-    }
-    let ids = tree_ids(&fx, "deepneedle", false, false);
-    let at_bound = format!("n{:02}", depth - TREE_DEPTH);
-    let beyond = format!("n{:02}", depth - TREE_DEPTH - 1);
-    assert!(ids.contains(&at_bound), "at bound {at_bound} in {ids:?}");
-    assert!(
-        !ids.contains(&beyond),
-        "beyond {beyond} absent from {ids:?}"
-    );
-    assert!(!ids.contains(&"n00".to_string()), "{ids:?}");
 }
 
 fn fixture() -> Fx {
@@ -824,12 +706,9 @@ fn archived_ignores_non_canonical_lifecycle_rows() {
 }
 
 #[test]
-fn parent_tag_rows_agree_between_sql_screen_and_fold() {
-    // 2b t1 (§1/S6): well-formed parent/tag rows are readable on both sides and touch
-    // no archived answer; malformed ones (wrong field types per §1's canonical rules)
-    // are unreadable in the fold and never reach the SQL screen. A `+`-prefixed
-    // recorded_at is the residual disagreement §4.3 reserves a resend for: the fold
-    // accepts it, SQL's digits-only screen does not, and the archived set is unmoved.
+fn retired_parent_and_tag_rows_agree_between_sql_screen_and_fold() {
+    // #50: `parent`/`tag` rows, well-formed or not, touch no archived answer on either side
+    // and are not unreadable.
     let fx = three_entries();
     fx.life("l1", "on", None, 1);
     fx.life("l2", "archive", Some("e1"), 100);
@@ -844,42 +723,15 @@ fn parent_tag_rows_agree_between_sql_screen_and_fold() {
         ),
         (
             "p2",
-            json!({"id":"p2","kind":"parent","entry":"e1","parent":"","recorded_at":"502"}),
-        ),
-        (
-            "t2",
-            json!({"id":"t2","kind":"tag","entry":"e2","value":"v","recorded_at":"503"}),
-        ),
-        (
-            "t3",
-            json!({"id":"t3","kind":"tag","entry":"e2","tag":"area","value":5,"recorded_at":"504"}),
-        ),
-        (
-            "p3",
-            json!({"id":"p3","kind":"parent","entry":"e2","parent":5,"recorded_at":"505"}),
-        ),
-        (
-            "p4",
-            json!({"id":"p4","kind":"parent","entry":"e2","parent":"e3","recorded_at":"+506"}),
+            json!({"id":"p2","kind":"parent","entry":"e1","parent":5,"recorded_at":"502"}),
         ),
     ] {
         fx.raw("project_memory_lifecycle", id, &body.to_string());
     }
     assert_eq!(assert_agrees_with_fold(&fx, "parent/tag rows"), vec!["e1"]);
-    let ledger = MemoryLedger {
-        schema: 1,
-        entries: fx.client_active(),
-    };
     let (events, unreadable) = decode_rows(&fx.bodies("project_memory_lifecycle"));
-    assert_eq!(unreadable, 4, "p2/t2/t3/p3 are the malformed four");
-    let view = fold(&ledger, events, unreadable, 10_000, None);
-    let e2 = &view.entries["e2"];
-    assert_eq!(e2.parent.as_deref(), Some("e3"));
-    assert_eq!(e2.tags["area"], "deploy");
-    assert_eq!(
-        view.entries["e1"].parent, None,
-        "the malformed p2 never applied"
-    );
+    assert_eq!(unreadable, 0);
+    assert_eq!(events.len(), 2, "on and archive only: {events:?}");
 }
 
 #[test]
@@ -1506,7 +1358,6 @@ mod search {
                     queries: &queries,
                     haystack: Haystack::KeyClaim,
                     include_hidden,
-                    tags: &[],
                 },
                 now,
             )
@@ -1522,7 +1373,6 @@ mod search {
                     queries: &queries,
                     haystack: Haystack::KeyClaim,
                     include_hidden,
-                    tags: &[],
                 },
                 now_ns(),
             )
@@ -1851,7 +1701,6 @@ mod search {
                         &project,
                         query,
                         include_hidden,
-                        &[],
                         now,
                     )
                     .unwrap();
@@ -1891,7 +1740,6 @@ mod search {
                     &project,
                     query,
                     include_hidden,
-                    &[],
                     now,
                 )
                 .unwrap();
@@ -1903,314 +1751,6 @@ mod search {
                 );
             }
         }
-    }
-
-    /// 2b §4.1.3/a13 (rev2 B2): stage 1 holds a full-term hit, but the tag excludes it —
-    /// the resend decision must be computed on the tag-filtered visible set, so the trip
-    /// resends ungated (2 trips) and the tagged partial candidate is returned. The
-    /// untagged control stays at one trip on the stage-1 hit, proving the gate would
-    /// otherwise have stayed shut.
-    #[test]
-    fn tag_excluded_stage1_hits_resend_for_a_tagged_partial() {
-        let f = fixture();
-        let now = now_ns();
-        f.entry("full0001", "k-full", "alpha beta full", now - 20 * DAY);
-        f.entry("part0001", "k-part", "alpha gamma partial", now - 20 * DAY);
-        f.life("l1", "on", None, now - 30 * DAY);
-        f.life_body(
-            "ltag0001",
-            &json!({"id":"ltag0001","kind":"tag","entry":"part0001","tag":"area",
-                    "value":"deploy","recorded_at":(now - 10 * DAY).to_string()})
-            .to_string(),
-        );
-        assert_eq!(f.search_trips("alpha beta", false), 1, "untagged control");
-
-        let queries = ["alpha beta".to_string()];
-        let tags = [cort::memory_lifecycle::TagFilter {
-            name: "area".to_string(),
-            value: Some("deploy".to_string()),
-        }];
-        let searched = memory_store::search_with(
-            &f.ledger,
-            &f.project(),
-            &SearchRequest {
-                queries: &queries,
-                haystack: Haystack::KeyClaim,
-                include_hidden: false,
-                tags: &tags,
-            },
-            now_ns(),
-        )
-        .map(answered)
-        .unwrap();
-        assert_eq!(searched.trips, 2, "tag-excluded stage-1 hit must resend");
-
-        let report = serde_json::to_value(
-            memory_store::recall_report_with(
-                f.root(),
-                &memory_store::RecallRequest {
-                    query: "alpha beta",
-                    also: &[],
-                    keys: false,
-                    include_hidden: false,
-                    tags: &["area=deploy".to_string()],
-                },
-                &f.ledger,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(report["match"], "partial", "{report}");
-        let got: Vec<String> = report["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|h| h["id"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(got, ["part0001"], "{report}");
-        assert_eq!(report["hits"][0]["tags"], json!({"area": "deploy"}));
-    }
-
-    /// 2b §4.3/a12/a17/a18: a child whose declared parent was superseded twice follows the
-    /// full chain to the active successor through the separate tree ledger — selection sees
-    /// only the stage row, the display fold resolves the chain, and `children` counts only
-    /// visible effective children (the hidden middle child excluded, its visible child
-    /// re-parented past it included).
-    #[test]
-    fn tree_display_two_step_chain_children_and_selection_parity() {
-        let f = fixture();
-        let now = now_ns();
-        let at = now - 20 * DAY;
-        // Two candidate roots: the dead first parent's root is the decoy a one-step fetch
-        // would name; the active successor's declared parent is the true root.
-        f.entry("gp100001", "grandparent-one", "firstroot claim", at);
-        f.entry("gp200001", "grandparent-two", "secondroot claim", at);
-        f.entry("p1000001", "parent-one", "first parent claim", at);
-        f.entry_with(
-            "p1000002",
-            "parent-one",
-            "second parent claim",
-            at + DAY,
-            json!({"supersedes":"p1000001"}),
-        );
-        f.entry_with(
-            "p1000003",
-            "parent-one",
-            "thirdparentword claim",
-            at + 2 * DAY,
-            json!({"supersedes":"p1000002"}),
-        );
-        f.entry("ch100001", "child-key", "needlechild claim here", at);
-        f.entry("hc100001", "hidden-child", "hidden child claim", at);
-        f.entry("vc100001", "visible-child", "visible child claim", at);
-        f.entry("gh100001", "grandchild-x", "grandchild claim", at);
-        f.life("on000001", "on", None, now - 30 * DAY);
-        let parent_event = |id: &str, child: &str, parent: &str, when: i128| {
-            f.life_body(
-                id,
-                &json!({"id":id,"kind":"parent","entry":child,"parent":parent,
-                        "recorded_at":when.to_string()})
-                .to_string(),
-            );
-        };
-        parent_event("pe000001", "p1000001", "gp100001", now - 25 * DAY);
-        parent_event("pe000002", "p1000003", "gp200001", now - 24 * DAY);
-        parent_event("pe000003", "ch100001", "p1000001", now - 23 * DAY);
-        parent_event("pe000004", "hc100001", "p1000003", now - 22 * DAY);
-        parent_event("pe000005", "vc100001", "p1000003", now - 22 * DAY);
-        parent_event("pe000006", "gh100001", "hc100001", now - 22 * DAY);
-        f.life("ar000001", "archive", Some("hc100001"), now - 21 * DAY);
-
-        // Selection parity (a18): the search answers exactly as the whole read, tree rows
-        // never entering the selection ledger or its hits.
-        let searched = f.search_many(&["needlechild"], false, now);
-        let selected: Vec<&str> = searched
-            .ledger
-            .entries
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect();
-        assert_eq!(
-            selected,
-            ["ch100001"],
-            "tree rows must not pollute selection"
-        );
-        let tree_ids: Vec<&str> = searched
-            .tree
-            .entries
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect();
-        for want in ["p1000001", "p1000002", "p1000003", "gp200001"] {
-            assert!(tree_ids.contains(&want), "{want} in tree {tree_ids:?}");
-        }
-        assert_eq!(f.search_trips("needlechild", false), 1);
-        let v = assert_same(&f, "needlechild", false);
-        let child = hit(&v, "ch100001").unwrap();
-        // a12: the declared parent is the dead p1000001; the shown parent is its active
-        // successor's key, and the path roots at the successor's own parent (gp2), not the
-        // decoy gp1 a merged one-step fetch would have named.
-        assert_eq!(child["parent"], "parent-one", "{child}");
-        // No serialised `path` on a layer-2 hit (§5.1): path is layer-1's (§5.2).
-        assert!(child.get("path").is_none(), "{child}");
-
-        // a17: p1000003's visible effective children are vc (declared), gh (declared under
-        // the hidden hc, re-parented past it) and ch (declared under the superseded p1,
-        // resolved here); the hidden hc itself never counts.
-        let v = assert_same(&f, "thirdparentword", false);
-        let parent = hit(&v, "p1000003").unwrap();
-        assert_eq!(parent["parent"], "grandparent-two", "{parent}");
-        assert_eq!(parent["children"], 3, "{parent}");
-        // The child hit itself carries no children field.
-        let v = f.new_recall("needlechild", false).unwrap();
-        assert!(
-            hit(&v, "ch100001").unwrap().get("children").is_none(),
-            "{v}"
-        );
-    }
-
-    /// 2b §5.2/a16: layer-1 `path` is root-first ancestor keys ending in the hit's key,
-    /// JSON-only; a root hit has none, and `--keys --lean` stays exactly five fields.
-    #[test]
-    fn keys_path_is_json_only_and_roots_have_none() {
-        let f = fixture();
-        let now = now_ns();
-        let at = now - 20 * DAY;
-        f.entry("gp300001", "deploy", "root claim", at);
-        f.entry("p3000001", "deploy option b", "option b claim", at);
-        f.entry("c3000001", "deploy option c", "option c claim", at);
-        f.life("on000001", "on", None, now - 30 * DAY);
-        for (id, child, parent) in [
-            ("pe300001", "p3000001", "gp300001"),
-            ("pe300002", "c3000001", "p3000001"),
-        ] {
-            f.life_body(
-                id,
-                &json!({"id":id,"kind":"parent","entry":child,"parent":parent,
-                        "recorded_at":(now - 25 * DAY).to_string()})
-                .to_string(),
-            );
-        }
-        let queries = strings(&["option c"]);
-        let v = memory_store::recall_keys_with(f.root(), &queries, &f.ledger, false).unwrap();
-        let child = hit(&v, "c3000001").expect("the child matches layer 1");
-        assert_eq!(
-            child["path"], "deploy > deploy option b > deploy option c",
-            "{child}"
-        );
-        // Lean: still exactly five TAB fields per hit line, and no path text rides it.
-        let lean = memory_store::render_keys_lean(&v);
-        assert_five_fields(&lean);
-        assert!(!lean.contains(" > "), "{lean}");
-        // A root hit has no `path` at all (byte-identical to before 2b).
-        let queries = strings(&["deploy"]);
-        let v = memory_store::recall_keys_with(f.root(), &queries, &f.ledger, false).unwrap();
-        assert!(hit(&v, "gp300001").unwrap().get("path").is_none(), "{v}");
-        assert_eq!(
-            hit(&v, "p3000001").unwrap()["path"],
-            "deploy > deploy option b",
-            "{v}"
-        );
-    }
-
-    /// 2b §4.3/a18: a parent event the SQL canonical screen rejects but the fold accepts
-    /// (a `+`-prefixed `recorded_at`) stops the narrow display walk at a parent neither the
-    /// answer nor the tree rows contain — the trip resends wide (two trips, never more).
-    #[test]
-    fn canonical_disagreement_on_a_parent_event_resends_wide() {
-        let f = fixture();
-        let now = now_ns();
-        let at = now - 20 * DAY;
-        f.entry("gp400001", "gp-key", "gp claim", at);
-        f.entry("ch400001", "child-key", "disagreeneedle claim", at);
-        f.life("on000001", "on", None, now - 30 * DAY);
-        f.life_body(
-            "pe400001",
-            &json!({"id":"pe400001","kind":"parent","entry":"ch400001","parent":"gp400001",
-                    "recorded_at":format!("+{}", now - 25 * DAY)})
-            .to_string(),
-        );
-        assert_eq!(f.search_trips("disagreeneedle", false), 2);
-        // The whole read's fold accepts the row and names the parent; the wide search trip,
-        // whose SQL screen is the same canonical test, claims nothing beyond the absent row.
-        let whole = f.old_recall("disagreeneedle", false).unwrap();
-        assert_eq!(
-            hit(&whole, "ch400001").unwrap()["parent"],
-            "gp-key",
-            "{whole}"
-        );
-        let searched = f.new_recall("disagreeneedle", false).unwrap();
-        assert!(hit(&searched, "ch400001").is_some(), "{searched}");
-        assert!(
-            hit(&searched, "ch400001").unwrap().get("parent").is_none(),
-            "{searched}"
-        );
-    }
-
-    /// 2b §5.1/a18 on the global scope: a global hit's effective parent resolves inside
-    /// `GLOBAL_PROJECT` through the global trip's own tree.
-    #[test]
-    fn global_hit_parent_resolves_in_the_global_namespace() {
-        let f = fixture();
-        let now = now_ns();
-        let at = now - 20 * DAY;
-        let global = memory_store::global_project();
-        f.entry_in(global, "gg100001", "global-root", "global root claim", at);
-        f.entry_in(global, "gc100001", "global-child", "globalneedle claim", at);
-        f.insert_in(
-            "project_memory_lifecycle",
-            global,
-            "gon00001",
-            &json!({"id":"gon00001","kind":"on","recorded_at":(now - 30 * DAY).to_string()})
-                .to_string(),
-        );
-        f.insert_in(
-            "project_memory_lifecycle",
-            global,
-            "gpe00001",
-            &json!({"id":"gpe00001","kind":"parent","entry":"gc100001","parent":"gg100001",
-                    "recorded_at":(now - 25 * DAY).to_string()})
-            .to_string(),
-        );
-        let v = f.new_recall("globalneedle", false).unwrap();
-        let child = hit(&v, "gc100001").expect("the global child matches");
-        assert_eq!(child["scope"], "global", "{child}");
-        assert_eq!(child["parent"], "global-root", "{child}");
-    }
-
-    /// §4.2: a malformed `--tag` is refused from the arguments alone — no round trip.
-    #[test]
-    fn bad_tag_filter_is_refused_before_any_read() {
-        let f = fixture();
-        f.entry("e1000001", "k", "alpha beta", now_ns() - DAY);
-        let before = f.posts.load(Ordering::SeqCst);
-        let err = memory_store::recall_report_with(
-            f.root(),
-            &memory_store::RecallRequest {
-                query: "alpha",
-                also: &[],
-                keys: false,
-                include_hidden: false,
-                tags: &["a b=1".to_string()],
-            },
-            &f.ledger,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LedgerError::Refused {
-                    code: "memory_tag_invalid",
-                    ..
-                }
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            f.posts.load(Ordering::SeqCst),
-            before,
-            "no request was sent"
-        );
     }
 
     #[test]
@@ -2225,7 +1765,6 @@ mod search {
                     &project,
                     query,
                     include_hidden,
-                    &[],
                     now,
                 )
                 .unwrap();
@@ -2239,7 +1778,6 @@ mod search {
                     &project,
                     query,
                     include_hidden,
-                    &[],
                     now,
                 )
                 .unwrap();
@@ -2320,7 +1858,7 @@ mod search {
         );
         // The unscored selectors keep the pre-amendment order byte for byte.
         let whole =
-            memory_store::select_whole_with(&f.ledger, &f.project(), "alpha beta", false, &[], now)
+            memory_store::select_whole_with(&f.ledger, &f.project(), "alpha beta", false, now)
                 .unwrap();
         assert_eq!(whole.ids, ["aa000001", "bb000001"]);
         // The scored selectors flip it, whole and search alike (the replay's pair).
@@ -2330,7 +1868,6 @@ mod search {
             &f.project(),
             "alpha beta",
             false,
-            &[],
             now,
             &scores,
         )
@@ -2340,7 +1877,6 @@ mod search {
             &f.project(),
             "alpha beta",
             false,
-            &[],
             now,
             &scores,
         )
@@ -2695,7 +2231,6 @@ mod search {
                 queries: &queries,
                 haystack: Haystack::KeyClaim,
                 include_hidden: false,
-                tags: &[],
             },
             at,
         )
@@ -2816,15 +2351,13 @@ mod search {
         // in-memory server reports returned rows, and `BEGIN`/`COMMIT` return none.
         let (ledger, reported) = f.recording(Strip::None);
         let search =
-            memory_store::select_search_with(&ledger, &project, "deploy plan", false, &[], now)
-                .unwrap();
+            memory_store::select_search_with(&ledger, &project, "deploy plan", false, now).unwrap();
         assert_eq!(search.trips, 2);
         let n = reported.swap(0, Ordering::SeqCst);
         assert!(n > 0);
         assert_eq!(search.server_rows_read, Some(n));
         let whole =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
-                .unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
         let n = reported.swap(0, Ordering::SeqCst);
         // Three memory rows and two lifecycle rows came back.
         assert_eq!(n, 5);
@@ -2839,18 +2372,15 @@ mod search {
         // single statement's, since the sum would understate the read.
         let (ledger, _) = f.recording(Strip::All);
         let search =
-            memory_store::select_search_with(&ledger, &project, "deploy plan", false, &[], now)
-                .unwrap();
+            memory_store::select_search_with(&ledger, &project, "deploy plan", false, now).unwrap();
         assert_eq!(search.server_rows_read, None);
         assert_eq!(search.ids, whole.ids);
         let all =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
-                .unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
         assert_eq!(all.server_rows_read, None);
         let (ledger, _) = f.recording(Strip::First);
         let one =
-            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, &[], now)
-                .unwrap();
+            memory_store::select_whole_with(&ledger, &project, "deploy plan", false, now).unwrap();
         assert_eq!(one.server_rows_read, None);
         assert_eq!(one.ids, whole.ids);
     }
@@ -2878,8 +2408,7 @@ mod search {
             rows,
             trips,
             ..
-        } = memory_store::select_search_with(&f.ledger, &project, "deploy", false, &[], now)
-            .unwrap();
+        } = memory_store::select_search_with(&f.ledger, &project, "deploy", false, now).unwrap();
         assert_eq!((ids.len(), partial, trips), (3, false, 1));
         assert!(rows <= 3, "{rows}");
         let memory_store::Selection {
@@ -2888,15 +2417,8 @@ mod search {
             rows,
             trips,
             ..
-        } = memory_store::select_search_with(
-            &f.ledger,
-            &project,
-            "alpha beta gamma",
-            false,
-            &[],
-            now,
-        )
-        .unwrap();
+        } = memory_store::select_search_with(&f.ledger, &project, "alpha beta gamma", false, now)
+            .unwrap();
         assert!(partial);
         assert_eq!(trips, 1);
         // Rows holding two or more of the three terms: n0000003..5 and n0000006.
@@ -2904,16 +2426,9 @@ mod search {
         assert_eq!(ids.len(), 4);
         assert_eq!(
             (ids, partial),
-            memory_store::select_whole_with(
-                &f.ledger,
-                &project,
-                "alpha beta gamma",
-                false,
-                &[],
-                now
-            )
-            .map(|s| (s.ids, s.partial))
-            .unwrap()
+            memory_store::select_whole_with(&f.ledger, &project, "alpha beta gamma", false, now)
+                .map(|s| (s.ids, s.partial))
+                .unwrap()
         );
     }
 
@@ -3014,9 +2529,8 @@ mod search {
                 assert_eq!(keys.expect_err(name), old, "{name} {query:?} --keys");
                 let now = now_ns();
                 let replay =
-                    memory_store::select_search_with(&f.ledger, &project, query, false, &[], now);
-                let base =
-                    memory_store::select_whole_with(&f.ledger, &project, query, false, &[], now);
+                    memory_store::select_search_with(&f.ledger, &project, query, false, now);
+                let base = memory_store::select_whole_with(&f.ledger, &project, query, false, now);
                 assert_eq!(replay.expect_err(name), base.expect_err(name), "{name}");
             }
         }
@@ -3108,10 +2622,9 @@ mod search {
         let project = f.project();
         let now = now_ns();
         let replay =
-            memory_store::select_search_with(&f.ledger, &project, "deploy", false, &[], now)
-                .unwrap();
-        let base = memory_store::select_whole_with(&f.ledger, &project, "deploy", false, &[], now)
-            .unwrap();
+            memory_store::select_search_with(&f.ledger, &project, "deploy", false, now).unwrap();
+        let base =
+            memory_store::select_whole_with(&f.ledger, &project, "deploy", false, now).unwrap();
         assert_eq!((&replay.ids, replay.partial), (&base.ids, base.partial));
         assert_eq!(replay.trips, 2);
         assert_eq!(
@@ -3127,7 +2640,6 @@ mod search {
                 queries: &strings(&["deploy"]),
                 haystack: Haystack::KeyClaim,
                 include_hidden: false,
-                tags: &[],
             },
             now,
         )
@@ -3150,7 +2662,6 @@ mod search {
                 queries,
                 haystack: Haystack::KeyClaim,
                 include_hidden,
-                tags: &[],
             },
             now_ns(),
         )
@@ -3238,7 +2749,6 @@ mod search {
                         &project,
                         query,
                         include_hidden,
-                        &[],
                         now,
                     );
                     let base = memory_store::select_whole_with(
@@ -3246,7 +2756,6 @@ mod search {
                         &project,
                         query,
                         include_hidden,
-                        &[],
                         now,
                     );
                     assert_eq!(replay.expect_err(name), base.expect_err(name), "{name}");
@@ -3500,7 +3009,6 @@ mod search {
             also,
             keys,
             include_hidden,
-            tags: &[],
         }
     }
 
@@ -3884,7 +3392,6 @@ mod search {
                     also,
                     keys: false,
                     include_hidden: false,
-                    tags: &[],
                 },
                 &f.ledger,
             )
@@ -3943,7 +3450,6 @@ mod search {
                     also: &[],
                     keys: false,
                     include_hidden,
-                    tags: &[],
                 },
                 &f.ledger,
             )
@@ -4230,7 +3736,7 @@ mod search {
     }
 
     /// The trip's statements: count 1, conflicts 2, screen 3, lifecycle 4, excluded 5 (unless
-    /// `--all`), then per query stage 1 and stage 2, then the tree statement (2b §4.3; a
+    /// `--all`), then per query stage 1 and stage 2 (a
     /// snapshot's `BEGIN` is step 0).
     #[test]
     fn a_refused_statement_is_named_with_the_server_message() {
@@ -4242,9 +3748,6 @@ mod search {
             (5, false, "deploy", "excluded", None),
             (6, false, "deploy", "stage1", Some(0)),
             (7, false, "deploy plan", "stage2", Some(0)),
-            // 2b §4.3: the tree statement rides after every stage, labelled `tree`.
-            (7, false, "deploy", "tree", None),
-            (8, false, "deploy plan", "tree", None),
             (5, true, "deploy", "stage1", Some(0)),
             (3, false, "deploy", "screen", None),
         ] {
@@ -4416,11 +3919,10 @@ mod search {
         // The eval's replay selects through the same read recall ships.
         let now = now_ns();
         let replay =
-            memory_store::select_search_with(&ledger, &f.project(), &long, false, &[], now)
-                .unwrap();
+            memory_store::select_search_with(&ledger, &f.project(), &long, false, now).unwrap();
         let replayed: Vec<String> = sql.lock().unwrap().drain(..).collect();
         let base =
-            memory_store::select_whole_with(&ledger, &f.project(), &long, false, &[], now).unwrap();
+            memory_store::select_whole_with(&ledger, &f.project(), &long, false, now).unwrap();
         sql.lock().unwrap().clear();
         assert_eq!(replay, base);
         // The selector reads no scores itself (2c §4.2 as amended): its posts are the whole
@@ -4457,7 +3959,6 @@ mod search {
                     also,
                     keys,
                     include_hidden: false,
-                    tags: &[],
                 },
                 &f.ledger,
             )

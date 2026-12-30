@@ -1227,8 +1227,7 @@ pub fn close_with(
 
 /// After a `done` close has landed, write the result memory (#29): the close stands
 /// whatever happens here; a failure is the named partial commit
-/// `memory_record_failed` beside a ready-to-run completion command, exactly as
-/// `record --tag`'s `memory_tag_not_recorded`. `OutcomeUnknown` is never swallowed:
+/// `memory_record_failed` beside a ready-to-run completion command. `OutcomeUnknown` is never swallowed:
 /// it propagates, so the caller learns the memory write itself is unsettled.
 fn close_memory_after(
     root: &Path,

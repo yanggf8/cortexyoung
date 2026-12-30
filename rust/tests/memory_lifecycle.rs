@@ -2,9 +2,8 @@
 //! only; no test touches the network or a shared database.
 
 use cort::lifecycle_store::{
-    act_with, act_with_scope, promote_parent_with, render_lean, render_review_lean, review_with,
-    review_with_scope, set_parent_with, set_parent_with_scope, switch_with, switch_with_scope,
-    tag_with, tag_with_scope, use_with, Release, ReviewScope, Scope, Verb,
+    act_with, act_with_scope, render_lean, render_review_lean, review_with, review_with_scope,
+    switch_with, switch_with_scope, use_with, Release, ReviewScope, Scope, Verb,
 };
 use cort::memory_store::{self, Ledger, LedgerError};
 use cort::remote::{SqliteTransport, Transport};
@@ -336,60 +335,6 @@ impl Fixture {
             scope,
         )
     }
-
-    /// 2b t2: `parent` (`parent: None` clears, as `--none` does).
-    fn parent(&self, id: &str, parent: Option<&str>) -> Result<Value, LedgerError> {
-        set_parent_with(self.root(), &self.ledger, id, parent, None)
-    }
-
-    fn parent_scope(
-        &self,
-        id: &str,
-        parent: Option<&str>,
-        scope: Scope,
-    ) -> Result<Value, LedgerError> {
-        set_parent_with_scope(self.root(), &self.ledger, id, parent, None, scope)
-    }
-
-    /// 2b t2: `tag` with raw set/remove arguments, as the CLI collects them.
-    fn tag(&self, id: &str, sets: &[&str], removes: &[&str]) -> Result<Value, LedgerError> {
-        let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
-        let removes: Vec<String> = removes.iter().map(|s| s.to_string()).collect();
-        tag_with(self.root(), &self.ledger, id, &sets, &removes, None)
-    }
-
-    fn tag_scope(
-        &self,
-        id: &str,
-        sets: &[&str],
-        removes: &[&str],
-        scope: Scope,
-    ) -> Result<Value, LedgerError> {
-        let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
-        let removes: Vec<String> = removes.iter().map(|s| s.to_string()).collect();
-        tag_with_scope(self.root(), &self.ledger, id, &sets, &removes, None, scope)
-    }
-
-    /// 2b t2: `promote --parent`.
-    fn promote_parent(&self, id: &str, parent: &str) -> Result<Value, LedgerError> {
-        promote_parent_with(
-            self.root(),
-            &self.ledger,
-            id,
-            parent,
-            None,
-            Scope::default(),
-        )
-    }
-
-    fn promote_parent_scope(
-        &self,
-        id: &str,
-        parent: &str,
-        scope: Scope,
-    ) -> Result<Value, LedgerError> {
-        promote_parent_with(self.root(), &self.ledger, id, parent, None, scope)
-    }
 }
 
 fn stored(id_clip: &str) -> Scope {
@@ -608,11 +553,7 @@ fn refusals_write_nothing() {
     let (code, detail) = refusal(f.plain(Verb::Restore, "bbbbbbb1"));
     assert_eq!(code, "memory_lifecycle_not_allowed");
     assert_eq!(detail["state"], "long_term");
-    // 2b §2.1: the visible-state allowed lists now name parent/tag too.
-    assert_eq!(
-        detail["allowed"],
-        json!(["archive", "wrong", "parent", "tag"])
-    );
+    assert_eq!(detail["allowed"], json!(["archive", "wrong"]));
     let (code, detail) = refusal(f.plain(Verb::Archive, "dddddd01"));
     assert_eq!(code, "memory_entry_superseded");
     assert_eq!(detail["successor"], "dddddd02");
@@ -1164,102 +1105,6 @@ fn review_all_adds_hidden_superseded_orphans() {
         lean.contains("orphan\torph0001\tarchive\tnosuchentry"),
         "{lean}"
     );
-}
-
-/// 2b §5.3/a19: a due item names its effective parent's key; `--all`'s `parentless` lists
-/// exactly the visible active entries with a declared parent and no visible ancestor — a
-/// hidden parentless entry stays only under `hidden`, and nothing parentless is an orphan.
-#[test]
-fn review_due_item_parent_and_parentless_section() {
-    let f = Fixture::enabled();
-    // A long-term parent and a due child under it; a hidden middle parent with no parent of
-    // its own; a visible child left under it; a hidden child under it too.
-    f.entry("aa000001f0", "parent-key", "parent claim", f.now - 70 * DAY);
-    f.entry(
-        "bb000001f0",
-        "due-child",
-        "due child claim",
-        f.now - 70 * DAY,
-    );
-    f.entry("cc000001f0", "mid-key", "mid claim", f.now - 70 * DAY);
-    f.entry("dd000001f0", "left-key", "left claim", f.now - 3 * DAY);
-    f.entry("ee000001f0", "hid-key", "hid claim", f.now - 3 * DAY);
-    let parent_event = |id: &str, child: &str, parent: &str, at: i128| {
-        let body = json!({"id":id,"kind":"parent","entry":child,"parent":parent,
-            "recorded_at":at.to_string()});
-        f.query(&format!(
-            "INSERT INTO project_memory_lifecycle VALUES ('{}', '{}', '{}')",
-            f.project(),
-            id,
-            body.to_string().replace('\'', "''")
-        ));
-    };
-    parent_event("pp000001f0", "bb000001f0", "aa000001f0", f.now - 20 * DAY);
-    parent_event("pp000002f0", "dd000001f0", "cc000001f0", f.now - 20 * DAY);
-    parent_event("pp000003f0", "ee000001f0", "cc000001f0", f.now - 20 * DAY);
-    f.lifecycle(
-        "ar000001f0",
-        "archive",
-        Some("cc000001f0"),
-        f.now - 10 * DAY,
-    );
-    f.lifecycle(
-        "ar000002f0",
-        "archive",
-        Some("ee000001f0"),
-        f.now - 10 * DAY,
-    );
-    f.lifecycle(
-        "or000001f0",
-        "archive",
-        Some("nosuchentry"),
-        f.now - 10 * DAY,
-    );
-
-    let plain = review(&f, false);
-    assert!(plain.get("parentless").is_none(), "{plain}");
-    let v = review(&f, true);
-    let due_child = v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["id"] == "bb000001f0")
-        .expect("the due child is due");
-    assert_eq!(due_child["parent"], "parent-key", "{due_child}");
-    let parentless = v["parentless"].as_array().unwrap();
-    assert_eq!(parentless.len(), 1, "{v}");
-    let left = &parentless[0];
-    assert_eq!(left["id"], "dd000001f0", "{left}");
-    assert_eq!(left["id_ref"], "dd000001", "{left}");
-    assert_eq!(left["key"], "left-key", "{left}");
-    assert_eq!(left["state"], "short_term", "{left}");
-    assert_eq!(left["declared_parent"], "cc000001f0", "{left}");
-    // The hidden parentless entry is under `hidden` only; no parentless entry is an orphan.
-    let hidden_ids: Vec<&str> = v["hidden"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| h["id"].as_str().unwrap())
-        .collect();
-    assert!(hidden_ids.contains(&"ee000001f0"), "{hidden_ids:?}");
-    assert!(!hidden_ids.contains(&"dd000001f0"), "{hidden_ids:?}");
-    let orphan_entries: Vec<&str> = v["orphans"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|o| o["entry"].as_str())
-        .collect();
-    assert_eq!(orphan_entries, ["nosuchentry"], "{v}");
-    // Lean parentless line: the §5.3 five-field shape.
-    let lean = render_review_lean(&v);
-    let line = lean
-        .lines()
-        .find(|l| l.starts_with("parentless\t"))
-        .expect("one parentless lean line");
-    let fields: Vec<&str> = line.split('\t').collect();
-    assert_eq!(fields.len(), 5, "{line:?}");
-    assert_eq!(fields[1], "dd000001", "{line:?}");
-    assert_eq!(fields[4], "cc000001", "{line:?}");
 }
 
 #[test]
@@ -2646,639 +2491,6 @@ fn list_epoch_override_scores_at_now_and_disabled_stays_scoreless() {
     }
 }
 
-#[test]
-fn parent_set_clear_and_unchanged() {
-    // a3: set writes one parent event; setting the standing pointer (or clearing a
-    // clear one) is `unchanged` and writes nothing, `--note` not recorded.
-    let f = Fixture::enabled();
-    f.short("aaaaaaa1f0");
-    f.long("bbbbbbb1f0");
-    let before = f.count();
-
-    let v = f.parent("aaaaaaa1", Some("bbbbbbb1")).unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    assert_eq!(v["entry"]["parent"], "bbbbbbb1f0", "{v}");
-    assert_eq!(state(&v), "short_term");
-    assert_eq!(v["event"]["kind"], "parent");
-    assert_eq!(v["event"]["parent"], "bbbbbbb1f0");
-    assert_eq!(f.count(), before + 1);
-    assert_eq!(
-        render_lean("parent", &v),
-        "parent_set aaaaaaa1f0 short_term bbbbbbb1f0\n"
-    );
-
-    let v = set_parent_with(
-        f.root(),
-        &f.ledger,
-        "aaaaaaa1f0",
-        Some("bbbbbbb1f0"),
-        Some("again".into()),
-    )
-    .unwrap();
-    assert_eq!(v["outcome"], "unchanged", "{v}");
-    assert_eq!(v["note_recorded"], false, "{v}");
-    assert_eq!(v["entry"]["parent"], "bbbbbbb1f0", "{v}");
-    assert_eq!(f.count(), before + 1, "an unchanged set writes nothing");
-
-    let v = f.parent("aaaaaaa1", None).unwrap();
-    assert_eq!(v["outcome"], "parent_cleared", "{v}");
-    assert!(v["entry"].get("parent").is_none(), "{v}");
-    assert!(v["event"].get("parent").is_none(), "{v}");
-    assert_eq!(f.count(), before + 2);
-    assert_eq!(
-        render_lean("parent", &v),
-        "parent_cleared aaaaaaa1f0 short_term -\n"
-    );
-
-    let v = f.parent("aaaaaaa1", None).unwrap();
-    assert_eq!(v["outcome"], "unchanged", "{v}");
-    assert_eq!(
-        f.count(),
-        before + 2,
-        "clearing a clear parent writes nothing"
-    );
-}
-
-#[test]
-fn parent_target_and_child_refusals_write_nothing() {
-    // a4: superseded/hidden/short-term/self targets and a superseded child are
-    // refused by name, nothing written.
-    let f = Fixture::enabled();
-    f.short("aaaaaaa1f0");
-    f.short("aaaaaaa2f0");
-    f.long("bbbbbbb1f0");
-    f.long("bbbbbbb2f0");
-    // A supersession keeps the key (the ledger refuses a chain that changes it).
-    f.entry("ccccccc1f0", "k-chain", "plain claim", f.now - 45 * DAY);
-    f.entry_with(
-        "ccccccc2f0",
-        "k-chain",
-        "plain claim",
-        f.now - 40 * DAY,
-        json!({"supersedes": "ccccccc1f0"}),
-    );
-
-    let before = f.count();
-    let (code, detail) = refusal(f.parent("aaaaaaa1", Some("aaaaaaa1f0")));
-    assert_eq!(code, "memory_parent_invalid", "{detail}");
-    assert_eq!(detail["parent"], "aaaaaaa1f0");
-
-    let (code, detail) = refusal(f.parent("aaaaaaa1", Some("aaaaaaa2")));
-    assert_eq!(code, "memory_parent_invalid", "{detail}");
-    assert_eq!(detail["parent_state"], "short_term", "{detail}");
-    assert!(
-        message(f.parent("aaaaaaa1", Some("aaaaaaa2"))).contains("short_term"),
-        "the target's state is named"
-    );
-
-    let (code, _) = refusal(f.parent("aaaaaaa1", Some("deadbeef")));
-    assert_eq!(code, "memory_id_unknown");
-
-    let (code, detail) = refusal(f.parent("aaaaaaa1", Some("ccccccc1")));
-    assert_eq!(code, "memory_entry_superseded", "{detail}");
-    assert_eq!(detail["successor"], "ccccccc2f0", "{detail}");
-
-    let (code, detail) = refusal(f.parent("ccccccc1", Some("bbbbbbb2")));
-    assert_eq!(code, "memory_entry_superseded", "{detail}");
-    assert_eq!(f.count(), before, "no refusal above wrote anything");
-
-    // A hidden (archived) target is refused naming its state.
-    f.plain(Verb::Archive, "bbbbbbb1").unwrap();
-    let before = f.count();
-    let (code, detail) = refusal(f.parent("aaaaaaa1", Some("bbbbbbb1")));
-    assert_eq!(code, "memory_parent_invalid", "{detail}");
-    assert_eq!(detail["parent_state"], "archived", "{detail}");
-    assert_eq!(f.count(), before);
-}
-
-#[test]
-fn parent_cycle_and_depth_refusals_at_write_time() {
-    // a5: a write-time cycle is `memory_parent_cycle`; the depth boundary is
-    // inclusive — 16 ancestors accepted, a 17th refused `memory_parent_invalid`.
-    let f = Fixture::enabled();
-    f.long("aaaaaaa1f0");
-    f.long("bbbbbbb1f0");
-    f.parent("aaaaaaa1", Some("bbbbbbb1")).unwrap();
-    let before = f.count();
-    let (code, detail) = refusal(f.parent("bbbbbbb1", Some("aaaaaaa1")));
-    assert_eq!(code, "memory_parent_cycle", "{detail}");
-    assert!(
-        detail["chain"].as_array().is_some_and(|c| c.len() >= 2),
-        "{detail}"
-    );
-    assert_eq!(f.count(), before, "a refused cycle writes nothing");
-    // B still declares no parent.
-    assert_eq!(f.parent("bbbbbbb1", None).unwrap()["outcome"], "unchanged");
-
-    let id = |i: usize| format!("d00000{i:02}");
-    for i in 0..=16 {
-        f.long(&id(i));
-    }
-    for i in 1..=15 {
-        f.parent(&id(i), Some(&id(i - 1))).unwrap();
-    }
-    // d15 has 15 ancestors; a child of d15 has 16: accepted.
-    f.long("e0000001");
-    let v = f.parent("e0000001", Some(&id(15))).unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    // d16 under d15 has 16 ancestors itself; a child of d16 would have 17: refused.
-    f.parent(&id(16), Some(&id(15))).unwrap();
-    f.long("e0000002");
-    let before = f.count();
-    let (code, detail) = refusal(f.parent("e0000002", Some(&id(16))));
-    assert_eq!(code, "memory_parent_invalid", "{detail}");
-    assert_eq!(
-        detail["chain"].as_array().unwrap().len(),
-        17,
-        "the named chain is the 17 ancestors: {detail}"
-    );
-    assert_eq!(f.count(), before, "a refused depth writes nothing");
-}
-
-#[test]
-fn tag_set_remove_mixed_unchanged_and_case() {
-    // a7/a9 and §3.3: delta per name, latest wins, counts name what changed; names
-    // fold case at write, values keep theirs.
-    let f = Fixture::enabled();
-    f.long("aaaaaaa1f0");
-    let before = f.count();
-
-    let v = f
-        .tag("aaaaaaa1", &["Area=Deploy", "env=prod"], &[])
-        .unwrap();
-    assert_eq!(v["outcome"], "tagged", "{v}");
-    assert_eq!(v["tags_set"], 2);
-    assert_eq!(v["tags_removed"], 0);
-    assert_eq!(
-        v["entry"]["tags"],
-        json!({"area": "Deploy", "env": "prod"}),
-        "{v}"
-    );
-    assert_eq!(v["events"].as_array().unwrap().len(), 2, "{v}");
-    assert!(
-        v["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["kind"] == "tag"),
-        "{v}"
-    );
-    assert_eq!(f.count(), before + 2);
-    assert_eq!(render_lean("tag", &v), "tagged aaaaaaa1f0 long_term 2 0\n");
-
-    // Mixed set+remove in one call; removing an absent name changes nothing for it.
-    let v = f
-        .tag("aaaaaaa1", &["area=staging"], &["env", "absentname"])
-        .unwrap();
-    assert_eq!(v["outcome"], "tagged", "{v}");
-    assert_eq!(v["tags_set"], 1);
-    assert_eq!(v["tags_removed"], 1);
-    assert_eq!(v["entry"]["tags"], json!({"area": "staging"}), "{v}");
-    assert_eq!(f.count(), before + 4);
-
-    // Re-setting the standing pair and removing an absent name: unchanged, 0/0.
-    let v = f.tag("aaaaaaa1", &["AREA=staging"], &["nope"]).unwrap();
-    assert_eq!(v["outcome"], "unchanged", "{v}");
-    assert_eq!(v["tags_set"], 0);
-    assert_eq!(v["tags_removed"], 0);
-    assert_eq!(v["events"].as_array().unwrap().len(), 0, "{v}");
-    assert_eq!(
-        f.count(),
-        before + 4,
-        "an unchanged tag call writes nothing"
-    );
-    assert_eq!(
-        render_lean("tag", &v),
-        "unchanged aaaaaaa1f0 long_term 0 0\n"
-    );
-
-    // Value case is significant: Staging is a change from staging.
-    let v = f.tag("aaaaaaa1", &["area=Staging"], &[]).unwrap();
-    assert_eq!(v["tags_set"], 1, "{v}");
-    assert_eq!(v["entry"]["tags"], json!({"area": "Staging"}), "{v}");
-
-    // Remove-only reports `untagged`; trimming applies to name and value alike.
-    let v = f.tag("aaaaaaa1", &[" Env = prod "], &["area"]).unwrap();
-    assert_eq!(v["outcome"], "tagged", "{v}");
-    assert_eq!(v["entry"]["tags"], json!({"env": "prod"}), "{v}");
-    let v = f.tag("aaaaaaa1", &[], &["env"]).unwrap();
-    assert_eq!(v["outcome"], "untagged", "{v}");
-    assert_eq!(v["tags_set"], 0);
-    assert_eq!(v["tags_removed"], 1);
-    assert!(v["entry"].get("tags").is_none(), "{v}");
-
-    // A call with neither a set nor a removal is refused and writes nothing.
-    let before = f.count();
-    let (code, _) = refusal(f.tag("aaaaaaa1", &[], &[]));
-    assert_eq!(code, "memory_tag_invalid");
-    assert_eq!(f.count(), before);
-}
-
-#[test]
-fn tag_validation_refusals_write_nothing() {
-    // a8: every validation lands before any write — including after a valid first
-    // name in the same call (the transactional gate for multi-name writes).
-    let f = Fixture::enabled();
-    f.long("aaaaaaa1f0");
-    let before = f.count();
-    let cases: Vec<(Vec<String>, Vec<String>, &str)> = vec![
-        (vec!["=x".into()], vec![], "memory_tag_invalid"),
-        (vec!["x=".into()], vec![], "memory_tag_invalid"),
-        (vec!["a b=1".into()], vec![], "memory_tag_invalid"),
-        (vec!["a\u{1}=1".into()], vec![], "memory_tag_invalid"),
-        (vec!["a=1\u{7}".into()], vec![], "memory_tag_invalid"),
-        (vec!["abc".into()], vec![], "memory_tag_invalid"),
-        (
-            vec!["good=1".into(), "bad name=2".into()],
-            vec![],
-            "memory_tag_invalid",
-        ),
-        (
-            vec!["a=1".into(), "a=2".into()],
-            vec![],
-            "memory_tag_invalid",
-        ),
-        (vec!["a=1".into()], vec!["A".into()], "memory_tag_invalid"),
-        (vec!["machine=x".into()], vec![], "memory_tag_reserved"),
-        (vec!["source=x".into()], vec![], "memory_tag_reserved"),
-        (vec!["harness=x".into()], vec![], "memory_tag_reserved"),
-        (vec![], vec!["machine".into()], "memory_tag_reserved"),
-        (vec![], vec!["a=b".into()], "memory_tag_invalid"),
-        (vec![], vec!["a b".into()], "memory_tag_invalid"),
-        (vec![], vec!["".into()], "memory_tag_invalid"),
-    ];
-    for (sets, removes, code) in &cases {
-        let sets: Vec<&str> = sets.iter().map(String::as_str).collect();
-        let removes: Vec<&str> = removes.iter().map(String::as_str).collect();
-        let (got, detail) = refusal(f.tag("aaaaaaa1", &sets, &removes));
-        assert_eq!(got, *code, "{sets:?} {removes:?}: {detail}");
-        assert_eq!(f.count(), before, "{sets:?} {removes:?} wrote something");
-    }
-
-    // Caps refuse with the bound named (32/64 are unmeasured placeholders, D6).
-    let (code, detail) = refusal(f.tag("aaaaaaa1", &[&format!("{}=1", "n".repeat(33))], &[]));
-    assert_eq!(code, "memory_tag_invalid");
-    assert_eq!(detail["bytes"], 33);
-    assert_eq!(detail["limit"], 32);
-    assert_eq!(detail["field"], "name");
-    let (code, detail) = refusal(f.tag("aaaaaaa1", &[&format!("a={}", "v".repeat(65))], &[]));
-    assert_eq!(code, "memory_tag_invalid");
-    assert_eq!(detail["bytes"], 65);
-    assert_eq!(detail["limit"], 64);
-    assert_eq!(detail["field"], "value");
-    let m = message(f.tag("aaaaaaa1", &["a=1", "a=2"], &[]));
-    assert!(m.starts_with("memory_tag_invalid"), "{m}");
-    assert!(m.contains("tag `a` named twice"), "{m}");
-    assert_eq!(f.count(), before);
-
-    // The boundaries themselves are accepted.
-    let v = f
-        .tag(
-            "aaaaaaa1f0",
-            &[&format!("{}={}", "n".repeat(32), "v".repeat(64))],
-            &[],
-        )
-        .unwrap();
-    assert_eq!(v["tags_set"], 1, "{v}");
-    assert_eq!(f.count(), before + 1);
-}
-
-#[test]
-fn parent_and_tag_refuse_hidden_and_wrong_entries() {
-    // §3.2: the child must be active and visible; hidden and wrong entries are
-    // refused `memory_lifecycle_not_allowed` with the allowed list, as 1a refuses.
-    let f = Fixture::enabled();
-    f.long("aaaaaaa1f0");
-    f.long("bbbbbbb1f0");
-    f.plain(Verb::Archive, "aaaaaaa1").unwrap();
-    for result in [
-        f.parent("aaaaaaa1", Some("bbbbbbb1")),
-        f.parent("aaaaaaa1", None),
-        f.tag("aaaaaaa1", &["x=1"], &[]),
-    ] {
-        let (code, detail) = refusal(result);
-        assert_eq!(code, "memory_lifecycle_not_allowed", "{detail}");
-        assert_eq!(detail["state"], "archived", "{detail}");
-    }
-
-    f.plain(Verb::Restore, "aaaaaaa1").unwrap();
-    assert_eq!(
-        f.tag("aaaaaaa1", &["x=1"], &[]).unwrap()["outcome"],
-        "tagged"
-    );
-
-    f.act(Verb::Wrong, "aaaaaaa1", quoted("no longer true"), None)
-        .unwrap();
-    let before = f.count();
-    for result in [
-        f.parent("aaaaaaa1", Some("bbbbbbb1")),
-        f.tag("aaaaaaa1", &["y=2"], &[]),
-    ] {
-        let (code, detail) = refusal(result);
-        assert_eq!(code, "memory_lifecycle_not_allowed", "{detail}");
-        assert_eq!(detail["state"], "wrong", "{detail}");
-    }
-    assert_eq!(f.count(), before);
-}
-
-#[test]
-fn promote_parent_happy_and_refused_parent_writes_neither() {
-    // a2, happy and gated halves: every check before the first write, so a refused
-    // parent lands neither event; a good one lands promote then parent.
-    let f = Fixture::enabled();
-    f.short("aaaaaaa1f0");
-    f.short("aaaaaaa2f0");
-    f.long("bbbbbbb1f0");
-    let before = f.count();
-
-    let (code, detail) = refusal(f.promote_parent("aaaaaaa1", "aaaaaaa2"));
-    assert_eq!(code, "memory_parent_invalid", "{detail}");
-    assert_eq!(detail["parent_state"], "short_term", "{detail}");
-    let (code, _) = refusal(f.promote_parent("aaaaaaa1", "aaaaaaa1f0"));
-    assert_eq!(code, "memory_parent_invalid");
-    let (code, _) = refusal(f.promote_parent("aaaaaaa1", "deadbeef"));
-    assert_eq!(code, "memory_id_unknown");
-    assert_eq!(f.count(), before, "a refused parent wrote neither event");
-
-    let v = f.promote_parent("aaaaaaa1", "bbbbbbb1").unwrap();
-    assert_eq!(v["outcome"], "promoted", "{v}");
-    assert_eq!(state(&v), "long_term");
-    assert_eq!(v["entry"]["parent"], "bbbbbbb1f0", "{v}");
-    assert_eq!(v["event"]["kind"], "promote", "{v}");
-    let kinds: Vec<&str> = v["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["kind"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["promote", "parent"], "{v}");
-    assert_eq!(f.count(), before + 2);
-    assert_eq!(
-        render_lean("promote", &v),
-        "promoted aaaaaaa1f0 long_term\n"
-    );
-
-    // An already long-term entry is not promotable: neither event is written.
-    let (code, _) = refusal(f.promote_parent("aaaaaaa1", "bbbbbbb1"));
-    assert_eq!(code, "memory_lifecycle_not_allowed");
-    assert_eq!(f.count(), before + 2);
-
-    // Promote without --parent keeps the 1a shape byte for byte (no `events`).
-    let v = f.plain(Verb::Promote, "aaaaaaa2").unwrap();
-    assert_eq!(v["outcome"], "promoted", "{v}");
-    assert!(v.get("events").is_none(), "{v}");
-    assert_eq!(v["event"]["kind"], "promote", "{v}");
-}
-
-#[test]
-fn promote_parent_second_write_failure_is_named_partial_commit() {
-    // a2, partial half (B1): post 1 is the read, post 2 the promote insert, post 3
-    // the parent insert. Losing post 3 leaves the entry promoted-but-parentless —
-    // a named refusal, never a silent rollback — and the completing command lands.
-    let f = Fixture::enabled();
-    f.short("aaaaaaa1f0");
-    f.long("bbbbbbb1f0");
-    let before = f.count();
-    f.arm(3, Action::TimeoutOnly);
-    match f.promote_parent("aaaaaaa1", "bbbbbbb1") {
-        Err(LedgerError::Refused {
-            code,
-            message,
-            detail,
-        }) => {
-            assert_eq!(code, "memory_parent_not_recorded");
-            assert_eq!(detail["id"], "aaaaaaa1f0", "{detail}");
-            assert_eq!(detail["promoted"], true, "{detail}");
-            assert_eq!(detail["parent_written"], false, "{detail}");
-            assert!(
-                message.contains("cort memory parent aaaaaaa1f0 bbbbbbb1f0"),
-                "{message}"
-            );
-            // Caller-project promotions keep the bare completing command, unchanged.
-            assert!(
-                !message.contains("--scope") && !message.contains("--project"),
-                "{message}"
-            );
-        }
-        other => panic!("expected the named partial commit, got {other:?}"),
-    }
-    assert_eq!(
-        f.count(),
-        before + 1,
-        "the promote landed, the parent did not"
-    );
-    assert_eq!(
-        f.bodies().iter().filter(|b| b["kind"] == "parent").count(),
-        0,
-        "no parent event leaked"
-    );
-
-    // The completing command named in the refusal now lands idempotently; the
-    // entry stands long-term throughout.
-    let v = f.parent("aaaaaaa1", Some("bbbbbbb1")).unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    assert_eq!(state(&v), "long_term");
-    assert_eq!(v["entry"]["parent"], "bbbbbbb1f0", "{v}");
-
-    // A lost parent response that the read-back finds is a success, not a partial:
-    // the checked-write rule settles it.
-    f.short("aaaaaaa2f0");
-    f.long("bbbbbbb2f0");
-    let before = f.count();
-    f.arm(3, Action::ForwardThenTimeout);
-    let v = f.promote_parent("aaaaaaa2", "bbbbbbb2").unwrap();
-    assert_eq!(v["events"].as_array().unwrap().len(), 2, "{v}");
-    assert_eq!(f.count(), before + 2);
-}
-
-#[test]
-fn promote_parent_partial_completing_command_binds_global_scope() {
-    // The bug t7 found: under `--scope global` the named completing command must
-    // re-bind the global namespace — bare, it would bind the caller's project and
-    // fail (or parent an entry in the wrong ledger). Post 3 is the parent insert,
-    // lost exactly as in the caller-project partial test above.
-    let f = Fixture::new();
-    let g = memory_store::global_project().to_string();
-    f.lifecycle_under(&g, "gon000021", "on", None, f.now - 30 * DAY);
-    f.entry_under(&g, "610b0020f0", "k-global-child", "plain", f.now - DAY);
-    f.entry_under(
-        &g,
-        "610b0021f0",
-        "k-global-parent",
-        "plain",
-        f.now - 45 * DAY,
-    );
-    let before = f.count();
-    f.arm(3, Action::TimeoutOnly);
-    match f.promote_parent_scope("610b0020", "610b0021", global()) {
-        Err(LedgerError::Refused {
-            code,
-            message,
-            detail,
-        }) => {
-            assert_eq!(code, "memory_parent_not_recorded");
-            assert_eq!(detail["id"], "610b0020f0", "{detail}");
-            assert_eq!(detail["promoted"], true, "{detail}");
-            assert_eq!(detail["parent_written"], false, "{detail}");
-            assert!(
-                message.contains("cort memory parent 610b0020f0 610b0021f0 --scope global"),
-                "{message}"
-            );
-        }
-        other => panic!("expected the named partial commit, got {other:?}"),
-    }
-    assert_eq!(
-        f.count(),
-        before + 1,
-        "the promote landed, the parent did not"
-    );
-
-    // The completing command as printed lands, bound to the global namespace.
-    let v = f
-        .parent_scope("610b0020", Some("610b0021"), global())
-        .unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    assert_eq!(v["entry"]["parent"], "610b0021f0", "{v}");
-    let rows = f.query(&format!(
-        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{g}' AND body LIKE '%\"kind\":\"parent\"%'"
-    ));
-    assert_eq!(count_of(&rows), 1, "{rows}");
-}
-
-#[test]
-fn promote_parent_partial_completing_command_binds_explicit_project() {
-    // Under `--project <stored-id>` the completing command carries that digest
-    // verbatim (never re-digested), so it binds the foreign namespace the promote
-    // landed in rather than the caller's project.
-    let f = Fixture::new();
-    let foreign = "b".repeat(64);
-    f.lifecycle_under(&foreign, "bon000021", "on", None, f.now - 30 * DAY);
-    f.entry_under(
-        &foreign,
-        "620b0001f0",
-        "k-foreign-child",
-        "plain",
-        f.now - DAY,
-    );
-    f.entry_under(
-        &foreign,
-        "620b0002f0",
-        "k-foreign-parent",
-        "plain",
-        f.now - 45 * DAY,
-    );
-    let before = f.count();
-    f.arm(3, Action::TimeoutOnly);
-    match f.promote_parent_scope("620b0001", "620b0002", stored(&foreign)) {
-        Err(LedgerError::Refused {
-            code,
-            message,
-            detail,
-        }) => {
-            assert_eq!(code, "memory_parent_not_recorded");
-            assert_eq!(detail["id"], "620b0001f0", "{detail}");
-            assert_eq!(detail["promoted"], true, "{detail}");
-            assert_eq!(detail["parent_written"], false, "{detail}");
-            assert!(
-                message.contains(&format!(
-                    "cort memory parent 620b0001f0 620b0002f0 --project {foreign}"
-                )),
-                "{message}"
-            );
-        }
-        other => panic!("expected the named partial commit, got {other:?}"),
-    }
-    assert_eq!(
-        f.count(),
-        before + 1,
-        "the promote landed, the parent did not"
-    );
-
-    // The completing command as printed lands under the foreign project id.
-    let v = f
-        .parent_scope("620b0001", Some("620b0002"), stored(&foreign))
-        .unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    assert_eq!(v["entry"]["parent"], "620b0002f0", "{v}");
-    let rows = f.query(&format!(
-        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{foreign}' AND body LIKE '%\"kind\":\"parent\"%'"
-    ));
-    assert_eq!(count_of(&rows), 1, "{rows}");
-    let rows = f.query(&format!(
-        "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{}' AND body LIKE '%\"kind\":\"parent\"%'",
-        f.project()
-    ));
-    assert_eq!(
-        count_of(&rows),
-        0,
-        "the parent leaked to the caller: {rows}"
-    );
-}
-
-#[test]
-fn parent_tag_and_promote_parent_refuse_lifecycle_off() {
-    // a21 (t2 half): all three write paths refuse `memory_lifecycle_off` and
-    // write nothing on a project whose lifecycle is off.
-    let f = Fixture::new();
-    f.short("aaaaaaa1f0");
-    f.long("bbbbbbb1f0");
-    for result in [
-        f.parent("aaaaaaa1", Some("bbbbbbb1")),
-        f.tag("aaaaaaa1", &["x=1"], &[]),
-        f.promote_parent("aaaaaaa1", "bbbbbbb1"),
-    ] {
-        let m = message(result);
-        assert!(m.starts_with("memory_lifecycle_off"), "{m}");
-        assert!(m.contains("cort memory lifecycle on"), "{m}");
-    }
-    assert_eq!(f.count(), 0);
-}
-
-#[test]
-fn parent_and_tag_bind_global_scope_from_a_foreign_root() {
-    // --scope global binds the global namespace (the one resolve_scope), so a
-    // global child takes a global parent and global tags from any root; the
-    // events land under the global project, never the caller's.
-    let f = Fixture::new();
-    let g = memory_store::global_project().to_string();
-    f.lifecycle_under(&g, "gon000009", "on", None, f.now - 30 * DAY);
-    f.entry_under(&g, "610b0009f0", "k-global-child", "plain", f.now - DAY);
-    f.entry_under(
-        &g,
-        "610b0010f0",
-        "k-global-parent",
-        "plain",
-        f.now - 45 * DAY,
-    );
-
-    let v = f
-        .parent_scope("610b0009", Some("610b0010"), global())
-        .unwrap();
-    assert_eq!(v["outcome"], "parent_set", "{v}");
-    assert_eq!(v["entry"]["parent"], "610b0010f0", "{v}");
-    let v = f
-        .tag_scope("610b0009", &["area=global"], &[], global())
-        .unwrap();
-    assert_eq!(v["outcome"], "tagged", "{v}");
-    assert_eq!(v["entry"]["tags"], json!({"area": "global"}), "{v}");
-
-    for kind in ["parent", "tag"] {
-        let rows = f.query(&format!(
-            "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{g}' AND body LIKE '%\"kind\":\"{kind}\"%'"
-        ));
-        assert_eq!(count_of(&rows), 1, "{kind}: {rows}");
-        let rows = f.query(&format!(
-            "SELECT count(*) FROM project_memory_lifecycle WHERE project = '{}' AND body LIKE '%\"kind\":\"{kind}\"%'",
-            f.project()
-        ));
-        assert_eq!(count_of(&rows), 0, "{kind} leaked to the caller: {rows}");
-    }
-
-    // Unbound, the same ids are not in this (off) project's component at all.
-    let (code, _) = refusal(f.parent("610b0009", Some("610b0010")));
-    assert_eq!(code, "memory_lifecycle_off");
-}
-
 /// Another machine's plain connection to the same database: no faults, no bookkeeping.
 struct Plain(Arc<SqliteTransport>);
 
@@ -3388,13 +2600,6 @@ fn fold_state(f: &Fixture, project: &str, id: &str) -> Option<String> {
     view.entries.get(id).map(|s| s.state.as_str().to_string())
 }
 
-/// The entry's folded declared parent under `project`'s component, at the fixture's `now`.
-fn fold_parent(f: &Fixture, project: &str, id: &str) -> Option<String> {
-    let (data, rows) = f.ledger.read_with_lifecycle(project).unwrap();
-    let view = cort::memory_lifecycle::fold(&data, rows.events, rows.unreadable, f.now, None);
-    view.entries.get(id).and_then(|s| s.parent.clone())
-}
-
 /// #34: another machine removed the project alias between mark-wrong's fold read and its
 /// INSERT. The unconditional INSERT landed anyway: the command answered `marked_wrong`, the
 /// entry stayed visible in the old component, and the event folded there as an orphan naming
@@ -3434,21 +2639,31 @@ fn mark_wrong_after_a_racing_alias_remove_refuses_reference_moved() {
 /// #34: a parent event written under the current project whose named parent lives on the far
 /// side -- the child stays in reach, the parent does not, and the guard must still refuse.
 #[test]
-fn parent_event_with_parent_on_the_far_side_refuses_reference_moved() {
+fn superseded_by_on_the_far_side_refuses_reference_moved() {
     let f = Fixture::enabled();
     let old = "4".repeat(64);
     f.entry("c3400002f0", "k-child", "plain claim", f.now - DAY);
     f.entry_under(
         &old,
         "b3400003f0",
-        "k-parent",
+        "k-cover",
         "plain claim",
         f.now - 45 * DAY,
     );
     link_old(&f, &old);
     let before = f.count();
     let (racing, inserts) = racing_inserts(&f.inner, remove_alias(&f.inner, f.root(), old.clone()));
-    match set_parent_with(f.root(), &racing, "c3400002", Some("b3400003"), None) {
+    match act_with(
+        f.root(),
+        &racing,
+        Verb::Archive,
+        "c3400002",
+        Release {
+            superseded_by: Some("b3400003".into()),
+            quote: None,
+        },
+        None,
+    ) {
         Err(LedgerError::Refused { code, message, .. }) => {
             assert_eq!(code, "reference_moved", "{message}");
             assert!(message.contains("run it again"), "{message}");
@@ -3458,7 +2673,10 @@ fn parent_event_with_parent_on_the_far_side_refuses_reference_moved() {
     assert_eq!(f.count(), before, "nothing was written");
     assert_eq!(*inserts.lock().unwrap(), 1);
     link_old(&f, &old);
-    assert_eq!(fold_parent(&f, &f.project(), "c3400002f0"), None);
+    assert_eq!(
+        fold_state(&f, &f.project(), "c3400002f0").as_deref(),
+        Some("short_term")
+    );
 }
 
 /// #34's honest case: an event for an entry stored under the old project id, written while
@@ -3495,4 +2713,88 @@ fn mark_wrong_across_an_intact_alias_still_lands() {
     ));
     assert_eq!(count_of(&rows), 1, "{rows}");
     assert_eq!(fold_state(&f, &old, "e3400004f0").as_deref(), Some("wrong"));
+}
+
+/// #50 item 5: `parent` and `tag` rows already stand in the shared table and an older cort may
+/// still write them. A ledger holding them answers recall, list and review exactly as the same
+/// ledger without them, and the rows themselves stay.
+#[test]
+fn stored_parent_and_tag_rows_change_no_recall_list_or_review_answer() {
+    let f = Fixture::enabled();
+    f.short("aaaaaaa1f0");
+    f.due("ddddddd1f0");
+    f.long("bbbbbbb1f0");
+    f.long("ccccccc1f0");
+    f.long("0ld00001f0");
+    f.entry_with(
+        "0ew00001f0",
+        "k-0ld00001f0",
+        "plain claim again",
+        f.now - 40 * DAY,
+        json!({"supersedes":"0ld00001f0"}),
+    );
+    f.lifecycle("ar000001", "archive", Some("ccccccc1f0"), f.now - 10 * DAY);
+
+    let answers = |f: &Fixture| {
+        let recall = |query: &str, also: &[String], keys: bool, include_hidden: bool| {
+            memory_store::recall_report_with(
+                f.root(),
+                &memory_store::RecallRequest {
+                    query,
+                    also,
+                    keys,
+                    include_hidden,
+                },
+                &f.ledger,
+            )
+            .unwrap()
+        };
+        let also = ["again".to_string()];
+        let list = memory_store::list_report_with(f.root(), &f.ledger, None, f.now).unwrap();
+        vec![
+            recall("plain claim", &[], false, false),
+            recall("plain claim", &[], false, true),
+            recall("plain", &also, false, false),
+            recall("k", &[], true, false),
+            list.to_json(),
+            json!(list.lean()),
+            review(f, false),
+            review(f, true),
+            json!(render_review_lean(&review(f, true))),
+        ]
+    };
+    // The first recall of the day writes the `hit` rows; warm it so both captures read them.
+    answers(&f);
+    let before = answers(&f);
+    let count = f.count();
+
+    let rows = [
+        json!({"id":"pa000001","kind":"parent","entry":"aaaaaaa1f0","parent":"bbbbbbb1f0"}),
+        json!({"id":"pa000002","kind":"parent","entry":"ddddddd1f0","parent":"ccccccc1f0"}),
+        json!({"id":"pa000003","kind":"parent","entry":"bbbbbbb1f0","parent":"missing0f0"}),
+        json!({"id":"pa000004","kind":"parent","entry":"0ld00001f0","parent":"bbbbbbb1f0"}),
+        json!({"id":"pa000005","kind":"parent","entry":"nosuchid00","parent":"bbbbbbb1f0"}),
+        json!({"id":"pa000006","kind":"parent","entry":"aaaaaaa1f0"}),
+        json!({"id":"pa000007","kind":"parent","entry":"aaaaaaa1f0","parent":""}),
+        json!({"id":"ta000001","kind":"tag","entry":"aaaaaaa1f0","tag":"area","value":"deploy"}),
+        json!({"id":"ta000002","kind":"tag","entry":"ccccccc1f0","tag":"area","value":"x"}),
+        json!({"id":"ta000003","kind":"tag","entry":"nosuchid00","tag":"area","value":"x"}),
+        json!({"id":"ta000004","kind":"tag","entry":"bbbbbbb1f0","tag":5}),
+        json!({"id":"ta000005","kind":"tag"}),
+    ];
+    for mut row in rows.clone() {
+        row["recorded_at"] = json!((f.now - DAY).to_string());
+        let id = row["id"].as_str().unwrap().to_string();
+        f.query(&format!(
+            "INSERT INTO project_memory_lifecycle VALUES ('{}', '{id}', '{row}')",
+            f.project()
+        ));
+    }
+
+    let after = answers(&f);
+    assert_eq!(before.len(), after.len());
+    for (n, (before, after)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(before, after, "answer {n}");
+    }
+    assert_eq!(f.count(), count + rows.len(), "no row is deleted");
 }

@@ -1322,10 +1322,6 @@ fn render_orders_and_caps_entries() {
             lifecycle: None,
             scope: None,
             origin_project: None,
-            tags: None,
-            parent: None,
-            children: None,
-            path: None,
             waiting_until: None,
             stale: false,
         })
@@ -1383,10 +1379,6 @@ fn render_orders_and_caps_entries() {
             lifecycle: None,
             scope: None,
             origin_project: None,
-            tags: None,
-            parent: None,
-            children: None,
-            path: None,
             waiting_until: None,
             stale: false,
         })
@@ -2503,10 +2495,6 @@ fn every_block_full_stays_within_9500_bytes() {
             lifecycle: None,
             scope: None,
             origin_project: None,
-            tags: None,
-            parent: None,
-            children: None,
-            path: None,
             waiting_until: None,
             stale: false,
         })
@@ -3083,8 +3071,6 @@ fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView 
                 state: State::ShortTermExpired,
                 due_at_ns: Some(0),
                 history: Vec::new(),
-                parent: None,
-                tags: Default::default(),
             },
         );
     }
@@ -3095,8 +3081,6 @@ fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView 
                 state: State::Archived,
                 due_at_ns: None,
                 history: Vec::new(),
-                parent: None,
-                tags: Default::default(),
             },
         );
     }
@@ -3137,10 +3121,6 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         lifecycle: state.map(str::to_string),
         scope: None,
         origin_project: None,
-        tags: None,
-        parent: None,
-        children: None,
-        path: None,
         waiting_until: None,
         stale: false,
     }

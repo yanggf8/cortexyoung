@@ -362,7 +362,7 @@ fn read_word(cs: &[char], i: &mut usize) -> Option<(String, bool)> {
 }
 
 /// One invocation whose arguments start at `i`: its query, and whether it asked for `--keys`.
-/// `--root`, `--harness`, `--also`, `--tag`, `-f` and `--format` take a value; `--keys`, `--lean`,
+/// `--root`, `--harness`, `--also`, `-f` and `--format` take a value; `--keys`, `--lean`,
 /// `--all`, `--json` and `--help` do not. The first other word is the query, and after `--` the
 /// next word is, even if it looks like a flag. Words are read to the end of the command, so a flag after the query
 /// still counts.
@@ -377,7 +377,7 @@ fn call_at(cs: &[char], mut i: usize) -> (Option<String>, bool) {
                     after_dashes = true;
                     continue;
                 }
-                "--root" | "--harness" | "--also" | "--tag" | "-f" | "--format" => {
+                "--root" | "--harness" | "--also" | "-f" | "--format" => {
                     if read_word(cs, &mut i).is_none() {
                         break;
                     }
@@ -1010,10 +1010,6 @@ mod tests {
         assert_eq!(parse_recall("hits 4; global partial"), Some((4, false)));
         assert_eq!(parse_recall("no hits\n"), Some((0, false)));
         assert_eq!(parse_recall("hits many"), None);
-        assert_eq!(
-            extract_query("cort memory recall -f lean --tag machine=x deploy"),
-            Some("deploy".to_string())
-        );
     }
 
     #[test]

@@ -3002,7 +3002,6 @@ fn recall_whole_counted(
     query: &str,
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(MemoryRecall, HashMap<String, String>, String), LedgerError> {
     let caller = project(root)?;
     let read = ledger.read_with_lifecycle_counted(&caller)?;
@@ -3016,7 +3015,7 @@ fn recall_whole_counted(
     // Visibility degrade (2026-12-16): the same one trail read also names the
     // long-quiet-expired ids demoted within their tier below.
     let (scores, stale_ids) = strength_and_stale(ledger, &entries.entries, &view, now_ns);
-    let mut recall = memory::recall_ledger_view_in_tags_scored(
+    let mut recall = memory::recall_ledger_view_in_scored(
         root,
         query,
         &entries,
@@ -3026,12 +3025,10 @@ fn recall_whole_counted(
         include_hidden,
         None,
         memory::Haystack::KeyClaim,
-        tag_filters,
         Some(&scores),
         Some(&memory::StaleContext::demote(&stale_ids)),
         now_ns,
     );
-    decorate_hits(&mut recall, &entries, &view);
     if unreadable > 0 {
         recall.lifecycle_unreadable = Some(unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -3057,7 +3054,7 @@ pub fn recall_all_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<MemoryRecall, LedgerError> {
-    Ok(recall_all_internal(root, query, ledger, include_hidden, &[])?.0)
+    Ok(recall_all_internal(root, query, ledger, include_hidden)?.0)
 }
 
 /// `recall_all_with` with the per-scope selections the hit writer needs beside the answer.
@@ -3066,10 +3063,9 @@ fn recall_all_internal(
     query: &str,
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(MemoryRecall, Vec<ScopeSelection>), LedgerError> {
     let (mut recall, projects, caller) =
-        recall_project_single(root, query, ledger, include_hidden, tag_filters)?;
+        recall_project_single(root, query, ledger, include_hidden)?;
     let mut selections = vec![project_selection(&recall, &projects, &caller)];
     if let Some(global) = global_many(
         root,
@@ -3077,7 +3073,6 @@ fn recall_all_internal(
         ledger,
         include_hidden,
         Haystack::KeyClaim,
-        tag_filters,
         true,
     ) {
         let omitted = global.omitted.first().copied().unwrap_or(0);
@@ -3096,10 +3091,9 @@ fn recall_project_single(
     query: &str,
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(MemoryRecall, HashMap<String, String>, String), LedgerError> {
     if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
-        return recall_whole_counted(root, query, ledger, include_hidden, tag_filters);
+        return recall_whole_counted(root, query, ledger, include_hidden);
     }
     let caller = project(root)?;
     let now_ns = crate::remind_store::now_ns()?;
@@ -3111,13 +3105,12 @@ fn recall_project_single(
             queries: &queries,
             haystack: Haystack::KeyClaim,
             include_hidden,
-            tags: tag_filters,
         },
         now_ns,
     )? {
         SearchOutcome::Searched(searched) => *searched,
         SearchOutcome::Suspect { .. } => {
-            return recall_whole_counted(root, query, ledger, include_hidden, tag_filters)
+            return recall_whole_counted(root, query, ledger, include_hidden)
         }
     };
     // §4.2 as amended 2026-12-15: candidates are the searched pool's entries — only rows the
@@ -3127,7 +3120,7 @@ fn recall_project_single(
     // long-quiet-expired ids demoted above score within their tier.
     let (scores, stale_ids) =
         strength_and_stale(ledger, &searched.ledger.entries, &searched.view, now_ns);
-    let mut recall = memory::recall_ledger_view_in_tags_scored(
+    let mut recall = memory::recall_ledger_view_in_scored(
         root,
         query,
         &searched.ledger,
@@ -3137,13 +3130,10 @@ fn recall_project_single(
         include_hidden,
         Some(&searched.conflicts),
         Haystack::KeyClaim,
-        tag_filters,
         Some(&scores),
         Some(&memory::StaleContext::demote(&stale_ids)),
         now_ns,
     );
-    let display = display_union(&searched);
-    decorate_hits(&mut recall, &display, &searched.display_view);
     if searched.unreadable > 0 {
         recall.lifecycle_unreadable = Some(searched.unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -3160,7 +3150,7 @@ pub fn recall_whole_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<MemoryRecall, LedgerError> {
-    Ok(recall_whole_counted(root, query, ledger, include_hidden, &[])?.0)
+    Ok(recall_whole_counted(root, query, ledger, include_hidden)?.0)
 }
 
 /// One query's global selection, capped and labelled, beside the lifecycle view `--keys`
@@ -3184,7 +3174,6 @@ fn global_many(
     ledger: &Ledger,
     include_hidden: bool,
     haystack: Haystack,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
     score_ordering: bool,
 ) -> Option<GlobalMany> {
     let global = global_project();
@@ -3209,7 +3198,7 @@ fn global_many(
         let recalls = queries
             .iter()
             .map(|q| {
-                memory::recall_ledger_view_in_tags_scored(
+                memory::recall_ledger_view_in_scored(
                     root,
                     q,
                     &entries,
@@ -3219,17 +3208,12 @@ fn global_many(
                     include_hidden,
                     None,
                     haystack,
-                    tag_filters,
                     scores.as_ref(),
                     stale_ctx.as_ref(),
                     now_ns,
                 )
             })
             .collect::<Vec<_>>();
-        let mut recalls = recalls;
-        for recall in &mut recalls {
-            decorate_hits(recall, &entries, &view);
-        }
         (recalls, view, scores)
     } else {
         let now_ns = crate::remind_store::now_ns().ok()?;
@@ -3240,7 +3224,6 @@ fn global_many(
                 queries,
                 haystack,
                 include_hidden,
-                tags: tag_filters,
             },
             now_ns,
         )
@@ -3263,7 +3246,7 @@ fn global_many(
         let recalls = queries
             .iter()
             .map(|q| {
-                memory::recall_ledger_view_in_tags_scored(
+                memory::recall_ledger_view_in_scored(
                     root,
                     q,
                     &searched.ledger,
@@ -3273,18 +3256,12 @@ fn global_many(
                     include_hidden,
                     Some(&searched.conflicts),
                     haystack,
-                    tag_filters,
                     scores.as_ref(),
                     stale_ctx.as_ref(),
                     now_ns,
                 )
             })
             .collect::<Vec<_>>();
-        let display = display_union(&searched);
-        let mut recalls = recalls;
-        for recall in &mut recalls {
-            decorate_hits(recall, &display, &searched.display_view);
-        }
         let view = searched.view.clone();
         (recalls, view, scores)
     };
@@ -3384,79 +3361,6 @@ fn merge_global_into(project: &mut MemoryRecall, global: MemoryRecall, omitted: 
 struct ScopeSelection {
     full_term: bool,
     hits: Vec<(String, String, bool)>,
-}
-
-/// The display ledger of a searched answer: the selection ledger plus any tree row it does
-/// not already hold (§4.3's answer ∪ tree union; normally the tree row is the same body the
-/// answer would carry for that id, so the answer's copy wins).
-fn display_union(searched: &Searched) -> MemoryLedger {
-    let mut entries = searched.ledger.entries.clone();
-    let held: std::collections::HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
-    for entry in &searched.tree.entries {
-        if !held.contains(&entry.id) {
-            entries.push(entry.clone());
-        }
-    }
-    MemoryLedger {
-        schema: searched.ledger.schema,
-        entries,
-    }
-}
-
-/// 2b §5.1/§5.2 display decoration: fill each hit's `parent` (effective parent's key),
-/// `children` (visible effective children, only when > 0) and `path` (layer-1 ancestor keys,
-/// root-first) from the display fold — over the whole ledger on a whole read, over answer ∪
-/// tree on a search. Runs after selection, over hits selection already chose; it can narrow
-/// nothing. A disabled view carries no states, hence no decoration (§2.1).
-fn decorate_hits(
-    recall: &mut MemoryRecall,
-    display: &MemoryLedger,
-    view: &crate::memory_lifecycle::LifecycleView,
-) {
-    use crate::memory_lifecycle::{effective_parent, MAX_ANCESTORS};
-    let mut tally: HashMap<String, usize> = HashMap::new();
-    for entry in memory::active_entries(display) {
-        let visible = view
-            .entries
-            .get(&entry.id)
-            .is_some_and(|s| !s.state.is_hidden());
-        if visible {
-            if let Some(parent_id) = effective_parent(view, display, &entry.id) {
-                *tally.entry(parent_id).or_default() += 1;
-            }
-        }
-    }
-    let key_of: HashMap<&str, &str> = display
-        .entries
-        .iter()
-        .map(|e| (e.id.as_str(), e.key.as_str()))
-        .collect();
-    for hit in &mut recall.hits {
-        if let Some(parent_id) = effective_parent(view, display, &hit.entry.id) {
-            hit.parent = key_of.get(parent_id.as_str()).map(|k| (*k).to_string());
-            // The ancestor chain by repeated effective-parent steps, at most
-            // `MAX_ANCESTORS` ancestors (§2.2's one wording), root-first, own key last.
-            let mut chain: Vec<String> = vec![hit.entry.key.clone()];
-            let mut cur = hit.entry.id.clone();
-            for _ in 0..MAX_ANCESTORS {
-                let Some(pid) = effective_parent(view, display, &cur) else {
-                    break;
-                };
-                let Some(key) = key_of.get(pid.as_str()) else {
-                    break;
-                };
-                chain.push((*key).to_string());
-                cur = pid;
-            }
-            if chain.len() > 1 {
-                chain.reverse();
-                hit.path = Some(chain.join(" > "));
-            }
-        }
-        if let Some(n) = tally.get(&hit.entry.id).filter(|n| **n > 0) {
-            hit.children = Some(*n);
-        }
-    }
 }
 
 fn hit_hidden(hit: &memory::MemoryHit) -> bool {
@@ -3643,11 +3547,6 @@ pub struct RecallRequest<'a> {
     pub also: &'a [String],
     pub keys: bool,
     pub include_hidden: bool,
-    /// Raw `--tag` arguments (2b §4.2), AND-ed over the positional query and every
-    /// `--also` alike, in layer 1 and layer 2; parsed once by `recall_report_counted_with`
-    /// through `lifecycle_store::parse_tag_filters` (refused before any read), then
-    /// threaded as `TagFilter`s into every trip. Empty is today's answer, byte for byte.
-    pub tags: &'a [String],
 }
 
 /// What `cort memory recall` answers, with the counts its usage row carries (#20 §11,
@@ -3683,11 +3582,9 @@ pub fn recall_report_counted_with(
     req: &RecallRequest,
     ledger: &Ledger,
 ) -> Result<RecallReport, LedgerError> {
-    // 2b §4.2: every `--tag` parsed (and refused) from the arguments alone, before any read.
-    let tags = crate::lifecycle_store::parse_tag_filters(req.tags)?;
     if !req.keys && req.also.is_empty() {
         let (recall, selections) =
-            recall_all_internal(root, req.query, ledger, req.include_hidden, &tags)?;
+            recall_all_internal(root, req.query, ledger, req.include_hidden)?;
         let global_hits = recall
             .hits
             .iter()
@@ -3696,14 +3593,7 @@ pub fn recall_report_counted_with(
         let global_omitted = recall.global_omitted.unwrap_or(0);
         let mut value = serde_json::to_value(&recall).unwrap_or(Value::Null);
         let queries = [req.query.to_string()];
-        add_miss(
-            &mut value,
-            root,
-            &queries,
-            ledger,
-            req.include_hidden,
-            &tags,
-        );
+        add_miss(&mut value, root, &queries, ledger, req.include_hidden);
         add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         return Ok(RecallReport {
@@ -3718,7 +3608,7 @@ pub fn recall_report_counted_with(
         .collect();
     if req.keys {
         let (value, global_hits, global_omitted) =
-            recall_keys_internal(root, &queries, ledger, req.include_hidden, &tags)?;
+            recall_keys_internal(root, &queries, ledger, req.include_hidden)?;
         Ok(RecallReport {
             value,
             hits_written: HitCounts::default(),
@@ -3727,15 +3617,8 @@ pub fn recall_report_counted_with(
         })
     } else {
         let (mut value, selections, global_hits, global_omitted) =
-            recall_many_internal(root, &queries, ledger, req.include_hidden, &tags)?;
-        add_miss(
-            &mut value,
-            root,
-            &queries,
-            ledger,
-            req.include_hidden,
-            &tags,
-        );
+            recall_many_internal(root, &queries, ledger, req.include_hidden)?;
+        add_miss(&mut value, root, &queries, ledger, req.include_hidden);
         add_when_used(&mut value);
         let hits_written = write_hit_rows(ledger, &selections);
         Ok(RecallReport {
@@ -3757,7 +3640,6 @@ fn add_miss(
     queries: &[String],
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) {
     let empty = report["hits"].as_array().is_some_and(|h| h.is_empty());
     if report["ledger_status"] != "present" || !empty {
@@ -3778,7 +3660,6 @@ fn add_miss(
             &read.ledger,
             &view,
             include_hidden,
-            tag_filters,
         ))
     };
     if let Ok(miss) = miss() {
@@ -3881,11 +3762,7 @@ fn shell_quote(s: &str) -> String {
 
 /// The step `--keys` names after its rows: the content search of the same queries. One query
 /// asks for the same words in the other language; several are repeated as `--also`.
-fn keys_next(
-    queries: &[String],
-    include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
-) -> String {
+fn keys_next(queries: &[String], include_hidden: bool) -> String {
     let mut next = String::from("cort memory recall");
     for (i, query) in queries.iter().enumerate() {
         if i > 0 {
@@ -3899,12 +3776,6 @@ fn keys_next(
     }
     if include_hidden {
         next.push_str(" --all");
-    }
-    // 2b §4.2: the filter rides along, each flag shell-quoted (§4.2's escaping, the same
-    // `shell_quote` the queries get), so the suggested command reproduces it byte for byte.
-    for filter in tag_filters {
-        next.push_str(" --tag ");
-        next.push_str(&shell_quote(&filter.render()));
     }
     next
 }
@@ -3941,32 +3812,27 @@ pub fn recalled_with(
     haystack: Haystack,
     escalate_suspect: bool,
 ) -> Result<(Recalled, Option<Searched>), LedgerError> {
-    recalled_with_tags(
+    recalled_ordered(
         root,
         queries,
         ledger,
         include_hidden,
         haystack,
         escalate_suspect,
-        &[],
         false,
     )
 }
 
-/// `recalled_with` under `--tag` filters (2b §4.2): the same search-and-view path, the
-/// filters threaded into its `SearchRequest` (so the trip's resend decision is tag-aware,
-/// §4.1.3) and into each query's pool cut. `score_ordering` (2c §4.2 as amended 2026-12-15)
-/// is explicit layer-2 recall only — `recalled_with`'s wake callers pass false through the
-/// wrapper above and keep their order.
+/// The body of `recalled_with`; `score_ordering` (2c §4.2 as amended 2026-12-15) is explicit
+/// layer-2 recall only — `recalled_with`'s wake callers pass false and keep their order.
 #[allow(clippy::too_many_arguments)]
-fn recalled_with_tags(
+fn recalled_ordered(
     root: &Path,
     queries: &[String],
     ledger: &Ledger,
     include_hidden: bool,
     haystack: Haystack,
     escalate_suspect: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
     score_ordering: bool,
 ) -> Result<(Recalled, Option<Searched>), LedgerError> {
     let project = project(root)?;
@@ -3978,7 +3844,6 @@ fn recalled_with_tags(
             queries,
             haystack,
             include_hidden,
-            tags: tag_filters,
         },
         now_ns,
     )? {
@@ -4036,7 +3901,7 @@ fn recalled_with_tags(
     let recalls = queries
         .iter()
         .map(|query| {
-            memory::recall_ledger_view_in_tags_scored(
+            memory::recall_ledger_view_in_scored(
                 root,
                 query,
                 &searched.ledger,
@@ -4046,18 +3911,12 @@ fn recalled_with_tags(
                 include_hidden,
                 Some(&searched.conflicts),
                 haystack,
-                tag_filters,
                 scores.as_ref(),
                 stale_ctx.as_ref(),
                 now_ns,
             )
         })
         .collect();
-    let display = display_union(&searched);
-    let mut recalls = recalls;
-    for recall in &mut recalls {
-        decorate_hits(recall, &display, &searched.display_view);
-    }
     Ok((Recalled::Hits(recalls), Some(searched)))
 }
 
@@ -4070,7 +3929,6 @@ fn recall_each(
     ledger: &Ledger,
     include_hidden: bool,
     haystack: Haystack,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(Vec<MemoryRecall>, Searched), LedgerError> {
     let max = memory_search::MAX_QUERY_TERMS;
     for (i, query) in queries.iter().enumerate() {
@@ -4088,14 +3946,13 @@ fn recall_each(
     // Escalating, as recall always has: a suspect screen answers through the whole read.
     // Score ordering rides the content haystack only (2c §4.2 as amended 2026-12-15): layer 1
     // (`--keys`, `Haystack::Key`) keeps today's order.
-    let (recalled, searched) = recalled_with_tags(
+    let (recalled, searched) = recalled_ordered(
         root,
         queries,
         ledger,
         include_hidden,
         haystack,
         true,
-        tag_filters,
         matches!(haystack, Haystack::KeyClaim),
     )?;
     match recalled {
@@ -4198,7 +4055,7 @@ pub fn recall_many_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<Value, LedgerError> {
-    Ok(recall_many_internal(root, queries, ledger, include_hidden, &[])?.0)
+    Ok(recall_many_internal(root, queries, ledger, include_hidden)?.0)
 }
 
 /// `recall_many_with` with the writer selections and merge counts beside the report.
@@ -4207,16 +4064,9 @@ fn recall_many_internal(
     queries: &[String],
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(Value, Vec<ScopeSelection>, usize, usize), LedgerError> {
-    let (mut recalls, searched) = recall_each(
-        root,
-        queries,
-        ledger,
-        include_hidden,
-        Haystack::KeyClaim,
-        tag_filters,
-    )?;
+    let (mut recalls, searched) =
+        recall_each(root, queries, ledger, include_hidden, Haystack::KeyClaim)?;
     let caller = project(root)?;
     let mut selections: Vec<ScopeSelection> = recalls
         .iter()
@@ -4229,7 +4079,6 @@ fn recall_many_internal(
         ledger,
         include_hidden,
         Haystack::KeyClaim,
-        tag_filters,
         true,
     ) {
         for (recall, (grec, omitted)) in recalls.iter_mut().zip(
@@ -4273,7 +4122,7 @@ pub fn recall_keys_with(
     ledger: &Ledger,
     include_hidden: bool,
 ) -> Result<Value, LedgerError> {
-    Ok(recall_keys_internal(root, queries, ledger, include_hidden, &[])?.0)
+    Ok(recall_keys_internal(root, queries, ledger, include_hidden)?.0)
 }
 
 /// `recall_keys_with` with the merge counts beside the report. Layer 1 writes no hit rows
@@ -4285,27 +4134,12 @@ fn recall_keys_internal(
     queries: &[String],
     ledger: &Ledger,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> Result<(Value, usize, usize), LedgerError> {
-    let (mut recalls, searched) = recall_each(
-        root,
-        queries,
-        ledger,
-        include_hidden,
-        Haystack::Key,
-        tag_filters,
-    )?;
+    let (mut recalls, searched) =
+        recall_each(root, queries, ledger, include_hidden, Haystack::Key)?;
     let mut global_view: Option<crate::memory_lifecycle::LifecycleView> = None;
     let mut global_omitted = 0usize;
-    if let Some(global) = global_many(
-        root,
-        queries,
-        ledger,
-        include_hidden,
-        Haystack::Key,
-        tag_filters,
-        false,
-    ) {
+    if let Some(global) = global_many(root, queries, ledger, include_hidden, Haystack::Key, false) {
         global_view = Some(global.view.clone());
         for (recall, (grec, omitted)) in recalls.iter_mut().zip(
             global
@@ -4344,11 +4178,6 @@ fn recall_keys_internal(
             if let Some(waiting) = &hit.waiting_until {
                 row.insert("waiting_until".into(), json!(waiting));
             }
-            // 2b §5.2: the ancestor path is layer-1 JSON only (never lean), present only when
-            // the hit has an effective parent; a root hit carries none.
-            if let Some(path) = &hit.path {
-                row.insert("path".into(), json!(path));
-            }
             if is_global {
                 global_hits += 1;
                 row.insert("scope".into(), json!("global"));
@@ -4366,15 +4195,8 @@ fn recall_keys_internal(
             Value::Object(row)
         })
         .collect();
-    let tag_filtered = !tag_filters.is_empty() && hits.is_empty();
     let mut report = many_report(queries, &recalls, &searched, hits, global_omitted);
-    // 2b §4.2: `tag_filtered: true` only when `--tag` was given and the filtered selection
-    // is empty — the sayable distinction `render_keys_lean` turns into its status line.
-    // (`hits` is moved into `many_report` above; the flag reads the report after.)
-    if tag_filtered {
-        report["tag_filtered"] = json!(true);
-    }
-    report["next"] = json!(keys_next(queries, include_hidden, tag_filters));
+    report["next"] = json!(keys_next(queries, include_hidden));
     Ok((report, global_hits, global_omitted))
 }
 
@@ -4421,9 +4243,6 @@ pub fn render_keys_lean(report: &Value) -> String {
     let no_hits = report["hits"].as_array().is_none_or(Vec::is_empty);
     if report["ledger_status"] == "absent" {
         out.push_str("ledger absent\n");
-    } else if no_hits && report["tag_filtered"] == Value::Bool(true) {
-        // 2b §4.2: a `--tag` miss says so, mechanically off the report's own field.
-        out.push_str("no hits with tag filter\n");
     } else if no_hits {
         out.push_str("no hits\n");
     }
@@ -4575,11 +4394,6 @@ pub struct SearchRequest<'a> {
     pub queries: &'a [String],
     pub haystack: Haystack,
     pub include_hidden: bool,
-    /// `--tag` filters (2b §4.1.3): they ride into every trip so the resend decision —
-    /// gated stage 2 shipped only when stage 1 holds a usable full match — is computed on
-    /// the tag-filtered visible set, not the raw one. The SQL itself never sees them
-    /// (§4.1); the client filters again on the wide trip's rows.
-    pub tags: &'a [crate::memory_lifecycle::TagFilter],
 }
 
 /// What a search read. `ledger` is the merged, subset-decoded union of every query's stage rows,
@@ -4589,17 +4403,6 @@ pub struct SearchRequest<'a> {
 /// entry, superseded ones included.
 pub struct Searched {
     pub ledger: MemoryLedger,
-    /// 2b §4.3 (rev2 B3): the tree statement's rows in their own subset-decoded ledger —
-    /// ancestors, children and full supersession chains of the stage rows. Kept separate from
-    /// `ledger` on purpose: a superseded ancestor fetched alone reads active in a merged
-    /// subset, so tree rows must never enter selection. Display folds the union
-    /// (`ledger` ∪ `tree`) into `display_view`; selection keeps seeing `view` over `ledger`.
-    /// A whole-ledger `Searched` carries the whole ledger here too.
-    pub tree: MemoryLedger,
-    /// The display-only fold over `ledger` ∪ `tree` (2b §4.3): what `parent`/`children`/`path`
-    /// decoration and the canonical-disagreement resend check read. On a whole-ledger
-    /// `Searched` this is `view` itself.
-    pub display_view: crate::memory_lifecycle::LifecycleView,
     pub present: bool,
     pub conflicts: BTreeSet<String>,
     pub view: crate::memory_lifecycle::LifecycleView,
@@ -4749,9 +4552,6 @@ fn whole_searched(
     };
     Ok(Searched {
         present: !entries.entries.is_empty(),
-        // The whole read already holds every row: the tree is the ledger itself (§4.3).
-        tree: entries.clone(),
-        display_view: view.clone(),
         ledger: entries,
         conflicts,
         projects: read.projects,
@@ -4850,15 +4650,6 @@ impl Ledger {
             let gated = second.is_some() && q.stage2 == Stage2::Gated;
             stages.push((first, second, gated));
         }
-        // 2b §4.3: the tree statement rides every trip (zero rows while no `parent` events
-        // exist). The wide second trip runs its ungated form.
-        let tree_at = push(memory_search::tree(
-            project,
-            terms,
-            req.haystack,
-            archived_in_sql,
-            !narrow,
-        ));
         let mut labels: Vec<(&'static str, Option<usize>)> = vec![("", None); stmts.len()];
         labels[count_at].0 = "count";
         labels[conflicts_at].0 = "conflicts";
@@ -4873,7 +4664,6 @@ impl Ledger {
                 labels[*at] = ("stage2", Some(query));
             }
         }
-        labels[tree_at] = ("tree", None);
         let trip = if narrow { 1 } else { 2 };
         let mut results = match self.db.read_snapshot(&stmts) {
             // A table is missing: create them all (not a search trip, so `trips` does not count
@@ -4976,16 +4766,6 @@ impl Ledger {
             Ok((ledger, projects))
         };
         let (answer, answer_projects) = subset(all_rows.clone())?;
-        // 2b §4.3: the tree rows in their own subset ledger, and the display ledger = answer
-        // ∪ tree. Selection below never sees either; the display fold is a second read over
-        // rows already in hand, which is what makes a superseded ancestor inactive there
-        // (its full successor chain is present) instead of reading active alone.
-        let tree_rows = stage_projected(&results[tree_at].rows)?;
-        let (tree_ledger, _) = subset(tree_rows.clone())?;
-        let mut display_rows = all_rows.clone();
-        display_rows.extend(tree_rows.iter().cloned());
-        let (display_ledger, _) = subset(display_rows)?;
-        let display_events = lifecycle.events.clone();
         // The excluded entries are folded with the rest, so the check sees the states the
         // answer's fold would give them.
         let checked = if excluded.is_empty() {
@@ -4998,15 +4778,6 @@ impl Ledger {
         let view = crate::memory_lifecycle::fold(
             checked.as_ref().unwrap_or(&answer),
             lifecycle.events,
-            lifecycle.unreadable,
-            now_ns,
-            None,
-        );
-        // The display fold over answer ∪ tree (§4.3): same events, folded once more for
-        // display only. It changes no answer the selection path gave.
-        let display_view = crate::memory_lifecycle::fold(
-            &display_ledger,
-            display_events,
             lifecycle.unreadable,
             now_ns,
             None,
@@ -5031,42 +4802,18 @@ impl Ledger {
                 .map(|body| serde_json::from_str::<MemoryEntry>(body).map(|e| e.id))
                 .collect::<Result<_, _>>()
                 .map_err(|e| LedgerError::Message(format!("invalid remote memory row: {e}")))?;
-            // 2b §4.1.3 (rev2 B2): the tag filter cuts the visible set *before* this resend
-            // decision, so stage-1 hits the tag excludes cannot keep a gated stage 2 shut
-            // while a tagged partial candidate waits unfetched. With no `--tag` this is
-            // the shipped decision, byte for byte (`tag_matches` is true on empty filters).
             let visible: Vec<MemoryEntry> = answer
                 .entries
                 .iter()
-                .filter(|e| {
-                    ids.contains(&e.id)
-                        && (req.include_hidden || !hidden(&e.id))
-                        && crate::memory_lifecycle::tag_matches(Some(&view), e, req.tags)
-                })
+                .filter(|e| ids.contains(&e.id) && (req.include_hidden || !hidden(&e.id)))
                 .cloned()
                 .collect();
             let (selected, partial) = memory::recall_selection_in(query, &visible, req.haystack);
             resend |= partial || selected.is_empty();
         }
-        // 2b §4.3: a stage row whose display walk stops at a declared parent neither the
-        // answer nor the tree rows contain cannot be trusted (the SQL screen and the fold
-        // disagreed, or the depth stop cut the chain) — the wide trip answers instead, with
-        // the ungated tree. The wide trip itself never resends for this: at most two trips.
-        if narrow {
-            resend |= answer.entries.iter().any(|entry| {
-                crate::memory_lifecycle::walk_stops_at_missing_parent(
-                    &display_view,
-                    &display_ledger,
-                    &entry.id,
-                )
-            });
-        }
-
         Ok(Trip::Read(Box::new(TripRead {
             searched: Searched {
                 ledger: answer,
-                tree: tree_ledger,
-                display_view,
                 present,
                 conflicts,
                 projects: answer_projects,
@@ -5104,89 +4851,15 @@ fn select_visible(
     ledger: &MemoryLedger,
     view: &crate::memory_lifecycle::LifecycleView,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
     stale_ids: Option<&std::collections::HashSet<String>>,
 ) -> (Vec<String>, bool) {
     let visible: Vec<MemoryEntry> = memory::active_entries(ledger)
         .into_iter()
-        .filter(|e| {
-            (include_hidden || !view.state_of(&e.id).is_some_and(|s| s.is_hidden()))
-                && crate::memory_lifecycle::tag_matches(Some(view), e, tag_filters)
-        })
+        .filter(|e| include_hidden || !view.state_of(&e.id).is_some_and(|s| s.is_hidden()))
         .cloned()
         .collect();
     memory::recall_selection_in_scored_stale(query, &visible, Haystack::KeyClaim, scores, stale_ids)
-}
-
-/// One hit's 2b display decoration (2b t6, §4.4): what `decorate_hits` filled for the hit —
-/// the effective parent's key, the visible-children count and the layer-1 ancestor path. Aligned
-/// with `Selection::ids`; the replay grades it beside the ids so a tree statement that fetched
-/// the wrong rows cannot hide behind a matching selection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HitDisplay {
-    pub parent: Option<String>,
-    pub children: Option<usize>,
-    pub path: Option<String>,
-}
-
-/// The decoration of `ids` (in order) over `display`/`view`, computed by the shipped
-/// `decorate_hits` over bare hits built from `pool`'s entries — no source checks, exactly as
-/// the selectors themselves run. An id the pool lacks is dropped from the result, so a result
-/// shorter than `ids` names a selector bug rather than hiding one.
-fn selection_display(
-    ids: &[String],
-    pool: &MemoryLedger,
-    display: &MemoryLedger,
-    view: &crate::memory_lifecycle::LifecycleView,
-) -> Vec<HitDisplay> {
-    let by_id: HashMap<&str, &MemoryEntry> = pool
-        .entries
-        .iter()
-        .map(|entry| (entry.id.as_str(), entry))
-        .collect();
-    let hits: Vec<memory::MemoryHit> = ids
-        .iter()
-        .filter_map(|id| {
-            by_id.get(id.as_str()).map(|entry| memory::MemoryHit {
-                entry: (*entry).clone(),
-                matched_terms: None,
-                evidence_status: String::new(),
-                source_file_changed: None,
-                source_line_status: None,
-                source_line_now: None,
-                lifecycle: None,
-                scope: None,
-                origin_project: None,
-                tags: None,
-                parent: None,
-                children: None,
-                path: None,
-                waiting_until: None,
-                stale: false,
-            })
-        })
-        .collect();
-    let mut recall = MemoryRecall {
-        ledger_status: String::new(),
-        sync_status: None,
-        match_kind: None,
-        hits,
-        lifecycle_unreadable: None,
-        lifecycle_hint: None,
-        global_match_kind: None,
-        global_omitted: None,
-    };
-    decorate_hits(&mut recall, display, view);
-    recall
-        .hits
-        .into_iter()
-        .map(|hit| HitDisplay {
-            parent: hit.parent,
-            children: hit.children,
-            path: hit.path,
-        })
-        .collect()
 }
 
 /// One query's selection as recall would print it, with no root and no source checks, and what
@@ -5195,8 +4868,6 @@ fn selection_display(
 pub struct Selection {
     /// Ids in output order.
     pub ids: Vec<String>,
-    /// `HitDisplay`s aligned with `ids` (2b t6): the shipped tree decoration of each hit.
-    pub display: Vec<HitDisplay>,
     /// Recall's partial flag: no entry matched every term.
     pub partial: bool,
     /// Memory rows the read returned, summed over trips, before deduplication: the search's stage
@@ -5217,19 +4888,9 @@ pub fn select_whole_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
-    select_whole_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        tags,
-        now_ns,
-        None,
-        None,
-    )
+    select_whole_impl(ledger, project, query, include_hidden, now_ns, None, None)
 }
 
 /// `select_whole_with` under explicit-recall strength ordering (2c §4.2 as amended
@@ -5241,7 +4902,6 @@ pub fn select_whole_scored_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: &HashMap<String, f64>,
 ) -> Result<Selection, LedgerError> {
@@ -5250,7 +4910,6 @@ pub fn select_whole_scored_with(
         project,
         query,
         include_hidden,
-        tags,
         now_ns,
         Some(scores),
         None,
@@ -5266,7 +4925,6 @@ pub fn select_whole_scored_stale_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: &HashMap<String, f64>,
     stale_ids: &std::collections::HashSet<String>,
@@ -5276,7 +4934,6 @@ pub fn select_whole_scored_stale_with(
         project,
         query,
         include_hidden,
-        tags,
         now_ns,
         Some(scores),
         Some(stale_ids),
@@ -5289,7 +4946,6 @@ fn select_whole_impl(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: Option<&HashMap<String, f64>>,
     stale_ids: Option<&std::collections::HashSet<String>>,
@@ -5302,19 +4958,9 @@ fn select_whole_impl(
         projects: _,
     } = ledger.read_with_lifecycle_counted(project)?;
     let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
-    let (ids, partial) = select_visible(
-        query,
-        &entries,
-        &view,
-        include_hidden,
-        tags,
-        scores,
-        stale_ids,
-    );
-    let display = selection_display(&ids, &entries, &entries, &view);
+    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, scores, stale_ids);
     Ok(Selection {
         ids,
-        display,
         partial,
         rows: memory_rows,
         trips: 1,
@@ -5330,19 +4976,9 @@ pub fn select_search_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
-    select_search_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        tags,
-        now_ns,
-        None,
-        None,
-    )
+    select_search_impl(ledger, project, query, include_hidden, now_ns, None, None)
 }
 
 /// `select_search_with` under explicit-recall strength ordering (2c §4.2 as amended
@@ -5353,7 +4989,6 @@ pub fn select_search_scored_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: &HashMap<String, f64>,
 ) -> Result<Selection, LedgerError> {
@@ -5362,7 +4997,6 @@ pub fn select_search_scored_with(
         project,
         query,
         include_hidden,
-        tags,
         now_ns,
         Some(scores),
         None,
@@ -5378,7 +5012,6 @@ pub fn select_search_scored_stale_with(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: &HashMap<String, f64>,
     stale_ids: &std::collections::HashSet<String>,
@@ -5388,7 +5021,6 @@ pub fn select_search_scored_stale_with(
         project,
         query,
         include_hidden,
-        tags,
         now_ns,
         Some(scores),
         Some(stale_ids),
@@ -5401,7 +5033,6 @@ fn select_search_impl(
     project: &str,
     query: &str,
     include_hidden: bool,
-    tags: &[crate::memory_lifecycle::TagFilter],
     now_ns: i128,
     scores: Option<&HashMap<String, f64>>,
     stale_ids: Option<&std::collections::HashSet<String>>,
@@ -5412,7 +5043,6 @@ fn select_search_impl(
             project,
             query,
             include_hidden,
-            tags,
             now_ns,
             scores,
             stale_ids,
@@ -5423,7 +5053,6 @@ fn select_search_impl(
         queries: &queries,
         haystack: Haystack::KeyClaim,
         include_hidden,
-        tags,
     };
     let (outcome, rows) = search_counted(ledger, project, &req, now_ns)?;
     let searched = match outcome {
@@ -5437,7 +5066,6 @@ fn select_search_impl(
                 project,
                 query,
                 include_hidden,
-                tags,
                 now_ns,
                 scores,
                 stale_ids,
@@ -5455,21 +5083,11 @@ fn select_search_impl(
         &searched.ledger,
         &searched.view,
         include_hidden,
-        tags,
         scores,
         stale_ids,
     );
-    // 2b t6 (§4.4): the hits' decoration over the display fold (answer ∪ tree), through the
-    // same `decorate_hits` recall ships — the replay grades what ships, tree rows included.
-    let display = selection_display(
-        &ids,
-        &searched.ledger,
-        &display_union(&searched),
-        &searched.display_view,
-    );
     Ok(Selection {
         ids,
-        display,
         partial,
         rows,
         trips: searched.trips,
@@ -6350,20 +5968,14 @@ fn alias_crossing(
             crossing.insert(format!("wake check {check}"));
         }
     }
-    // A lifecycle event names the ledger entry it acts on in `entry`, the entry covering it in
-    // `superseded_by`, and (2b §1) its declared parent in `parent`: an id that exists somewhere
-    // must stay in its component, exactly as for a reminder. An id no component holds is an
-    // orphan and blocks nothing.
+    // A lifecycle event names the ledger entry it acts on in `entry` and the entry covering it in
+    // `superseded_by`: an id that exists somewhere must stay in its component, exactly as for a
+    // reminder. An id no component holds is an orphan and blocks nothing.
     for (project, event) in &snapshot.lifecycle {
         let component = components
             .get(project)
             .ok_or_else(|| LedgerError::Message("invalid alias component".into()))?;
-        for id in event
-            .entry
-            .iter()
-            .chain(event.superseded_by.iter())
-            .chain(event.parent.iter())
-        {
+        for id in event.entry.iter().chain(event.superseded_by.iter()) {
             if locations
                 .get(id.as_str())
                 .is_some_and(|places| !places.contains(component.as_str()))
@@ -6908,132 +6520,6 @@ pub fn record_optional_with_scope_waiting(
     )
 }
 
-/// What a `record --tag` wrote (2b §3.1, D3): the entry as landed, and the tag names whose
-/// events landed with it, in flag order. `tags_set` is a name list here (the JSON field of
-/// the same name, §3.3); the usage row carries only its count (§7).
-#[derive(Debug)]
-pub struct RecordedWithTags {
-    pub entry: MemoryEntry,
-    pub tags_set: Vec<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn record_tagged_optional_scoped(
-    root: &Path,
-    key: &str,
-    claim: &str,
-    source: Option<(&Path, usize)>,
-    supersedes: &[String],
-    replace: bool,
-    scope: RecordScope,
-    tags: &[String],
-    waiting_until: Option<String>,
-) -> Result<RecordedWithTags, LedgerError> {
-    record_tagged_optional_with_scope_waiting(
-        root,
-        key,
-        claim,
-        source,
-        supersedes,
-        replace,
-        &Ledger::open()?,
-        scope,
-        tags,
-        waiting_until,
-    )
-}
-
-/// `record ... --tag <name>=<value>...` (2b §3.1, D3), **gated, entry first** (rev2 B1):
-/// (1) every tag is validated and the bound namespace's lifecycle switch checked **before
-/// any write** — a switch-off namespace refuses `memory_lifecycle_off` and stores no entry
-/// either (a8/a21); (2) the entry insert runs exactly as a tagless record's (including the
-/// multi-`--supersedes` resolution routing), so an ignored insert (`ChainTaken` /
-/// `SupersedesMissing`) is the ordinary error and writes **zero** tag events — never an
-/// orphan naming a missing entry; (3) only once that insert has landed does one checked
-/// `tag` event per pair follow, in flag order, under the same target (the global namespace
-/// for `--scope global`). A failure at (3) is the named partial commit
-/// `memory_tag_not_recorded` (§3.1). `resolve` has no `--tag` (§3.1): tags for a resolving
-/// entry are one `tag` verb after.
-#[allow(clippy::too_many_arguments)]
-pub fn record_tagged_optional_with_scope(
-    root: &Path,
-    key: &str,
-    claim: &str,
-    source: Option<(&Path, usize)>,
-    supersedes: &[String],
-    replace: bool,
-    ledger: &Ledger,
-    scope: RecordScope,
-    tags: &[String],
-) -> Result<RecordedWithTags, LedgerError> {
-    record_tagged_optional_with_scope_waiting(
-        root, key, claim, source, supersedes, replace, ledger, scope, tags, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn record_tagged_optional_with_scope_waiting(
-    root: &Path,
-    key: &str,
-    claim: &str,
-    source: Option<(&Path, usize)>,
-    supersedes: &[String],
-    replace: bool,
-    ledger: &Ledger,
-    scope: RecordScope,
-    tags: &[String],
-    waiting_until: Option<String>,
-) -> Result<RecordedWithTags, LedgerError> {
-    check_waiting_until(waiting_until.as_deref())?;
-    if replace && !supersedes.is_empty() {
-        return Err("--replace conflicts with --supersedes".into());
-    }
-    // (1) Validate from the arguments alone — the `tag` verb's one validation
-    // (`parse_tag_set`/`validate_tag_ops`: bounds, reserved names, duplicate names) —
-    // then the switch, both before any write.
-    let mut ops: Vec<crate::lifecycle_store::TagOp> = Vec::with_capacity(tags.len());
-    for raw in tags {
-        ops.push(crate::lifecycle_store::parse_tag_set(raw)?);
-    }
-    crate::lifecycle_store::validate_tag_ops(&ops)?;
-    let (target, caller) = scope.target(root)?;
-    crate::lifecycle_store::ensure_enabled(ledger, &target, scope == RecordScope::Global)?;
-    let mut entry = make_entry(root, key, claim, source)?;
-    entry.waiting_until = waiting_until;
-    if scope == RecordScope::Global {
-        entry.origin_project = Some(caller.clone());
-    }
-    // (2) The entry insert, exactly as today.
-    let entry = if supersedes.len() >= 2 {
-        resolve_entry(entry, supersedes, ledger, &target, scope, &caller)?
-    } else {
-        record_entry(
-            entry,
-            supersedes.first().map(String::as_str),
-            replace,
-            ledger,
-            &target,
-        )?
-    };
-    // (3) Tags only after the insert landed. `RecordScope` binds only the caller's
-    // project or the global namespace, so the completing command's binding is the
-    // lifecycle `Scope` with `global` set exactly for a global record.
-    crate::lifecycle_store::write_record_tags(
-        ledger,
-        &target,
-        &crate::lifecycle_store::Scope {
-            project: None,
-            global: scope == RecordScope::Global,
-        },
-        &entry.id,
-        &ops,
-    )?;
-    Ok(RecordedWithTags {
-        tags_set: ops.iter().map(|op| op.name.clone()).collect(),
-        entry,
-    })
-}
-
 /// The result memory `remind close --reason done --memory <key>` writes (#29): an
 /// unsourced entry under the same key (supersession requires the same key) whose
 /// claim is the close note verbatim, superseding `supersedes` — the sole active
@@ -7400,10 +6886,6 @@ mod tests {
                 lifecycle: None,
                 scope: None,
                 origin_project: None,
-                tags: None,
-                parent: None,
-                children: None,
-                path: None,
                 waiting_until: None,
                 stale,
             }

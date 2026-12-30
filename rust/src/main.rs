@@ -51,7 +51,7 @@ fn usage_value() -> Value {
         "usage": "cort <command> [options]",
         "commands": {
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|parent|tag|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "snap": "cort snap [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event)",
@@ -181,7 +181,7 @@ fn verbs_usage_value(command: clap::Command, prefix: &str, note: &str) -> Value 
     fn command_usage(verb: &clap::Command, prefix: &str) -> String {
         let mut parts = vec![format!("{prefix} {}", verb.get_name())];
         // A required one-of group prints as `(--a <A> | --b <B>)` at its first member's
-        // position (after `<ID>` on `memory parent`, never before it); its members are
+        // position (after the positionals, never before them); its members are
         // not optional.
         let mut required_groups: Vec<(Vec<clap::Id>, String)> = Vec::new();
         // An optional group whose members must come together prints as one optional unit,
@@ -1026,12 +1026,6 @@ enum MemoryAction {
         supersedes: Vec<String>,
         #[arg(long)]
         replace: bool,
-        /// Tag the new entry (2b): repeatable `<name>=<value>` (name 1-32 bytes, value
-        /// 1-64 bytes; names stored lowercased). Needs the bound namespace's lifecycle
-        /// switched on — validated, with the switch, before the entry is written; the tag
-        /// events land only after the entry does. `resolve` has no `--tag` (§3.1).
-        #[arg(long = "tag", value_name = "NAME=VALUE")]
-        tag: Vec<String>,
         /// `project` (default: this project's ledger) or `global` (the global-lessons
         /// namespace every project reads); an unknown value is refused before any read.
         /// A global claim should carry the lesson shape: `Lesson: <what happened>.
@@ -1099,12 +1093,6 @@ enum MemoryAction {
         /// language; the answer lists each query's own hits under `queries`.
         #[arg(long, value_parser = also_query)]
         also: Vec<String>,
-        /// Filter hits by tag (2b): repeatable `name` (entry carries the name) or
-        /// `name=value` (exact value), AND-ed over the query and every `--also`, in layer 1
-        /// and layer 2 alike. Names are lowercased before matching; `machine=`/`source=`
-        /// match the entry's recorded machine / cited source file (derived tags, §4.2).
-        #[arg(long = "tag", value_name = "NAME[=VALUE]")]
-        tag: Vec<String>,
         /// Layer 1: search the keys alone; one compact row per hit, no claims.
         #[arg(long)]
         keys: bool,
@@ -1134,14 +1122,9 @@ enum MemoryAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Short-term entry to long-term (needs `lifecycle on`); --parent also declares its
-    /// parent after the promotion lands (a failed parent write is the named partial
-    /// commit `memory_parent_not_recorded`).
+    /// Short-term entry to long-term (needs `lifecycle on`).
     Promote {
         id: String,
-        /// The declared parent's full id or unique prefix; checked before any write.
-        #[arg(long = "parent", value_name = "ID")]
-        parent_target: Option<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long, default_value = ".")]
@@ -1247,57 +1230,6 @@ enum MemoryAction {
     /// `already: true` and writes nothing new.
     Use {
         id: String,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Bind the stored project id verbatim (never re-digested); default: this project.
-        #[arg(long, value_name = "STORED-ID")]
-        project: Option<String>,
-        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
-        #[arg(long, value_name = "global", value_parser = ["global"])]
-        scope: Option<String>,
-        #[arg(long, value_parser = HARNESS_VALUES)]
-        harness: Option<String>,
-        #[command(flatten)]
-        lean: LeanArg,
-    },
-    /// Set an entry's declared parent, or clear it with --none (2b; needs `lifecycle on`
-    /// and a visible entry; the target must be long_term or forgetting_candidate).
-    #[command(group(clap::ArgGroup::new("parent_target").args(["parent_id", "none"]).required(true).multiple(false)))]
-    Parent {
-        id: String,
-        /// The declared parent's full id or unique lowercase-hex prefix (at least 8 characters).
-        #[arg(value_name = "PARENT-ID", conflicts_with = "none")]
-        parent_id: Option<String>,
-        /// Clear the declared parent.
-        #[arg(long = "none")]
-        none: bool,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Bind the stored project id verbatim (never re-digested); default: this project.
-        #[arg(long, value_name = "STORED-ID")]
-        project: Option<String>,
-        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
-        #[arg(long, value_name = "global", value_parser = ["global"])]
-        scope: Option<String>,
-        #[arg(long, value_parser = HARNESS_VALUES)]
-        harness: Option<String>,
-        #[command(flatten)]
-        lean: LeanArg,
-    },
-    /// Set or remove an entry's tags (2b): positional <name>=<value> sets and
-    /// --remove <name> removals may appear together; one event per name that changes.
-    Tag {
-        id: String,
-        /// One or more <name>=<value> to set (name 1-32 bytes, value 1-64 bytes).
-        #[arg(value_name = "NAME=VALUE")]
-        sets: Vec<String>,
-        /// One or more tag names to remove.
-        #[arg(long = "remove", value_name = "NAME", num_args = 1..)]
-        removes: Vec<String>,
-        #[arg(long)]
-        note: Option<String>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         /// Bind the stored project id verbatim (never re-digested); default: this project.
@@ -3924,7 +3856,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             supersedes,
             replace,
             scope,
-            tag,
             lean,
         } => {
             // The waiting date's shape is answerable from the arguments alone (#29).
@@ -3937,26 +3868,8 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
                 usage.project_id = Some(cort::memory_store::global_project().to_string());
             }
-            let payload = if tag.is_empty() {
-                // Byte-identical to before 2b: no switch check, no tags, no `tags_set`.
-                cort::memory::entry_view(
-                    &cort::memory_store::record_optional_scoped(
-                        &root,
-                        &key,
-                        &claim,
-                        source.as_deref().zip(line),
-                        &supersedes,
-                        replace,
-                        scope,
-                        waiting_until,
-                    )
-                    .map_err(memory_ledger_error)?,
-                )
-            } else {
-                // 2b §3.1/§3.3/§7: today's record JSON plus `tags_set` (the names written);
-                // the usage row gains the count only. A partial commit names the landed
-                // names in its detail — the count that actually landed reaches the row.
-                let result = cort::memory_store::record_tagged_optional_scoped(
+            let payload = cort::memory::entry_view(
+                &cort::memory_store::record_optional_scoped(
                     &root,
                     &key,
                     &claim,
@@ -3964,45 +3877,10 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     &supersedes,
                     replace,
                     scope,
-                    &tag,
                     waiting_until,
-                );
-                let recorded = match result {
-                    Ok(recorded) => recorded,
-                    Err(error) => {
-                        let mut row = usage
-                            .args_summary
-                            .parse::<serde_json::Value>()
-                            .unwrap_or_else(|_| json!({"v": 1}));
-                        if global {
-                            row["scope"] = json!("global");
-                        }
-                        if let cort::memory_store::LedgerError::Refused {
-                            code: "memory_tag_not_recorded",
-                            detail,
-                            ..
-                        } = &error
-                        {
-                            row["tags_set"] =
-                                json!(detail["tags_written"].as_array().map_or(0, Vec::len));
-                        }
-                        usage.args_summary = row.to_string();
-                        return Err(memory_ledger_error(error));
-                    }
-                };
-                let mut row = usage
-                    .args_summary
-                    .parse::<serde_json::Value>()
-                    .unwrap_or_else(|_| json!({"v": 1}));
-                if global {
-                    row["scope"] = json!("global");
-                }
-                row["tags_set"] = json!(recorded.tags_set.len());
-                usage.args_summary = row.to_string();
-                let mut payload = cort::memory::entry_view(&recorded.entry);
-                payload["tags_set"] = json!(recorded.tags_set);
-                payload
-            };
+                )
+                .map_err(memory_ledger_error)?,
+            );
             if lean.on() {
                 return Ok(record_lean("recorded", &payload));
             }
@@ -4070,7 +3948,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             json: _,
             all,
             also,
-            tag,
             keys,
             lean,
         } => {
@@ -4079,10 +3956,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             let mut row = json!({"v":1,"harness_declared":harness});
             if !also.is_empty() {
                 row["also"] = json!(also.len());
-            }
-            // §7: the count of `--tag` flags only — never a name or a value.
-            if !tag.is_empty() {
-                row["tag_filters"] = json!(tag.len());
             }
             if keys {
                 row["keys"] = json!(true);
@@ -4099,7 +3972,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     also: &also,
                     keys,
                     include_hidden: all,
-                    tags: &tag,
                 },
                 &ledger,
             )
@@ -4179,7 +4051,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         }
         MemoryAction::Promote {
             id,
-            parent_target,
             note,
             root,
             project,
@@ -4189,27 +4060,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         } => {
             let binding = lifecycle_scope(&project, &scope);
             let bound = binding.project_id();
-            // Without --parent this is the 1a promote byte for byte; with it, the
-            // sequenced promote-then-parent of 2b §3.1.
-            let result = match &parent_target {
-                Some(parent) => cort::lifecycle_store::promote_parent_scoped(
-                    &root,
-                    &id,
-                    parent,
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-                None => cort::lifecycle_store::act_scoped(
-                    &root,
-                    cort::lifecycle_store::Verb::Promote,
-                    &id,
-                    cort::lifecycle_store::Release::default(),
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-            };
             return lifecycle_emit(
                 usage,
                 "promote",
@@ -4218,7 +4068,15 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 lean.on(),
                 bound,
                 scope.is_some(),
-                result,
+                cort::lifecycle_store::act_scoped(
+                    &root,
+                    cort::lifecycle_store::Verb::Promote,
+                    &id,
+                    cort::lifecycle_store::Release::default(),
+                    note,
+                    harness.clone(),
+                    binding,
+                ),
             );
         }
         MemoryAction::Restore {
@@ -4377,72 +4235,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 cort::lifecycle_store::use_entry(&root, &id, binding),
             );
         }
-        MemoryAction::Parent {
-            id,
-            parent_id,
-            none,
-            note,
-            root,
-            project,
-            scope,
-            harness,
-            lean,
-        } => {
-            let binding = lifecycle_scope(&project, &scope);
-            let bound = binding.project_id();
-            // The required parent_target group admits exactly one of an id or --none;
-            // --none is the clear (`None` in the library), an id is the set.
-            let parent = if none { None } else { parent_id.as_deref() };
-            return lifecycle_emit(
-                usage,
-                "parent",
-                &root,
-                &harness,
-                lean.on(),
-                bound,
-                scope.is_some(),
-                cort::lifecycle_store::set_parent_scoped(
-                    &root,
-                    &id,
-                    parent,
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-            );
-        }
-        MemoryAction::Tag {
-            id,
-            sets,
-            removes,
-            note,
-            root,
-            project,
-            scope,
-            harness,
-            lean,
-        } => {
-            let binding = lifecycle_scope(&project, &scope);
-            let bound = binding.project_id();
-            return lifecycle_emit(
-                usage,
-                "tag",
-                &root,
-                &harness,
-                lean.on(),
-                bound,
-                scope.is_some(),
-                cort::lifecycle_store::tag_scoped(
-                    &root,
-                    &id,
-                    &sets,
-                    &removes,
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-            );
-        }
         MemoryAction::Lifecycle {
             state,
             note,
@@ -4591,18 +4383,6 @@ fn lifecycle_emit(
     // from refusals. The quote never enters the row, as on every verb here.
     if verb == "mark-wrong" {
         row["outcome"] = payload["outcome"].clone();
-        usage.args_summary = row.to_string();
-    }
-    // 2b §7: the parent row carries its outcome; the tag row its outcome and the counts
-    // actually changed (an `unchanged` call reports 0/0). Counts only, never names.
-    if verb == "parent" {
-        row["outcome"] = payload["outcome"].clone();
-        usage.args_summary = row.to_string();
-    }
-    if verb == "tag" {
-        row["outcome"] = payload["outcome"].clone();
-        row["tags_set"] = payload["tags_set"].clone();
-        row["tags_removed"] = payload["tags_removed"].clone();
         usage.args_summary = row.to_string();
     }
     if lean {
@@ -6961,107 +6741,27 @@ mod tests {
     }
 
     #[test]
-    fn record_tag_is_repeatable_and_resolve_refuses_it() {
-        // 2b t3 (§3.1, a23): `record --tag` is repeatable; `resolve` gains NO `--tag`
-        // in 2b, so clap refuses it there. A tagless record parses with an empty list,
-        // which is what keeps its path byte-identical to before 2b.
+    fn removed_tag_and_parent_commands_and_flags_are_refused() {
+        // #50 item 5: no alias and no stub -- clap answers as for any unknown word.
+        use clap::error::ErrorKind;
         use clap::Parser as _;
-        let parsed = super::MemoryArgs::try_parse_from([
-            "record",
-            "--key",
-            "k",
-            "--claim",
-            "c",
-            "--tag",
-            "area=deploy",
-            "--tag",
-            "env=prod",
-        ])
-        .unwrap();
-        match parsed.action {
-            super::MemoryAction::Record { tag, .. } => {
-                assert_eq!(tag, ["area=deploy", "env=prod"]);
-            }
-            _ => panic!("expected a record action"),
+        let kind = |args: &[&str]| match super::MemoryArgs::try_parse_from(args.iter()) {
+            Ok(_) => panic!("{args:?} parsed"),
+            Err(error) => error.kind(),
+        };
+        for args in [
+            &["tag", "aaaaaaaa", "area=deploy"][..],
+            &["parent", "aaaaaaaa", "--none"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::InvalidSubcommand, "{args:?}");
         }
-        let plain =
-            super::MemoryArgs::try_parse_from(["record", "--key", "k", "--claim", "c"]).unwrap();
-        assert!(matches!(plain.action, super::MemoryAction::Record { tag, .. } if tag.is_empty()));
-        assert!(super::MemoryArgs::try_parse_from([
-            "resolve",
-            "--key",
-            "k",
-            "--claim",
-            "c",
-            "--supersedes",
-            "aaaaaaaa",
-            "--supersedes",
-            "bbbbbbbb",
-            "--tag",
-            "area=deploy",
-        ])
-        .is_err());
-        // There is also no `--tag-remove` on record in 2b (§3.1 pins sets only there;
-        // mixed set+remove is the `tag` verb's grammar).
-        assert!(super::MemoryArgs::try_parse_from([
-            "record",
-            "--key",
-            "k",
-            "--claim",
-            "c",
-            "--tag-remove",
-            "area",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn recall_tag_is_repeatable_bare_or_valued() {
-        // 2b t4 (§4.2): `recall --tag` is repeatable, bare or `name=value`, and a tagless
-        // recall parses with an empty list — the byte-identical no-flag path.
-        use clap::Parser as _;
-        let parsed = super::MemoryArgs::try_parse_from([
-            "recall",
-            "deploy",
-            "--tag",
-            "area=deploy",
-            "--tag",
-            "machine",
-            "--keys",
-        ])
-        .unwrap();
-        match parsed.action {
-            super::MemoryAction::Recall { tag, keys, .. } => {
-                assert_eq!(tag, ["area=deploy", "machine"]);
-                assert!(keys);
-            }
-            _ => panic!("expected a recall action"),
+        for args in [
+            &["record", "--key", "k", "--claim", "c", "--tag", "a=b"][..],
+            &["recall", "deploy", "--tag", "area"],
+            &["promote", "aaaaaaaa", "--parent", "bbbbbbbb"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::UnknownArgument, "{args:?}");
         }
-        let plain = super::MemoryArgs::try_parse_from(["recall", "deploy"]).unwrap();
-        assert!(matches!(plain.action, super::MemoryAction::Recall { tag, .. } if tag.is_empty()));
-    }
-
-    #[test]
-    fn record_tag_partial_commit_renders_through_the_refusal_shape() {
-        // 2b t3 (§3.1/§3.3): the partial commit rides the existing refusal machinery —
-        // code `memory_tag_not_recorded`, detail flattened beside the message, exit
-        // shape identical to every other refusal. Nothing is promised beyond what the
-        // detail says landed.
-        let error = super::memory_ledger_error(cort::memory_store::LedgerError::Refused {
-            code: "memory_tag_not_recorded",
-            message: "entry e1 was recorded but tags landed on e1 (area); env was not \
-                      recorded; nothing was rolled back; complete it with `cort memory tag e1 env=prod`"
-                .to_string(),
-            detail: json!({"id": "e1", "tags_written": ["area"], "tags_missing": ["env"]}),
-        });
-        assert_eq!(error.code, "memory_tag_not_recorded");
-        assert_eq!(error.detail["id"], "e1");
-        assert_eq!(error.detail["tags_written"], json!(["area"]));
-        assert_eq!(error.detail["tags_missing"], json!(["env"]));
-        assert!(error.detail["message"]
-            .as_str()
-            .unwrap()
-            .contains("cort memory tag e1 env=prod"));
     }
 
     #[test]

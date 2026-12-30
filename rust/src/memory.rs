@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -133,24 +133,6 @@ pub struct MemoryHit {
     /// The merged global hit's origin project (the entry's `origin_project`), repeated at hit
     /// level per §4.1; absent on project hits and on a global entry carrying no origin.
     pub origin_project: Option<String>,
-    /// The entry's user tags from the lifecycle fold (2b §5.1), keys sorted by the fold's
-    /// `BTreeMap`; present only when non-empty, so an untagged hit serializes byte-identically
-    /// to before 2b. Derived tags (`machine`/`source`) are filters only (§4.2) and never
-    /// shown here — they already ride the hit as `recorded_machine`/`source` where they apply.
-    pub tags: Option<BTreeMap<String, String>>,
-    /// 2b §5.1: the effective parent's **key** (§2.3 — after the supersession follow and the
-    /// visibility walk), present only when an effective parent exists. Serialized on layer-2
-    /// hits; layer 1 carries `path` instead (§5.2). Filled by the display decoration in
-    /// `memory_store` (over the search answer ∪ tree, or the whole ledger), never by the
-    /// selection fold itself — so a hook-recall hit, undecorated, stays byte-identical (§5.4).
-    pub parent: Option<String>,
-    /// 2b §5.1: the count of visible entries whose effective parent is this hit, present only
-    /// when > 0. A hidden child, and a child the walk re-parented past this hit, never count.
-    pub children: Option<usize>,
-    /// 2b §5.2: the layer-1 ancestor path — ancestor keys root-first joined with `" > "`,
-    /// ending in this hit's own key. Not serialized by `MemoryHit` (layer 2 has no `path`);
-    /// the `--keys` row builder emits it, JSON-only — `--keys --lean` stays five fields.
-    pub path: Option<String>,
     /// The entry's `waiting_until` date (#29), set only when that date is before today:
     /// the hit is a waiting memory past its expected-result date. Serialized as
     /// `waiting_until` only in that case.
@@ -191,24 +173,6 @@ impl Serialize for MemoryHit {
         }
         if let Some(origin) = &self.origin_project {
             fields.insert("origin_project".into(), origin.clone().into());
-        }
-        if let Some(tags) = &self.tags {
-            if !tags.is_empty() {
-                let object: serde_json::Map<String, serde_json::Value> = tags
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone().into()))
-                    .collect();
-                fields.insert("tags".into(), object.into());
-            }
-        }
-        // 2b §5.1/§5.2: `parent` (the effective parent's key) and `children` (visible count,
-        // only when > 0) ride layer-2 hits; `path` is never serialized here — the layer-1 row
-        // builder emits it, JSON-only, so `--keys --lean` keeps exactly five fields.
-        if let Some(parent) = &self.parent {
-            fields.insert("parent".into(), parent.clone().into());
-        }
-        if let Some(children) = self.children.filter(|n| *n > 0) {
-            fields.insert("children".into(), children.into());
         }
         // #29: `waiting_until` rides a hit only when the wait expired; the entry's own
         // field (which storage/entry_view carry) is stripped here otherwise.
@@ -561,7 +525,7 @@ pub(crate) fn recall_ledger_view_in(
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
 ) -> MemoryRecall {
-    recall_ledger_view_in_tags(
+    recall_ledger_view_in_scored(
         root,
         query,
         ledger,
@@ -571,52 +535,20 @@ pub(crate) fn recall_ledger_view_in(
         include_hidden,
         conflicts,
         haystack,
-        &[],
-    )
-}
-
-/// `recall_ledger_view_in` under `--tag` filters (2b §4.2): the pool `select_terms` sees is
-/// cut by `tag_matches` after the hidden cut and before selection — partial candidates
-/// included — exactly as it is pre-filtered for hidden entries today. An empty filter set is
-/// the shipped answer, byte for byte.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn recall_ledger_view_in_tags(
-    root: &Path,
-    query: &str,
-    ledger: &MemoryLedger,
-    present: bool,
-    sync_status: Option<String>,
-    view: Option<&crate::memory_lifecycle::LifecycleView>,
-    include_hidden: bool,
-    conflicts: Option<&BTreeSet<String>>,
-    haystack: Haystack,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
-) -> MemoryRecall {
-    recall_ledger_view_in_tags_scored(
-        root,
-        query,
-        ledger,
-        present,
-        sync_status,
-        view,
-        include_hidden,
-        conflicts,
-        haystack,
-        tag_filters,
         None,
         None,
         now_ns(),
     )
 }
 
-/// `recall_ledger_view_in_tags` under explicit-recall strength ordering (2c §4.2 as amended
+/// `recall_ledger_view_in` under explicit-recall strength ordering (2c §4.2 as amended
 /// 2026-12-15, owner reversal of D4): only `memory_store`'s explicit layer-2 paths pass
 /// `Some(scores)`; SessionStart, wake and layer 1 pass `None` and keep their order.
 /// `stale` is the visibility-degrade context (2026-12-16): explicit layer 2 passes the
 /// demoting form, wake the mark-only form, layer 1 and SessionStart-through-this-seam
 /// `None` (SessionStart excludes through `recall_ledger_for_hook_stale` instead).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn recall_ledger_view_in_tags_scored(
+pub(crate) fn recall_ledger_view_in_scored(
     root: &Path,
     query: &str,
     ledger: &MemoryLedger,
@@ -626,7 +558,6 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
     include_hidden: bool,
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
     stale: Option<&StaleContext<'_>>,
     now_ns: i128,
@@ -642,7 +573,6 @@ pub(crate) fn recall_ledger_view_in_tags_scored(
         include_hidden,
         conflicts,
         haystack,
-        tag_filters,
         scores,
         stale,
         now_ns,
@@ -681,7 +611,6 @@ pub(crate) fn recall_ledger_for_hook_stale(
         false,
         None,
         Haystack::KeyClaim,
-        &[],
         None,
         context.as_ref(),
         now_ns(),
@@ -771,20 +700,16 @@ pub struct NearMiss {
 
 const NEAREST: usize = 3;
 
-/// The miss of `queries` over a whole ledger, with the hidden and `--tag` cuts recall makes.
+/// The miss of `queries` over a whole ledger, with the hidden cut recall makes.
 pub(crate) fn recall_miss(
     queries: &[String],
     ledger: &MemoryLedger,
     view: &crate::memory_lifecycle::LifecycleView,
     include_hidden: bool,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
 ) -> RecallMiss {
     let mut active = active_entries(ledger);
     if !include_hidden {
         active.retain(|entry| !view.state_of(&entry.id).is_some_and(|s| s.is_hidden()));
-    }
-    if !tag_filters.is_empty() {
-        active.retain(|e| crate::memory_lifecycle::tag_matches(Some(view), e, tag_filters));
     }
     let pool: Vec<(&MemoryEntry, String)> = active
         .into_iter()
@@ -1064,7 +989,6 @@ fn recall_ledger_inner(
     include_hidden: bool,
     conflicts: Option<&BTreeSet<String>>,
     haystack: Haystack,
-    tag_filters: &[crate::memory_lifecycle::TagFilter],
     scores: Option<&HashMap<String, f64>>,
     stale: Option<&StaleContext<'_>>,
     now_ns: i128,
@@ -1092,11 +1016,6 @@ fn recall_ledger_inner(
     // explicit recall demotes instead, wake only marks).
     if let Some(context) = stale.filter(|context| context.exclude && !include_hidden) {
         active.retain(|entry| !context.contains(&entry.id));
-    }
-    // 2b §4.2: the tag filter cuts the pool the hidden cut left, before `select_terms` —
-    // partial candidates included — decided by the fold's one `tag_matches`.
-    if !tag_filters.is_empty() {
-        active.retain(|entry| crate::memory_lifecycle::tag_matches(view, entry, tag_filters));
     }
     if limit.is_some() {
         // Entries due for review go last, so the cut drops them before any current rule; the
@@ -1158,12 +1077,6 @@ fn recall_ledger_inner(
         let lifecycle = state_of(&entry.id)
             .filter(|s| s.is_due() || s.is_hidden())
             .map(|s| s.as_str().to_string());
-        // 2b §5.1: the entry's folded user tags ride the hit when non-empty; on a disabled
-        // project the view carries no states, hence no tags (§2.1).
-        let tags = view
-            .and_then(|v| v.entries.get(&entry.id))
-            .map(|s| s.tags.clone())
-            .filter(|tags| !tags.is_empty());
         hits.push(MemoryHit {
             entry: entry.clone(),
             matched_terms,
@@ -1174,10 +1087,6 @@ fn recall_ledger_inner(
             lifecycle,
             scope: None,
             origin_project: None,
-            tags,
-            parent: None,
-            children: None,
-            path: None,
             // #29: display-only waiting expiry — the hit carries the date only when it
             // is already past; scoring and ordering are untouched (see docs/memory.md).
             waiting_until: expired_waiting_until(entry, now_ns),
@@ -1560,7 +1469,7 @@ mod tests {
         };
         let scores: HashMap<String, f64> = [("stale1".to_string(), 9.0)].into_iter().collect();
         let stale_ids: HashSet<String> = ["stale1".to_string()].into_iter().collect();
-        let recall = recall_ledger_view_in_tags_scored(
+        let recall = recall_ledger_view_in_scored(
             dir.path(),
             "alpha beta",
             &ledger,
@@ -1570,7 +1479,6 @@ mod tests {
             false,
             None,
             Haystack::KeyClaim,
-            &[],
             Some(&scores),
             Some(&StaleContext::demote(&stale_ids)),
             NOW,
@@ -1585,7 +1493,7 @@ mod tests {
         assert_eq!(by_id["stale1"]["stale"], serde_json::json!(true));
         assert!(by_id["fresh"].get("stale").is_none(), "{}", by_id["fresh"]);
         // Without the context the score decides, exactly as before the degrade.
-        let plain = recall_ledger_view_in_tags_scored(
+        let plain = recall_ledger_view_in_scored(
             dir.path(),
             "alpha beta",
             &ledger,
@@ -1595,7 +1503,6 @@ mod tests {
             false,
             None,
             Haystack::KeyClaim,
-            &[],
             Some(&scores),
             None,
             NOW,
@@ -1621,7 +1528,7 @@ mod tests {
         };
         let scores: HashMap<String, f64> = [("stale2".to_string(), 9.0)].into_iter().collect();
         let stale_ids: HashSet<String> = ["stale2".to_string()].into_iter().collect();
-        let recall = recall_ledger_view_in_tags_scored(
+        let recall = recall_ledger_view_in_scored(
             dir.path(),
             "alpha beta gamma delta",
             &ledger,
@@ -1631,7 +1538,6 @@ mod tests {
             false,
             None,
             Haystack::KeyClaim,
-            &[],
             Some(&scores),
             Some(&StaleContext::demote(&stale_ids)),
             NOW,

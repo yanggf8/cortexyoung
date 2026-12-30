@@ -496,7 +496,6 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "notes show",
                 "notes status",
                 "notes upload",
-                "parent",
                 "promote",
                 "recall",
                 "record",
@@ -504,7 +503,6 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "restore",
                 "review",
                 "status",
-                "tag",
                 "use",
             ]
         );
@@ -526,32 +524,6 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
             .as_str()
             .unwrap()
             .contains("(--from-remote <FROM_REMOTE> | --from-project <FROM_PROJECT>)"));
-        // 2b t2: parent's id-or---none group prints after <ID>, where the grammar puts
-        // it; tag's sets and --remove removals and promote's --parent print with the verb.
-        assert!(
-            commands["parent"]
-                .as_str()
-                .unwrap()
-                .contains("<ID> (<PARENT-ID> | --none)"),
-            "parent: {}",
-            commands["parent"]
-        );
-        assert!(
-            commands["tag"]
-                .as_str()
-                .unwrap()
-                .contains("--remove <NAME>..."),
-            "tag: {}",
-            commands["tag"]
-        );
-        assert!(
-            commands["promote"]
-                .as_str()
-                .unwrap()
-                .contains("--parent <ID>"),
-            "promote: {}",
-            commands["promote"]
-        );
         for (verb, synopsis) in commands {
             assert!(
                 synopsis
