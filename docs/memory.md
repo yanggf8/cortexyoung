@@ -88,24 +88,10 @@ cort memory recall 'deployment option' --harness claude-code
 the date that result is expected by. While the entry stays active past that date (UTC), explicit
 recall hits and layer-1 `--keys` rows (JSON only; `--keys --lean` stays five fields) carry
 `waiting_until`, and SessionStart ledger lines and wake related-memory lines append
-`[waiting since <date>]` inside their existing byte caps. The marking is display-only: it changes
-no score, ordering or hit emission (Strength, below). A superseded waiting entry is excluded
+`[waiting since <date>]` inside their existing byte caps. On a lifecycle-enabled project such an entry
+also does not expire (Lifecycle below). A superseded waiting entry is excluded
 from every read surface as before, so the marker disappears once a result supersedes it.
 ```
-
-Since 2026-12-16 a `short_term_expired` entry with no activity for the whole 60-day window
-(record, a stored `promote`, restore, hit or use — the same `last_activity` candidacy uses) is
-*long-quiet expired*, and visibility degrades rather than the entry vanishing: explicit
-layer-2 hits are demoted below fresh hits within their tier (tier selection unchanged,
-caps unchanged, still returned when room remains) and carry `stale: true` in JSON — absent
-otherwise, the `waiting_until` convention (JSON only: `--keys --lean` has no stale suffix
-and stays five fields, and layer-1 rows are neither demoted nor marked).
-Wake related-memory lines append ` [stale]` without excluding or demoting them. Since
-2026-12-18 (#37) SessionStart excludes on a shorter window: an expired entry with no
-activity for 7 days — the short-term window — already leaves the pushed set (below),
-while the 60-day long-quiet terms above still decide explicit recall's demotion and wake's
-marking. This is visibility only: the entry stays
-in the ledger and nothing is archived automatically.
 
 `cort memory --help` lists every memory verb with all of its options, rendered from the parser;
 `cort memory <verb> --help` (or a group such as `notes`) answers with just that part.
@@ -148,7 +134,7 @@ still says how many there were: `hits <n>`, then `; partial: ...` when no entry 
 follows. Then one line per hit of exactly seven TAB-separated fields, none empty: the 8-character
 id, `key` (`global:` prefixed for a global lesson), UTC date, status, source, match, claim. Status is
 comma-joined: `evidence_status`, then where they apply `line_<source_line_status>` (on a conflict),
-`file_changed`, the lifecycle state, `stale`, `waiting_since=<date>` and `from=<origin id8>`. Source
+`file_changed`, the lifecycle state, `quote="..."` (hidden hits), `corrected`, `waiting_since=<date>` and `from=<origin id8>`. Source
 is `<file>:<line>` at the line the cited text sits on now; match is `all`, the terms a partial hit
 held, or `q0,q1` for the queries that found it. The claim is whole and last. `when_used` ends the
 answer. Hashes are in the JSON only, which stays the default.
@@ -168,25 +154,16 @@ Every memory verb that has `--lean` also takes `-f json|lean` (`--format`), as t
 groups do; giving both is refused.
 
 `cort memory list [--root <ROOT>] [--epoch <YYYY-MM-DD>] [-f json|lean]` is a read-only listing of the
-active entries (oldest first) with the tier each would get under the two-tier proposal (issue #11,
-phase 0): long-term when recorded before `epoch - 7d`, otherwise short-term expiring at
-`max(recorded, epoch) + 7d`; `--epoch` defaults to today's local midnight. JSON by default (summary
-counts, forgetting-due entries per UTC week, evidence statuses); `--lean` prints a count line and
-one TSV row per entry. Both outputs name the epoch instant (`epoch_utc`). An entry whose
-`recorded_at` cannot be read gets tier `unknown`, is counted in neither tier, and is reported as
-`unparsed_recorded_at`. `--epoch` must name a day whose local midnight exists (a zone that enters
-DST at midnight has days that do not). On a lifecycle-enabled list (the real epoch, or
-`--epoch`'s what-if fold with events still applied) each non-hidden entry also carries
-`score`, `last_activity_utc`, and `last_used_utc` / `last_hit_utc` when that channel fired —
-per-entry and report-level JSON `score_basis: "unmeasured"`, and the lean header token
-`score_basis=unmeasured` (lean rows carry no score); hidden entries (archived, dropped,
-wrong) carry no scores. In the listing the score is display-only — it filters and orders
-nothing there, and the listing keeps its recorded order (explicit recall is the one surface
-it orders; see Strength below). If the use read fails, the score fields are absent
-and `use_unreadable=<listed entries>` names how many were left scoreless; the listing itself
-never fails for use rows. It writes no rows; like every read, it creates the tables
-(idempotent `CREATE TABLE IF NOT EXISTS`) only when the server reports one missing. It exists to
-size the proposal against the real ledger.
+active entries (oldest first). With lifecycle on, the `tier` column is the stage (`long_term`,
+`short_term`, `rare`) or the hidden state (`unstaged` when the use trail cannot be read), the
+summary counts them, and `--epoch` is refused (`memory_list_epoch_unused`). With lifecycle off it
+shows the tier each entry would get under the two-tier proposal (issue #11, phase 0): long-term
+when recorded before `epoch - 7d`, otherwise short-term expiring at `max(recorded, epoch) + 7d`;
+`--epoch` defaults to today's local midnight and both outputs name the instant (`epoch_utc`). An
+entry whose `recorded_at` cannot be read is reported as `unparsed_recorded_at`. `--epoch` must
+name a day whose local midnight exists (a zone that enters DST at midnight has days that do not).
+It writes no rows; like every read, it creates the tables
+(idempotent `CREATE TABLE IF NOT EXISTS`) only when the server reports one missing. 
 
 `record` accepts a claim without a source. When a natural source exists, pass `--source` and
 `--line` together; the file must be tracked and committed, and the cited line nonblank. For a correction,
@@ -329,9 +306,7 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   from explicit recall or SessionStart below). Full-term hits at most 5 per scope per query
   emit `hit` use rows keyed by each entry's own project — globals under the global namespace,
   never the surfacing project — best-effort, counted in the usage row only; `--keys`,
-  SessionStart and the wake brief emit nothing. Scores are displayed only in `review` and
-  `list`, always as `score_basis=unmeasured` placeholders (Lifecycle below); no recall surface
-  carries one.
+  SessionStart and the wake brief emit nothing.
 - **SessionStart** renders globals under `global lessons (from other projects; labelled with
   origin):`, one line each `- [<key>] <claim> (global, from <origin-id8>, <evidence>)
   <entry-id8> [<state>]`, from two optional pipeline reads pushed last (the global ledger and
@@ -341,26 +316,12 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   literal binding, and dropped from a notes retry it already failed in). The sub-cap is 4
   entries / 1200 bytes **inside** the ledger's 6000 bytes / 20 entries (the header spends
   inside the 1200); the project share shrinks to 4800 bytes and 20-minus-globals-shown entries
-  only when at least one global renders, and the weekend reserve stays charged to the project
-  share, so the four cases all sum to at most 6000. Hidden globals are left out before the
-  cut; due globals sort last with the ` [<state>]` suffix, under the global namespace's own
-  lifecycle switch (until `cort memory lifecycle on --scope global`, globals render with no
-  lifecycle labels and the tier verbs refuse naming that switch) — a caller project with its
-  switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
+  only when at least one global renders. Hidden and `rare` globals are left out before the
+  cut and global corrections come first, under the global namespace's own lifecycle switch — a
+  caller project with its switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
   4-entry ceiling (roughly 2–3 whole lessons fit). Global and project lines alike carry their
   entry id8 token after the evidence parenthesis (2c §2.2.1), riding through the byte cut.
-  SessionStart writes no use rows for either: shown is not use. Since 2026-12-16 the
-  pipeline also reads the hit/use trails (one more optional statement per scope, project
-  component and global namespace, last in the pipeline, inside the same deadline) and
-  leaves quiet-expired entries out of the pushed shown set before the cut: a
-  `short_term_expired` entry with no activity for 7 days — the short-term window since
-  2026-12-18, #37; until then the 60-day long-quiet window, which wake's ` [stale]` and
-  explicit recall's demotion still use — already goes. They do
-  not count as omitted, the freed quota shows the entries behind them, and the caps and
-  ordering are unchanged. A trail statement dropped on an SQL error, or rows that do not
-  decode, drops only that scope's exclusion — the undegraded set is pushed, fail-open —
-  and the exclusion itself is neither a use nor a hit. Fresh-expired entries (quiet under
-  7 days) are shown exactly as before.
+  SessionStart writes no use rows for either: shown is not use.
 - **Source checking degrades, never fails.** In the origin checkout a global hit's cited line
   is checked exactly like a project hit's (edit it there and the label moves). In any other
   checkout the cited file is usually absent, so the hit still shows, labelled
@@ -378,196 +339,91 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
 - The first candidate to lift by hand once this ships is the BSR key
   `prod-slow-baseline-then-scale-1203` (spec §12 rollout); shipping executes no globalize.
 
-## Lifecycle (issue #11 phase 1a)
+## Lifecycle (#11, #52)
 
-A per-project switch — and an identical one for the global namespace, under its own id — that lets old entries age out of recall without deleting anything. Events
-live in the shared table `project_memory_lifecycle` (insert-only); the state of an entry is folded
-from the events, the ledger and the clock on every read.
+A per-project switch — and an identical one for the global namespace, under its own id — that
+stages entries without deleting anything. Memory is judged by being correct, not by being used:
+an entry is hidden only when it is wrong, replaced or archived by a person. Use and time only
+decide what fits in the session-start summary and what sorts last in a search. Events live in
+`project_memory_lifecycle` (insert-only); state and stage are computed on every read.
 
-- **Switch:** `cort memory lifecycle on|off [--note ...]`. Until `on`, every read and every
-  SessionStart answers exactly as before. `on` starts the epoch; entries recorded more than 7 days
-  before it are long-term, newer ones are short-term for 7 days. Events recorded earlier still
-  apply after an `off` and a later `on`.
-- **States:** `short_term`, `short_term_expired` (due), `long_term`, `forgetting_candidate` (due, 60
-  days after the last activity), `archived`, `dropped`, `wrong` (the last three hidden from recall).
+- **Switch:** `cort memory lifecycle on|off [--note ...]`. Off: nothing is staged and nothing is
+  left out.
+- **Stage:** one rule (`rust/src/memory_stage.rs`), counted in whole UTC days, first match wins;
+  exactly at a limit is past it, and a future time counts as now. "Used on a day" is a `hit` or
+  `use` row on a day after the recorded one; the clock starts at the latest of recorded, last used
+  day and last `restore`.
+  1. `archived`, `wrong`, `dropped`: from stored events; only `restore` undoes them.
+  2. `long_term`: a human correction (`--corrected`). No expiry.
+  3. `short_term`: waiting (`--waiting-until`, not yet superseded). No expiry.
+  4. `long_term`: used on 2+ days in the last 60, at least one a `use`; or the third or later
+     version of its fact (2+ entries before it along supersedes/resolves) with a clock under 60
+     days.
+  5. `short_term`: clock under 14 days.
+  6. `rare`: otherwise.
+  An entry with no readable time is `long_term`. A use trail that cannot be read or decoded leaves
+  that whole scope unstaged (shown as when off); it is never read as "no use".
+- **Human correction:** `cort memory record ... --corrected '<the human's words>'` (1-600 bytes, one
+  line, not blank, no secret), with `--replace`/`--supersedes` or on a new key. Recall shows
+  `corrected`. The entry that supersedes it is not corrected unless it is recorded so; `globalize`
+  keeps the mark unless `--claim` reshapes the claim. An older cort reads such an entry normally.
+- **Session start:** `rare` entries are left out and not counted as omitted. Corrections come
+  first, newest first, at most 5 entries and 1500 bytes of the existing budget; the rest follow,
+  newest first; total caps unchanged, no stage suffixes. The trail read is one more optional
+  statement per scope in the same pipeline.
+- **Explicit recall:** full matches before partial, then matched terms, then `rare` last, then
+  `long_term` first, then recorded_at/key/id. A `rare` hit is shown whole with
+  `lifecycle: "rare"`. `--keys` and wake related-memory lines are neither reordered nor marked.
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
-  `archive` (hide a short- or long-term entry), `restore` (bring a hidden entry back and restart its
-  clock). A verb the state does not allow is refused with the allowed list (of `archive`, `restore`
-  and `mark-wrong`) and writes nothing.
-- **A short-term entry now never becomes long-term:** no verb moves it there. After 7 quiet days it
-  leaves the session-start summary, stays searchable, and is shown again after a `use` or a hit
-  (a hit is written by an explicit recall's full-term match of 1–5 entries); it then sorts after
-  the current entries, within the same caps, until it is quiet for 7 days again. The exception is
-  the switch: `lifecycle off` then `on` starts a new epoch, which places entries recorded more than
-  7 days before it as long-term.
-- `cort memory promote` and `cort memory drop` were removed on 2026-12-31 (#52): neither had ever
-  succeeded on six machines. They are refused as unknown commands. Stored `promote` and `drop`
-  events, which an older cort may still write, fold as before: `dropped` entries stay hidden from
-  recall, show in `--all`, and `restore` brings them back.
+  `archive` (hide an entry), `restore` (bring a hidden entry back and restart its clock). A verb
+  the state does not allow is refused with the allowed list and writes nothing.
 - **`mark-wrong <id> --quote '<evidence>' | --superseded-by <id>`** retracts an entry that was
-  never true — distinct from `archive` (was true, no longer current): evidence is mandatory for
-  every entry (`--quote` at most 600 bytes, or the successor's id; both or neither refuse
-  `memory_wrong_needs_evidence` before any round trip, nothing written). Allowed from every
-  visible state and from archived/dropped; already wrong answers `unchanged`; `restore` is the
-  only way back, with the `wrong` event kept in history. The event lands under the entry's own
-  namespace, so a wrong-marked global (`--scope global`, from any project) vanishes from
-  SessionStart, explicit recall, `--keys` and merged surfaces in every project from the next
-  read — there is no per-project wrongness. A later true claim links back with
-  `record --supersedes <wrong-id>` in the entry's own scope. Like every verb here it refuses
-  `memory_lifecycle_off` on a namespace never switched on (for globals, switch the global
-  namespace on first; until then the correction path is a superseding record). Text already
-  injected into a running session cannot be un-injected: act on the quote, not the context.
-  `archive` from `wrong` is refused with the allowed list `[restore]`.
-- **Use rows (shown ≠ hit ≠ cited):** observations live in `project_memory_use`, keyed
-  `(entry's own project, entry, UTC day, kind)` with one row per entry per day per kind
-  (`INSERT OR IGNORE` dedups fleet-wide, under the entry's namespace, never the surfacing
-  project's). Two kinds: `hit`, written best-effort by explicit `cort memory recall` when a
-  query's full-term selection returns 1–5 entries in that scope (per scope, hidden hits
-  excluded; partial-only, >5, `--keys` and `--all`-only hits write nothing, and a failed
-  write still returns the full report, counted in the usage row); and `use`, written by
-  `cort memory use <id>` when an agent actually relied on the entry — the id8 token on
-  SessionStart project/global lines and wake related-memory lines is the handle, a global entry
-  needs `--scope global`, and since 2026-12-16 those headers and recall's `when_used` prompt for
-  it (#25, on trial: removed if a week yields under 20 rows) — refusing a
-  superseded id (naming its successor) and a hidden entry, answering `already: true` on a
-  same-day repeat, and unaffected by the lifecycle switch. SessionStart surfacing and the
-  wake brief write **nothing**: being shown is not use, so a shown-but-never-hit entry decays
-  on schedule.
-- **Strength (unmeasured; display in `review`/`list`, ordering in explicit recall):**
-  `review` and `list` show a decayed score summed over an entry's own use rows (placeholder
-  half-life and weights; no propagation along any link, and the score filters nothing).
-  Since 2026-12-15 (owner reversal of 2c D4 — spec §4.2/§4.3) the same score also ranks
-  explicit layer-2 recall below the term-match keys: tier (a selection is single-tier, so
-  partial never outranks full), then matched terms, then score, then the old
-  recorded_at/key/id tiebreaks, the global ≤5 cap taken after ordering, hit emission
-  unchanged, and a failed score read degrading to the pre-amendment order — on these
-  unmeasured constants by owner decision. Since 2026-12-16 (visibility degrade) a
-  long-quiet-expired hit ranks below the fresh hits of its own tier, above score, and
-  carries `stale: true` (the global cap takes the same key first, from the hit's own
-  mark); a failed trail read degrades to no demotion and no marking, exactly as a failed
-  score read degrades the score order, and the score computation itself is untouched.
-  SessionStart, wake and `--keys` order are unchanged and read no scores (SessionStart
-  reads the trails only for the exclusion above, never for ordering); the loop is bounded
-  by shown≠hit (SessionStart writes no
-  rows, a hit requires an explicit full-term match). The #29 waiting-expired marking
-  (`waiting_until` on a hit, `[waiting since <date>]` on SessionStart/wake lines) is
-  display-only pre-freeze: it changes no score, ordering or hit/use emission, and whether an
-  expired waiting entry stops accumulating strength is a #25 freeze decision, not taken here.
-  (Once the result memory supersedes it, the old entry stops appearing and accumulating on
-  its own.) Every pre-freeze score carries
-  `score_basis=unmeasured` (JSON field, and the
-  `score_basis=unmeasured` token on the `review`/`list` lean headers) — read it as "computed
-  from invented constants", never as a measurement. Hidden entries keep their trail but it is
-  inert: they carry no scores and accept no new rows until restored, when the pre-wrong trail
-  resumes, aged normally. The fold's `forgetting_candidate` is *time-due* only (SessionStart
-  labels from it alone; since 2026-12-16 it reads use rows only for the quiet-expired
-  exclusion above — the 7-day window since #37 — never for labels or ordering); review's
-  `forgetting_candidate` flag is the
-  stricter *candidate* — long-term time-due plus no activity (record, stored `promote`, restore or
-  any use row) within 60 days — so a yesterday-used entry still reads due at SessionStart yet is
-  not a review candidate. A `short_term_expired` entry is never one (#52; nothing is archived or
-  deleted automatically). No score threshold (θ) is enforced anywhere: candidacy is
-  long time-due + activity-veto only until the freeze below.
-- **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
-  real post-t2 data passes the gate — ≥500 real hit+use rows and ≥4 weeks since t2 landed
-  (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
-  <dump.sql> [--source real|simulated]` over the output of `turso db shell <db> .dump` (a
-  `turso db export` file is refused: SQLite cannot read it and recent rows sit outside it; simulated
-  rows, the default, never count toward the gate, and the tool never freezes a constant).
-  As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
-  the row count. If real data never separates the constants, the markers stay permanently
-  and candidacy stays long time-due + activity-veto only —
-  the recorded endpoint, not a failure; explicit-recall
-  ranking stays live on the unmeasured constants per the 2026-12-15 reversal (the freeze
-  governs constant values, not ranking's existence). Design:
-  `docs/superpowers/specs/2026-12-13-memory-tiers-phase2c-strength-forgetting-design.md`.
-- **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (never
-  re-digested; malformed values refuse `memory_project_invalid` before any round trip) on
-  `archive|restore|mark-wrong|use` and `lifecycle on|off`; `--scope global` is sugar
-  for the global namespace. Resolution order is `--project` > `--scope global` > this project,
-  and naming both refuses `memory_scope_conflict` before any round trip. Any write-capable
-  session may govern a global by id — `origin_project` is provenance, never an ownership check.
-  The global namespace has its own switch (`cort memory lifecycle on --scope global`); until
-  on, its entries render unlabelled and the tier verbs refuse naming that switch.
+  never true — distinct from `archive` (was true, no longer current): evidence is mandatory
+  (`--quote` at most 600 bytes, or the successor's id; both or neither refuse
+  `memory_wrong_needs_evidence` before any round trip). Allowed from every visible state and from
+  archived/dropped; already wrong answers `unchanged`; `restore` is the only way back. The event
+  lands under the entry's own namespace, so a wrong-marked global vanishes from every project's
+  reads. A later true claim links back with `record --supersedes <wrong-id>` in the entry's own
+  scope. Like every verb here it refuses `memory_lifecycle_off` on a namespace never switched on.
+  Text already injected into a session cannot be un-injected: act on the quote.
+- **Finding hidden entries:** `cort memory recall --all` includes them, each with id, state and the
+  quote, successor or note that hid it (lean: `wrong,quote="..."` in the status field).
+  `cort memory list` shows the stage or hidden state as its `tier` column.
+- **Use rows (shown ≠ hit ≠ cited):** `project_memory_use`, keyed `(entry's own project, entry,
+  UTC day, kind)`, one row per entry per day per kind. `hit`: written best-effort by explicit
+  recall when a query has 1–5 full matches in that scope, counted before the global cap of 5
+  (hidden hits excluded; partial-only, `--keys` and `--all`-only hits write nothing). `use`:
+  `cort memory use <id>` when an agent relied on the entry (global: `--scope global`); it refuses a
+  superseded or hidden entry, answers `already: true` on a same-day repeat, and ignores the
+  switch. SessionStart and the wake brief write nothing.
+- **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (malformed values
+  refuse `memory_project_invalid` before any round trip) on `archive|restore|mark-wrong|use` and
+  `lifecycle on|off`; `--scope global` is sugar for the global namespace. Order: `--project` >
+  `--scope global` > this project; naming both refuses `memory_scope_conflict`.
+  `origin_project` is provenance, never an ownership check.
 - **Guard:** an entry whose key or claim mentions the user (`user`, `用戶`, `用户`, `使用者`) is
-  released only with `--superseded-by <id>` (another active, visible entry that covers it, never the entry itself) or `--quote
-  '<the user's words>'` (1-600 bytes, with a word in it). Ask the user and pass their words.
-- **Review:** `cort memory review [--all] [--lean]` lists only what a person must decide: the
-  `forgetting_candidate` entries (long-term, time-due). `short_term_expired` entries are never
-  items, however long quiet; they are totalled as `expired_short_term` (` expired_short_term=N`
-  after `due=` in the lean header), over the same components and, for a caller whose switch is off,
-  the same what-if as the items. `cort memory list` is where to see them (it lists this project
-  only). Changed on 2026-12-31 (#52), when 951 of 985 listed entries were expired short-term ones.
-  Review is whole-system: it enumerates every
-  namespace in the ledger and lifecycle tables plus the caller's, groups aliased ids into
-  components, folds each once, and merges every enabled component's items (the global namespace
-  included as its own component) into the one `(due_at, id)` order, each entry exactly once.
-  A disabled non-caller component contributes no queue items — only its what-if tally in
-  `counts_by_project` — while the caller's own off component keeps today's what-if (items
-  carry no commands, because the verbs refuse until `lifecycle on`, and the answer is
-  `lifecycle: "off"` for the anchor); `--scope global` instead lists the global namespace
-  alone, labelled `scope: "global"` with `origin_project`, keeping its what-if when its switch
-  is off. A foreign component whose ledger fails to decode does not abort the review: it is
-  isolated in `unreadable_components` (project id(s) + the error's first line) and counted
-  `unreadable` in `counts_by_project`; the caller's own component failing still fails the
-  review. Each item carries complete, runnable commands (the id is the 8-character prefix when
-  unique, a longer unique prefix otherwise, or the whole id when not hex; `<id>` and
-  `<the user's words>` placeholders are yours to fill): bare inside the caller's component,
-  `--scope global` for globals, `--project <stored-id>` for every other component, and its
-  stored `project` in JSON so the command is checkable before it runs. Items also carry
-  the display-only `score` and `score_basis: "unmeasured"`, `last_activity_utc`,
-  `last_used_utc`/`last_hit_utc` when fired, and the `forgetting_candidate` flag (long time-due
-  plus the activity veto, θ inert — Strength above); the
-  lean header carries `score_basis=unmeasured`
-  and lean item lines carry no score. The report counts `candidates`, `components` and
-  `use_rows_read` (use rows are read only for the items; a failed use read fails the review
-  rather than presenting a partial queue as whole), and `globals_due` appears when the global
-  namespace holds entries. `--all` adds `hidden` (with the last event's quote, `superseded_by`
-  and note; a `wrong` entry shows here with its quote), `superseded` (events naming an entry
-  that has since been superseded) and `orphans` (events whose entry the ledger does not have),
-  over the same whole-system read. `--lean --all` adds one `hidden`, `superseded` or `orphan`
-  line per entry.
-- **Recall:** `cort memory recall` leaves hidden entries out and labels due ones with `lifecycle`;
-  `cort memory recall --all` includes the hidden ones, each labelled `archived`, `dropped` or `wrong`.
-  `cort memory list` shows the state as its `tier` column once the switch is on; with the switch
-  off it is unchanged, and `--epoch` on an enabled project replaces only the epoch.
-- **Session start:** `hook-recall` reads the lifecycle table as one more optional statement, like
-  reminders (an SQL error, such as no table yet, drops that read alone and prints nothing; the
-  unaliased retry never reads it). On an enabled project it leaves hidden entries out of the
-  20-entry cut, puts entries due for review after the rest with a ` [<state>]` suffix, and on a
-  local Saturday or Sunday with at least one `forgetting_candidate` entry adds `N memory entries
-  await review: cort memory review` (expired short-term entries are not counted), its bytes taken from the ledger's 6000 only when it prints; its count is the
-  enabled caller's such entries plus the enabled global namespace's, each entry once, with no
-  what-if ones from either side (and no line at all when the caller is off and the global
-  namespace is off or has none). The line deliberately stays caller + global even though
-  `cort memory review` enumerates the whole system, so its count can be smaller than the
-  review queue on a fleet with such entries elsewhere; SessionStart's due labels are the fold's
-  time-due ones (its trail read since 2026-12-16 decides only the quiet-expired exclusion,
-  7 days since #37, Strength above). The usage row
-  records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}` (`due` still counts
-  both due states), with `quiet_expired` and `quiet_expired_would_show` added when the quiet-expired
-  exclusion was computed (#52): the project-ledger entries it left out, and how many of them the
-  same cut would have printed without it (same caps, globals share and weekend reserve). Both are
-  counts, `0` included; neither is present when the trail read did not answer. Plus
-  `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
-  due entry cut short by the byte budget keeps its suffix after the ` ...`.
+  released only with `--superseded-by <id>` (another active, visible entry that covers it) or
+  `--quote '<the user's words>'` (1-600 bytes, with a word in it). Ask the user and pass their
+  words.
+- **Usage rows:** `hook-recall` records `lifecycle`: `"off"`, `"dropped"`, or `{"hidden",
+  "unreadable"}`, with `rare` and `rare_would_show` (what the same cut would have printed without
+  the exclusion) and `corrected_shown` when the project was staged. `memory recall` records
+  `rare_hits` (full matches that were rare) and `archive60_hits` (of those, rare for 60+ days:
+  what automatic archiving, not built, would have hidden); `memory record` records
+  `corrected: true`. A count that was not computed is absent, never `0`.
 - **Unreadable rows:** a lifecycle row this build cannot decode is skipped and counted; reads then
-  carry `lifecycle_unreadable` and a hint. A row of a kind this build does not know is applied as
-  a no-op when it has an `id` and a `recorded_at`; without them it is skipped and not counted.
-  `parent` and `tag` rows, which older builds wrote and may still write, are read as if they were
-  not there: not counted, not listed, no effect. They are never deleted.
-- Memory tags and parent/child links were removed on 2026-12-30 (#50): in 2,993 `cort
-  memory` commands on six machines, 2026-12-14..12-30, tags were written but never used to search,
-  and no parent was ever set.
-- **Older builds** never read the lifecycle table: they keep showing archived, dropped and
-  wrong entries as active (a `wrong` row decodes as inert history to them; the evidence stays
-  readable in `review --all` on a current build), and an older build's review never queries
-  use rows at all.
+  carry `lifecycle_unreadable` and a hint. A row of an unknown kind is applied as a no-op when it
+  has an `id` and a `recorded_at`. Stored `promote`, `parent` and `tag` rows are read without
+  error and have no effect; stored `drop` events still hide, and `restore` brings them back. An
+  older build never reads the lifecycle table and shows hidden entries as active.
+- Removed 2026-12-31 (#52): `memory review` and its weekend line, `promote`, `drop`, the score
+  (half-life, weights, theta, candidacy, freeze gate), `cort-evals strength-replay`, and the
+  epoch, `short_term_expired`, `forgetting_candidate` and quiet-window rules. Removed 2026-12-30
+  (#50): memory tags and parent/child links.
 - **Measure:** `cort measure report` carries a forgetting section built from usage rows only
   (never a ledger read): per host, hit writes attempted and failed, `use` writes (same-day
-  `already` repeats counted apart), mark-wrong landings (unchanged apart), and review runs
-  with their summed `candidates`, `components` and `use_rows_read`. Lean prints each counter
-  only when nonzero; a host or period with none prints one `沒有 forgetting 列` line instead.
+  `already` repeats counted apart) and mark-wrong landings (unchanged apart). Lean prints each
+  counter only when nonzero; a host or period with none prints one `沒有 forgetting 列` line.
 
 ## After a repository rename
 

@@ -171,8 +171,7 @@ global ledger and its lifecycle rows, each dropped alone on its SQL error or an 
 resent in the unaliased retry under their literal `GLOBAL_PROJECT` binding, and disabled in a notes
 retry when they failed in the same answer -- and render under their own header inside a 1200-byte /
 4-entry sub-cap carved from the same 6000/20: the project share shrinks to 4800 bytes and
-20-minus-globals-shown entries only when at least one global renders, the weekend reserve stays
-charged to the project share, and each global line is labelled `(global, from <origin-id8>, ...)`
+20-minus-globals-shown entries only when at least one global renders, and each global line is labelled `(global, from <origin-id8>, ...)`
 carrying its entry id8 token; project ledger lines carry the same token (2c §2.2.1), as do the
 wake brief's related-memory lines, so a shown entry can be cited with `cort memory use <id8>`
 where it stands. SessionStart writes no use rows for either (shown is not use). It also lists other machines' harness notes for the project -- names and hosts
@@ -181,24 +180,29 @@ bytes) and dated reminders (`cort remind`, 800 bytes, listed from the day before
 their instant when filed with a time of day, until closed, placed right after the ledger entries) come from the same pipeline; each of notes,
 questions and reminders is dropped on its own SQL error without taking the others (a dropped
 reminders read still prints one line saying so); a non-SQL error in any statement fails the whole
-read. The memory lifecycle table (#11) is one more such optional read, dropped silently on an SQL error and never sent in the unaliased retry, and since 2026-12-16 two trail reads beside it (the project component's and the global namespace's `project_memory_use` rows, each dropped alone on an SQL error or an undecodable row, the project one likewise never sent in the unaliased retry) name the quiet-expired entries — `short_term_expired` with no activity (record, promote, restore, hit or use) for 7 days since 2026-12-18, #37, the short-term window; until then the 60-day long-quiet window, which explicit recall's demotion and `stale` marking and wake's ` [stale]` still use — which SessionStart then leaves out of the pushed shown set without counting them as omitted, freeing the 20-entry/6000-byte quota for the entries behind them; a dropped trail read fails open to the undegraded set, the entries stay in the ledger and in explicit recall, and SessionStart ordering and labels stay the fold's. The usage row's `lifecycle` field carries `quiet_expired` and `quiet_expired_would_show`, counts only, when that exclusion was computed (#52). On an enabled project the lifecycle read leaves hidden entries out of the cut, puts due-for-review entries last with a ` [<state>]` suffix, and adds a weekend `N memory entries await review` line inside the ledger's 6000 bytes (it counts `forgetting_candidate` entries only, the enabled caller's plus the enabled global namespace's, each entry once, no what-if ones from either side). That count stays caller + global even though `cort memory
-review` lists only `forgetting_candidate` entries (expired short-term ones are totalled as `expired_short_term`; `list` shows them) and is whole-system since 2c t4 — every enabled component folded once, a foreign
-component that fails to decode isolated in `unreadable_components` instead of aborting the
-queue, settling commands carrying `--project <stored-id>` or `--scope global` — and review's
-scores there and in `list` are display-only `score_basis=unmeasured` placeholders that filter
-nothing; since 2026-12-15 (2c A4, reversing D4) the same scores also order explicit layer-2
-recall below the term-match keys — tier, then matched terms, then long-quiet-expired entries last within
-the tier (since 2026-12-16; such hits carry `stale: true`, wake related-memory lines the same
-` [stale]` suffix without demotion, and layer-1 `--keys` is neither demoted nor marked), then score, then the old
-recorded_at/key/id tiebreaks, with the global ≤5 cap taken after ordering and a failed score
-read degrading to the old order — on these unmeasured constants by owner decision, while
-SessionStart, wake and layer-1 (`--keys`) ordering stay score-free. `score_basis=unmeasured`
-stays on displayed scores and the freeze gate governs constant values only, never ranking's
-existence. Candidacy is long time-due +
-activity-veto only and θ inert until the
-freeze gate (≥500 real hit+use rows and ≥4 weeks since t2 landed 2026-12-14, not met before
-2027-01-11); a `wrong` entry, marked same-turn with mandatory evidence, is hidden from every
-surface that reads the fold at once and returns only via `restore`. `cort memory promote` and `cort memory drop` were removed on 2026-12-31 (#52; the fold still honours stored events of both kinds, and a short-term entry no longer becomes long-term by any verb). It reads the shared database over the network in one pipeline (plus at most two retries, each
+read.
+
+**Memory is judged by being correct, not by being used (supervisor, 2026-12-31, #52).** An entry is hidden
+only because it is wrong, replaced or archived by a person, never because it is unused; use and time only
+decide what fits in the session-start summary and what sorts last in a search, and a human correction
+(`cort memory record ... --corrected '<their words>'`) is the strongest signal. On a lifecycle-enabled
+project (project and global namespace each by its own switch; off stages nothing) one pure function in
+`rust/src/memory_stage.rs` gives every surface the stage: hidden state, then `long_term` for a
+correction, `short_term` for a waiting entry, `long_term` for use or a third version within 60 days,
+`short_term` for a clock under 14 days, else `rare`. SessionStart leaves hidden and `rare` entries out and
+puts corrections first (at most 5 and 1500 bytes of the unchanged caps); explicit recall sorts `rare`
+last within a match tier and `long_term` first, labelling the hit `lifecycle: "rare"`; `--keys` and wake
+keep their order and carry no stage. A use trail that cannot be read leaves the scope unstaged, never
+"unused"; no path makes an extra round trip for stages beyond the trail statement(s) in its own read.
+`memory review`, the weekend line, the score and the quiet windows were removed on 2026-12-31;
+`promote` and `drop` too, their stored events read without error. The rules, verbs and usage-row
+counts are in `docs/memory.md` "Lifecycle".
+
+The lifecycle table (#11) and the two trail reads are optional statements of the same pipeline, each
+dropped alone on its SQL error or an undecodable row, the project ones never sent in the unaliased retry.
+A `wrong` entry, marked same-turn with mandatory evidence, is hidden from every surface that reads the
+fold at once and returns only via `restore`. 
+It reads the shared database over the network in one pipeline (plus at most two retries, each
 only with at least 200 ms remaining: under the unaliased project id when the ledger read fails with
 a SQL error, and without the notes -- and without any optional read that failed in the same answer --
 when a notes statement does) and never writes to it or takes a local lock. The
@@ -466,7 +470,7 @@ configuration and `docs/2026-10-18-cross-agent-memory-baseline.md` for the corre
 All measurement collection is cort's (user, 2026-10-27):
 `cort measure`, kicked in the background from cort's own hooks, uploads to cort's own database;
 ClaudeCat collects nothing, and its `claudecat telemetry sync` is retired.
-`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness, and a forgetting section with per-host hit/use/mark-wrong/review/candidate counts from usage rows only (nonzero counters only in lean; an empty host or period still prints its one line). Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
+`cort measure report` includes a gate section with hook handoff counts and latency by host and harness, a recall section with SessionStart recall outcomes, the network phase each failed read stalled in, and successful-read phase timings by host and harness, and a questions section with `cort question` verb and add-outcome counts and SessionStart questions-open, shown and dropped counts by host and harness, and a forgetting section with per-host hit/use/mark-wrong counts from usage rows only (nonzero counters only in lean; an empty host or period still prints its one line). Its lean text also carries an advisory `ilogpipe:` grading line when an `ilogpipe` on `PATH` judges the report's aggregate summary (warning lines, tallies and latencies only, capped at 8192 bytes, 10 s bound, `CORT_MEASURE_ILOGPIPE_TIMEOUT_MS`); every ilogpipe failure leaves the text unchanged, `--json` never calls it, and hook classification and hook-gate logic are untouched (#22).
 
 **Use the ledger in this repo; do not wait to be asked.** The product is only evidence if its own
 developers lean on it, and on 2026-10-27 an agent kept a next-day plan in its harness-private memory
@@ -494,7 +498,9 @@ alone, where no other machine or harness can read it, until the user asked why.
   `--supersedes <id>` (a unique lowercase hex prefix of at least 8 characters works); repeat
   `--supersedes` for every active id to resolve a conflict, only after the user has said which
   claim holds. If record reports `memory_key_taken`, another entry for the key landed first and
-  nothing was written: recall it and ask the user before superseding. Record across projects
+  nothing was written: recall it and ask the user before superseding. When the human corrected
+  something, add `--corrected '<their words>'` (a status update such as a new version or date is
+  not a correction). Record across projects
   with `--scope global` (default `--scope project`) when the lesson transfers — shape the claim
   `Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred:
   <the cause>. Rule: <the transferable imperative>.` — or lift an existing entry with
