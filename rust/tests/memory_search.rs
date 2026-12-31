@@ -1868,11 +1868,11 @@ mod search {
             f.old_recall("alpha beta", false).unwrap()["hits"],
             shipped["hits"]
         );
-        // The unstaged selectors keep the key order; the staged pair ranks as recall does.
+        // The unstaged selectors go newest first; the staged pair ranks as recall does.
         let project = f.project();
         let whole =
             memory_store::select_whole_with(&f.ledger, &project, "alpha beta", false, now).unwrap();
-        assert_eq!(whole.ids, ["aa000001", "bb000001", "cc000001"]);
+        assert_eq!(whole.ids, ["bb000001", "aa000001", "cc000001"]);
         let staging = memory_store::project_staging(&f.ledger, &project, now);
         let staged = memory_store::select_search_staged_with(
             &f.ledger,
@@ -1893,10 +1893,11 @@ mod search {
         f.entry("aa000001", "aaa-key", "alpha beta", now - 90 * DAY);
         f.entry("bb000001", "zzz-key", "alpha beta", now - DAY);
         for days_ago in [1, 2, 3] {
-            seed_use(&f, &f.project(), "bb000001", days_ago, "use");
+            seed_use(&f, &f.project(), "aa000001", days_ago, "use");
         }
+        // Read, the trail would put the used entry first; ignored, the newer one is.
         let v = f.new_recall("alpha beta", false).unwrap();
-        assert_eq!(ids(&v), ["aa000001", "bb000001"], "{v}");
+        assert_eq!(ids(&v), ["bb000001", "aa000001"], "{v}");
         assert!(labels(&v).iter().all(|(_, l)| l.is_none()), "{v}");
     }
 
@@ -1917,7 +1918,7 @@ mod search {
         .unwrap();
         let v = memory_store::recall_all_with(f.root(), "alpha beta", &ledger, false).unwrap();
         let value = serde_json::to_value(&v).unwrap();
-        assert_eq!(ids(&value), ["aa000001", "bb000001"], "{value}");
+        assert_eq!(ids(&value), ["bb000001", "aa000001"], "{value}");
         assert!(labels(&value).iter().all(|(_, l)| l.is_none()), "{value}");
     }
 

@@ -379,9 +379,8 @@ decide what fits in the session-start summary and what sorts last in a search. E
   same pipeline; a row whose day is not `YYYY-MM-DD` is returned whatever its age, so it leaves the
   scope unstaged.
 - **Explicit recall:** full matches before partial, then matched terms, then `rare` last, then
-  `long_term` first; after that full matches go by key then id, partial ones by recorded time
-  (newest first) then id. With lifecycle off there is no stage, so ties are ordered the same way:
-  key and id for full matches, recorded time and id for partial ones. A `rare` hit is shown whole with
+  `long_term` first; after that the newest recorded comes first, then id. With lifecycle off there is no
+  stage and the rest is the same. A `rare` hit is shown whole with
   `lifecycle: "rare"`. `--keys` and wake related-memory lines are neither reordered nor marked.
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
   `archive` (hide an entry), `restore` (bring a hidden entry back and restart its clock). A verb

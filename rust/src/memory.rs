@@ -832,6 +832,21 @@ fn stage_cmp(staging: Option<&Staging>, a: &MemoryEntry, b: &MemoryEntry) -> std
     rank(a).cmp(&rank(b))
 }
 
+/// Order of entries that hold every term: stage, then the newest first, since the later record is
+/// the likelier to be current. A key scan is a listing and stays in key order.
+fn full_match_cmp(
+    haystack: Haystack,
+    staging: Option<&Staging>,
+    a: &MemoryEntry,
+    b: &MemoryEntry,
+) -> std::cmp::Ordering {
+    let tie = match haystack {
+        Haystack::Key => a.key.cmp(&b.key),
+        Haystack::KeyClaim => b.recorded_at.cmp(&a.recorded_at),
+    };
+    stage_cmp(staging, a, b).then(tie).then(a.id.cmp(&b.id))
+}
+
 /// The term-matching decision of a recall: every entry holding all terms, else (when
 /// `allow_partial`, at least two terms) the partial fallback. Returns the selection and whether
 /// the partial rule applied. Shared by `recall_ledger_inner` and `recall_selection`.
@@ -917,11 +932,7 @@ pub fn recall_selection_staged(
     let refs: Vec<&MemoryEntry> = active.iter().collect();
     let (mut selected, partial) = select_terms(&terms, &refs, true, haystack, staging);
     if !partial {
-        selected.sort_by(|(a, _), (b, _)| {
-            stage_cmp(staging, a, b)
-                .then(a.key.cmp(&b.key))
-                .then(a.id.cmp(&b.id))
-        });
+        selected.sort_by(|(a, _), (b, _)| full_match_cmp(haystack, staging, a, b));
     }
     (
         selected.into_iter().map(|(e, _)| e.id.clone()).collect(),
@@ -1066,11 +1077,7 @@ fn recall_ledger_inner(
         hits.push(make_hit(entry, matched_terms));
     }
     if !partial {
-        hits.sort_by(|a, b| {
-            stage_cmp(staging, &a.entry, &b.entry)
-                .then(a.entry.key.cmp(&b.entry.key))
-                .then(a.entry.id.cmp(&b.entry.id))
-        });
+        hits.sort_by(|a, b| full_match_cmp(haystack, staging, &a.entry, &b.entry));
     }
     (
         MemoryRecall {
@@ -1262,6 +1269,24 @@ mod tests {
         assert_eq!(ids.len(), 2);
     }
 
+    /// #52: without the score, ties fell to the alphabet and an old entry came before the current
+    /// one. A key scan stays alphabetical.
+    #[test]
+    fn full_matches_go_newest_first_and_key_scans_by_key() {
+        let old = recall_fixture("1", "a-deploy", "deploy old", "2026-01-01T00:00:00Z");
+        let new = recall_fixture("2", "b-deploy", "deploy new", "2026-02-01T00:00:00Z");
+        let ids = |hay| recall_selection_in("deploy", &[old.clone(), new.clone()], hay).0;
+        assert_eq!(ids(Haystack::KeyClaim), ["2", "1"]);
+        assert_eq!(ids(Haystack::Key), ["1", "2"]);
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries: vec![old.clone(), new.clone()],
+        };
+        let recall = recall_ledger(Path::new("."), "deploy", &ledger, true, None);
+        let shown: Vec<&str> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(shown, ["2", "1"]);
+    }
+
     #[test]
     fn key_haystack_applies_to_the_partial_rule() {
         let entries = vec![
@@ -1339,8 +1364,8 @@ mod tests {
         assert!(json.get("match").is_none());
         let hits = json["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0]["key"], "a");
-        assert_eq!(hits[1]["key"], "z");
+        assert_eq!(hits[0]["key"], "z");
+        assert_eq!(hits[1]["key"], "a");
         assert!(hits.iter().all(|hit| hit.get("matched_terms").is_none()));
     }
 
@@ -1653,7 +1678,7 @@ mod tests {
         assert_eq!(omitted, 0);
         assert_eq!(serde_json::to_value(hook).unwrap(), normal);
         assert!(normal.get("match").is_none());
-        assert_eq!(normal["hits"][0]["key"], "a");
+        assert_eq!(normal["hits"][0]["key"], "z");
         assert!(normal["hits"]
             .as_array()
             .unwrap()

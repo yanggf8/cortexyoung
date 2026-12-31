@@ -2923,8 +2923,8 @@ fn global_many(
 }
 
 /// The 5-per-query global cap (#20 §4.1/D2): a full-term selection is chosen by stage
-/// (`long_term` first, `rare` last), then recorded_at desc and id desc, and then displayed by
-/// stage, key and id; a partial selection keeps the partial ranking `select_terms` already capped
+/// (`long_term` first, `rare` last), then recorded_at desc and id desc, and keeps the order
+/// recall gave it; a partial selection keeps the partial ranking `select_terms` already capped
 /// it in. Every kept hit is labelled `scope: "global"` with its `origin_project`. Returns the
 /// omitted count.
 fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
@@ -2949,19 +2949,15 @@ fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
         recall.hits.truncate(CAP);
         return omitted;
     }
-    let mut hits = std::mem::take(&mut recall.hits);
-    hits.sort_by(|a, b| {
+    let mut newest: Vec<&memory::MemoryHit> = recall.hits.iter().collect();
+    newest.sort_by(|a, b| {
         by_stage(a, b)
             .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
             .then(b.entry.id.cmp(&a.entry.id))
     });
-    hits.truncate(CAP);
-    hits.sort_by(|a, b| {
-        by_stage(a, b)
-            .then(a.entry.key.cmp(&b.entry.key))
-            .then(a.entry.id.cmp(&b.entry.id))
-    });
-    recall.hits = hits;
+    let kept: std::collections::HashSet<String> =
+        newest[..CAP].iter().map(|h| h.entry.id.clone()).collect();
+    recall.hits.retain(|hit| kept.contains(&hit.entry.id));
     omitted
 }
 
