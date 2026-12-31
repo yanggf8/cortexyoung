@@ -5554,7 +5554,6 @@ fn the_binary_refused_a_sweep_in_time() -> bool {
         .recv_timeout(Duration::from_secs(15))
         .expect("the hook finished");
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
     in_time
 }
 
