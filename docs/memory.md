@@ -94,7 +94,7 @@ from every read surface as before, so the marker disappears once a result supers
 ```
 
 Since 2026-12-16 a `short_term_expired` entry with no activity for the whole 60-day window
-(record, promote, restore, hit or use — the same `last_activity` candidacy uses) is
+(record, a stored `promote`, restore, hit or use — the same `last_activity` candidacy uses) is
 *long-quiet expired*, and visibility degrades rather than the entry vanishing: explicit
 layer-2 hits are demoted below fresh hits within their tier (tier selection unchanged,
 caps unchanged, still returned when room remains) and carry `stale: true` in JSON — absent
@@ -103,9 +103,9 @@ and stays five fields, and layer-1 rows are neither demoted nor marked).
 Wake related-memory lines append ` [stale]` without excluding or demoting them. Since
 2026-12-18 (#37) SessionStart excludes on a shorter window: an expired entry with no
 activity for 7 days — the short-term window — already leaves the pushed set (below),
-while the 60-day long-quiet terms above still decide explicit recall's demotion, wake's
-marking and candidacy. This is visibility only: the entry stays
-in the ledger, candidacy and review are unchanged, and nothing is archived automatically.
+while the 60-day long-quiet terms above still decide explicit recall's demotion and wake's
+marking. This is visibility only: the entry stays
+in the ledger and nothing is archived automatically.
 
 `cort memory --help` lists every memory verb with all of its options, rendered from the parser;
 `cort memory <verb> --help` (or a group such as `notes`) answers with just that part.
@@ -391,9 +391,19 @@ from the events, the ledger and the clock on every read.
 - **States:** `short_term`, `short_term_expired` (due), `long_term`, `forgetting_candidate` (due, 60
   days after the last activity), `archived`, `dropped`, `wrong` (the last three hidden from recall).
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
-  `promote` (short-term to long-term), `archive` (hide a short- or long-term entry), `drop` (hide a
-  short-term entry only), `restore` (bring a hidden entry back and restart its clock). A verb the state does not allow is refused with the
-  allowed list and writes nothing.
+  `archive` (hide a short- or long-term entry), `restore` (bring a hidden entry back and restart its
+  clock). A verb the state does not allow is refused with the allowed list (of `archive`, `restore`
+  and `mark-wrong`) and writes nothing.
+- **A short-term entry now never becomes long-term:** no verb moves it there. After 7 quiet days it
+  leaves the session-start summary, stays searchable, and is shown again after a `use` or a hit
+  (a hit is written by an explicit recall's full-term match of 1–5 entries); it then sorts after
+  the current entries, within the same caps, until it is quiet for 7 days again. The exception is
+  the switch: `lifecycle off` then `on` starts a new epoch, which places entries recorded more than
+  7 days before it as long-term.
+- `cort memory promote` and `cort memory drop` were removed on 2026-12-31 (#52): neither had ever
+  succeeded on six machines. They are refused as unknown commands. Stored `promote` and `drop`
+  events, which an older cort may still write, fold as before: `dropped` entries stay hidden from
+  recall, show in `--all`, and `restore` brings them back.
 - **`mark-wrong <id> --quote '<evidence>' | --superseded-by <id>`** retracts an entry that was
   never true — distinct from `archive` (was true, no longer current): evidence is mandatory for
   every entry (`--quote` at most 600 bytes, or the successor's id; both or neither refuse
@@ -407,7 +417,7 @@ from the events, the ledger and the clock on every read.
   `memory_lifecycle_off` on a namespace never switched on (for globals, switch the global
   namespace on first; until then the correction path is a superseding record). Text already
   injected into a running session cannot be un-injected: act on the quote, not the context.
-  Archive, drop and promote from `wrong` are refused with the allowed list `[restore]`.
+  `archive` from `wrong` is refused with the allowed list `[restore]`.
 - **Use rows (shown ≠ hit ≠ cited):** observations live in `project_memory_use`, keyed
   `(entry's own project, entry, UTC day, kind)` with one row per entry per day per kind
   (`INSERT OR IGNORE` dedups fleet-wide, under the entry's namespace, never the surfacing
@@ -453,13 +463,11 @@ from the events, the ledger and the clock on every read.
   labels from it alone; since 2026-12-16 it reads use rows only for the quiet-expired
   exclusion above — the 7-day window since #37 — never for labels or ordering); review's
   `forgetting_candidate` flag is the
-  stricter *candidate* — (long-term time-due, or a `short_term_expired` entry whose last
-  activity — record, promote, restore or any use row — is ≥60 days ago, #31) plus no activity
-  within the same 60 days — so a yesterday-used entry still reads due at SessionStart yet is
-  not a review candidate, and a short-term entry quiet ≥60 days after expiring is a candidate
-  while still displaying `short_term_expired` (no fold state changes, nothing is archived or
+  stricter *candidate* — long-term time-due plus no activity (record, stored `promote`, restore or
+  any use row) within 60 days — so a yesterday-used entry still reads due at SessionStart yet is
+  not a review candidate. A `short_term_expired` entry is never one (#52; nothing is archived or
   deleted automatically). No score threshold (θ) is enforced anywhere: candidacy is
-  (long time-due or short-term-expired long-quiet) + activity-veto only until the freeze below.
+  long time-due + activity-veto only until the freeze below.
 - **Freeze gate (`cort-evals strength-replay`):** scores stay unmeasured placeholders until
   real post-t2 data passes the gate — ≥500 real hit+use rows and ≥4 weeks since t2 landed
   (2026-12-14), so not before 2027-01-11 — graded by `cort-evals strength-replay --db
@@ -468,14 +476,14 @@ from the events, the ledger and the clock on every read.
   rows, the default, never count toward the gate, and the tool never freezes a constant).
   As of 2026-12-14 its verdict is `not_met` on the days arm alone (0 of 28 days), whatever
   the row count. If real data never separates the constants, the markers stay permanently
-  and candidacy stays (long time-due or short-term-expired long-quiet) + activity-veto only —
+  and candidacy stays long time-due + activity-veto only —
   the recorded endpoint, not a failure; explicit-recall
   ranking stays live on the unmeasured constants per the 2026-12-15 reversal (the freeze
   governs constant values, not ranking's existence). Design:
   `docs/superpowers/specs/2026-12-13-memory-tiers-phase2c-strength-forgetting-design.md`.
 - **Scope binding:** `--project <stored-id>` binds a lifecycle namespace verbatim (never
   re-digested; malformed values refuse `memory_project_invalid` before any round trip) on
-  `promote|archive|drop|restore|mark-wrong|use` and `lifecycle on|off`; `--scope global` is sugar
+  `archive|restore|mark-wrong|use` and `lifecycle on|off`; `--scope global` is sugar
   for the global namespace. Resolution order is `--project` > `--scope global` > this project,
   and naming both refuses `memory_scope_conflict` before any round trip. Any write-capable
   session may govern a global by id — `origin_project` is provenance, never an ownership check.
@@ -484,9 +492,15 @@ from the events, the ledger and the clock on every read.
 - **Guard:** an entry whose key or claim mentions the user (`user`, `用戶`, `用户`, `使用者`) is
   released only with `--superseded-by <id>` (another active, visible entry that covers it, never the entry itself) or `--quote
   '<the user's words>'` (1-600 bytes, with a word in it). Ask the user and pass their words.
-- **Review:** `cort memory review [--all] [--lean]` is whole-system: it enumerates every
+- **Review:** `cort memory review [--all] [--lean]` lists only what a person must decide: the
+  `forgetting_candidate` entries (long-term, time-due). `short_term_expired` entries are never
+  items, however long quiet; they are totalled as `expired_short_term` (` expired_short_term=N`
+  after `due=` in the lean header), over the same components and, for a caller whose switch is off,
+  the same what-if as the items. `cort memory list` is where to see them (it lists this project
+  only). Changed on 2026-12-31 (#52), when 951 of 985 listed entries were expired short-term ones.
+  Review is whole-system: it enumerates every
   namespace in the ledger and lifecycle tables plus the caller's, groups aliased ids into
-  components, folds each once, and merges every enabled component's dues (the global namespace
+  components, folds each once, and merges every enabled component's items (the global namespace
   included as its own component) into the one `(due_at, id)` order, each entry exactly once.
   A disabled non-caller component contributes no queue items — only its what-if tally in
   `counts_by_project` — while the caller's own off component keeps today's what-if (items
@@ -500,13 +514,13 @@ from the events, the ledger and the clock on every read.
   unique, a longer unique prefix otherwise, or the whole id when not hex; `<id>` and
   `<the user's words>` placeholders are yours to fill): bare inside the caller's component,
   `--scope global` for globals, `--project <stored-id>` for every other component, and its
-  stored `project` in JSON so the command is checkable before it runs. Due items also carry
+  stored `project` in JSON so the command is checkable before it runs. Items also carry
   the display-only `score` and `score_basis: "unmeasured"`, `last_activity_utc`,
   `last_used_utc`/`last_hit_utc` when fired, and the `forgetting_candidate` flag (long time-due
-  or short-term-expired long-quiet, plus the activity veto, θ inert — Strength above); the
+  plus the activity veto, θ inert — Strength above); the
   lean header carries `score_basis=unmeasured`
   and lean item lines carry no score. The report counts `candidates`, `components` and
-  `use_rows_read` (use rows are read only for due entries; a failed use read fails the review
+  `use_rows_read` (use rows are read only for the items; a failed use read fails the review
   rather than presenting a partial queue as whole), and `globals_due` appears when the global
   namespace holds entries. `--all` adds `hidden` (with the last event's quote, `superseded_by`
   and note; a `wrong` entry shows here with its quote), `superseded` (events naming an entry
@@ -521,16 +535,20 @@ from the events, the ledger and the clock on every read.
   reminders (an SQL error, such as no table yet, drops that read alone and prints nothing; the
   unaliased retry never reads it). On an enabled project it leaves hidden entries out of the
   20-entry cut, puts entries due for review after the rest with a ` [<state>]` suffix, and on a
-  local Saturday or Sunday with at least one due entry adds `N memory entries await review: cort
-  memory review`, its bytes taken from the ledger's 6000 only when it prints; its count is the
-  enabled caller's dues plus the enabled global namespace's dues, each entry once, with no
-  what-if dues from either side (and no line at all when the caller is off and the global
-  namespace is off or due-free). The line deliberately stays caller + global even though
+  local Saturday or Sunday with at least one `forgetting_candidate` entry adds `N memory entries
+  await review: cort memory review` (expired short-term entries are not counted), its bytes taken from the ledger's 6000 only when it prints; its count is the
+  enabled caller's such entries plus the enabled global namespace's, each entry once, with no
+  what-if ones from either side (and no line at all when the caller is off and the global
+  namespace is off or has none). The line deliberately stays caller + global even though
   `cort memory review` enumerates the whole system, so its count can be smaller than the
-  review queue on a fleet with dues elsewhere; SessionStart's due labels are the fold's
+  review queue on a fleet with such entries elsewhere; SessionStart's due labels are the fold's
   time-due ones (its trail read since 2026-12-16 decides only the quiet-expired exclusion,
   7 days since #37, Strength above). The usage row
-  records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}`, plus
+  records `lifecycle`: `"off"`, `"dropped"`, or `{"due", "hidden", "unreadable"}` (`due` still counts
+  both due states), with `quiet_expired` and `quiet_expired_would_show` added when the quiet-expired
+  exclusion was computed (#52): the project-ledger entries it left out, and how many of them the
+  same cut would have printed without it (same caps, globals share and weekend reserve). Both are
+  counts, `0` included; neither is present when the trail read did not answer. Plus
   `lifecycle_unreadable: <n>` whenever rows were skipped, even on a project that reads as off. A
   due entry cut short by the byte budget keeps its suffix after the ` ...`.
 - **Unreadable rows:** a lifecycle row this build cannot decode is skipped and counted; reads then
