@@ -1042,9 +1042,16 @@ fn recall_ledger_inner(
     if limit.is_some() {
         active.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at).then(b.id.cmp(&a.id)));
         if let (Some(_), Some(admit)) = (staging, admit) {
-            let (mut lead, rest): (Vec<_>, Vec<_>) = active
-                .drain(..)
-                .partition(|entry| entry.corrected.is_some() && admit(&make_hit(entry, None)));
+            // The first refusal closes the priority: later corrections are not measured, because
+            // measuring reads the cited source file.
+            let mut open = true;
+            let (mut lead, rest): (Vec<_>, Vec<_>) = active.drain(..).partition(|entry| {
+                if open && entry.corrected.is_some() {
+                    open = admit(&make_hit(entry, None));
+                    return open;
+                }
+                false
+            });
             lead.extend(rest);
             active = lead;
         }
@@ -1208,6 +1215,39 @@ mod tests {
         assert!(!valid_waiting_until("2026-12-32"));
         assert!(!valid_waiting_until("2026/12/11"));
         assert!(!valid_waiting_until("2026-12-1"));
+    }
+
+    /// Measuring a correction reads its cited source file, so a ledger of many corrections must
+    /// not be read whole at session start.
+    #[test]
+    fn corrections_after_the_first_refusal_are_not_measured() {
+        let entries = (0..50)
+            .map(|i| {
+                let mut entry = recall_fixture(&format!("{i:02}"), &format!("k{i}"), "c", "1");
+                entry.corrected = Some("no, like this".into());
+                entry
+            })
+            .collect();
+        let ledger = MemoryLedger {
+            schema: SCHEMA,
+            entries,
+        };
+        let mut asked = 0;
+        let mut admit = |_: &MemoryHit| {
+            asked += 1;
+            asked <= 2
+        };
+        let staging = Staging::default();
+        let (recall, omitted) = recall_ledger_for_hook(
+            Path::new("."),
+            &ledger,
+            None,
+            Some(&staging),
+            true,
+            &mut admit,
+        );
+        assert_eq!((recall.hits.len(), omitted), (20, 30));
+        assert_eq!(asked, 3);
     }
 
     #[test]
