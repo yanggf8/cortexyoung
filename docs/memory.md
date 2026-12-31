@@ -810,7 +810,10 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     target is refused, and writes go to a temp file then a rename. The file holds at most 64 KiB;
     past that the oldest items drop first and the drop is counted (`seed_dropped_size`). Every
     write also removes seed files more than 7 days old and `.tmp` leftovers more than 60 s old, except
-    a seed file whose session has an ended marker (below) that can still be re-sent (#46).
+    a seed file whose session has an ended marker (below) that can still be re-sent (#46). The sweep runs
+    only when the write can take the exclusive side of `.seed-sweep.lock` under the memory data dir; a
+    `hook-sleep` holds the shared side from before it reads its seed file until it returns, so no sweep
+    can fall between that read and the marker write (#48).
     The local file may hold a background task's output path; that path never leaves the machine.
     `hook-sleep` reads it, and once the handover is stored removes it only when the bytes are still
     the ones it read, so a later write is never lost; an end that could not hand over keeps it and

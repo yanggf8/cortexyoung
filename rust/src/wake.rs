@@ -2313,7 +2313,9 @@ fn run_snap_core(
 /// its last snap's items marked `unhandled`, plus its note and seed's open items (§6, §13.9).
 /// The seed thread reads the local file and the transcript window in parallel
 /// with the network read and never writes the local file; on every path the file is removed
-/// only when its bytes are still those read (§13.8). The sleep is never delayed
+/// only when its bytes are still those read (§13.8). The whole run holds the shared side of the
+/// seed-sweep lock, taken before the seed file is read, so another process's sweep cannot
+/// remove the file before the ended marker names it (#48). The sleep is never delayed
 /// or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
 #[allow(clippy::too_many_arguments)]
 pub fn run_sleep(
@@ -2339,6 +2341,11 @@ pub fn run_sleep(
         zoned_out_at_ns: None,
         base_dir: crate::data_dir::data_dir(),
     };
+    // #48: hold the shared side of the seed-sweep lock from before the seed file is read
+    // until this returns, so another process's sweep cannot take the file between that read
+    // and the marker write that names it. `None` (the retry budget ran out, or the lock file
+    // cannot be opened) runs on exactly as today.
+    let _hold = crate::seed_store::try_sweep_shared_lock(&opts.base_dir);
     let (rx, local) = spawn_seed(&session, &opts, started, false);
     // #41 A: a failure never removes a non-headless session's local file -- with the ended
     // marker it is what the next wake re-sends, and without one (no project is known for the
@@ -2436,6 +2443,8 @@ pub fn run_sleep_with_seed(
     headless: bool,
     place: &handoff::Place,
 ) -> Result<HookEndResult, LedgerError> {
+    // #48: as `run_sleep`, hold the shared seed-sweep lock across the whole run.
+    let _hold = crate::seed_store::try_sweep_shared_lock(&opts.base_dir);
     let (rx, local) = spawn_seed(session, opts, started, false);
     run_sleep_core(
         ledger,

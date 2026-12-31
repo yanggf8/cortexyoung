@@ -18,13 +18,58 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The transcript window: the last 16 MiB (§3.3).
 pub const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
-/// Seed files older than this are removed by every write (§3.1), except one a live ended marker
-/// still needs (#46).
+/// Seed files older than this are removed by a write that can take the seed-sweep lock (§3.1,
+/// #48), except one a live ended marker still needs (#46).
 pub const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A `.tmp` leftover is removed by a write only once it is older than this: a younger temp
 /// file may belong to a live writer on this machine that has not renamed it yet, while a
 /// watchdog leftover is older by the time any later write runs.
 pub const TMP_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// The seed-sweep lock, directly under the memory data directory (not inside `seeds/`, whose
+/// files it guards): an ending session holds it shared from before it reads its seed file
+/// until it returns, and a write's sweep takes it exclusive (#48), so a sweep can never fall
+/// between that read and the marker write that names the file.
+const SWEEP_LOCK_NAME: &str = ".seed-sweep.lock";
+/// How long [`try_sweep_shared_lock`] retries without blocking before the end runs unguarded:
+/// the sweep it guards against is best-effort, and a hook must never wait on another end
+/// unboundedly.
+const SWEEP_LOCK_BUDGET: Duration = Duration::from_millis(200);
+
+/// The seed-sweep lock file under the memory data directory `base`, 0600.
+pub fn sweep_lock_path(base: &Path) -> PathBuf {
+    base.join(SWEEP_LOCK_NAME)
+}
+
+/// Take the shared side of the seed-sweep lock, retrying without blocking for at most
+/// [`SWEEP_LOCK_BUDGET`] in 10 ms steps (as the AFK snapshot's lock retries). `None` --
+/// contention outlasted the budget, or the lock file cannot be opened, a `base` that does not
+/// exist yet among them -- means the caller goes on exactly as today: this never blocks and
+/// never fails a hook.
+pub fn try_sweep_shared_lock(base: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = sweep_lock_path(base);
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).mode(0o600);
+    match options.open(&path) {
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let deadline = Instant::now() + SWEEP_LOCK_BUDGET;
+    loop {
+        match crate::upgrade::try_shared_lock(&path) {
+            Ok(file) => return Some(file),
+            Err(crate::upgrade::LockError::AdmissionBusy) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
 
 /// Whether `base`'s `seeds/` directory itself is a symlink: reading or removing through a
 /// symlinked directory would act on another directory's files, so both refuse it (writing
@@ -116,8 +161,9 @@ fn sweep_except(dir: &Path, needed: impl Fn(&str) -> bool) {
 /// Write `seed` to the session's local file, capping it at [`MAX_SEED_BYTES`] first (the
 /// oldest items drop first). Returns how many items the cap dropped. Refuses a symlink or a
 /// non-regular file at the target, writes a temp file (0600) and renames it over the target,
-/// and runs the [`sweep`] every write runs, which leaves a seed file its session's live ended
-/// marker still needs for the re-send (#46).
+/// and runs the [`sweep`] -- only while it holds the sweep lock's exclusive side, so a write
+/// beside a running end skips it and a later write sweeps (#48) -- which leaves a seed file
+/// its session's live ended marker still needs for the re-send (#46).
 pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, String> {
     let dropped = seed.cap_bytes(MAX_SEED_BYTES);
     write_seed_capped(base, session, seed)?;
@@ -128,7 +174,13 @@ pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, 
 pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), String> {
     let dir = seed_dir(base);
     private_dir(&dir)?;
-    sweep_except(&dir, |name| marker_needs_seed(base, name));
+    // The sweep runs only under the exclusive side of the seed-sweep lock, taken in one
+    // non-blocking try and released before the seed is written (#48): while an ending
+    // session holds the shared side the sweep is skipped this time -- a later write sweeps --
+    // and the seed itself is always written. The marker check stays inside the locked section.
+    if let Ok(_sweep) = crate::upgrade::try_exclusive_lock(&sweep_lock_path(base)) {
+        sweep_except(&dir, |name| marker_needs_seed(base, name));
+    }
 
     let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
     replace_file(&dir, &seed_path(base, session), &body)

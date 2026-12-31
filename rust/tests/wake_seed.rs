@@ -5219,3 +5219,148 @@ fn binary_a_seed_file_a_live_marker_needs_outlasts_the_sweep() {
     bin_seed(&bin, "s-writer", &mut Seed::default());
     assert!(!seed_store::seed_file_exists(&bin.data, "s-live"));
 }
+
+/// A seed file old enough that the next sweep would take it (it has no marker).
+fn age_seed_file(base: &Path, session: &str) {
+    fs::File::options()
+        .write(true)
+        .open(seed_store::seed_path(base, session))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
+        .unwrap();
+}
+
+/// #48: while an end holds the shared side of the seed-sweep lock, another session's write
+/// cannot sweep: an 8-day-old marker-less seed file stays, and the write's own file still
+/// lands. Once the guard is dropped, the next write sweeps that old file as before.
+#[test]
+fn while_an_end_holds_the_sweep_lock_a_write_leaves_an_old_marker_less_seed() {
+    let base = tempfile::tempdir().unwrap();
+    let mut old = Seed::default();
+    seed_store::write_seed(base.path(), "s-old", &mut old).unwrap();
+    age_seed_file(base.path(), "s-old");
+    let hold = seed_store::try_sweep_shared_lock(base.path()).expect("the shared lock");
+    let mut writer = Seed::default();
+    seed_store::write_seed(base.path(), "s-writer", &mut writer).unwrap();
+    assert!(
+        seed_store::seed_file_exists(base.path(), "s-old"),
+        "the held lock must stop the sweep"
+    );
+    assert!(
+        seed_store::seed_file_exists(base.path(), "s-writer"),
+        "the write's own file still lands"
+    );
+    drop(hold);
+    let mut again = Seed::default();
+    seed_store::write_seed(base.path(), "s-writer", &mut again).unwrap();
+    assert!(
+        !seed_store::seed_file_exists(base.path(), "s-old"),
+        "the next write sweeps the old file again"
+    );
+}
+
+/// #48, the issue's order: during the end's network read another session's seed write runs,
+/// and an unrelated 8-day-old marker-less seed file must still exist inside that write -- the
+/// end holds the shared sweep lock for its whole run. The read then fails as a timeout, and
+/// the ending session's own 8-day-old seed file and its marker are both still there for the
+/// next wake to hand the note over from.
+struct SweepsDuringRead {
+    base: PathBuf,
+    old_exists: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Transport for SweepsDuringRead {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        use std::sync::atomic::Ordering;
+        let mut other = Seed::default();
+        let wrote = seed_store::write_seed(&self.base, "s-other", &mut other);
+        self.old_exists.store(
+            wrote.is_ok() && seed_store::seed_file_exists(&self.base, "s-old"),
+            Ordering::SeqCst,
+        );
+        let timed_out = SqliteTransport::new().unwrap();
+        timed_out.fail_next_status(408);
+        timed_out.post(url, body, headers)
+    }
+}
+
+#[test]
+fn an_end_holds_the_sweep_lock_across_its_whole_run_so_a_read_time_write_cannot_sweep() {
+    let f = Fixture::new();
+    // The worker's seed first, so the write that creates the old file cannot be swept by it.
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let mut old = Seed::default();
+    seed_store::write_seed(&f.seed_base, "s-old", &mut old).unwrap();
+    age_seed_file(&f.seed_base, "s-old");
+    age_seed_file(&f.seed_base, "s-worker");
+    let old_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ledger = Ledger::with_transport(
+        "https://example.test",
+        "test",
+        Box::new(SweepsDuringRead {
+            base: f.seed_base.clone(),
+            old_exists: old_exists.clone(),
+        }),
+    )
+    .unwrap();
+    let error = wake::run_sleep_with_seed(
+        &ledger,
+        f.root(),
+        "s-worker",
+        None,
+        "claude-code",
+        &f.opts(None, None),
+        Instant::now(),
+        false,
+        &cort::handoff::Place::default(),
+    )
+    .expect_err("the read times out");
+    assert!(
+        matches!(
+            error,
+            memory_store::LedgerError::Remote(cort::remote::ErrorKind::Timeout)
+        ),
+        "{error:?}"
+    );
+    assert!(
+        old_exists.load(std::sync::atomic::Ordering::SeqCst),
+        "the old file still exists inside the read-time write"
+    );
+    assert!(
+        f.local_seed("s-worker").is_some(),
+        "its own seed file stays"
+    );
+    assert!(
+        seed_store::read_ended_marker(&f.seed_base, "s-worker").is_some(),
+        "its marker stays"
+    );
+    age_marker(&f, "s-worker");
+    let brief = next_wake(&f, "s-next");
+    assert!(brief.contains("next: run the gate"), "{brief}");
+    assert_eq!(sleeps(&f).len(), 1);
+    assert_eq!(open_texts(&f), NOTE_TEXTS);
+    assert!(seed_store::read_ended_marker(&f.seed_base, "s-worker").is_none());
+    assert!(f.local_seed("s-worker").is_none());
+}
+
+/// #48: an end that cannot take the shared side (another process holds the exclusive one)
+/// still completes with its usual outcome, well inside its retry budget, and hands over
+/// exactly what it always would.
+#[test]
+fn an_end_completes_while_the_exclusive_sweep_lock_is_held_elsewhere() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let held = cort::upgrade::try_exclusive_lock(&seed_store::sweep_lock_path(&f.seed_base))
+        .expect("the exclusive lock");
+    let began = Instant::now();
+    assert_eq!(end_session(&f, "s-worker").outcome, "slept");
+    let took = began.elapsed();
+    drop(held);
+    assert!(took < Duration::from_secs(2), "the end took {took:?}");
+    assert_eq!(open_texts(&f), NOTE_TEXTS);
+}
