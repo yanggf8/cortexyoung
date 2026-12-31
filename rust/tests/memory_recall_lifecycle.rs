@@ -484,3 +484,79 @@ fn an_aliased_entry_is_staged_from_its_own_trail_and_links() {
     assert!(hits[0].get("lifecycle").is_none(), "{}", hits[0]);
     assert_eq!(hits[1]["lifecycle"], "rare", "{}", hits[1]);
 }
+
+const USE_TABLE: &str = "CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))";
+
+/// A bad use row of an archived entry, shown by `--all`, unstages nothing else.
+#[test]
+fn a_bad_use_row_of_a_hidden_entry_does_not_unstage_a_recall() {
+    let f = Fixture::new();
+    let now = now_ns();
+    f.lifecycle("on1", "on", None, now - 80 * DAY);
+    f.entry("rare0001", "aaa", "hiddenbad words", now - 70 * DAY);
+    f.entry("shelf001", "bbb", "hiddenbad words", now - 70 * DAY);
+    f.lifecycle("arc00001", "archive", Some("shelf001"), now - DAY);
+    f.sql(USE_TABLE);
+    f.sql(&format!(
+        "INSERT INTO project_memory_use VALUES ('{}', 'shelf001', 'not-a-day', 'use')",
+        f.project()
+    ));
+    let recall = f.recall("hiddenbad", true);
+    let rare = recall["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "rare0001")
+        .unwrap();
+    assert_eq!(rare["lifecycle"], "rare", "{recall}");
+}
+
+fn rare_of(f: &Fixture, query: &str) -> Option<memory_store::RareHits> {
+    memory_store::recall_report_counted_with(
+        f.root(),
+        &memory_store::RecallRequest {
+            query,
+            also: &[],
+            keys: false,
+            include_hidden: false,
+        },
+        &f.ledger,
+    )
+    .unwrap()
+    .rare
+}
+
+#[test]
+fn rare_counts_are_absent_when_the_global_search_failed_or_a_counted_part_is_unstaged() {
+    let global = memory_store::global_project().to_string();
+    let now = now_ns();
+    // Control: both scopes staged.
+    let f = Fixture::new();
+    f.lifecycle("on000001", "on", None, now - 80 * DAY);
+    f.life_in(&global, "gon00001", "on", None, now - 80 * DAY);
+    f.entry("proj0001", "k-proj", "countword note", now - 70 * DAY);
+    f.entry_in(
+        &global,
+        "glob0001",
+        "k-glob",
+        "countword lesson",
+        now - 70 * DAY,
+    );
+    f.sql(USE_TABLE);
+    assert_eq!(rare_of(&f, "countword").map(|r| r.rare), Some(2));
+
+    // A matched global scope that is not switched on was not staged.
+    f.life_in(&global, "goff0001", "off", None, now - DAY);
+    assert_eq!(rare_of(&f, "countword"), None);
+
+    // An unreadable global search.
+    let f = Fixture::new();
+    f.lifecycle("on000001", "on", None, now - 80 * DAY);
+    f.entry("proj0001", "k-proj", "countword note", now - 70 * DAY);
+    f.sql(USE_TABLE);
+    assert_eq!(rare_of(&f, "countword").map(|r| r.rare), Some(1));
+    f.sql(&format!(
+        "INSERT INTO project_memory VALUES ('{global}', 'broken01', 'countword not json')"
+    ));
+    assert_eq!(rare_of(&f, "countword"), None);
+}

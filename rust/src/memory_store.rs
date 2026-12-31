@@ -1295,13 +1295,17 @@ pub fn session_recall_with(
         // The day bound keeps rows that cannot change any stage out of the pipeline
         // (`trail_bound_day`).
         let trail_bound = trail_bound_day(now_ns);
+        // A day in no `YYYY-MM-DD` shape comes back whatever it sorts as, so the decoder sees it
+        // and leaves the scope unstaged.
+        const TRAIL_DAY: &str = "(day >= ? OR day IS NULL OR day NOT GLOB \
+             '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')";
         let use_step = (with_use && !retried_alias).then(|| {
             let at = statements.len();
             let mut args = ledger_args();
             args.push(Cell::Text(trail_bound.clone()));
             statements.push(Stmt::new(
                 format!(
-                    "SELECT entry, day, kind FROM project_memory_use WHERE project {scope} AND day >= ?"
+                    "SELECT entry, day, kind FROM project_memory_use WHERE project {scope} AND {TRAIL_DAY}"
                 ),
                 args,
             ));
@@ -1312,7 +1316,9 @@ pub fn session_recall_with(
             let mut args = globals_args();
             args.push(Cell::Text(trail_bound.clone()));
             statements.push(Stmt::new(
-                "SELECT entry, day, kind FROM project_memory_use WHERE project = ? AND day >= ?",
+                format!(
+                    "SELECT entry, day, kind FROM project_memory_use WHERE project = ? AND {TRAIL_DAY}"
+                ),
                 args,
             ));
             at
@@ -1528,8 +1534,14 @@ pub fn session_recall_with(
         )
     });
     let global_rows = trail_rows(global_use_step);
-    let (recall, omitted) =
-        memory::recall_ledger_for_hook(&top, &ledger, lifecycle.as_ref(), staging.as_ref(), true);
+    let (recall, omitted) = memory::recall_ledger_for_hook(
+        &top,
+        &ledger,
+        lifecycle.as_ref(),
+        staging.as_ref(),
+        true,
+        &mut crate::hook_recall::project_priority(&ledger),
+    );
     // #52: the same cut without the exclusion, from the rows already read, so the usage row
     // can say what `rare` left out. Nothing here reaches the printed text.
     let measured = staging.as_ref().map(|staging| {
@@ -1544,6 +1556,7 @@ pub fn session_recall_with(
                     lifecycle.as_ref(),
                     Some(staging),
                     false,
+                    &mut crate::hook_recall::project_priority(&ledger),
                 )
             });
         (staging, unexcluded)
@@ -1645,6 +1658,7 @@ pub fn session_recall_with(
                 lifecycle.as_ref(),
                 staging.as_ref(),
                 true,
+                &mut crate::hook_recall::global_priority(&ledger),
             );
             Some(SessionGlobals {
                 recall,
@@ -2592,7 +2606,7 @@ pub fn recall_with(root: &Path, query: &str, ledger: &Ledger) -> Result<MemoryRe
     recall_all_with(root, query, ledger, false)
 }
 
-/// The stages of `entries`' active rows (#52) from one trail read over their ids, plus the
+/// The stages of `entries`' active rows (#52) from one trail read over the visible ids, plus the
 /// supersession links when the caller does not hold the whole ledger. Nothing is read with the
 /// lifecycle off. A read or decode that fails leaves everything unstaged (`Failed`), never "no
 /// use".
@@ -2607,7 +2621,13 @@ fn read_staging(
     if !view.enabled {
         return (None, StagingRead::Off);
     }
-    let ids: Vec<String> = entries.entries.iter().map(|e| e.id.clone()).collect();
+    // Only the visible active entries are staged by use, so only their rows are asked for: a row
+    // that does not decode on a superseded or hidden entry costs the others nothing.
+    let ids: Vec<String> = memory::active_entries(entries)
+        .into_iter()
+        .filter(|e| !view.state_of(&e.id).is_some_and(|s| s.is_hidden()))
+        .map(|e| e.id.clone())
+        .collect();
     let staging = ledger
         .read_trails(&ids, links.is_none().then_some(project))
         .ok()
@@ -2732,6 +2752,8 @@ fn recall_all_internal(
             selections.push(global_selection(&grec, omitted, rare));
             merge_global_into(&mut recall, grec, omitted);
         }
+    } else {
+        selections.push(unread_selection());
     }
     Ok((recall, selections))
 }
@@ -3015,6 +3037,17 @@ fn project_selection(
     }
 }
 
+/// A search that failed: no hits to write, and no count over the answer is whole.
+fn unread_selection() -> ScopeSelection {
+    ScopeSelection {
+        full_term: false,
+        full_matches: 0,
+        hits: Vec::new(),
+        staging_read: StagingRead::Failed,
+        rare: Vec::new(),
+    }
+}
+
 /// `recall` is the capped global selection; `omitted` and `rare` were taken before the cap.
 fn global_selection(
     recall: &MemoryRecall,
@@ -3186,11 +3219,15 @@ pub struct RareHits {
     pub archive60: usize,
 }
 
-/// `None` unless some scope was staged and none that should have been failed to be.
+/// `None` when the global search or a trail read failed, when a selection with full-term matches
+/// was not staged, or when nothing was staged at all.
 fn rare_hits(selections: &[ScopeSelection]) -> Option<RareHits> {
-    if selections
-        .iter()
-        .any(|s| s.staging_read == StagingRead::Failed)
+    let unstaged = |s: &ScopeSelection| match s.staging_read {
+        StagingRead::Done => false,
+        StagingRead::Failed => true,
+        StagingRead::Off => s.full_term && s.full_matches > 0,
+    };
+    if selections.iter().any(unstaged)
         || !selections
             .iter()
             .any(|s| s.staging_read == StagingRead::Done)
@@ -3731,6 +3768,8 @@ fn recall_many_internal(
             selections.push(global_selection(&grec, omitted, rare));
             merge_global_into(recall, grec, omitted);
         }
+    } else {
+        selections.push(unread_selection());
     }
     let hits: Vec<Value> = first_occurrences(&recalls)
         .into_iter()
@@ -6368,6 +6407,8 @@ pub fn globalize_with(
         // The human's words were about the origin's text, not a reshaped one.
         entry.corrected = None;
     }
+    // Inherited words pass the same check as `record`'s.
+    check_corrected(entry.corrected.as_deref())?;
     // A new id is minted (§3): reusing the origin id under `GLOBAL_PROJECT` would make
     // bare-id lookup across scopes ambiguous forever; `origin_entry` carries the trace.
     // Source fields are carried verbatim and never revalidated against the caller's cwd.

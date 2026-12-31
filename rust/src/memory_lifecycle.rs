@@ -290,8 +290,14 @@ pub fn fold(
                 restored_ns: None,
                 history: Vec::new(),
             };
+            // A stored `promote` once made an entry long-term, where a `drop` was not allowed;
+            // such a `drop` stays ignored, so the entry stays visible.
+            let mut promoted = false;
             for (at, event) in per_entry.remove(&entry.id).unwrap_or_default() {
-                if allowed(run.state).contains(&event.kind) {
+                promoted |= event.kind == Kind::Promote && run.state == State::Active;
+                if allowed(run.state).contains(&event.kind)
+                    && !(promoted && event.kind == Kind::Drop)
+                {
                     match event.kind {
                         Kind::Drop => run.state = State::Dropped,
                         Kind::Archive => run.state = State::Archived,
@@ -390,6 +396,46 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_after_a_promote_stays_ignored() {
+        let promote = || ev("p1", Kind::Promote, Some("x"), EPOCH + DAY);
+        let dropped = |id: &str, at| ev(id, Kind::Drop, Some("x"), at);
+        let view = folded(vec![
+            on("o1", EPOCH),
+            promote(),
+            dropped("d1", EPOCH + 2 * DAY),
+        ]);
+        assert_eq!(state(&view, "x"), State::Active);
+        // The promotion outlasts an archive and its restore.
+        let view = folded(vec![
+            on("o1", EPOCH),
+            promote(),
+            ev("a1", Kind::Archive, Some("x"), EPOCH + 2 * DAY),
+            ev("r1", Kind::Restore, Some("x"), EPOCH + 3 * DAY),
+            dropped("d1", EPOCH + 4 * DAY),
+        ]);
+        assert_eq!(state(&view, "x"), State::Active);
+        // Without a promote a drop hides, and restore brings it back; a promote while hidden
+        // was never applied, so a later drop still counts.
+        let view = folded(vec![on("o1", EPOCH), dropped("d1", EPOCH + DAY)]);
+        assert_eq!(state(&view, "x"), State::Dropped);
+        let view = folded(vec![
+            on("o1", EPOCH),
+            dropped("d1", EPOCH + DAY),
+            ev("p2", Kind::Promote, Some("x"), EPOCH + 2 * DAY),
+            ev("r1", Kind::Restore, Some("x"), EPOCH + 3 * DAY),
+        ]);
+        assert_eq!(state(&view, "x"), State::Active);
+        let view = folded(vec![
+            on("o1", EPOCH),
+            dropped("d1", EPOCH + DAY),
+            ev("p2", Kind::Promote, Some("x"), EPOCH + 2 * DAY),
+            ev("r1", Kind::Restore, Some("x"), EPOCH + 3 * DAY),
+            dropped("d2", EPOCH + 4 * DAY),
+        ]);
+        assert_eq!(state(&view, "x"), State::Dropped);
+    }
+
+    #[test]
     fn no_switch_is_disabled() {
         let view = folded(vec![]);
         assert!(!view.enabled);
@@ -421,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_promote_events_change_nothing_and_drop_still_hides() {
+    fn stored_promote_events_change_nothing_by_themselves() {
         let view = folded(vec![
             on("o", EPOCH),
             ev("p", Kind::Promote, Some("x"), EPOCH + DAY),
@@ -429,13 +475,6 @@ mod tests {
         assert_eq!(state(&view, "x"), State::Active);
         assert_eq!(view.entries["x"].restored_ns, None);
         assert_eq!(view.entries["x"].history.len(), 1);
-        let view = folded(vec![
-            on("o", EPOCH),
-            ev("p", Kind::Promote, Some("x"), EPOCH + DAY),
-            ev("d", Kind::Drop, Some("x"), EPOCH + 2 * DAY),
-        ]);
-        assert_eq!(state(&view, "x"), State::Dropped);
-        assert!(state(&view, "x").is_hidden());
     }
 
     #[test]

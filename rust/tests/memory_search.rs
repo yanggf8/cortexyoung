@@ -2109,8 +2109,8 @@ mod search {
         assert_eq!(ids(&all), ["d1000001"]);
         assert_eq!(
             f.trips("deploy plan", true),
-            3,
-            "one project search trip + trail read, then one global"
+            2,
+            "one project search trip, no trail read over a pool with nothing visible, then one global"
         );
     }
 

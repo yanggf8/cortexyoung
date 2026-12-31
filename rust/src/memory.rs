@@ -599,6 +599,7 @@ pub(crate) fn recall_ledger_view_staged(
         staging,
         false,
         now_ns,
+        None,
     )
     .0
 }
@@ -608,7 +609,7 @@ pub(crate) fn recall_ledger_view_staged(
 /// Under an enabled lifecycle view hidden entries are removed before the sort and the cut and
 /// do not count as omitted; `None` or a disabled view is the unstaged behaviour.
 ///
-/// With `staging`, human corrections lead (at most [`MAX_CORRECTIONS`]) and, under
+/// With `staging`, the human corrections `admit` takes lead, before the cut; under
 /// `exclude_rare`, `rare` entries leave the shown pool before the 20-entry cut, not counted as
 /// omitted. They stay in the ledger and in explicit recall. `exclude_rare: false` is the same cut
 /// with them in, for the measure.
@@ -618,6 +619,7 @@ pub(crate) fn recall_ledger_for_hook(
     view: Option<&crate::memory_lifecycle::LifecycleView>,
     staging: Option<&Staging>,
     exclude_rare: bool,
+    admit: Admit<'_>,
 ) -> (MemoryRecall, usize) {
     recall_ledger_inner(
         top,
@@ -633,6 +635,7 @@ pub(crate) fn recall_ledger_for_hook(
         staging,
         exclude_rare,
         now_ns(),
+        Some(admit),
     )
 }
 
@@ -785,24 +788,43 @@ pub(crate) fn recall_miss(
 
 type Selected<'a> = Vec<(&'a MemoryEntry, Option<Vec<String>>)>;
 
-/// How many human corrections lead the session-start summary.
-pub(crate) const MAX_CORRECTIONS: usize = 5;
+/// Which human corrections go ahead of date order at session start: asked newest first, at most
+/// `lines` of them printing at most `bytes`, and none after the first that does not fit. A newest
+/// one longer than `bytes` is admitted alone, to be printed cut.
+pub(crate) struct CorrectionPriority {
+    lines: usize,
+    bytes: usize,
+    admitted: usize,
+    closed: bool,
+}
 
-/// Moves the first [`MAX_CORRECTIONS`] human corrections of an already ordered list to its
-/// front, both halves keeping their order.
-pub(crate) fn corrections_first<T>(items: &mut Vec<T>, corrected: impl Fn(&T) -> bool) {
-    let mut lead = Vec::new();
-    let mut rest = Vec::new();
-    for item in items.drain(..) {
-        if lead.len() < MAX_CORRECTIONS && corrected(&item) {
-            lead.push(item);
-        } else {
-            rest.push(item);
+impl CorrectionPriority {
+    pub(crate) fn new(lines: usize, bytes: usize) -> Self {
+        Self {
+            lines,
+            bytes,
+            admitted: 0,
+            closed: false,
         }
     }
-    items.extend(lead);
-    items.extend(rest);
+
+    /// Whether the next correction, printing `len` bytes, goes ahead.
+    pub(crate) fn admit(&mut self, len: usize) -> bool {
+        if self.closed || self.admitted == self.lines {
+            return false;
+        }
+        if len <= self.bytes {
+            self.bytes -= len;
+            self.admitted += 1;
+            return true;
+        }
+        self.closed = true;
+        self.admitted == 0
+    }
 }
+
+/// Says of each correction, asked newest first, whether it goes ahead of date order.
+pub(crate) type Admit<'a> = &'a mut dyn FnMut(&MemoryHit) -> bool;
 
 /// `rare` last, then `long_term` first (`memory_stage::rank`); equal when nothing is staged.
 fn stage_cmp(staging: Option<&Staging>, a: &MemoryEntry, b: &MemoryEntry) -> std::cmp::Ordering {
@@ -922,6 +944,7 @@ fn recall_ledger_inner(
     staging: Option<&Staging>,
     exclude_rare: bool,
     now_ns: i128,
+    admit: Option<Admit<'_>>,
 ) -> (MemoryRecall, usize) {
     let terms = haystack.terms(query);
     let mut active = active_entries(ledger);
@@ -946,19 +969,7 @@ fn recall_ledger_inner(
     if let Some(staging) = staging.filter(|_| exclude_rare) {
         active.retain(|entry| !staging.is_rare(&entry.id));
     }
-    if limit.is_some() {
-        active.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at).then(b.id.cmp(&a.id)));
-        if staging.is_some() {
-            corrections_first(&mut active, |entry| entry.corrected.is_some());
-        }
-    }
-    let omitted = limit.map_or(0, |n| active.len().saturating_sub(n));
-    if let Some(n) = limit {
-        active.truncate(n);
-    }
-    let (selected, partial) = select_terms(&terms, &active, limit.is_none(), haystack, staging);
-    let mut hits = Vec::new();
-    for (entry, matched_terms) in selected {
+    let make_hit = |entry: &MemoryEntry, matched_terms: Option<Vec<String>>| {
         let source = if entry.unsourced {
             Err("unsourced".into())
         } else {
@@ -1010,7 +1021,7 @@ fn recall_ledger_inner(
                 .cloned()
                 .map(Box::new)
         });
-        hits.push(MemoryHit {
+        MemoryHit {
             entry: entry.clone(),
             matched_terms,
             evidence_status: evidence_status.to_string(),
@@ -1026,7 +1037,26 @@ fn recall_ledger_inner(
             stage,
             long_rare: staging.is_some_and(|s| s.long_rare.contains(&entry.id)),
             release,
-        });
+        }
+    };
+    if limit.is_some() {
+        active.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at).then(b.id.cmp(&a.id)));
+        if let (Some(_), Some(admit)) = (staging, admit) {
+            let (mut lead, rest): (Vec<_>, Vec<_>) = active
+                .drain(..)
+                .partition(|entry| entry.corrected.is_some() && admit(&make_hit(entry, None)));
+            lead.extend(rest);
+            active = lead;
+        }
+    }
+    let omitted = limit.map_or(0, |n| active.len().saturating_sub(n));
+    if let Some(n) = limit {
+        active.truncate(n);
+    }
+    let (selected, partial) = select_terms(&terms, &active, limit.is_none(), haystack, staging);
+    let mut hits = Vec::new();
+    for (entry, matched_terms) in selected {
+        hits.push(make_hit(entry, matched_terms));
     }
     if !partial {
         hits.sort_by(|a, b| {
@@ -1423,8 +1453,14 @@ mod tests {
         let ledger = ledger_of(&entries);
         let staging = staging_of(&[("e01", Stage::LongTerm), ("e22", Stage::Rare)]);
         let view = lifecycle_view(&entries, vec![], true);
-        let (shown, omitted) =
-            recall_ledger_for_hook(dir.path(), &ledger, Some(&view), Some(&staging), true);
+        let (shown, omitted) = recall_ledger_for_hook(
+            dir.path(),
+            &ledger,
+            Some(&view),
+            Some(&staging),
+            true,
+            &mut |_| true,
+        );
         let ids: Vec<&str> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
         assert_eq!(ids.len(), 20);
         assert!(!ids.contains(&"e22"), "{ids:?}");
@@ -1435,7 +1471,8 @@ mod tests {
         // 22 entries, 1 rare, 20 shown: the rare one is not counted as omitted.
         assert_eq!(omitted, 1);
         // Unstaged, the cut is recency alone.
-        let (plain, omitted) = recall_ledger_for_hook(dir.path(), &ledger, None, None, true);
+        let (plain, omitted) =
+            recall_ledger_for_hook(dir.path(), &ledger, None, None, true, &mut |_| true);
         let ids: Vec<&str> = plain.hits.iter().map(|h| h.entry.id.as_str()).collect();
         assert!(ids.contains(&"e22") && !ids.contains(&"e01"), "{ids:?}");
         assert_eq!(omitted, 2);
@@ -1571,7 +1608,8 @@ mod tests {
             Some("shared_database".into()),
         ))
         .unwrap();
-        let (hook, omitted) = recall_ledger_for_hook(dir.path(), &ledger, None, None, true);
+        let (hook, omitted) =
+            recall_ledger_for_hook(dir.path(), &ledger, None, None, true, &mut |_| true);
         assert_eq!(omitted, 0);
         assert_eq!(serde_json::to_value(hook).unwrap(), normal);
         assert!(normal.get("match").is_none());
@@ -1980,8 +2018,14 @@ mod tests {
         assert_eq!(hits[0]["id"], "y1");
         assert_eq!(hits[0]["lifecycle"], "wrong");
         // The SessionStart view (the hook's read) excludes it too.
-        let (shown, _) =
-            recall_ledger_for_hook(dir.path(), &ledger_of(&both), Some(&view), None, true);
+        let (shown, _) = recall_ledger_for_hook(
+            dir.path(),
+            &ledger_of(&both),
+            Some(&view),
+            None,
+            true,
+            &mut |_| true,
+        );
         let ids: Vec<_> = shown.hits.iter().map(|h| h.entry.id.as_str()).collect();
         assert_eq!(ids, ["x1"]);
     }

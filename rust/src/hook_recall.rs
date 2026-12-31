@@ -1,6 +1,6 @@
 //! Session-start context from the shared memory database.
 
-use crate::memory::{MemoryHit, MemoryLedger, MemoryRecall};
+use crate::memory::{CorrectionPriority, MemoryHit, MemoryLedger, MemoryRecall};
 use crate::memory_stage::{Stage, Staging};
 use crate::memory_store::{RareCounts, SessionGlobals, SessionRecall};
 use crate::notes_upload::NoteBrief;
@@ -145,6 +145,21 @@ fn is_correction(hit: &MemoryHit) -> bool {
     hit.stage.is_some() && hit.entry.corrected.is_some()
 }
 
+/// The corrections that lead the project block: the read takes them before its 20-entry cut and
+/// the render prints the same ones first, both measuring the printed line.
+pub(crate) fn project_priority(ledger: &MemoryLedger) -> impl FnMut(&MemoryHit) -> bool + '_ {
+    let mut priority = CorrectionPriority::new(MAX_CORRECTION_LINES, MAX_CORRECTION_BYTES);
+    move |hit| priority.admit(ledger_line(ledger, hit).len())
+}
+
+/// `project_priority` for the globals section, inside its own entry and byte caps.
+pub(crate) fn global_priority(ledger: &MemoryLedger) -> impl FnMut(&MemoryHit) -> bool + '_ {
+    // The header, the omitted-count reserve and the separator newline come out of the share.
+    let room = MAX_GLOBAL_BYTES - 80 - GLOBALS_HEADER.len() - 1;
+    let mut priority = CorrectionPriority::new(MAX_GLOBAL_ENTRIES, room);
+    move |hit| priority.admit(global_line(ledger, hit).len())
+}
+
 /// `head` and `suffix` cut to `room` bytes with ` ...` before the suffix, so a cut line keeps
 /// its id8 token and can still be cited; `None` when not even that fits.
 fn cut_ledger_line(head: &str, suffix: &str, room: usize) -> Option<String> {
@@ -166,6 +181,12 @@ struct Line {
     suffix: String,
 }
 
+impl Line {
+    fn len(&self) -> usize {
+        self.head.len() + self.suffix.len()
+    }
+}
+
 fn ledger_line(ledger: &MemoryLedger, hit: &MemoryHit) -> Line {
     Line {
         id: hit.entry.id.clone(),
@@ -179,33 +200,25 @@ fn ledger_line(ledger: &MemoryLedger, hit: &MemoryHit) -> Line {
     }
 }
 
-/// The project lines in print order: newest first, except that a staged project's newest
-/// corrections come ahead, inside their own line and byte caps. A newest correction longer than
-/// the byte cap is cut to it rather than passed over; the rest stay where recording put them.
+/// The project lines in print order: newest first, except that a staged project's priority
+/// corrections come ahead. One longer than their byte cap is cut to it.
 fn ordered_lines(ledger: &MemoryLedger, mut hits: Vec<MemoryHit>) -> Vec<Line> {
     hits.sort_by(newest_first);
     let (mut first, mut rest) = (Vec::new(), Vec::new());
-    let mut bytes = 0;
+    let mut admit = project_priority(ledger);
     for hit in &hits {
         let mut line = ledger_line(ledger, hit);
-        if is_correction(hit) && first.len() < MAX_CORRECTION_LINES {
-            let len = line.head.len() + line.suffix.len();
-            if bytes + len <= MAX_CORRECTION_BYTES {
-                bytes += len;
-                first.push(line);
-                continue;
-            }
-            if first.is_empty() {
+        if is_correction(hit) && admit(hit) {
+            if line.len() > MAX_CORRECTION_BYTES {
                 if let Some(cut) = cut_ledger_line(&line.head, &line.suffix, MAX_CORRECTION_BYTES) {
-                    bytes = cut.len();
                     line.head = cut;
                     line.suffix = String::new();
-                    first.push(line);
-                    continue;
                 }
             }
+            first.push(line);
+        } else {
+            rest.push(line);
         }
-        rest.push(line);
     }
     first.extend(rest);
     first
@@ -253,8 +266,36 @@ fn render_with_budget(
     Some((out, shown_ids))
 }
 
+fn global_line(ledger: &MemoryLedger, hit: &MemoryHit) -> Line {
+    let origin = hit
+        .entry
+        .origin_project
+        .as_deref()
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            format!(
+                ", from {}",
+                clean_text(&origin.chars().take(8).collect::<String>())
+            )
+        })
+        .unwrap_or_default();
+    Line {
+        id: hit.entry.id.clone(),
+        head: format!(
+            "\n- [{}] {} (global{}, {})",
+            clean_text(&hit.entry.key),
+            clean_text(&hit.entry.claim),
+            origin,
+            evidence_text(hit)
+        ),
+        // Evidence parenthesis, then the id8 token, then any waiting mark -- the 2c §2.2.1
+        // placement, through the one suffix helper the project lines use as well.
+        suffix: ledger_suffix(ledger, hit),
+    }
+}
+
 /// The globals section (#20 §4.2): newest visible globals under their own header, its own
-/// corrections first when the global namespace is staged, each line labelled `global, from <origin-id8>` inside
+/// priority corrections first when the global namespace is staged, each line labelled `global, from <origin-id8>` inside
 /// its evidence parenthesis and carrying the entry's `<id8>` after it (2c §2.2.1, owner ruling
 /// A2 — the token spends inside the sub-cap and rides the byte cut, so a cut line keeps its
 /// id). The separator newline counts in the 1200 when another block precedes it, so the
@@ -265,11 +306,13 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
         return None;
     }
     let mut hits = globals.recall.hits.clone();
-    hits.sort_by(|a, b| {
-        is_correction(b)
-            .cmp(&is_correction(a))
-            .then_with(|| newest_first(a, b))
-    });
+    hits.sort_by(newest_first);
+    let mut admit = global_priority(&globals.ledger);
+    let (mut ordered, rest): (Vec<_>, Vec<_>) = hits
+        .into_iter()
+        .partition(|hit| is_correction(hit) && admit(hit));
+    ordered.extend(rest);
+    let hits = ordered;
     let mut out = String::new();
     if preceded {
         out.push('\n');
@@ -282,28 +325,7 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
         if shown == MAX_GLOBAL_ENTRIES {
             break;
         }
-        let origin = hit
-            .entry
-            .origin_project
-            .as_deref()
-            .filter(|origin| !origin.is_empty())
-            .map(|origin| {
-                format!(
-                    ", from {}",
-                    clean_text(&origin.chars().take(8).collect::<String>())
-                )
-            })
-            .unwrap_or_default();
-        // Evidence parenthesis, then the id8 token, then any waiting mark -- the 2c §2.2.1
-        // placement, through the one suffix helper the project lines use as well.
-        let suffix = ledger_suffix(&globals.ledger, hit);
-        let head = format!(
-            "\n- [{}] {} (global{}, {})",
-            clean_text(&hit.entry.key),
-            clean_text(&hit.entry.claim),
-            origin,
-            evidence_text(hit)
-        );
+        let Line { head, suffix, .. } = global_line(&globals.ledger, hit);
         if out.len() + head.len() + suffix.len() > body_limit {
             let room = body_limit.saturating_sub(out.len());
             if let Some(cut) = cut_ledger_line(&head, &suffix, room) {

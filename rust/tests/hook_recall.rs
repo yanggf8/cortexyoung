@@ -5074,3 +5074,137 @@ fn unaliased_retry_resends_globals_with_literal_binding() {
         "{retry:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// #52 fix round: correction priority is decided before the cut; a malformed use day is read.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn corrections_over_their_cap_do_not_push_out_newer_entries() {
+    let long = "x".repeat(700);
+    let mut bodies: Vec<Value> = (0..5)
+        .map(|i| corrected(&format!("fix{i}"), &long, 100 + i))
+        .collect();
+    bodies.extend((0..20).map(|i| days_old(&format!("new{i:02}"), "n", 0)));
+    let rendered = printed(&staged_session(&bodies, &[], &[], true));
+    // Two corrections fit 1500 bytes and lead; the other three are older than every new entry.
+    let mut expected = vec!["fix0".to_string(), "fix1".to_string()];
+    // Equal times: newest first falls back to id, descending.
+    expected.extend((2..20).rev().map(|i| format!("new{i:02}")));
+    assert_eq!(rendered.entry_ids, expected);
+    assert!(
+        rendered.text.contains("\n... 5 entries left out"),
+        "{}",
+        rendered.text
+    );
+}
+
+#[test]
+fn global_corrections_over_the_block_cap_compete_by_date() {
+    let global = cort::memory_store::global_project();
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("mine", "one", SAT_NOON - HOUR_NS)]);
+    let long = "y".repeat(350);
+    for body in [
+        corrected("gfix0", &long, 90),
+        corrected("gfix1", &long, 91),
+        corrected("gfix2", &long, 92),
+        days_old("gnew", "lesson", 1),
+    ] {
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(global.into()),
+                cort::remote::Cell::Text(body["id"].as_str().unwrap().into()),
+                cort::remote::Cell::Text(body.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(&db, &[]);
+    db.execute(
+        "INSERT INTO project_memory_lifecycle VALUES (?, 'g', ?)",
+        vec![
+            cort::remote::Cell::Text(global.into()),
+            cort::remote::Cell::Text(
+                lc_event("gon", "on", None, SAT_NOON - 80 * NS_PER_DAY).to_string(),
+            ),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let rendered = printed(&session);
+    let text = rendered.text;
+    let at = |key: &str| text.find(&format!("[{key}]"));
+    // Two fit the block's bytes; the third competes by date and loses to the newer lesson.
+    assert!(
+        at("gfix0") < at("gfix1") && at("gfix1") < at("gnew"),
+        "{text}"
+    );
+    assert!(at("gnew").is_some(), "{text}");
+    assert!(
+        at("gfix2").is_none_or(|g| g > at("gnew").unwrap()),
+        "{text}"
+    );
+    assert_eq!(rendered.globals + rendered.globals_omitted, 4, "{text}");
+}
+
+/// A day that is not `YYYY-MM-DD` and sorts before the bound still reaches the decoder, which
+/// then leaves the scope unstaged, for the project and the global trail alike.
+#[test]
+fn a_malformed_day_before_the_bound_leaves_its_scope_unstaged() {
+    let bodies = [days_old("used", "old", 40), days_old("unused", "old", 40)];
+    for bad in ["0-bad", "2026-1-1", ""] {
+        let session = staged_session(&bodies, &[], &[("used", bad, "hit")], true);
+        let text = printed(&session).text;
+        assert!(
+            text.contains("[used]") && text.contains("[unused]"),
+            "{bad:?}: {text}"
+        );
+    }
+
+    let global = cort::memory_store::global_project();
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("mine", "one", SAT_NOON - HOUR_NS)]);
+    let body = days_old("grare", "lesson", 30);
+    db.execute(
+        "INSERT INTO project_memory VALUES (?, 'grare', ?)",
+        vec![
+            cort::remote::Cell::Text(global.into()),
+            cort::remote::Cell::Text(body.to_string()),
+        ],
+    )
+    .unwrap();
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(&db, &[]);
+    db.execute(
+        "INSERT INTO project_memory_lifecycle VALUES (?, 'g', ?)",
+        vec![
+            cort::remote::Cell::Text(global.into()),
+            cort::remote::Cell::Text(
+                lc_event("gon", "on", None, SAT_NOON - 80 * NS_PER_DAY).to_string(),
+            ),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_memory_use VALUES (?, 'grare', '0-bad', 'hit')",
+        vec![cort::remote::Cell::Text(global.into())],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let text = printed(&read_session(&db, SAT_NOON)).text;
+    assert!(text.contains("[grare]"), "{text}");
+}

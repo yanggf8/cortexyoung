@@ -3909,3 +3909,33 @@ fn six_global_matches_write_no_hit_row() {
     assert_eq!(report.hits_written.written, 0);
     assert!(use_rows(&f).is_empty());
 }
+
+#[test]
+fn globalize_refuses_an_inherited_correction_record_would_refuse() {
+    let f = Fixture::new();
+    let global = memory_store::global_project().to_string();
+    let base = f.record("choice", "A claim", None).unwrap();
+    for (n, (bad, code)) in [
+        ("x".repeat(601), "memory_corrected_invalid"),
+        ("two\nlines".to_string(), "memory_corrected_invalid"),
+        (
+            format!("ghp_{}", "a1B2".repeat(9)),
+            "memory_corrected_secret",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut origin = base.clone();
+        origin.id = format!("c0ffee{n:02}");
+        origin.key = format!("bad{n}");
+        origin.corrected = Some(bad);
+        f.insert(&f.project(), &origin);
+        let result = memory_store::globalize_with(f.root(), &f.ledger, &origin.id, None);
+        assert!(
+            matches!(&result, Err(LedgerError::Refused { code: c, .. }) if *c == code),
+            "{code}: {result:?}"
+        );
+        assert!(f.ledger.read(&global).unwrap().entries.is_empty());
+    }
+}

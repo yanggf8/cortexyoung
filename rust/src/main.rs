@@ -3824,13 +3824,14 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             }
             let marked = corrected.is_some();
             let payload = cort::memory::entry_view(
-                &cort::memory_store::record_optional_scoped(
+                &cort::memory_store::record_marked_with(
                     &root,
                     &key,
                     &claim,
                     source.as_deref().zip(line),
                     &supersedes,
                     replace,
+                    &cort::afk_store::open_ledger().map_err(memory_ledger_error)?,
                     scope,
                     waiting_until,
                     corrected,
@@ -3924,7 +3925,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 row["lean"] = json!(true);
             }
             usage.args_summary = row.to_string();
-            let ledger = cort::memory_store::Ledger::open().map_err(memory_read_error)?;
+            let ledger = cort::afk_store::open_ledger().map_err(memory_read_error)?;
             let counted = cort::memory_store::recall_report_counted_with(
                 &root,
                 &cort::memory_store::RecallRequest {

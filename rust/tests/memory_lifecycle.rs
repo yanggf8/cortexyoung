@@ -1837,3 +1837,44 @@ fn stored_promote_and_drop_events_still_fold() {
     let restored = f.plain(Verb::Restore, "aaaaaaa2").unwrap();
     assert_eq!(state(&restored), "active");
 }
+
+#[test]
+fn list_reads_use_rows_of_visible_active_entries_only() {
+    let f = Fixture::enabled();
+    f.entry("33333333c3c3", "k-same", "plain claim", f.now - 20 * DAY);
+    f.entry_with(
+        "44444444d4d4",
+        "k-same",
+        "plain claim",
+        f.now - 20 * DAY,
+        json!({"supersedes": "33333333c3c3"}),
+    );
+    f.entry("55555555e5e5", "k-arch", "plain claim", f.now - 20 * DAY);
+    f.plain(Verb::Archive, "55555555").unwrap();
+    // A row that does not decode, on the superseded and on the hidden entry.
+    for id in ["33333333c3c3", "55555555e5e5"] {
+        f.query(&format!(
+            "INSERT INTO project_memory_use VALUES ('{}', '{id}', 'not-a-day', 'use')",
+            f.project()
+        ));
+    }
+    clear_sent(&f);
+    let v = list_report(&f).to_json();
+    assert!(v.get("stages").is_none(), "{v}");
+    assert_eq!(list_entry(&v, "44444444d4d4")["tier"], "rare", "{v}");
+    let joined = use_read_bodies(&f).join("\n");
+    assert!(joined.contains("44444444d4d4"), "{joined}");
+    assert!(!joined.contains("33333333c3c3"), "{joined}");
+    assert!(!joined.contains("55555555e5e5"), "{joined}");
+}
+
+#[test]
+fn list_with_no_visible_entry_reads_no_use_row() {
+    let f = Fixture::enabled();
+    f.entry("55555555e5e5", "k-arch", "plain claim", f.now - 20 * DAY);
+    f.plain(Verb::Archive, "55555555").unwrap();
+    clear_sent(&f);
+    let v = list_report(&f).to_json();
+    assert_eq!(list_entry(&v, "55555555e5e5")["tier"], "archived", "{v}");
+    assert!(use_read_bodies(&f).is_empty());
+}
