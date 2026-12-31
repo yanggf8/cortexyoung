@@ -2,7 +2,7 @@
 
 use crate::memory::{MemoryHit, MemoryLedger, MemoryRecall};
 use crate::memory_lifecycle::State as LifecycleState;
-use crate::memory_store::{SessionGlobals, SessionRecall};
+use crate::memory_store::{QuietExpired, SessionGlobals, SessionRecall};
 use crate::notes_upload::NoteBrief;
 use crate::question::{Question, State};
 use crate::remind::{Reminder, State as ReminderState};
@@ -82,6 +82,7 @@ pub fn render_with_omitted(recall: MemoryRecall, pre_omitted: usize) -> Option<(
         ..MemoryLedger::default()
     };
     render_with_budget(recall, pre_omitted, MAX_BYTES, MAX_ENTRIES, &ledger)
+        .map(|(text, shown)| (text, shown.len()))
 }
 
 /// One hit's evidence parenthesis, shared by the project ledger lines and the global-lessons
@@ -152,7 +153,7 @@ fn render_with_budget(
     max_bytes: usize,
     max_entries: usize,
     ledger: &MemoryLedger,
-) -> Option<(String, usize)> {
+) -> Option<(String, Vec<String>)> {
     if recall.hits.is_empty() {
         return None;
     }
@@ -206,7 +207,9 @@ fn render_with_budget(
     if omitted > 0 {
         out.push_str(&format!("\n... {omitted} entries left out"));
     }
-    Some((out, shown))
+    // What was printed is a prefix of the sorted hits.
+    let shown_ids = hits[..shown].iter().map(|h| h.entry.id.clone()).collect();
+    Some((out, shown_ids))
 }
 
 /// The globals section (#20 §4.2): newest visible globals under their own header, due ones
@@ -296,6 +299,8 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
 pub struct SessionRender {
     pub text: String,
     pub entries: usize,
+    /// Ids of the project ledger entries printed, in print order.
+    pub entry_ids: Vec<String>,
     pub notes: usize,
     pub questions: usize,
     pub reminders: usize,
@@ -418,11 +423,11 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     if ledger.is_none() && !others && weekend.is_none() && globals.is_none() && afk_line.is_none() {
         return None;
     }
-    let (mut text, entries) = match ledger {
+    let (mut text, entry_ids) = match ledger {
         Some(ledger) => ledger,
         // Nothing but the review line to say: no header over an empty ledger block.
-        None if !others => (String::new(), 0),
-        None => (HEADER.to_string(), 0),
+        None if !others => (String::new(), Vec::new()),
+        None => (HEADER.to_string(), Vec::new()),
     };
     if let Some(line) = &weekend {
         if !text.is_empty() {
@@ -432,7 +437,8 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     }
     let mut out = SessionRender {
         text,
-        entries,
+        entries: entry_ids.len(),
+        entry_ids,
         notes: 0,
         questions: 0,
         reminders: 0,
@@ -470,27 +476,32 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     Some(out)
 }
 
+/// What `cort memory review` would list from one view: time-due long entries only (#52). An
+/// expired short entry is due for its suffix and order, but nobody has to decide on it.
+fn review_count(view: &crate::memory_lifecycle::LifecycleView) -> usize {
+    view.entries
+        .values()
+        .filter(|e| e.state == LifecycleState::ForgettingCandidate)
+        .count()
+}
+
 /// `N memory entries await review: cort memory review`, only on a local Saturday or Sunday
-/// with at least one entry due. The count is enabled caller dues plus enabled global dues
-/// (#20 §6.3 step 5): a disabled namespace on either side contributes nothing -- no what-if
-/// dues -- and an off caller with due globals still gets the line. `None` when the local
-/// clock cannot name the date.
+/// with at least one entry to review. The count is the enabled caller's `forgetting_candidate`
+/// entries plus the enabled global ones (#20 §6.3 step 5): a disabled namespace on either side
+/// contributes nothing, not even a what-if, and an off caller with such globals still gets the line.
+/// `None` when the local clock cannot name the date.
 fn weekend_review_line(s: &SessionRecall, now_ns: i128) -> Option<String> {
     let caller_due = s
         .lifecycle
         .as_ref()
         .filter(|view| view.enabled)
-        .map_or(0, |view| {
-            view.entries.values().filter(|e| e.state.is_due()).count()
-        });
+        .map_or(0, review_count);
     let global_due = s
         .globals
         .as_ref()
         .and_then(|globals| globals.lifecycle.as_ref())
         .filter(|view| view.enabled)
-        .map_or(0, |view| {
-            view.entries.values().filter(|e| e.state.is_due()).count()
-        });
+        .map_or(0, review_count);
     let due = caller_due + global_due;
     if due == 0 {
         return None;
@@ -500,6 +511,40 @@ fn weekend_review_line(s: &SessionRecall, now_ns: i128) -> Option<String> {
         .then(|| format!("{due} memory entries await review: cort memory review"))
 }
 
+/// What expiry hid at this session start (#52). `unexcluded` is the ledger cut taken without
+/// the quiet-expired exclusion (`None` when the exclusion removed nothing to cut again for).
+/// The left-out count is the difference between the two pools; the would-show count renders
+/// the unexcluded session through `render_session` itself, so every cap is the shipped one.
+pub(crate) fn quiet_expired(
+    s: &SessionRecall,
+    excluded: &std::collections::HashSet<String>,
+    unexcluded: Option<(MemoryRecall, usize)>,
+    now_ns: i128,
+) -> QuietExpired {
+    let Some((recall, omitted)) = unexcluded else {
+        return QuietExpired::default();
+    };
+    let left_out = (recall.hits.len() + omitted).saturating_sub(s.recall.hits.len() + s.omitted);
+    let would_show = if left_out == 0 {
+        0
+    } else {
+        let mut all = s.clone();
+        all.recall = recall;
+        all.omitted = omitted;
+        render_session(&all, now_ns).map_or(0, |rendered| {
+            rendered
+                .entry_ids
+                .iter()
+                .filter(|id| excluded.contains(*id))
+                .count()
+        })
+    };
+    QuietExpired {
+        left_out,
+        would_show,
+    }
+}
+
 /// The usage-row field for the lifecycle read: `"off"` when the project is not enabled,
 /// `"dropped"` when the read was dropped or the answer came from the narrow scope, else the
 /// counts the session saw.
@@ -507,11 +552,18 @@ pub fn lifecycle_usage(s: &SessionRecall) -> Value {
     match &s.lifecycle {
         None => Value::from("dropped"),
         Some(view) if !view.enabled => Value::from("off"),
-        Some(view) => serde_json::json!({
-            "due": view.entries.values().filter(|e| e.state.is_due()).count(),
-            "hidden": view.entries.values().filter(|e| e.state.is_hidden()).count(),
-            "unreadable": view.unreadable,
-        }),
+        Some(view) => {
+            let mut field = serde_json::json!({
+                "due": view.entries.values().filter(|e| e.state.is_due()).count(),
+                "hidden": view.entries.values().filter(|e| e.state.is_hidden()).count(),
+                "unreadable": view.unreadable,
+            });
+            if let Some(quiet) = s.quiet_expired {
+                field["quiet_expired"] = quiet.left_out.into();
+                field["quiet_expired_would_show"] = quiet.would_show.into();
+            }
+            field
+        }
     }
 }
 

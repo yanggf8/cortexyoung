@@ -1437,6 +1437,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
+        quiet_expired: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert_eq!(rendered.entries, 0);
@@ -1559,6 +1560,7 @@ fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
+        quiet_expired: None,
     }
 }
 fn folded_reminders(events: Vec<Value>) -> Vec<cort::remind::Reminder> {
@@ -1583,6 +1585,7 @@ fn remind_session(reminders: Vec<cort::remind::Reminder>) -> cort::memory_store:
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
+        quiet_expired: None,
     }
 }
 
@@ -2556,6 +2559,7 @@ fn every_block_full_stays_within_9500_bytes() {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
+        quiet_expired: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(rendered.entries > 0 && rendered.notes > 0, "{rendered:?}");
@@ -3068,7 +3072,7 @@ fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView 
         entries.insert(
             format!("due{i}"),
             EntryState {
-                state: State::ShortTermExpired,
+                state: State::ForgettingCandidate,
                 due_at_ns: Some(0),
                 history: Vec::new(),
             },
@@ -3782,7 +3786,7 @@ fn weekend_line_saturday_not_friday_not_without_local_parts() {
     seed_entries(
         &db,
         &[
-            ("aaa", "due", SAT_NOON - 9 * NS_PER_DAY),
+            ("aaa", "due", SAT_NOON - 70 * NS_PER_DAY),
             ("bbb", "fresh", SAT_NOON - NS_PER_DAY),
         ],
     );
@@ -3998,6 +4002,151 @@ fn weekend_line_on_sunday_too() {
         .unwrap()
         .text;
     assert!(text.ends_with(&format!("\n{}", weekend_line(1))), "{text}");
+}
+
+#[test]
+fn weekend_line_counts_time_due_entries_and_never_expired_ones() {
+    // #52: the line counts what `review` lists. An expired short entry leaves the summary by
+    // itself: with only expired ones there is no line, though they are still shown with their
+    // suffix.
+    let build = |extra: &[(&str, &str, i128)]| {
+        let (db, read_only, _) = database();
+        let mut entries = vec![("expired", "due", SAT_NOON - 9 * NS_PER_DAY)];
+        entries.extend_from_slice(extra);
+        seed_entries(&db, &entries);
+        seed_empty_optionals(&db, true);
+        seed_lifecycle(
+            &db,
+            &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
+        );
+        read_only.store(true, Ordering::SeqCst);
+        let session = read_session(&db, SAT_NOON);
+        cort::hook_recall::render_session(&session, SAT_NOON)
+            .unwrap()
+            .text
+    };
+    let expired_only = build(&[]);
+    assert!(!expired_only.contains("await review"), "{expired_only}");
+    assert!(
+        expired_only.contains("[short_term_expired]"),
+        "{expired_only}"
+    );
+    let with_old = build(&[("old", "forget", SAT_NOON - 70 * NS_PER_DAY)]);
+    assert!(
+        with_old.ends_with(&format!("\n{}", weekend_line(1))),
+        "{with_old}"
+    );
+}
+
+// ---- what expiry hides at session start (#52) ----
+
+/// A lifecycle-on database (switched on 80 days ago) whose entries are read at `SAT_NOON`,
+/// with an empty use-trail table when `trail` is set.
+fn expiry_session(
+    entries: &[(&str, &str, i128)],
+    trail: bool,
+) -> cort::memory_store::SessionRecall {
+    let (db, read_only, _) = database();
+    seed_entries(&db, entries);
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(
+        &db,
+        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
+    );
+    if trail {
+        db.execute(
+            "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+            vec![],
+        )
+        .unwrap();
+    }
+    read_only.store(true, Ordering::SeqCst);
+    read_session(&db, SAT_NOON)
+}
+
+fn expiry_fields(session: &cort::memory_store::SessionRecall) -> Value {
+    let rendered = cort::hook_recall::render_session(session, SAT_NOON);
+    lifecycle_field(session, rendered.as_ref())
+}
+
+fn expiry_counts(session: &cort::memory_store::SessionRecall) -> (Value, Value) {
+    let field = expiry_fields(session);
+    (
+        field["quiet_expired"].clone(),
+        field["quiet_expired_would_show"].clone(),
+    )
+}
+
+#[test]
+fn usage_row_counts_quiet_expired_and_those_that_would_have_shown() {
+    let quiet = [
+        ("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY),
+        ("quiet-b", "old", SAT_NOON - 70 * NS_PER_DAY),
+    ];
+    let fresh = ("fresh-one", "fresh", SAT_NOON - HOUR_NS);
+    let session = expiry_session(&[quiet[0], quiet[1], fresh], true);
+    assert_eq!(expiry_counts(&session), (json!(2), json!(2)));
+    // Counts only: no id, key or claim reaches the row.
+    let field = expiry_fields(&session).to_string();
+    assert!(
+        !field.contains("quiet-a") && !field.contains("old"),
+        "{field}"
+    );
+    // The printed text is the one a ledger without the quiet entries prints.
+    let without = expiry_session(&[fresh], true);
+    assert_eq!(
+        cort::hook_recall::render_session(&session, SAT_NOON)
+            .unwrap()
+            .text,
+        cort::hook_recall::render_session(&without, SAT_NOON)
+            .unwrap()
+            .text
+    );
+    // Nothing quiet: computed, so recorded as zero.
+    assert_eq!(expiry_counts(&without), (json!(0), json!(0)));
+}
+
+#[test]
+fn quiet_expired_would_show_is_zero_when_fresh_entries_fill_the_caps() {
+    let ids: Vec<String> = (0..20).map(|i| format!("fresh{i:02}")).collect();
+    let mut entries: Vec<(&str, &str, i128)> = ids
+        .iter()
+        .map(|id| (id.as_str(), "fresh", SAT_NOON - HOUR_NS))
+        .collect();
+    entries.push(("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY));
+    let session = expiry_session(&entries, true);
+    assert_eq!(expiry_counts(&session), (json!(1), json!(0)));
+    // The byte cap counts too: one fresh entry longer than the whole budget leaves no room.
+    let long = "x".repeat(7000);
+    let session = expiry_session(
+        &[
+            ("big", long.as_str(), SAT_NOON - HOUR_NS),
+            ("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY),
+        ],
+        true,
+    );
+    assert_eq!(expiry_counts(&session), (json!(1), json!(0)));
+}
+
+#[test]
+fn quiet_expired_is_counted_when_nothing_else_is_left_to_print() {
+    let session = expiry_session(&[("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY)], true);
+    assert!(cort::hook_recall::render_session(&session, SAT_NOON).is_none());
+    assert_eq!(expiry_counts(&session), (json!(1), json!(1)));
+}
+
+#[test]
+fn quiet_expired_fields_are_absent_when_the_exclusion_was_not_computed() {
+    let entries = [("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY)];
+    // No use-trail table: the trail read failed, and absent is never zero.
+    let session = expiry_session(&entries, false);
+    let field = expiry_fields(&session);
+    assert!(field.get("quiet_expired").is_none(), "{field}");
+    assert!(field.get("quiet_expired_would_show").is_none(), "{field}");
+    // The switch off: the field stays the plain `off`.
+    let mut off = expiry_session(&entries, true);
+    off.lifecycle.as_mut().unwrap().enabled = false;
+    assert_eq!(expiry_fields(&off), json!("off"));
 }
 
 #[test]

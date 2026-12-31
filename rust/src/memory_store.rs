@@ -1351,6 +1351,18 @@ pub struct SessionRecall {
     /// an SQL error or its bodies did not decode. Read-only like every other block here: it
     /// writes no use rows (shown is not use, 2c §2.2).
     pub globals: Option<SessionGlobals>,
+    /// What the quiet-expired exclusion hid from the project ledger (#52), for the usage row
+    /// alone; `None` when the exclusion was not computed (switch off, or a lifecycle or trail
+    /// read that did not answer).
+    pub quiet_expired: Option<QuietExpired>,
+}
+
+/// Counts only: entries the quiet-expired exclusion left out, and how many of those the
+/// session-start caps would have printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuietExpired {
+    pub left_out: usize,
+    pub would_show: usize,
 }
 
 /// Read only, one pipeline of reads -- ledger, notes (two statements), questions,
@@ -1736,6 +1748,17 @@ pub fn session_recall_with(
     let global_trails = decode_trails(global_use_step);
     let (recall, omitted) =
         memory::recall_ledger_for_hook_stale(&top, &ledger, lifecycle.as_ref(), stale_ids.as_ref());
+    // #52: the same cut without the exclusion, from the rows already read, so the usage row
+    // can say what expiry hid. Nothing here reaches the printed text.
+    let measured = stale_ids
+        .as_ref()
+        .filter(|_| lifecycle.as_ref().is_some_and(|view| view.enabled))
+        .map(|ids| {
+            let unexcluded = (!ids.is_empty()).then(|| {
+                memory::recall_ledger_for_hook_stale(&top, &ledger, lifecycle.as_ref(), None)
+            });
+            (ids, unexcluded)
+        });
     let briefs = note_rows
         .iter()
         .map(|row| {
@@ -1848,7 +1871,7 @@ pub fn session_recall_with(
                 lifecycle,
             })
         });
-    Ok(SessionRecall {
+    let mut session = SessionRecall {
         afk,
         recall,
         ledger,
@@ -1862,7 +1885,12 @@ pub fn session_recall_with(
         lifecycle,
         lifecycle_full_scope: !retried_alias,
         globals,
-    })
+        quiet_expired: None,
+    };
+    session.quiet_expired = measured.map(|(ids, unexcluded)| {
+        crate::hook_recall::quiet_expired(&session, ids, unexcluded, now_ns)
+    });
+    Ok(session)
 }
 
 /// What `hook-recall` leaves on disk for the prompt hook once its output is written; every
