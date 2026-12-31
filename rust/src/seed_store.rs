@@ -28,8 +28,9 @@ pub const TMP_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The seed-sweep lock, directly under the memory data directory (not inside `seeds/`, whose
 /// files it guards): an ending session holds it shared from before it reads its seed file
-/// until it returns, and a write's sweep takes it exclusive (#48), so a sweep can never fall
-/// between that read and the marker write that names the file.
+/// until it returns (its settle paths release it just before they write the seed themselves),
+/// and a write's sweep takes it exclusive (#48), so a sweep can never fall between that read
+/// and the marker write that names the file.
 const SWEEP_LOCK_NAME: &str = ".seed-sweep.lock";
 /// How long [`try_sweep_shared_lock`] retries without blocking before the end runs unguarded:
 /// the sweep it guards against is best-effort, and a hook must never wait on another end
@@ -41,26 +42,38 @@ pub fn sweep_lock_path(base: &Path) -> PathBuf {
     base.join(SWEEP_LOCK_NAME)
 }
 
+/// Open the seed-sweep lock file for BOTH sides: create, write, never truncate, 0600 at
+/// creation, and on unix refusing to follow a symlink or to wait on a FIFO
+/// (`O_NOFOLLOW` / `O_NONBLOCK`) before refusing anything that is not a regular file. A
+/// symlink or a FIFO in its place reads as "no lock": the end runs unguarded, a write skips
+/// its sweep, and nothing blocks. (No `set_permissions`: through a symlink it would change
+/// the target's mode.)
+fn open_sweep_lock(base: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(sweep_lock_path(base)).ok()?;
+    file.metadata().ok()?.file_type().is_file().then_some(file)
+}
+
 /// Take the shared side of the seed-sweep lock, retrying without blocking for at most
 /// [`SWEEP_LOCK_BUDGET`] in 10 ms steps (as the AFK snapshot's lock retries). `None` --
-/// contention outlasted the budget, or the lock file cannot be opened, a `base` that does not
-/// exist yet among them -- means the caller goes on exactly as today: this never blocks and
-/// never fails a hook.
+/// contention outlasted the budget, or the lock file cannot be opened or is not a regular
+/// file -- means the caller goes on exactly as today: this never blocks and never fails a
+/// hook.
 pub fn try_sweep_shared_lock(base: &Path) -> Option<fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let path = sweep_lock_path(base);
-    let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).mode(0o600);
-    match options.open(&path) {
-        Ok(_) => {}
-        Err(_) => return None,
-    }
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let file = open_sweep_lock(base)?;
     let deadline = Instant::now() + SWEEP_LOCK_BUDGET;
     loop {
-        match crate::upgrade::try_shared_lock(&path) {
-            Ok(file) => return Some(file),
-            Err(crate::upgrade::LockError::AdmissionBusy) => {
+        match file.try_lock_shared() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return None;
                 }
@@ -68,6 +81,17 @@ pub fn try_sweep_shared_lock(base: &Path) -> Option<fs::File> {
             }
             Err(_) => return None,
         }
+    }
+}
+
+/// Take the exclusive side in one non-blocking try: `None` -- contention, or the lock file
+/// cannot be opened or is not a regular file -- skips this write's sweep; a later write
+/// sweeps.
+fn try_sweep_exclusive(base: &Path) -> Option<fs::File> {
+    let file = open_sweep_lock(base)?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
     }
 }
 
@@ -178,7 +202,7 @@ pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), 
     // non-blocking try and released before the seed is written (#48): while an ending
     // session holds the shared side the sweep is skipped this time -- a later write sweeps --
     // and the seed itself is always written. The marker check stays inside the locked section.
-    if let Ok(_sweep) = crate::upgrade::try_exclusive_lock(&sweep_lock_path(base)) {
+    if let Some(_sweep) = try_sweep_exclusive(base) {
         sweep_except(&dir, |name| marker_needs_seed(base, name));
     }
 

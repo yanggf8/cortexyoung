@@ -5364,3 +5364,277 @@ fn an_end_completes_while_the_exclusive_sweep_lock_is_held_elsewhere() {
     assert!(took < Duration::from_secs(2), "the end took {took:?}");
     assert_eq!(open_texts(&f), NOTE_TEXTS);
 }
+
+/// The fixture's shared in-memory transport as a `Transport` a thread can build its own
+/// ledger over (`Ledger` itself is not `Send`).
+struct SharedInner(Arc<SqliteTransport>);
+
+impl Transport for SharedInner {
+    fn post(
+        &self,
+        url: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.0.post(url, body, headers)
+    }
+}
+
+/// Run one end on its own thread, answering its outcome within 5 s ("TIMED OUT" past that).
+fn end_on_thread(f: &Fixture, session: &str) -> String {
+    let inner = f.inner.clone();
+    let root = f.root().to_path_buf();
+    let sess = session.to_string();
+    let opts = f.opts(None, None);
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ledger =
+            Ledger::with_transport("https://example.test", "test", Box::new(SharedInner(inner)))
+                .unwrap();
+        let _ = done.send(
+            match wake::run_sleep_with_seed(
+                &ledger,
+                &root,
+                &sess,
+                None,
+                "claude-code",
+                &opts,
+                Instant::now(),
+                false,
+                &cort::handoff::Place::default(),
+            ) {
+                Ok(result) => result.outcome.to_string(),
+                Err(error) => format!("{error:?}"),
+            },
+        );
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| "TIMED OUT".to_string())
+}
+
+/// #48: the shared lock is taken before the seed is read. While the test holds the exclusive
+/// side the end cannot pass the lock's 200 ms retry, so no ended marker may exist within
+/// 100 ms of its start. A sample only counts when it completed inside that window; with none
+/// (a loaded machine) the test starts over with a fresh session, up to 20 times, so load can
+/// never make it fail falsely.
+#[test]
+fn the_shared_lock_is_taken_before_the_seed_is_read() {
+    let f = Fixture::new();
+    for attempt in 0..20 {
+        let session = format!("s-order-{attempt}");
+        write_local_seed(&f, &session, Some(sample_note(5)), Vec::new());
+        let held = cort::upgrade::try_exclusive_lock(&seed_store::sweep_lock_path(&f.seed_base))
+            .expect("the exclusive lock");
+        let inner = f.inner.clone();
+        let root = f.root().to_path_buf();
+        let opts = f.opts(None, None);
+        let sess = session.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ledger = Ledger::with_transport(
+                "https://example.test",
+                "test",
+                Box::new(SharedInner(inner)),
+            )
+            .unwrap();
+            let _ = done.send(
+                match wake::run_sleep_with_seed(
+                    &ledger,
+                    &root,
+                    &sess,
+                    None,
+                    "claude-code",
+                    &opts,
+                    Instant::now(),
+                    false,
+                    &cort::handoff::Place::default(),
+                ) {
+                    Ok(result) => result.outcome.to_string(),
+                    Err(error) => format!("{error:?}"),
+                },
+            );
+        });
+        let began = Instant::now();
+        let mut sampled = false;
+        let mut marker_seen = false;
+        while began.elapsed() < Duration::from_millis(100) {
+            let marker = seed_store::read_ended_marker(&f.seed_base, &session);
+            if began.elapsed() < Duration::from_millis(100) {
+                sampled = true;
+                if marker.is_some() {
+                    marker_seen = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(held);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the end finished (attempt {attempt})"
+        );
+        assert!(
+            !marker_seen,
+            "an ended marker existed while the exclusive lock was held and the 200 ms budget \
+             had not run out (attempt {attempt})"
+        );
+        if sampled {
+            return;
+        }
+    }
+    panic!("no sample completed inside the 100 ms window in 20 attempts");
+}
+
+/// #48, the production entry: while `cort hook-sleep` waits on its database read it holds the
+/// shared lock, so the test's own exclusive try is refused. Dropping the connection lets the
+/// hook finish. Every wait is bounded.
+#[test]
+fn the_binary_holds_the_shared_lock_while_its_database_read_waits() {
+    let bin = std::sync::Arc::new(Bin::new());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // https, as the recall tests' silent server: the connect is what the test needs, not the
+    // handshake -- it never completes against a raw listener.
+    bin.configure(&format!("https://{}", listener.local_addr().unwrap()));
+    let mut seed = Seed {
+        project: Some(memory_store::project(&bin.root).unwrap()),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-hold", &mut seed);
+    let payload = json!({
+        "hook_event_name": "SessionEnd", "session_id": "s-hold", "cwd": bin.root,
+    })
+    .to_string();
+    let (done, rx) = std::sync::mpsc::channel();
+    let runner = std::sync::Arc::clone(&bin);
+    std::thread::spawn(move || {
+        let _ = done.send(runner.run("hook-sleep", &payload, &[]));
+    });
+    listener.set_nonblocking(true).unwrap();
+    let began = Instant::now();
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if began.elapsed() >= Duration::from_secs(10) {
+                    if let Ok(out) = rx.recv_timeout(Duration::from_secs(1)) {
+                        panic!(
+                            "no connection arrived; the hook exited {} with stdout {:?}, stderr \
+                             {:?} and rows {:?}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr),
+                            bin.rows("hook-sleep")
+                        );
+                    }
+                    panic!("no connection arrived and the hook did not exit");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    match cort::upgrade::try_exclusive_lock(&seed_store::sweep_lock_path(&bin.data)) {
+        Err(cort::upgrade::LockError::AdmissionBusy) => {}
+        other => panic!("the hook must hold the shared lock, got {other:?}"),
+    }
+    drop(stream);
+    drop(listener);
+    let out = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the hook finished");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+}
+
+/// #48: the settle paths (here: no database configured) release the hold before they write
+/// the seed themselves, so that write's own sweep still runs -- a machine where only
+/// hook-sleep writes seeds keeps sweeping.
+#[test]
+fn an_unconfigured_end_still_sweeps_through_its_own_settle_write() {
+    let bin = Bin::new();
+    let mut old = Seed::default();
+    bin_seed(&bin, "s-old", &mut old);
+    age_seed_file(&bin.data, "s-old");
+    let payload = json!({
+        "hook_event_name": "SessionEnd", "session_id": "s-fresh", "cwd": bin.root,
+    })
+    .to_string();
+    let out = bin.run("hook-sleep", &payload, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(last_row(&bin, "hook-sleep")["hook"], "not_configured");
+    assert!(
+        seed_store::seed_file_exists(&bin.data, "s-fresh"),
+        "the end wrote its own seed"
+    );
+    assert!(
+        !seed_store::seed_file_exists(&bin.data, "s-old"),
+        "the settle write's own sweep runs"
+    );
+}
+
+/// #48: a symlink in the lock file's place means "no lock": the end and the write both
+/// succeed, and the target keeps its mode and its bytes.
+#[test]
+fn a_symlink_in_the_sweep_locks_place_touches_nothing_and_blocks_no_one() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let target = f.seed_base.join("sweep-target");
+    fs::write(&target, b"target bytes").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    // The write above created the lock file as a regular file; replace it with the symlink.
+    fs::remove_file(seed_store::sweep_lock_path(&f.seed_base)).unwrap();
+    symlink(&target, seed_store::sweep_lock_path(&f.seed_base)).unwrap();
+    assert_eq!(end_on_thread(&f, "s-worker"), "slept");
+    let mut writer = Seed::default();
+    seed_store::write_seed(&f.seed_base, "s-writer", &mut writer).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"target bytes".to_vec());
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "the symlink's target keeps its mode"
+    );
+}
+
+/// #48: a FIFO in the lock file's place means "no lock" too: neither an end nor a write
+/// waits on it.
+#[test]
+fn a_fifo_in_the_sweep_locks_place_blocks_neither_end_nor_write() {
+    let f = Fixture::new();
+    write_local_seed(&f, "s-worker", Some(sample_note(5)), Vec::new());
+    let fifo = seed_store::sweep_lock_path(&f.seed_base);
+    // The write above created the lock file as a regular file; replace it with the FIFO.
+    fs::remove_file(&fifo).unwrap();
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        end_on_thread(&f, "s-worker"),
+        "slept",
+        "the end must not wait on the FIFO"
+    );
+    let (done, rx) = std::sync::mpsc::channel();
+    let base = f.seed_base.clone();
+    std::thread::spawn(move || {
+        let mut writer = Seed::default();
+        let _ = done.send(seed_store::write_seed(&base, "s-writer", &mut writer));
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the write must not wait on the FIFO"
+    );
+}
+
+/// #48: the first write in a fresh data directory creates the lock file 0600.
+#[test]
+fn the_sweep_lock_file_is_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let mut seed = Seed::default();
+    seed_store::write_seed(base.path(), "s-writer", &mut seed).unwrap();
+    let mode = fs::metadata(seed_store::sweep_lock_path(base.path()))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}

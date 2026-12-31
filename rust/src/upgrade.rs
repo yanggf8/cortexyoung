@@ -144,32 +144,6 @@ pub fn try_exclusive_lock(path: &Path) -> Result<File, LockError> {
         .map_err(|_| LockError::LockFileUnavailable)
 }
 
-/// Take a shared flock on an arbitrary lock file, or report contention. The seed sweep's read
-/// side (#48): an ending session holds it across its run while a write's sweep holds the
-/// exclusive side. As with [`try_exclusive_lock`] the bytes are never read or written (see
-/// [`open_lock`]), and release is close(2) when the returned file drops.
-#[cfg(unix)]
-pub fn try_shared_lock(path: &Path) -> Result<File, LockError> {
-    let file = open_lock(path).map_err(|_| LockError::LockFileUnavailable)?;
-    if flock_fd(&file, LOCK_SH | LOCK_NB) {
-        Ok(file)
-    } else {
-        Err(LockError::AdmissionBusy)
-    }
-}
-
-#[cfg(not(unix))]
-pub fn try_shared_lock(path: &Path) -> Result<File, LockError> {
-    // No flock(2): sharing is unavailable and callers run unguarded, exactly as the
-    // exclusive side does.
-    File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|_| LockError::LockFileUnavailable)
-}
-
 #[derive(Debug)]
 pub struct UpgradeLocks {
     _admission: File,
