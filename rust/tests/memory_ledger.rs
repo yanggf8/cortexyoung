@@ -3389,16 +3389,16 @@ fn explicit_recall_merges_globals_labelled_after_project_hits() {
 }
 
 #[test]
-fn global_cap_five_full_term_chooses_by_recency_and_displays_by_key() {
+fn global_cap_five_full_term_chooses_and_displays_newest_first() {
     // a5: 6 full-term globals -> 5 shown, chosen recorded_at desc (id desc on ties) and
-    // displayed in key/id order after the project hits; global_omitted counts the rest.
+    // displayed newest first after the project hits; global_omitted counts the rest.
     let f = Fixture::new();
     let global = memory_store::global_project().to_string();
     let base = record_global(&f, "seed", "alpha seed").unwrap();
     for n in 1..=6usize {
         let mut e = base.clone();
         e.id = format!("cap{n:02}");
-        e.key = format!("k{}", 7 - n);
+        e.key = format!("k{n}");
         e.claim = "alpha cap".into();
         e.supersedes = None;
         e.resolves = vec![];
@@ -3406,7 +3406,7 @@ fn global_cap_five_full_term_chooses_by_recency_and_displays_by_key() {
         f.insert(&global, &e);
     }
     let recall = memory_store::recall_with(f.root(), "alpha cap", &f.ledger).unwrap();
-    // Recency chooses n=6,5,4,3,2 (keys k1..k5); display is key order. The seed entry does
+    // Recency chooses n=6,5,4,3,2 and shows them so, against key order. The seed entry does
     // not match "alpha cap" (no "cap" term), so it is not part of the selection.
     let shown: Vec<_> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
     assert_eq!(shown, ["cap06", "cap05", "cap04", "cap03", "cap02"]);

@@ -191,8 +191,8 @@ project (project and global namespace each by its own switch; off stages nothing
 correction, `short_term` for a waiting entry, `long_term` for use or a third version within 60 days,
 `short_term` for a clock under 14 days, else `rare`. SessionStart leaves hidden and `rare` entries out and
 puts corrections first (at most 5 and 1500 bytes of the unchanged caps); explicit recall sorts `rare`
-last within a match tier and `long_term` first, labelling the hit `lifecycle: "rare"`; `--keys` and wake
-keep their order and carry no stage. A use trail that cannot be read leaves the scope unstaged, never
+last within a match tier and `long_term` first, labelling the hit `lifecycle: "rare"`; ties go newest first
+there and in wake's related memory, which carries no stage; `--keys` stays in key order. A use trail that cannot be read leaves the scope unstaged, never
 "unused"; no path makes an extra round trip for stages beyond the trail statement(s) in its own read.
 `memory review`, the weekend line, the score and the quiet windows were removed on 2026-12-31;
 `promote` and `drop` too, their stored events read without error. The rules, verbs and usage-row

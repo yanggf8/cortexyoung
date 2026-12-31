@@ -192,8 +192,12 @@ impl Fixture {
     }
 
     fn entry(&self, id: &str, key: &str, claim: &str) {
+        self.entry_at(id, key, claim, "100");
+    }
+
+    fn entry_at(&self, id: &str, key: &str, claim: &str, recorded_at: &str) {
         let body = json!({"id":id,"key":key,"claim":claim,"source":"s","source_line":1,
-            "source_sha256":"","unsourced":true,"recorded_at":"100"});
+            "source_sha256":"","unsourced":true,"recorded_at":recorded_at});
         self.insert_table("project_memory", id, &body);
     }
 }
@@ -464,6 +468,43 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
     assert_eq!(claim.len(), 120, "{claim}");
     assert_eq!(result.related_outcome, Some("hits"));
     assert_eq!(result.related_hits, 5);
+}
+
+/// #52: the five are the newest, so the current record is never the one the alphabet drops.
+#[test]
+fn related_hits_are_the_newest_five() {
+    let f = Fixture::new();
+    for n in 1..=6 {
+        f.entry_at(
+            &format!("dw{n:02}"),
+            &format!("dw-key-{n:02}"),
+            "deploywidget",
+            &format!("{}", n * 100),
+        );
+    }
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
+    let t = text(&result);
+    let shown: Vec<&str> = t
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("- ")?
+                .split_once(": ")
+                .map(|(key, _)| key)
+        })
+        .filter(|key| key.starts_with("dw-key-"))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "dw-key-06",
+            "dw-key-05",
+            "dw-key-04",
+            "dw-key-03",
+            "dw-key-02"
+        ],
+        "{t}"
+    );
 }
 
 #[test]

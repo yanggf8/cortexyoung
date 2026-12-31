@@ -854,8 +854,7 @@ fn full_match_cmp(
 /// A selection is single-tier -- partial runs only when no entry matched every term -- so a stage
 /// never promotes a partial hit above a full one. Within partials the key is matched-terms count
 /// desc, then the stage (`rare` last, `long_term` first), then recorded_at desc, id asc; the
-/// 5-cap truncates after this ordering. Full-term ordering lives in the callers (stage, then
-/// key/id).
+/// 5-cap truncates after this ordering. Full-term ordering lives in `full_match_cmp`.
 fn select_terms<'a>(
     terms: &[String],
     active: &[&'a MemoryEntry],
