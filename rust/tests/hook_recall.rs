@@ -1313,6 +1313,7 @@ fn render_orders_and_caps_entries() {
                 origin_project: None,
                 origin_entry: None,
                 waiting_until: None,
+                corrected: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -1323,7 +1324,9 @@ fn render_orders_and_caps_entries() {
             scope: None,
             origin_project: None,
             waiting_until: None,
-            stale: false,
+            stage: None,
+            long_rare: false,
+            release: None,
         })
         .collect();
     let (text, count) = cort::hook_recall::render(MemoryRecall {
@@ -1335,6 +1338,7 @@ fn render_orders_and_caps_entries() {
         lifecycle_hint: None,
         global_match_kind: None,
         global_omitted: None,
+        staging_read: Default::default(),
     })
     .unwrap();
     assert!(text.len() <= 6000);
@@ -1365,6 +1369,7 @@ fn render_orders_and_caps_entries() {
                 origin_project: None,
                 origin_entry: None,
                 waiting_until: None,
+                corrected: None,
             },
             matched_terms: None,
             evidence_status: if i == 29 {
@@ -1380,7 +1385,9 @@ fn render_orders_and_caps_entries() {
             scope: None,
             origin_project: None,
             waiting_until: None,
-            stale: false,
+            stage: None,
+            long_rare: false,
+            release: None,
         })
         .collect();
     let (short, count) = cort::hook_recall::render(MemoryRecall {
@@ -1392,6 +1399,7 @@ fn render_orders_and_caps_entries() {
         lifecycle_hint: None,
         global_match_kind: None,
         global_omitted: None,
+        staging_read: Default::default(),
     })
     .unwrap();
     assert_eq!(count, 20);
@@ -1422,6 +1430,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         lifecycle_hint: None,
         global_match_kind: None,
         global_omitted: None,
+        staging_read: Default::default(),
     };
     let session = cort::memory_store::SessionRecall {
         afk: cort::afk::PresenceRead::Known(cort::afk::fold(vec![], 0)),
@@ -1437,7 +1446,7 @@ fn notes_section_byte_cap_binds_before_the_count_cap() {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
-        quiet_expired: None,
+        rare: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert_eq!(rendered.entries, 0);
@@ -1538,6 +1547,7 @@ fn empty_recall() -> cort::memory::MemoryRecall {
         lifecycle_hint: None,
         global_match_kind: None,
         global_omitted: None,
+        staging_read: Default::default(),
     }
 }
 fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
@@ -1560,7 +1570,7 @@ fn session_with(events: Vec<Value>) -> cort::memory_store::SessionRecall {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
-        quiet_expired: None,
+        rare: None,
     }
 }
 fn folded_reminders(events: Vec<Value>) -> Vec<cort::remind::Reminder> {
@@ -1585,7 +1595,7 @@ fn remind_session(reminders: Vec<cort::remind::Reminder>) -> cort::memory_store:
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
-        quiet_expired: None,
+        rare: None,
     }
 }
 
@@ -2489,6 +2499,7 @@ fn every_block_full_stays_within_9500_bytes() {
                 origin_project: None,
                 origin_entry: None,
                 waiting_until: None,
+                corrected: None,
             },
             matched_terms: None,
             evidence_status: "source_unchanged".into(),
@@ -2499,7 +2510,9 @@ fn every_block_full_stays_within_9500_bytes() {
             scope: None,
             origin_project: None,
             waiting_until: None,
-            stale: false,
+            stage: None,
+            long_rare: false,
+            release: None,
         })
         .collect();
     let reminder_events: Vec<Value> = (1..=5)
@@ -2547,6 +2560,7 @@ fn every_block_full_stays_within_9500_bytes() {
             lifecycle_hint: None,
             global_match_kind: None,
             global_omitted: None,
+            staging_read: Default::default(),
         },
         ledger: cort::memory::MemoryLedger::default(),
         omitted: 0,
@@ -2559,7 +2573,7 @@ fn every_block_full_stays_within_9500_bytes() {
         lifecycle: None,
         lifecycle_full_scope: true,
         globals: None,
-        quiet_expired: None,
+        rare: None,
     };
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(rendered.entries > 0 && rendered.notes > 0, "{rendered:?}");
@@ -2970,13 +2984,8 @@ fn kimi_later_prompt_shows_newly_due() {
 
 /// 2026-11-14 12:00 UTC: a Saturday in every zone from UTC-12 to UTC+14 (Sunday at the far end).
 const SAT_NOON: i128 = 1_794_657_600_000_000_000;
-/// 2026-11-13 03:00 UTC: Thursday or Friday in every zone, never a weekend.
-const FRI_EARLY: i128 = 1_794_538_800_000_000_000;
 const HOUR_NS: i128 = NS_PER_DAY / 24;
 
-fn weekend_line(n: usize) -> String {
-    format!("{n} memory entries await review: cort memory review")
-}
 fn lc_entry(id: &str, claim: &str, recorded: i128) -> String {
     json!({"id":id,"key":id,"claim":claim,"source":"missing.md","source_line":1,
         "source_sha256":"missing","recorded_at":recorded.to_string(),"supersedes":null})
@@ -3064,39 +3073,6 @@ fn lifecycle_field(
         .map(|(_, value)| value)
         .expect("lifecycle field")
 }
-/// A view with `due` entries due for review, built by hand so a render test needs no database.
-fn due_view(due: usize, hidden: usize) -> cort::memory_lifecycle::LifecycleView {
-    use cort::memory_lifecycle::{EntryState, LifecycleView, State};
-    let mut entries = std::collections::HashMap::new();
-    for i in 0..due {
-        entries.insert(
-            format!("due{i}"),
-            EntryState {
-                state: State::ForgettingCandidate,
-                due_at_ns: Some(0),
-                history: Vec::new(),
-            },
-        );
-    }
-    for i in 0..hidden {
-        entries.insert(
-            format!("hid{i}"),
-            EntryState {
-                state: State::Archived,
-                due_at_ns: None,
-                history: Vec::new(),
-            },
-        );
-    }
-    LifecycleView {
-        enabled: true,
-        epoch_ns: Some(0),
-        entries,
-        superseded: Vec::new(),
-        orphans: Vec::new(),
-        unreadable: 0,
-    }
-}
 fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort::memory::MemoryHit {
     cort::memory::MemoryHit {
         entry: cort::memory::MemoryEntry {
@@ -3116,6 +3092,7 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
             origin_project: None,
             origin_entry: None,
             waiting_until: None,
+            corrected: None,
         },
         matched_terms: None,
         evidence_status: "source_missing".into(),
@@ -3126,7 +3103,9 @@ fn hand_hit(id: &str, claim: &str, recorded: &str, state: Option<&str>) -> cort:
         scope: None,
         origin_project: None,
         waiting_until: None,
-        stale: false,
+        stage: None,
+        long_rare: false,
+        release: None,
     }
 }
 
@@ -3144,6 +3123,7 @@ fn render_marks_an_expired_waiting_entry() {
         lifecycle_hint: None,
         global_match_kind: None,
         global_omitted: None,
+        staging_read: Default::default(),
     })
     .unwrap();
     assert_eq!(count, 1);
@@ -3182,7 +3162,6 @@ fn lifecycle_sql_error_drops_only_that_read_and_prints_nothing() {
     assert_eq!(request_sizes(&requests), vec![12]);
     let rendered = cort::hook_recall::render_session(&session, now_ns()).unwrap();
     assert!(!rendered.text.contains("lifecycle"));
-    assert!(!rendered.text.contains("await review"));
     assert_eq!(lifecycle_field(&session, Some(&rendered)), json!("dropped"));
     read_only.store(false, Ordering::SeqCst);
     let tables = db
@@ -3283,9 +3262,8 @@ fn hidden_removed_before_cut() {
     }
     seed_lifecycle(&db, &events);
     read_only.store(true, Ordering::SeqCst);
-    // Friday: no weekend line, so the text is the ledger block alone.
     let session = read_session(&db, SAT_NOON);
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert_eq!(rendered.entries, 20);
     assert!(
         rendered.text.ends_with("\n... 1 entries left out"),
@@ -3298,192 +3276,6 @@ fn hidden_removed_before_cut() {
     assert!(rendered.text.contains("[e05]"));
     assert!(rendered.text.contains("[e24]"));
     assert!(!rendered.text.contains("[e25]"));
-}
-
-#[test]
-fn long_quiet_expired_entries_leave_the_shown_set_trail_decides() {
-    // Written for the 60-day window (2026-12-16); since #37 SessionStart uses 7 days, so this
-    // now pins the trail veto (hit and use) and the 60-day-quiet case; the 7-day boundary
-    // itself is in sessionstart_excludes_expired_entries_quiet_seven_days_trail_decides.
-    // Visibility degrade (2026-12-16): with the switch on 80d ago, an entry recorded 70d
-    // ago is short-term-expired and quiet ≥60d — it leaves the pushed set (without
-    // counting as omitted), exactly-60d-quiet too. A 70d entry with a hit today stays
-    // too: the trail read, not fold activity alone, decides. Since #37 (2026-12-18) the
-    // SessionStart window is 7 days, so the recently-expired entry (recorded 8d ago)
-    // stays only through its use 2d ago — without in-window activity it would already
-    // leave the set (the `sessionstart_excludes_…_seven_days` test pins that side).
-    // A fresh one always stays.
-    let (db, read_only, _) = database();
-    seed_entries(
-        &db,
-        &[
-            ("quiet-expired", "old", SAT_NOON - 70 * NS_PER_DAY),
-            ("edge-60d", "edge", SAT_NOON - 60 * NS_PER_DAY),
-            ("hit-today", "hit", SAT_NOON - 70 * NS_PER_DAY),
-            ("recent-expired", "recent", SAT_NOON - 8 * NS_PER_DAY),
-            ("fresh-one", "fresh", SAT_NOON - HOUR_NS),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
-    );
-    db.execute(
-        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
-        vec![],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO project_memory_use VALUES ('ledger', 'hit-today', '2026-11-14', 'hit')",
-        vec![],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO project_memory_use VALUES ('ledger', 'recent-expired', '2026-11-12', 'use')",
-        vec![],
-    )
-    .unwrap();
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let ids: Vec<&str> = session
-        .recall
-        .hits
-        .iter()
-        .map(|h| h.entry.id.as_str())
-        .collect();
-    assert!(!ids.contains(&"quiet-expired"), "{ids:?}");
-    assert!(
-        !ids.contains(&"edge-60d"),
-        "exactly 60d quiet degrades: {ids:?}"
-    );
-    assert!(ids.contains(&"hit-today"), "a hit today vetoes: {ids:?}");
-    assert!(ids.contains(&"recent-expired"), "{ids:?}");
-    assert!(ids.contains(&"fresh-one"), "{ids:?}");
-    assert_eq!(
-        session.omitted, 0,
-        "excluded entries never count as omitted"
-    );
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert_eq!(rendered.entries, 3);
-    assert!(
-        !rendered.text.contains("[quiet-expired]"),
-        "{}",
-        rendered.text
-    );
-    assert!(!rendered.text.contains("[edge-60d]"), "{}", rendered.text);
-    assert!(
-        rendered.text.contains("[recent-expired]"),
-        "{}",
-        rendered.text
-    );
-    assert!(rendered.text.contains("[hit-today]"), "{}", rendered.text);
-}
-
-#[test]
-fn missing_use_table_fails_open_to_the_undegraded_shown_set() {
-    // No project_memory_use table: the trail statement fails SQL alone, the exclusion
-    // drops with it, and the long-quiet-expired entry is pushed exactly as before —
-    // the pipeline still answers in one request and creates nothing.
-    let (db, read_only, requests) = database();
-    seed_entries(
-        &db,
-        &[
-            ("quiet-expired", "old", SAT_NOON - 70 * NS_PER_DAY),
-            ("fresh-one", "fresh", SAT_NOON - HOUR_NS),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let ids: Vec<&str> = session
-        .recall
-        .hits
-        .iter()
-        .map(|h| h.entry.id.as_str())
-        .collect();
-    assert!(ids.contains(&"quiet-expired"), "{ids:?}");
-    assert!(ids.contains(&"fresh-one"), "{ids:?}");
-    assert_eq!(request_sizes(&requests), vec![12]);
-    read_only.store(false, Ordering::SeqCst);
-    let tables = db
-        .execute(
-            "SELECT name FROM sqlite_master WHERE name='project_memory_use'",
-            vec![],
-        )
-        .unwrap();
-    assert!(tables.rows.is_empty());
-}
-
-#[test]
-fn long_quiet_expired_globals_leave_the_shown_set_on_the_global_trail() {
-    // The global scope carries its own trail read (bound to `GLOBAL_PROJECT`): a
-    // 70d-quiet expired global leaves the pushed globals, while an equally old global
-    // with a hit today (its trail row is under the global namespace) stays.
-    let (db, read_only, _) = database();
-    seed_entries(&db, &[("fresh-one", "fresh", SAT_NOON - HOUR_NS)]);
-    seed_empty_optionals(&db, true);
-    let global = cort::memory_store::global_project();
-    for (id, recorded) in [
-        ("gquiet", SAT_NOON - 70 * NS_PER_DAY),
-        ("ghit", SAT_NOON - 70 * NS_PER_DAY),
-        ("gfresh", SAT_NOON - NS_PER_DAY),
-    ] {
-        db.execute(
-            "INSERT INTO project_memory VALUES (?, ?, ?)",
-            vec![
-                cort::remote::Cell::Text(global.to_string()),
-                cort::remote::Cell::Text(id.into()),
-                cort::remote::Cell::Text(lc_entry(id, "gclaim", recorded)),
-            ],
-        )
-        .unwrap();
-    }
-    db.execute(
-        "CREATE TABLE project_memory_lifecycle (project TEXT, id TEXT, body TEXT)",
-        vec![],
-    )
-    .unwrap();
-    let on = json!({"id":"gon1","kind":"on","entry":null,
-        "recorded_at":(SAT_NOON - 80 * NS_PER_DAY).to_string()});
-    db.execute(
-        "INSERT INTO project_memory_lifecycle VALUES (?, ?, ?)",
-        vec![
-            cort::remote::Cell::Text(global.to_string()),
-            cort::remote::Cell::Text("gon1".into()),
-            cort::remote::Cell::Text(on.to_string()),
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
-        vec![],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO project_memory_use VALUES (?, 'ghit', '2026-11-14', 'hit')",
-        vec![cort::remote::Cell::Text(global.to_string())],
-    )
-    .unwrap();
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let globals = session.globals.as_ref().expect("globals read");
-    let ids: Vec<&str> = globals
-        .recall
-        .hits
-        .iter()
-        .map(|h| h.entry.id.as_str())
-        .collect();
-    assert!(!ids.contains(&"gquiet"), "{ids:?}");
-    assert!(ids.contains(&"ghit"), "{ids:?}");
-    assert!(ids.contains(&"gfresh"), "{ids:?}");
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert!(!rendered.text.contains("[gquiet]"), "{}", rendered.text);
-    assert!(rendered.text.contains("[ghit]"), "{}", rendered.text);
 }
 
 #[test]
@@ -3528,377 +3320,6 @@ fn a_non_text_trail_cell_fails_open_to_no_exclusion() {
 }
 
 #[test]
-fn sessionstart_excludes_expired_entries_quiet_seven_days_trail_decides() {
-    // #37 (2026-12-18): SessionStart's exclusion window is the short-term 7 days, not the
-    // 60-day long-quiet one wake and explicit recall keep. An entry recorded 8 days ago
-    // expired a day ago and is quiet 8 days (its record is the last activity, no trail) —
-    // it already leaves the pushed set, without counting as omitted. An equally expired
-    // entry with a hit or a use 3 days ago stays, and unexpired short and long entries
-    // stay as before (the long one is past its forgetting due, shown last — never excluded:
-    // the exclusion is `short_term_expired` only).
-    let (db, read_only, _) = database();
-    seed_entries(
-        &db,
-        &[
-            ("eight-quiet", "old", SAT_NOON - 8 * NS_PER_DAY),
-            ("hit-3d", "hit", SAT_NOON - 8 * NS_PER_DAY),
-            ("use-3d", "use", SAT_NOON - 8 * NS_PER_DAY),
-            ("live-short", "short", SAT_NOON - 3 * NS_PER_DAY),
-            ("live-long", "long", SAT_NOON - 100 * NS_PER_DAY),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
-    );
-    db.execute(
-        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
-        vec![],
-    )
-    .unwrap();
-    // SAT_NOON is 2026-11-14 12:00 UTC, so 3 days before pins to 2026-11-11 midnight.
-    for (id, kind) in [("hit-3d", "hit"), ("use-3d", "use")] {
-        db.execute(
-            "INSERT INTO project_memory_use VALUES ('ledger', ?, '2026-11-11', ?)",
-            vec![
-                cort::remote::Cell::Text(id.into()),
-                cort::remote::Cell::Text(kind.into()),
-            ],
-        )
-        .unwrap();
-    }
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let ids: Vec<&str> = session
-        .recall
-        .hits
-        .iter()
-        .map(|h| h.entry.id.as_str())
-        .collect();
-    assert!(!ids.contains(&"eight-quiet"), "{ids:?}");
-    assert!(ids.contains(&"hit-3d"), "a hit 3d ago vetoes: {ids:?}");
-    assert!(ids.contains(&"use-3d"), "a use 3d ago vetoes: {ids:?}");
-    assert!(ids.contains(&"live-short"), "{ids:?}");
-    assert!(ids.contains(&"live-long"), "{ids:?}");
-    assert_eq!(
-        session.omitted, 0,
-        "excluded entries never count as omitted"
-    );
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert_eq!(rendered.entries, 4);
-    assert!(
-        !rendered.text.contains("[eight-quiet]"),
-        "{}",
-        rendered.text
-    );
-    assert!(rendered.text.contains("[hit-3d]"), "{}", rendered.text);
-    assert!(rendered.text.contains("[use-3d]"), "{}", rendered.text);
-}
-
-#[test]
-fn sessionstart_globals_exclude_on_the_same_seven_day_window() {
-    // #37: the global scope's exclusion uses the same 7-day window — a global expired and
-    // quiet 8 days leaves the pushed globals, while an equally old global with a use 3 days
-    // ago (its trail row under the global namespace) stays.
-    let (db, read_only, _) = database();
-    seed_entries(&db, &[("fresh-one", "fresh", SAT_NOON - HOUR_NS)]);
-    seed_empty_optionals(&db, true);
-    let global = cort::memory_store::global_project();
-    for (id, recorded) in [
-        ("geight", SAT_NOON - 8 * NS_PER_DAY),
-        ("guse", SAT_NOON - 8 * NS_PER_DAY),
-        ("gfresh", SAT_NOON - NS_PER_DAY),
-    ] {
-        db.execute(
-            "INSERT INTO project_memory VALUES (?, ?, ?)",
-            vec![
-                cort::remote::Cell::Text(global.to_string()),
-                cort::remote::Cell::Text(id.into()),
-                cort::remote::Cell::Text(lc_entry(id, "gclaim", recorded)),
-            ],
-        )
-        .unwrap();
-    }
-    db.execute(
-        "CREATE TABLE project_memory_lifecycle (project TEXT, id TEXT, body TEXT)",
-        vec![],
-    )
-    .unwrap();
-    let on = json!({"id":"gon1","kind":"on","entry":null,
-        "recorded_at":(SAT_NOON - 80 * NS_PER_DAY).to_string()});
-    db.execute(
-        "INSERT INTO project_memory_lifecycle VALUES (?, ?, ?)",
-        vec![
-            cort::remote::Cell::Text(global.to_string()),
-            cort::remote::Cell::Text("gon1".into()),
-            cort::remote::Cell::Text(on.to_string()),
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
-        vec![],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO project_memory_use VALUES (?, 'guse', '2026-11-11', 'use')",
-        vec![cort::remote::Cell::Text(global.to_string())],
-    )
-    .unwrap();
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let globals = session.globals.as_ref().expect("globals read");
-    let ids: Vec<&str> = globals
-        .recall
-        .hits
-        .iter()
-        .map(|h| h.entry.id.as_str())
-        .collect();
-    assert!(!ids.contains(&"geight"), "{ids:?}");
-    assert!(ids.contains(&"guse"), "a use 3d ago vetoes: {ids:?}");
-    assert!(ids.contains(&"gfresh"), "{ids:?}");
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert!(!rendered.text.contains("[geight]"), "{}", rendered.text);
-    assert!(rendered.text.contains("[guse]"), "{}", rendered.text);
-}
-
-#[test]
-fn due_entries_after_rest_and_render_keeps_order() {
-    let (db, read_only, _) = database();
-    // `aaa` was recorded 9 days ago, the switch went on 10 days ago: expired 2 days ago, due.
-    seed_entries(
-        &db,
-        &[
-            ("aaa", "due", SAT_NOON - 9 * NS_PER_DAY),
-            ("bbb", "fresh", SAT_NOON - NS_PER_DAY),
-            ("ccc", "older", SAT_NOON - 2 * NS_PER_DAY),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let text = cort::hook_recall::render_session(&session, SAT_NOON)
-        .unwrap()
-        .text;
-    let at = |key: &str| text.find(&format!("[{key}]")).unwrap();
-    assert!(at("bbb") < at("ccc") && at("ccc") < at("aaa"), "{text}");
-    // The same hits handed over in any order render in the same one.
-    let mut shuffled = session.clone();
-    shuffled.recall.hits.reverse();
-    assert_eq!(
-        cort::hook_recall::render_session(&shuffled, SAT_NOON)
-            .unwrap()
-            .text,
-        text
-    );
-
-    // The cut drops due entries first: 21 fresh ones and two due ones that are older still.
-    let (db, read_only, _) = database();
-    let ids: Vec<String> = (0..21).map(|i| format!("f{i:02}")).collect();
-    let mut entries: Vec<(&str, &str, i128)> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_str(), "fresh", SAT_NOON - NS_PER_DAY - i as i128))
-        .collect();
-    entries.push(("due1", "due", SAT_NOON - 9 * NS_PER_DAY));
-    entries.push(("due2", "due", SAT_NOON - 8 * NS_PER_DAY));
-    seed_entries(&db, &entries);
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
-    assert_eq!(rendered.entries, 20);
-    assert!(!rendered.text.contains("[due1]"), "{}", rendered.text);
-    assert!(!rendered.text.contains("[due2]"), "{}", rendered.text);
-    assert!(rendered.text.contains("3 entries left out"));
-}
-
-#[test]
-fn due_suffix() {
-    let (db, read_only, _) = database();
-    seed_entries(
-        &db,
-        &[
-            ("aaa", "due", SAT_NOON - 9 * NS_PER_DAY),
-            ("bbb", "fresh", SAT_NOON - NS_PER_DAY),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let text = cort::hook_recall::render_session(&session, FRI_EARLY)
-        .unwrap()
-        .text;
-    // 2c §2.2.1 placement: evidence parenthesis, then the id8 token (here the full non-hex
-    // id, `id_ref`'s fallback), then the due suffix.
-    assert!(
-        text.contains("\n- [aaa] due (missing.md:1, source_missing) aaa [short_term_expired]"),
-        "{text}"
-    );
-    assert!(
-        text.contains("\n- [bbb] fresh (missing.md:1, source_missing) bbb\n"),
-        "{text}"
-    );
-    assert_eq!(text.matches("[short_term_expired]").count(), 1);
-}
-
-#[test]
-fn render_orders_by_the_hit_lifecycle_label_alone() {
-    // No view in sight: only `MemoryHit.lifecycle` says an entry is due, and it sorts last.
-    let hits = vec![
-        hand_hit("old", "plain", "001", None),
-        hand_hit("new", "due", "009", Some("forgetting_candidate")),
-        hand_hit("mid", "plain", "005", None),
-    ];
-    let (text, count) = cort::hook_recall::render(cort::memory::MemoryRecall {
-        ledger_status: "present".into(),
-        sync_status: None,
-        match_kind: None,
-        hits,
-        lifecycle_unreadable: None,
-        lifecycle_hint: None,
-        global_match_kind: None,
-        global_omitted: None,
-    })
-    .unwrap();
-    assert_eq!(count, 3);
-    let at = |key: &str| text.find(&format!("[{key}]")).unwrap();
-    assert!(at("mid") < at("old") && at("old") < at("new"), "{text}");
-    assert!(text.contains("[forgetting_candidate]"));
-}
-
-#[test]
-fn weekend_line_saturday_not_friday_not_without_local_parts() {
-    let (db, read_only, _) = database();
-    seed_entries(
-        &db,
-        &[
-            ("aaa", "due", SAT_NOON - 70 * NS_PER_DAY),
-            ("bbb", "fresh", SAT_NOON - NS_PER_DAY),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    let saturday = cort::hook_recall::render_session(&session, SAT_NOON)
-        .unwrap()
-        .text;
-    assert!(
-        saturday.ends_with(&format!("\n{}", weekend_line(1))),
-        "{saturday}"
-    );
-    let friday = cort::hook_recall::render_session(&session, FRI_EARLY)
-        .unwrap()
-        .text;
-    assert!(!friday.contains("await review"), "{friday}");
-    // An instant the local clock cannot turn into a date: no line.
-    let unknown = cort::hook_recall::render_session(&session, i128::MAX / 2)
-        .unwrap()
-        .text;
-    assert!(!unknown.contains("await review"), "{unknown}");
-    // A project that is not enabled never prints it, whatever day it is.
-    let mut off = session.clone();
-    off.lifecycle.as_mut().unwrap().enabled = false;
-    let off_text = cort::hook_recall::render_session(&off, SAT_NOON)
-        .unwrap()
-        .text;
-    assert!(!off_text.contains("await review"));
-    // Nothing due: no line.
-    let calm = hand_session(
-        vec![hand_hit("a", "plain", "001", None)],
-        Some(due_view(0, 0)),
-    );
-    let calm_text = cort::hook_recall::render_session(&calm, SAT_NOON)
-        .unwrap()
-        .text;
-    assert!(!calm_text.contains("await review"));
-}
-
-#[test]
-fn weekend_reserve_only_when_line_prints() {
-    let mut strictly_fewer = false;
-    for pad in 100..300 {
-        let hits = || {
-            (0..60)
-                .map(|i| {
-                    hand_hit(
-                        &format!("k{i:02}"),
-                        &"x".repeat(pad),
-                        &format!("{i:03}"),
-                        None,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        // Nothing due: Saturday cuts exactly as Friday does.
-        let calm = hand_session(hits(), Some(due_view(0, 0)));
-        let calm_sat = cort::hook_recall::render_session(&calm, SAT_NOON).unwrap();
-        let calm_fri = cort::hook_recall::render_session(&calm, FRI_EARLY).unwrap();
-        assert_eq!(calm_sat.text, calm_fri.text);
-        assert_eq!(calm_sat.entries, calm_fri.entries);
-        // Something due: the line fits inside the ledger's 6000 bytes, at the cost of entries.
-        let busy = hand_session(hits(), Some(due_view(1, 0)));
-        let sat = cort::hook_recall::render_session(&busy, SAT_NOON).unwrap();
-        let fri = cort::hook_recall::render_session(&busy, FRI_EARLY).unwrap();
-        assert!(sat.text.len() <= 6000, "{}", sat.text.len());
-        assert!(sat.text.ends_with(&weekend_line(1)));
-        assert!(sat.entries <= fri.entries);
-        strictly_fewer |= sat.entries < fri.entries;
-    }
-    assert!(strictly_fewer, "the reserve never bound in 200 pad sizes");
-}
-
-#[test]
-fn all_hidden_project_prints_only_weekend_line() {
-    // Every entry archived: no ledger block, no "left out" line, and nothing else to print.
-    let (db, read_only, _) = database();
-    seed_entries(
-        &db,
-        &[
-            ("aaa", "one", SAT_NOON - NS_PER_DAY),
-            ("bbb", "two", SAT_NOON - 2 * NS_PER_DAY),
-        ],
-    );
-    seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[
-            lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY),
-            lc_event("a1", "archive", Some("aaa"), SAT_NOON - HOUR_NS),
-            lc_event("a2", "archive", Some("bbb"), SAT_NOON - HOUR_NS),
-        ],
-    );
-    read_only.store(true, Ordering::SeqCst);
-    let session = read_session(&db, SAT_NOON);
-    assert!(session.recall.hits.is_empty());
-    assert!(cort::hook_recall::render_session(&session, SAT_NOON).is_none());
-    // When review does have an item while the ledger block is empty, the line stands alone: no
-    // header over nothing.
-    let lonely = hand_session(Vec::new(), Some(due_view(2, 0)));
-    let rendered = cort::hook_recall::render_session(&lonely, SAT_NOON).unwrap();
-    assert_eq!(rendered.text, weekend_line(2));
-    assert_eq!(rendered.entries, 0);
-    assert!(cort::hook_recall::render_session(&lonely, FRI_EARLY).is_none());
-}
-
-#[test]
 fn disabled_project_byte_identical() {
     // A lifecycle table with an archive but no `on`: the project is off, so the answer is the
     // one a database without the table gives, on a Saturday too.
@@ -3926,12 +3347,11 @@ fn disabled_project_byte_identical() {
     let none = build(false);
     assert!(off.lifecycle.as_ref().is_some_and(|view| !view.enabled));
     assert!(none.lifecycle.is_none());
-    for now in [SAT_NOON, FRI_EARLY] {
+    for now in [SAT_NOON, SAT_NOON + NS_PER_DAY] {
         let a = cort::hook_recall::render_session(&off, now).unwrap();
         let b = cort::hook_recall::render_session(&none, now).unwrap();
         assert_eq!(a.text, b.text);
         assert_eq!(a.entries, b.entries);
-        assert!(!a.text.contains("await review"));
         assert!(a.text.contains("[bbb]"));
     }
     assert_eq!(lifecycle_field(&off, None), json!("off"));
@@ -3963,7 +3383,7 @@ fn usage_row_carries_lifecycle_field() {
     let rendered = cort::hook_recall::render_session(&session, SAT_NOON);
     assert_eq!(
         lifecycle_field(&session, rendered.as_ref()),
-        json!({"due": 1, "hidden": 1, "unreadable": 1})
+        json!({"hidden": 1, "unreadable": 1})
     );
     let mut dropped = session.clone();
     dropped.lifecycle = None;
@@ -3986,208 +3406,255 @@ fn unreadable_field(session: &cort::memory_store::SessionRecall) -> Option<Value
         .map(|(_, value)| value)
 }
 
-/// 2026-11-15 06:00 UTC: Saturday evening to Sunday evening in every zone, Sunday in UTC.
-const SUN_MORNING: i128 = SAT_NOON + 18 * HOUR_NS;
+// ---- stages at session start (#52) ----
 
-#[test]
-fn weekend_line_on_sunday_too() {
-    let session = hand_session(
-        vec![
-            hand_hit("a", "plain", "002", None),
-            hand_hit("b", "old", "001", Some("short_term_expired")),
-        ],
-        Some(due_view(1, 0)),
-    );
-    let text = cort::hook_recall::render_session(&session, SUN_MORNING)
-        .unwrap()
-        .text;
-    assert!(text.ends_with(&format!("\n{}", weekend_line(1))), "{text}");
-}
-
-#[test]
-fn weekend_line_counts_time_due_entries_and_never_expired_ones() {
-    // #52: the line counts what `review` lists. An expired short entry leaves the summary by
-    // itself: with only expired ones there is no line, though they are still shown with their
-    // suffix.
-    let build = |extra: &[(&str, &str, i128)]| {
-        let (db, read_only, _) = database();
-        let mut entries = vec![("expired", "due", SAT_NOON - 9 * NS_PER_DAY)];
-        entries.extend_from_slice(extra);
-        seed_entries(&db, &entries);
-        seed_empty_optionals(&db, true);
-        seed_lifecycle(
-            &db,
-            &[lc_event("on1", "on", None, SAT_NOON - 10 * NS_PER_DAY)],
-        );
-        read_only.store(true, Ordering::SeqCst);
-        let session = read_session(&db, SAT_NOON);
-        cort::hook_recall::render_session(&session, SAT_NOON)
-            .unwrap()
-            .text
-    };
-    let expired_only = build(&[]);
-    assert!(!expired_only.contains("await review"), "{expired_only}");
-    assert!(
-        expired_only.contains("[short_term_expired]"),
-        "{expired_only}"
-    );
-    let with_old = build(&[("old", "forget", SAT_NOON - 70 * NS_PER_DAY)]);
-    assert!(
-        with_old.ends_with(&format!("\n{}", weekend_line(1))),
-        "{with_old}"
-    );
-}
-
-// ---- what expiry hides at session start (#52) ----
-
-/// A lifecycle-on database (switched on 80 days ago) whose entries are read at `SAT_NOON`,
-/// with an empty use-trail table when `trail` is set.
-fn expiry_session(
-    entries: &[(&str, &str, i128)],
+/// A lifecycle-on database (switched on 80 days ago) whose entry bodies are read at
+/// `SAT_NOON`, with a use-trail table holding `uses` when `trail` is set.
+fn staged_session(
+    bodies: &[Value],
+    events: &[Value],
+    uses: &[(&str, &str, &str)],
     trail: bool,
 ) -> cort::memory_store::SessionRecall {
     let (db, read_only, _) = database();
-    seed_entries(&db, entries);
+    db.execute(
+        "CREATE TABLE project_memory (project TEXT, id TEXT, body TEXT)",
+        vec![],
+    )
+    .unwrap();
+    for body in bodies {
+        db.execute(
+            "INSERT INTO project_memory VALUES ('ledger', ?, ?)",
+            vec![
+                cort::remote::Cell::Text(body["id"].as_str().unwrap().into()),
+                cort::remote::Cell::Text(body.to_string()),
+            ],
+        )
+        .unwrap();
+    }
     seed_empty_optionals(&db, true);
-    seed_lifecycle(
-        &db,
-        &[lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)],
-    );
+    let mut all = vec![lc_event("on1", "on", None, SAT_NOON - 80 * NS_PER_DAY)];
+    all.extend_from_slice(events);
+    seed_lifecycle(&db, &all);
     if trail {
         db.execute(
             "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
             vec![],
         )
         .unwrap();
+        for (entry, day, kind) in uses {
+            db.execute(
+                &format!(
+                    "INSERT INTO project_memory_use VALUES ('ledger', '{entry}', '{day}', '{kind}')"
+                ),
+                vec![],
+            )
+            .unwrap();
+        }
     }
     read_only.store(true, Ordering::SeqCst);
     read_session(&db, SAT_NOON)
 }
 
-fn expiry_fields(session: &cort::memory_store::SessionRecall) -> Value {
+fn days_old(id: &str, claim: &str, days: i128) -> Value {
+    let recorded = SAT_NOON - days * NS_PER_DAY - HOUR_NS;
+    serde_json::from_str(&lc_entry(id, claim, recorded)).unwrap()
+}
+
+fn corrected(id: &str, claim: &str, days: i128) -> Value {
+    let mut body = days_old(id, claim, days);
+    body["corrected"] = "no, it is the other one".into();
+    body
+}
+
+fn printed(session: &cort::memory_store::SessionRecall) -> cort::hook_recall::SessionRender {
+    cort::hook_recall::render_session(session, SAT_NOON).expect("a render")
+}
+
+fn usage_of(session: &cort::memory_store::SessionRecall) -> Value {
     let rendered = cort::hook_recall::render_session(session, SAT_NOON);
     lifecycle_field(session, rendered.as_ref())
 }
 
-fn expiry_counts(session: &cort::memory_store::SessionRecall) -> (Value, Value) {
-    let field = expiry_fields(session);
-    (
-        field["quiet_expired"].clone(),
-        field["quiet_expired_would_show"].clone(),
-    )
-}
-
 #[test]
-fn usage_row_counts_quiet_expired_and_those_that_would_have_shown() {
-    let quiet = [
-        ("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY),
-        ("quiet-b", "old", SAT_NOON - 70 * NS_PER_DAY),
-    ];
-    let fresh = ("fresh-one", "fresh", SAT_NOON - HOUR_NS);
-    let session = expiry_session(&[quiet[0], quiet[1], fresh], true);
-    assert_eq!(expiry_counts(&session), (json!(2), json!(2)));
-    // Counts only: no id, key or claim reaches the row.
-    let field = expiry_fields(&session).to_string();
-    assert!(
-        !field.contains("quiet-a") && !field.contains("old"),
-        "{field}"
-    );
-    // The printed text is the one a ledger without the quiet entries prints.
-    let without = expiry_session(&[fresh], true);
-    assert_eq!(
-        cort::hook_recall::render_session(&session, SAT_NOON)
-            .unwrap()
-            .text,
-        cort::hook_recall::render_session(&without, SAT_NOON)
-            .unwrap()
-            .text
-    );
-    // Nothing quiet: computed, so recorded as zero.
-    assert_eq!(expiry_counts(&without), (json!(0), json!(0)));
-}
-
-#[test]
-fn quiet_expired_would_show_is_zero_when_fresh_entries_fill_the_caps() {
-    let ids: Vec<String> = (0..20).map(|i| format!("fresh{i:02}")).collect();
-    let mut entries: Vec<(&str, &str, i128)> = ids
-        .iter()
-        .map(|id| (id.as_str(), "fresh", SAT_NOON - HOUR_NS))
-        .collect();
-    entries.push(("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY));
-    let session = expiry_session(&entries, true);
-    assert_eq!(expiry_counts(&session), (json!(1), json!(0)));
-    // The byte cap counts too: one fresh entry longer than the whole budget leaves no room.
-    let long = "x".repeat(7000);
-    let session = expiry_session(
-        &[
-            ("big", long.as_str(), SAT_NOON - HOUR_NS),
-            ("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY),
-        ],
+fn rare_entries_leave_the_summary_and_are_not_counted_omitted() {
+    let rare = [days_old("rare-a", "old", 14), days_old("rare-b", "old", 70)];
+    let fresh = days_old("fresh-one", "fresh", 13);
+    let session = staged_session(
+        &[rare[0].clone(), rare[1].clone(), fresh.clone()],
+        &[],
+        &[],
         true,
     );
-    assert_eq!(expiry_counts(&session), (json!(1), json!(0)));
-}
-
-#[test]
-fn quiet_expired_is_counted_when_nothing_else_is_left_to_print() {
-    let session = expiry_session(&[("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY)], true);
-    assert!(cort::hook_recall::render_session(&session, SAT_NOON).is_none());
-    assert_eq!(expiry_counts(&session), (json!(1), json!(1)));
-}
-
-#[test]
-fn quiet_expired_fields_are_absent_when_the_exclusion_was_not_computed() {
-    let entries = [("quiet-a", "old", SAT_NOON - 9 * NS_PER_DAY)];
-    // No use-trail table: the trail read failed, and absent is never zero.
-    let session = expiry_session(&entries, false);
-    let field = expiry_fields(&session);
-    assert!(field.get("quiet_expired").is_none(), "{field}");
-    assert!(field.get("quiet_expired_would_show").is_none(), "{field}");
-    // The switch off: the field stays the plain `off`.
-    let mut off = expiry_session(&entries, true);
-    off.lifecycle.as_mut().unwrap().enabled = false;
-    assert_eq!(expiry_fields(&off), json!("off"));
-}
-
-#[test]
-fn byte_cut_due_entry_keeps_its_suffix() {
-    // Five 1 KB current entries fit the 5920-byte body; the first due one, sorted after them,
-    // is the line the byte budget cuts.
-    let mut hits: Vec<_> = (0..5)
-        .map(|i| {
-            hand_hit(
-                &format!("p{i}"),
-                &"x".repeat(1000),
-                &format!("1{i:02}"),
-                None,
-            )
-        })
-        .collect();
-    hits.extend((0..4).map(|i| {
-        hand_hit(
-            &format!("d{i}"),
-            &"y".repeat(1000),
-            &format!("0{i:02}"),
-            Some("short_term_expired"),
-        )
-    }));
-    let session = hand_session(hits, Some(due_view(4, 0)));
-    let text = cort::hook_recall::render_session(&session, FRI_EARLY)
-        .unwrap()
-        .text;
-    let cut = text
-        .lines()
-        .find(|line| line.contains(" ..."))
-        .expect("a line cut by the byte budget");
-    assert!(cut.starts_with("- [d"), "{cut}");
-    // The cut keeps its whole trailing token (2c §2.2.1): ` <id8> [<state>]` after the ` ...`.
-    assert!(
-        ["d0", "d1", "d2", "d3"]
-            .iter()
-            .any(|id| cut.ends_with(&format!(" ... {id} [short_term_expired]"))),
-        "{cut}"
+    assert_eq!(session.omitted, 0);
+    let text = printed(&session).text;
+    // The text a ledger without them prints: no suffix, no count.
+    assert_eq!(
+        text,
+        printed(&staged_session(
+            std::slice::from_ref(&fresh),
+            &[],
+            &[],
+            true
+        ))
+        .text
     );
-    assert!(text.len() <= 6000, "{}", text.len());
+    assert_eq!(
+        usage_of(&session),
+        json!({"hidden":0,"unreadable":0,"rare":2,"rare_would_show":2,"corrected_shown":0})
+    );
+    let none = staged_session(&[fresh], &[], &[], true);
+    assert_eq!(usage_of(&none)["rare"], 0);
+    assert_eq!(usage_of(&none)["rare_would_show"], 0);
+}
+
+#[test]
+fn rare_would_show_is_zero_when_fresh_entries_fill_the_caps() {
+    let mut bodies: Vec<Value> = (0..20)
+        .map(|i| days_old(&format!("fresh{i:02}"), "fresh", 0))
+        .collect();
+    bodies.push(days_old("rare-a", "old", 20));
+    let session = staged_session(&bodies, &[], &[], true);
+    assert_eq!(usage_of(&session)["rare"], 1);
+    assert_eq!(usage_of(&session)["rare_would_show"], 0);
+}
+
+#[test]
+fn a_use_keeps_an_old_entry_and_a_missing_trail_shows_everything() {
+    let bodies = [days_old("used", "old", 40), days_old("unused", "old", 40)];
+    let session = staged_session(&bodies, &[], &[("used", "2026-11-12", "hit")], true);
+    let text = printed(&session).text;
+    assert!(
+        text.contains("[used]") && !text.contains("[unused]"),
+        "{text}"
+    );
+    // No use table: the read fails alone, nothing is left out and no stage is counted.
+    let session = staged_session(&bodies, &[], &[], false);
+    let text = printed(&session).text;
+    assert!(
+        text.contains("[used]") && text.contains("[unused]"),
+        "{text}"
+    );
+    assert_eq!(usage_of(&session), json!({"hidden":0,"unreadable":0}));
+    // A row that does not decode unstages the same way.
+    let session = staged_session(&bodies, &[], &[("used", "not-a-day", "hit")], true);
+    assert_eq!(printed(&session).text, text);
+}
+
+#[test]
+fn corrections_come_first_newest_first_and_at_most_five() {
+    let mut bodies: Vec<Value> = (0..7)
+        .map(|i| corrected(&format!("fix{i}"), "c", 100 + i))
+        .collect();
+    bodies.push(days_old("plain", "p", 0));
+    let session = staged_session(&bodies, &[], &[], true);
+    let rendered = printed(&session);
+    assert_eq!(
+        rendered.entry_ids,
+        ["fix0", "fix1", "fix2", "fix3", "fix4", "plain", "fix5", "fix6"]
+    );
+    assert!(!rendered.text.contains("[long_term]"), "{}", rendered.text);
+    assert_eq!(usage_of(&session)["corrected_shown"], 7);
+}
+
+#[test]
+fn corrections_first_spend_at_most_1500_bytes() {
+    let long = "x".repeat(700);
+    let bodies = [
+        corrected("fix0", &long, 100),
+        corrected("fix1", &long, 101),
+        corrected("fix2", &long, 102),
+        days_old("plain", "p", 0),
+    ];
+    let rendered = printed(&staged_session(&bodies, &[], &[], true));
+    assert_eq!(rendered.entry_ids, ["fix0", "fix1", "plain", "fix2"]);
+    // One correction longer than the cap is cut to it and keeps its id8 token.
+    let huge = "y".repeat(3000);
+    let bodies = [corrected("huge", &huge, 100), days_old("plain", "p", 0)];
+    let rendered = printed(&staged_session(&bodies, &[], &[], true));
+    assert_eq!(rendered.entry_ids, ["huge", "plain"]);
+    let line = rendered
+        .text
+        .lines()
+        .find(|l| l.contains("[huge]"))
+        .unwrap();
+    assert!(line.len() < 1500 && line.ends_with(" ... huge"), "{line}");
+}
+
+#[test]
+fn a_wrong_or_superseded_entry_never_appears_corrected_or_not() {
+    let mut replacement = days_old("new", "replacement", 0);
+    replacement["supersedes"] = "old-fix".into();
+    replacement["key"] = "old-fix".into();
+    let bodies = [
+        corrected("old-fix", "outdated", 3),
+        replacement,
+        corrected("bad-fix", "untrue", 1),
+        corrected("shelved", "shelved", 1),
+    ];
+    let events = [
+        lc_event("w1", "wrong", Some("bad-fix"), SAT_NOON - HOUR_NS),
+        lc_event("a1", "archive", Some("shelved"), SAT_NOON - HOUR_NS),
+    ];
+    let session = staged_session(&bodies, &events, &[], true);
+    assert_eq!(printed(&session).entry_ids, ["new"]);
+}
+
+#[test]
+fn global_lessons_leave_rare_out_and_put_their_corrections_first() {
+    let global = cort::memory_store::global_project();
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("mine", "one", SAT_NOON - HOUR_NS)]);
+    for body in [
+        corrected("gfix", "lesson", 90),
+        days_old("gnew", "lesson", 1),
+        days_old("grare", "lesson", 30),
+    ] {
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            vec![
+                cort::remote::Cell::Text(global.into()),
+                cort::remote::Cell::Text(body["id"].as_str().unwrap().into()),
+                cort::remote::Cell::Text(body.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(&db, &[]);
+    db.execute(
+        "INSERT INTO project_memory_lifecycle VALUES (?, 'g', ?)",
+        vec![
+            cort::remote::Cell::Text(global.into()),
+            cort::remote::Cell::Text(
+                lc_event("gon", "on", None, SAT_NOON - 80 * NS_PER_DAY).to_string(),
+            ),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE project_memory_use (project TEXT, entry TEXT, day TEXT, kind TEXT)",
+        vec![],
+    )
+    .unwrap();
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    let text = printed(&session).text;
+    let at = |key: &str| text.find(&format!("[{key}]")).unwrap();
+    assert!(at("gfix") < at("gnew"), "{text}");
+    assert!(!text.contains("[grare]"), "{text}");
+}
+
+#[test]
+fn stage_fields_are_absent_with_the_switch_off() {
+    let (db, read_only, _) = database();
+    seed_entries(&db, &[("aaa", "old", SAT_NOON - 90 * NS_PER_DAY)]);
+    seed_empty_optionals(&db, true);
+    seed_lifecycle(&db, &[]);
+    read_only.store(true, Ordering::SeqCst);
+    let session = read_session(&db, SAT_NOON);
+    assert_eq!(usage_of(&session), json!("off"));
+    assert!(printed(&session).text.contains("[aaa]"));
 }
 
 #[test]
@@ -4214,7 +3681,7 @@ fn project_lines_carry_id8_tokens_inside_the_6000_byte_budget() {
             })
             .collect::<Vec<_>>()
     };
-    let exact = cort::hook_recall::render_session(&hand_session(hits(0), None), FRI_EARLY).unwrap();
+    let exact = cort::hook_recall::render_session(&hand_session(hits(0), None), SAT_NOON).unwrap();
     assert_eq!(exact.entries, 20);
     assert_eq!(exact.text.len(), 5920, "{}", exact.text);
     assert!(!exact.text.contains(" ..."), "{}", exact.text);
@@ -4226,7 +3693,7 @@ fn project_lines_carry_id8_tokens_inside_the_6000_byte_budget() {
         let avail = 5920 - cort::hook_recall::HEADER.len();
         20 * (avail / 20 - 49 + 9) + (avail - 20 * (avail / 20))
     };
-    let over = cort::hook_recall::render_session(&hand_session(hits(9), None), FRI_EARLY).unwrap();
+    let over = cort::hook_recall::render_session(&hand_session(hits(9), None), SAT_NOON).unwrap();
     assert_eq!(over.entries, 20);
     assert!(over.text.len() <= 6000, "{}", over.text.len());
     let cut = over
@@ -4314,58 +3781,6 @@ fn non_sql_error_at_the_lifecycle_step_fails_the_recall() {
         "{result:?}"
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn every_block_full_with_weekend_line_stays_within_9500_bytes() {
-    let hits: Vec<_> = (0..30)
-        .map(|i| {
-            let state = (i % 3 == 0).then_some("short_term_expired");
-            hand_hit(
-                &format!("k{i:02}"),
-                &"é".repeat(500),
-                &format!("{i:03}"),
-                state,
-            )
-        })
-        .collect();
-    let mut session = hand_session(hits, Some(due_view(10, 0)));
-    session.notes = (0..15)
-        .map(|i| cort::notes_upload::NoteBrief {
-            note_id: format!("note-{i:02}"),
-            machine: "remote-machine".into(),
-            host: Some("NUC11i5".into()),
-            file_name: format!("{i:02}{}", "é".repeat(200)),
-            updated_at: "2026-10-27T00:00:00Z".into(),
-        })
-        .collect();
-    session.notes_total = 20;
-    session.reminders = Some(folded_reminders(
-        (1..=5)
-            .map(|k| {
-                remind_add(
-                    &format!("{:08x}eeeeeeee", k),
-                    &"編".repeat(200),
-                    PINNED_NOW - i128::from(k) * NS_PER_DAY,
-                )
-            })
-            .collect(),
-    ));
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert!(
-        rendered.text.contains(&weekend_line(10))
-            && rendered.text.contains("Reminders for this project")
-            && rendered.text.contains("unreviewed harness notes"),
-        "{}",
-        rendered.text
-    );
-    let ledger_block = rendered
-        .text
-        .split("\nReminders for this project")
-        .next()
-        .unwrap();
-    assert!(ledger_block.len() <= 6000, "{}", ledger_block.len());
-    assert!(rendered.text.len() <= 9500, "{}", rendered.text.len());
 }
 
 fn seed_two_rows(db: &RemoteDb, rows: &[(&str, Value)]) {
@@ -5207,6 +4622,7 @@ fn hand_globals(
             lifecycle_hint: None,
             global_match_kind: None,
             global_omitted: None,
+            staging_read: Default::default(),
         },
         omitted: 0,
         ledger: cort::memory::MemoryLedger {
@@ -5238,7 +4654,7 @@ fn globals_render_labelled_with_id8_and_project_share_shrinks() {
         .collect();
     let mut session = hand_session(project, None);
     session.globals = Some(hand_globals(globals, None));
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert_eq!(rendered.entries, 16, "{}", rendered.text);
     assert_eq!(rendered.globals, 4);
     assert_eq!(rendered.globals_omitted, 2);
@@ -5287,8 +4703,8 @@ fn no_globals_render_is_byte_identical() {
     let absent_session = hand_session(project.clone(), None);
     let mut empty_session = hand_session(project, None);
     empty_session.globals = Some(hand_globals(Vec::new(), None));
-    let absent = cort::hook_recall::render_session(&absent_session, FRI_EARLY).unwrap();
-    let empty = cort::hook_recall::render_session(&empty_session, FRI_EARLY).unwrap();
+    let absent = cort::hook_recall::render_session(&absent_session, SAT_NOON).unwrap();
+    let empty = cort::hook_recall::render_session(&empty_session, SAT_NOON).unwrap();
     assert_eq!(absent.text, empty.text);
     assert_eq!(absent.entries, 20);
     assert_eq!(empty.globals, 0);
@@ -5304,32 +4720,27 @@ fn no_globals_render_is_byte_identical() {
 }
 
 #[test]
-fn global_cut_line_keeps_id8_and_due_suffix() {
-    // 2c §2.2.1 placement through the byte cut: evidence parenthesis, then ` <id8>`, then
-    // the due suffix; the cut tail's reserve grows by the token, so neither is lost.
+fn global_cut_line_keeps_id8() {
+    // 2c §2.2.1 placement through the byte cut: evidence parenthesis, then ` <id8>`; the cut
+    // tail's reserve grows by the token, so it is never lost.
     let hits = vec![hand_global_hit(
         "aaaaaaa13333",
         "longlesson",
         &"y".repeat(3000),
         "2026-11-02",
-        Some("short_term_expired"),
+        None,
     )];
     let mut session = hand_session(Vec::new(), None);
     session.globals = Some(hand_globals(hits, None));
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert_eq!(rendered.globals, 1);
     assert!(rendered.text.len() <= 1200, "{}", rendered.text.len());
-    assert!(
-        rendered.text.contains(" ... aaaaaaa1 [short_term_expired]"),
-        "{}",
-        rendered.text
-    );
+    assert!(rendered.text.contains(" ... aaaaaaa1"), "{}", rendered.text);
 }
 
 #[test]
-fn session_start_budget_four_cells_sum_within_6000() {
-    // §4.3's table, exercised end to end: project share + weekend reserve + global share
-    // never exceeds 6000, and the weekend reserve is charged to the project share only.
+fn session_start_budget_both_cells_sum_within_6000() {
+    // §4.3's table, exercised end to end: project share + global share never exceeds 6000.
     let long_project = || -> Vec<cort::memory::MemoryHit> {
         (0..20)
             .map(|i| {
@@ -5354,27 +4765,14 @@ fn session_start_budget_four_cells_sum_within_6000() {
             None,
         )
     };
-    // Cell 1: no globals, no weekend line.
+    // Cell 1: no globals.
     let plain = hand_session(long_project(), None);
-    let plain = cort::hook_recall::render_session(&plain, FRI_EARLY).unwrap();
+    let plain = cort::hook_recall::render_session(&plain, SAT_NOON).unwrap();
     assert!(plain.text.len() <= 6000, "{}", plain.text.len());
-    // Cell 2: no globals, weekend line from the caller's enabled dues.
-    let weekend_only = hand_session(long_project(), Some(due_view(2, 0)));
-    let weekend_only = cort::hook_recall::render_session(&weekend_only, SAT_NOON).unwrap();
-    assert!(
-        weekend_only.text.contains(&weekend_line(2)),
-        "{}",
-        weekend_only.text
-    );
-    assert!(
-        weekend_only.text.len() <= 6000,
-        "{}",
-        weekend_only.text.len()
-    );
-    // Cell 3: globals render, no weekend line: project share drops to 4800/19.
+    // Cell 2: globals render: project share drops to 4800/19.
     let mut global_cell = hand_session(long_project(), None);
     global_cell.globals = Some(one_global());
-    let global_cell = cort::hook_recall::render_session(&global_cell, FRI_EARLY).unwrap();
+    let global_cell = cort::hook_recall::render_session(&global_cell, SAT_NOON).unwrap();
     assert!(global_cell.text.len() <= 6000, "{}", global_cell.text.len());
     assert!(
         global_cell.entries < plain.entries,
@@ -5389,75 +4787,6 @@ fn session_start_budget_four_cells_sum_within_6000() {
         global_cell.text[..at].len()
     );
     assert!(global_cell.text.len() - at <= 1200);
-    // Cell 4: globals + weekend. The count is enabled caller dues (2) + enabled global
-    // dues (3); the project share including the line stays within 4800.
-    let mut both = hand_session(long_project(), Some(due_view(2, 0)));
-    let mut globals = one_global();
-    globals.lifecycle = Some(due_view(3, 0));
-    both.globals = Some(globals);
-    let both = cort::hook_recall::render_session(&both, SAT_NOON).unwrap();
-    assert!(both.text.contains(&weekend_line(5)), "{}", both.text);
-    assert!(both.text.len() <= 6000, "{}", both.text.len());
-    let at = both.text.find("\nglobal lessons").unwrap();
-    assert!(both.text[..at].len() <= 4800, "{}", both.text[..at].len());
-    assert!(both.text.len() - at <= 1200);
-    // A weekend on a weekday never prints, whatever the dues.
-    let mut weekday = hand_session(long_project(), Some(due_view(2, 0)));
-    let mut globals = one_global();
-    globals.lifecycle = Some(due_view(3, 0));
-    weekday.globals = Some(globals);
-    let weekday = cort::hook_recall::render_session(&weekday, FRI_EARLY).unwrap();
-    assert!(!weekday.text.contains("await review"), "{}", weekday.text);
-}
-
-#[test]
-fn weekend_line_counts_enabled_global_dues_only() {
-    // §6.3 step 5: an off caller with due globals still gets the line; a disabled global
-    // namespace contributes 0; no what-if dues from either side.
-    let global_globals = |enabled: bool| {
-        let mut view = due_view(3, 0);
-        view.enabled = enabled;
-        hand_globals(
-            vec![hand_global_hit(
-                "aaaaaaa9",
-                "gkey",
-                "lesson",
-                "2026-11-02",
-                None,
-            )],
-            Some(view),
-        )
-    };
-    // Off caller (no view), enabled globals: the line counts globals alone.
-    let mut session = hand_session(Vec::new(), None);
-    session.globals = Some(global_globals(true));
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert!(
-        rendered.text.contains(&weekend_line(3)),
-        "{}",
-        rendered.text
-    );
-    // Enabled caller, disabled globals: only the caller's dues count.
-    let mut session = hand_session(Vec::new(), Some(due_view(2, 0)));
-    session.globals = Some(global_globals(false));
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
-    assert!(
-        rendered.text.contains(&weekend_line(2)),
-        "{}",
-        rendered.text
-    );
-    // Both off: no line at all, even on a Saturday with dues in both views.
-    let mut caller_off = due_view(2, 0);
-    caller_off.enabled = false;
-    let mut session = hand_session(Vec::new(), Some(caller_off));
-    session.globals = Some(global_globals(false));
-    let rendered = cort::hook_recall::render_session(&session, SAT_NOON);
-    assert!(
-        rendered
-            .as_ref()
-            .is_none_or(|rendered| !rendered.text.contains("await review")),
-        "{rendered:?}"
-    );
 }
 
 #[test]
@@ -5489,7 +4818,7 @@ fn seeded_globals_render_and_global_lifecycle_drop_costs_no_retry() {
         sent[9].contains("project_memory_lifecycle WHERE project = ?"),
         "{sent:?}"
     );
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert_eq!(rendered.entries, 1);
     assert_eq!(rendered.globals, 2);
     assert!(
@@ -5542,12 +4871,12 @@ fn wronged_global_is_absent_from_session_start() {
     let globals = session.globals.as_ref().expect("globals read");
     assert_eq!(globals.recall.hits.len(), 1, "{globals:?}");
     assert_eq!(globals.recall.hits[0].entry.id, "aaaaaaa2");
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert!(!rendered.text.contains("badlesson"), "{}", rendered.text);
     assert!(rendered.text.contains("[goodlesson]"), "{}", rendered.text);
     assert_eq!(
         global_field(&session, Some(&rendered), "globals_lifecycle"),
-        json!({"due": 0, "hidden": 1, "unreadable": 0})
+        json!({"hidden": 1, "unreadable": 0})
     );
 }
 
@@ -5569,7 +4898,7 @@ fn undecodable_global_body_drops_the_global_block_alone() {
     let session = read_session(&db, SAT_NOON);
     assert!(session.globals.is_none());
     assert_eq!(session.recall.hits.len(), 1);
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert!(rendered.text.contains("[e1]"), "{}", rendered.text);
     assert!(
         !rendered.text.contains("global lessons"),
@@ -5608,7 +4937,7 @@ fn global_statement_sql_failure_drops_alone_without_retry() {
     assert!(session.globals.is_none());
     assert_eq!(session.recall.hits.len(), 1);
     assert_eq!(request_sizes(&requests), vec![12]);
-    let rendered = cort::hook_recall::render_session(&session, FRI_EARLY).unwrap();
+    let rendered = cort::hook_recall::render_session(&session, SAT_NOON).unwrap();
     assert!(
         !rendered.text.contains("global lessons"),
         "{}",

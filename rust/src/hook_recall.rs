@@ -1,8 +1,8 @@
 //! Session-start context from the shared memory database.
 
 use crate::memory::{MemoryHit, MemoryLedger, MemoryRecall};
-use crate::memory_lifecycle::State as LifecycleState;
-use crate::memory_store::{QuietExpired, SessionGlobals, SessionRecall};
+use crate::memory_stage::{Stage, Staging};
+use crate::memory_store::{RareCounts, SessionGlobals, SessionRecall};
 use crate::notes_upload::NoteBrief;
 use crate::question::{Question, State};
 use crate::remind::{Reminder, State as ReminderState};
@@ -36,6 +36,10 @@ const MAX_BYTES: usize = 6000;
 /// only on sessions where at least one global actually renders (see `render_session`).
 const MAX_GLOBAL_ENTRIES: usize = 4;
 const MAX_GLOBAL_BYTES: usize = 1200;
+/// Human corrections printed ahead of the other entries on a staged project (#52): at most this
+/// many, spending at most this many bytes of the ledger's own budget.
+const MAX_CORRECTION_LINES: usize = 5;
+const MAX_CORRECTION_BYTES: usize = 1500;
 const GLOBALS_HEADER: &str = "global lessons (from other projects; labelled with origin; cite with `cort memory use <its id8> --scope global`):";
 /// Other machines' notes listed at session start, on a budget separate from the ledger's.
 pub const MAX_NOTES: usize = 15;
@@ -114,39 +118,101 @@ fn clean_text(s: &str) -> String {
 
 /// The trailing token every surfaced ledger line carries (2c §2.2.1, owner ruling A2): a space,
 /// the entry's `id8` (`lifecycle_store::id_ref` — shortest unique prefix ≥8, else the full id),
-/// then any due ` [<state>]` suffix. One helper for the project ledger lines and the global
-/// lessons lines, so the two renderings can never drift apart; the token rides through the byte
-/// cut with the suffix, inside the same budget, never on top of it.
+/// then any waiting mark. One helper for the project ledger lines and the global lessons lines,
+/// so the two renderings can never drift apart; the token rides through the byte cut with the
+/// mark, inside the same budget, never on top of it. No stage is named at session start.
 fn ledger_suffix(ledger: &MemoryLedger, hit: &MemoryHit) -> String {
-    let due_suffix = match hit.lifecycle.as_deref() {
-        Some(state) if hit_is_due(hit) => format!(" [{state}]"),
-        _ => String::new(),
-    };
     // #29: an expired waiting memory says so in the same suffix, inside the byte caps.
     let waiting_suffix = match &hit.waiting_until {
         Some(until) => format!(" [waiting since {}]", clean_text(until)),
         None => String::new(),
     };
-    // Visibility degrade (2026-12-16): a long-quiet-expired hit says so in the same
-    // suffix. SessionStart's own pool excludes such entries before the cut, so this
-    // fires only on a hit a caller marked outside that pool.
-    let stale_suffix = if hit.stale { " [stale]" } else { "" };
     format!(
-        " {}{due_suffix}{waiting_suffix}{stale_suffix}",
+        " {}{waiting_suffix}",
         clean_text(&crate::lifecycle_store::id_ref(ledger, &hit.entry.id))
     )
 }
 
-/// Whether a hit is due for review, from the label `recall_ledger_inner` set on it.
-fn hit_is_due(hit: &MemoryHit) -> bool {
-    hit.lifecycle
-        .as_deref()
-        .and_then(LifecycleState::parse)
-        .is_some_and(LifecycleState::is_due)
+fn newest_first(a: &MemoryHit, b: &MemoryHit) -> std::cmp::Ordering {
+    b.entry
+        .recorded_at
+        .cmp(&a.entry.recorded_at)
+        .then(b.entry.id.cmp(&a.entry.id))
 }
 
-/// `render_with_omitted` inside `max_bytes` instead of the ledger's whole budget: the caller
-/// reserves room for a line it will print after the block.
+/// A human correction on a staged project: the entries that go first at session start.
+fn is_correction(hit: &MemoryHit) -> bool {
+    hit.stage.is_some() && hit.entry.corrected.is_some()
+}
+
+/// `head` and `suffix` cut to `room` bytes with ` ...` before the suffix, so a cut line keeps
+/// its id8 token and can still be cited; `None` when not even that fits.
+fn cut_ledger_line(head: &str, suffix: &str, room: usize) -> Option<String> {
+    let tail = 4 + suffix.len();
+    if room <= tail {
+        return None;
+    }
+    let mut end = (room - tail).min(head.len());
+    while !head.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{} ...{suffix}", &head[..end]))
+}
+
+/// One printed ledger line, still whole: its id, text and suffix.
+struct Line {
+    id: String,
+    head: String,
+    suffix: String,
+}
+
+fn ledger_line(ledger: &MemoryLedger, hit: &MemoryHit) -> Line {
+    Line {
+        id: hit.entry.id.clone(),
+        head: format!(
+            "\n- [{}] {} ({})",
+            clean_text(&hit.entry.key),
+            clean_text(&hit.entry.claim),
+            evidence_text(hit)
+        ),
+        suffix: ledger_suffix(ledger, hit),
+    }
+}
+
+/// The project lines in print order: newest first, except that a staged project's newest
+/// corrections come ahead, inside their own line and byte caps. A newest correction longer than
+/// the byte cap is cut to it rather than passed over; the rest stay where recording put them.
+fn ordered_lines(ledger: &MemoryLedger, mut hits: Vec<MemoryHit>) -> Vec<Line> {
+    hits.sort_by(newest_first);
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    let mut bytes = 0;
+    for hit in &hits {
+        let mut line = ledger_line(ledger, hit);
+        if is_correction(hit) && first.len() < MAX_CORRECTION_LINES {
+            let len = line.head.len() + line.suffix.len();
+            if bytes + len <= MAX_CORRECTION_BYTES {
+                bytes += len;
+                first.push(line);
+                continue;
+            }
+            if first.is_empty() {
+                if let Some(cut) = cut_ledger_line(&line.head, &line.suffix, MAX_CORRECTION_BYTES) {
+                    bytes = cut.len();
+                    line.head = cut;
+                    line.suffix = String::new();
+                    first.push(line);
+                    continue;
+                }
+            }
+        }
+        rest.push(line);
+    }
+    first.extend(rest);
+    first
+}
+
+/// `render_with_omitted` inside `max_bytes` and `max_entries` instead of the ledger's whole
+/// budget: the global lessons take their share first.
 fn render_with_budget(
     recall: MemoryRecall,
     pre_omitted: usize,
@@ -157,63 +223,38 @@ fn render_with_budget(
     if recall.hits.is_empty() {
         return None;
     }
-    let mut hits = recall.hits;
-    // The cut's own key (`recall_ledger_inner`): due for review last, then newest first. With no
-    // lifecycle label on any hit this is `recorded_at` newest first, as it always was.
-    hits.sort_by(|a, b| {
-        hit_is_due(a)
-            .cmp(&hit_is_due(b))
-            .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
-            .then(b.entry.id.cmp(&a.entry.id))
-    });
+    let lines = ordered_lines(ledger, recall.hits);
     let mut out = String::from(HEADER);
     let mut shown = 0;
     // Reserve enough space for the omitted-count suffix, even for a large ledger.
     let body_limit = max_bytes - 80;
-    for hit in &hits {
+    for line in &lines {
         if shown == max_entries {
             break;
         }
-        let suffix = ledger_suffix(ledger, hit);
-        let head = format!(
-            "\n- [{}] {} ({})",
-            clean_text(&hit.entry.key),
-            clean_text(&hit.entry.claim),
-            evidence_text(hit)
-        );
-        if out.len() + head.len() + suffix.len() > body_limit {
-            // A cut line keeps its id8 token and due suffix: due entries sort last, so they
-            // are the ones the byte cut reaches, and without the suffix one would read as a
-            // current rule — and without the token the shown entry could not be cited.
+        if out.len() + line.head.len() + line.suffix.len() > body_limit {
             let room = body_limit.saturating_sub(out.len());
-            let tail = 4 + suffix.len();
-            if room > tail {
-                let mut end = room - tail;
-                while !head.is_char_boundary(end) {
-                    end -= 1;
-                }
-                out.push_str(&head[..end]);
-                out.push_str(" ...");
-                out.push_str(&suffix);
+            if let Some(cut) = cut_ledger_line(&line.head, &line.suffix, room) {
+                out.push_str(&cut);
                 shown += 1;
             }
             break;
         }
-        out.push_str(&head);
-        out.push_str(&suffix);
+        out.push_str(&line.head);
+        out.push_str(&line.suffix);
         shown += 1;
     }
-    let omitted = hits.len() - shown + pre_omitted;
+    let omitted = lines.len() - shown + pre_omitted;
     if omitted > 0 {
         out.push_str(&format!("\n... {omitted} entries left out"));
     }
-    // What was printed is a prefix of the sorted hits.
-    let shown_ids = hits[..shown].iter().map(|h| h.entry.id.clone()).collect();
+    // What was printed is a prefix of the ordered lines.
+    let shown_ids = lines[..shown].iter().map(|l| l.id.clone()).collect();
     Some((out, shown_ids))
 }
 
-/// The globals section (#20 §4.2): newest visible globals under their own header, due ones
-/// last with their ` [<state>]` suffix, each line labelled `global, from <origin-id8>` inside
+/// The globals section (#20 §4.2): newest visible globals under their own header, its own
+/// corrections first when the global namespace is staged, each line labelled `global, from <origin-id8>` inside
 /// its evidence parenthesis and carrying the entry's `<id8>` after it (2c §2.2.1, owner ruling
 /// A2 — the token spends inside the sub-cap and rides the byte cut, so a cut line keeps its
 /// id). The separator newline counts in the 1200 when another block precedes it, so the
@@ -225,10 +266,9 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
     }
     let mut hits = globals.recall.hits.clone();
     hits.sort_by(|a, b| {
-        hit_is_due(a)
-            .cmp(&hit_is_due(b))
-            .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
-            .then(b.entry.id.cmp(&a.entry.id))
+        is_correction(b)
+            .cmp(&is_correction(a))
+            .then_with(|| newest_first(a, b))
     });
     let mut out = String::new();
     if preceded {
@@ -254,7 +294,7 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
                 )
             })
             .unwrap_or_default();
-        // Evidence parenthesis, then the id8 token, then any due suffix -- the 2c §2.2.1
+        // Evidence parenthesis, then the id8 token, then any waiting mark -- the 2c §2.2.1
         // placement, through the one suffix helper the project lines use as well.
         let suffix = ledger_suffix(&globals.ledger, hit);
         let head = format!(
@@ -266,15 +306,8 @@ fn render_globals(globals: &SessionGlobals, preceded: bool) -> Option<(String, u
         );
         if out.len() + head.len() + suffix.len() > body_limit {
             let room = body_limit.saturating_sub(out.len());
-            let tail = 4 + suffix.len();
-            if room > tail {
-                let mut end = room - tail;
-                while !head.is_char_boundary(end) {
-                    end -= 1;
-                }
-                out.push_str(&head[..end]);
-                out.push_str(" ...");
-                out.push_str(&suffix);
+            if let Some(cut) = cut_ledger_line(&head, &suffix, room) {
+                out.push_str(&cut);
                 shown += 1;
             }
             break;
@@ -382,10 +415,6 @@ const DROPPED_REMINDERS: &str = "\nreminders could not be read: cort remind list
 /// block would have sat.
 pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> {
     let afk_line = s.afk.line();
-    // The line's bytes come out of the ledger's own budget, and only when it will print, so
-    // every other session cuts exactly as it always did.
-    let weekend = weekend_review_line(s, now_ns);
-    let reserve = weekend.as_ref().map_or(0, |line| line.len() + 1);
     let reminders = s.reminders.as_deref().and_then(render_reminders);
     let questions = s
         .questions
@@ -396,22 +425,21 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     let others = reminders.is_some() || questions.is_some() || notes.is_some() || reminders_dropped;
     // Globals render first, inside their own 1200-byte share (#20 §4.3): the project share
     // shrinks to 4800 bytes and 20-minus-shown entries only when at least one global will
-    // actually render, and the weekend reserve is charged to the project share only. The
-    // four render cases thus sum to at most 6000, and a session with no globals is
-    // byte-identical to before. The separator newline is inside the globals share whenever
-    // text precedes the section (a project block, the weekend line, or the bare header the
-    // other blocks sit under).
-    let preceded = !s.recall.hits.is_empty() || weekend.is_some() || others;
+    // actually render. The four render cases thus sum to at most 6000, and a session with no
+    // globals is byte-identical to before. The separator newline is inside the globals share
+    // whenever text precedes the section (a project block, or the bare header the other blocks
+    // sit under).
+    let preceded = !s.recall.hits.is_empty() || others;
     let globals = s
         .globals
         .as_ref()
         .and_then(|globals| render_globals(globals, preceded));
     let (project_bytes, project_entries) = match &globals {
         Some((_, shown, _)) => (
-            (MAX_BYTES - MAX_GLOBAL_BYTES).saturating_sub(reserve),
+            MAX_BYTES - MAX_GLOBAL_BYTES,
             MAX_ENTRIES.saturating_sub(*shown),
         ),
-        None => (MAX_BYTES.saturating_sub(reserve), MAX_ENTRIES),
+        None => (MAX_BYTES, MAX_ENTRIES),
     };
     let ledger = render_with_budget(
         s.recall.clone(),
@@ -420,21 +448,15 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
         project_entries,
         &s.ledger,
     );
-    if ledger.is_none() && !others && weekend.is_none() && globals.is_none() && afk_line.is_none() {
+    if ledger.is_none() && !others && globals.is_none() && afk_line.is_none() {
         return None;
     }
-    let (mut text, entry_ids) = match ledger {
+    let (text, entry_ids) = match ledger {
         Some(ledger) => ledger,
-        // Nothing but the review line to say: no header over an empty ledger block.
+        // No entry to list: no header over an empty ledger block.
         None if !others => (String::new(), Vec::new()),
         None => (HEADER.to_string(), Vec::new()),
     };
-    if let Some(line) = &weekend {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(line);
-    }
     let mut out = SessionRender {
         text,
         entries: entry_ids.len(),
@@ -476,53 +498,19 @@ pub fn render_session(s: &SessionRecall, now_ns: i128) -> Option<SessionRender> 
     Some(out)
 }
 
-/// What `cort memory review` would list from one view: time-due long entries only (#52). An
-/// expired short entry is due for its suffix and order, but nobody has to decide on it.
-fn review_count(view: &crate::memory_lifecycle::LifecycleView) -> usize {
-    view.entries
-        .values()
-        .filter(|e| e.state == LifecycleState::ForgettingCandidate)
-        .count()
-}
-
-/// `N memory entries await review: cort memory review`, only on a local Saturday or Sunday
-/// with at least one entry to review. The count is the enabled caller's `forgetting_candidate`
-/// entries plus the enabled global ones (#20 §6.3 step 5): a disabled namespace on either side
-/// contributes nothing, not even a what-if, and an off caller with such globals still gets the line.
-/// `None` when the local clock cannot name the date.
-fn weekend_review_line(s: &SessionRecall, now_ns: i128) -> Option<String> {
-    let caller_due = s
-        .lifecycle
-        .as_ref()
-        .filter(|view| view.enabled)
-        .map_or(0, review_count);
-    let global_due = s
-        .globals
-        .as_ref()
-        .and_then(|globals| globals.lifecycle.as_ref())
-        .filter(|view| view.enabled)
-        .map_or(0, review_count);
-    let due = caller_due + global_due;
-    if due == 0 {
-        return None;
-    }
-    let (date, _) = crate::remind_snapshot::local_parts(now_ns)?;
-    matches!(crate::remind_snapshot::weekday(&date)?, 5 | 6)
-        .then(|| format!("{due} memory entries await review: cort memory review"))
-}
-
-/// What expiry hid at this session start (#52). `unexcluded` is the ledger cut taken without
-/// the quiet-expired exclusion (`None` when the exclusion removed nothing to cut again for).
-/// The left-out count is the difference between the two pools; the would-show count renders
-/// the unexcluded session through `render_session` itself, so every cap is the shipped one.
-pub(crate) fn quiet_expired(
+/// What leaving out `rare` entries hid at this session start (#52). `unexcluded` is the ledger
+/// cut taken without the exclusion (`None` when nothing is rare, so there was nothing to cut
+/// again for). The left-out count is the difference between the two pools; the would-show count
+/// renders the unexcluded session through `render_session` itself, so every cap is the shipped
+/// one.
+pub(crate) fn rare_counts(
     s: &SessionRecall,
-    excluded: &std::collections::HashSet<String>,
+    staging: &Staging,
     unexcluded: Option<(MemoryRecall, usize)>,
     now_ns: i128,
-) -> QuietExpired {
+) -> RareCounts {
     let Some((recall, omitted)) = unexcluded else {
-        return QuietExpired::default();
+        return RareCounts::default();
     };
     let left_out = (recall.hits.len() + omitted).saturating_sub(s.recall.hits.len() + s.omitted);
     let would_show = if left_out == 0 {
@@ -535,11 +523,11 @@ pub(crate) fn quiet_expired(
             rendered
                 .entry_ids
                 .iter()
-                .filter(|id| excluded.contains(*id))
+                .filter(|id| staging.get(id) == Some(Stage::Rare))
                 .count()
         })
     };
-    QuietExpired {
+    RareCounts {
         left_out,
         would_show,
     }
@@ -547,20 +535,29 @@ pub(crate) fn quiet_expired(
 
 /// The usage-row field for the lifecycle read: `"off"` when the project is not enabled,
 /// `"dropped"` when the read was dropped or the answer came from the narrow scope, else the
-/// counts the session saw.
-pub fn lifecycle_usage(s: &SessionRecall) -> Value {
+/// counts the session saw. The stage counts are absent when nothing was staged.
+pub fn lifecycle_usage(s: &SessionRecall, rendered: Option<&SessionRender>) -> Value {
     match &s.lifecycle {
         None => Value::from("dropped"),
         Some(view) if !view.enabled => Value::from("off"),
         Some(view) => {
             let mut field = serde_json::json!({
-                "due": view.entries.values().filter(|e| e.state.is_due()).count(),
                 "hidden": view.entries.values().filter(|e| e.state.is_hidden()).count(),
                 "unreadable": view.unreadable,
             });
-            if let Some(quiet) = s.quiet_expired {
-                field["quiet_expired"] = quiet.left_out.into();
-                field["quiet_expired_would_show"] = quiet.would_show.into();
+            if let Some(rare) = s.rare {
+                field["rare"] = rare.left_out.into();
+                field["rare_would_show"] = rare.would_show.into();
+                if let Some(rendered) = rendered {
+                    let shown = s
+                        .recall
+                        .hits
+                        .iter()
+                        .filter(|hit| is_correction(hit))
+                        .filter(|hit| rendered.entry_ids.contains(&hit.entry.id))
+                        .count();
+                    field["corrected_shown"] = shown.into();
+                }
             }
             field
         }
@@ -612,7 +609,6 @@ fn globals_lifecycle_usage(s: &SessionRecall) -> Value {
             None => Value::from("dropped"),
             Some(view) if !view.enabled => Value::from("off"),
             Some(view) => serde_json::json!({
-                "due": view.entries.values().filter(|e| e.state.is_due()).count(),
                 "hidden": view.entries.values().filter(|e| e.state.is_hidden()).count(),
                 "unreadable": view.unreadable,
             }),
@@ -622,7 +618,7 @@ fn globals_lifecycle_usage(s: &SessionRecall) -> Value {
 
 /// Every optional-block field the hook's usage row carries for a session that was read:
 /// `questions_open` or `questions: "dropped"`, `reminders_due` or `reminders: "dropped"`,
-/// `lifecycle` (`"off"`, `"dropped"` or due/hidden/unreadable counts), `lifecycle_unreadable`
+/// `lifecycle` (`"off"`, `"dropped"` or hidden/unreadable and stage counts), `lifecycle_unreadable`
 /// when the read skipped rows it could not decode (enabled or not), `globals` (the shown
 /// count, or `"dropped"`) and `globals_lifecycle` mirroring `lifecycle`, and,
 /// when context was injected, `questions_shown`, `reminders_shown` and `globals_omitted`
@@ -636,7 +632,7 @@ pub fn session_usage_fields(
         ("afk_line", Value::from(s.afk.tag())),
         questions_usage(s),
         reminders_usage(s),
-        ("lifecycle", lifecycle_usage(s)),
+        ("lifecycle", lifecycle_usage(s, rendered)),
     ];
     // Also on a project that reads as off: the one undecodable row may be its lost `on`.
     if let Some(n) = s

@@ -763,9 +763,7 @@ fn questions_host_section(
 }
 
 /// 2c forgetting counters for one host, from usage rows only (spec §9/a14): hit writes summed
-/// over recall rows, `use` writes by outcome, mark-wrong writes by outcome, and review runs
-/// with their queue sizes summed (`candidates`/`components`/`use_rows_read` as each run
-/// reported them). A verb row with no outcome was written before the outcome tag existed, or
+/// over recall rows, `use` writes by outcome, and mark-wrong writes by outcome. A verb row with no outcome was written before the outcome tag existed, or
 /// the verb refused — the two read the same in usage.db, so they share an `untagged` count
 /// rather than being guessed apart.
 fn forgetting_host_section(host: &str, machine_ids: &[String], rows: &[&ForgettingRow]) -> Value {
@@ -798,10 +796,6 @@ fn forgetting_host_section(host: &str, machine_ids: &[String], rows: &[&Forgetti
         "mark_wrong": count("mark-wrong", Some("marked_wrong")),
         "mark_wrong_unchanged": count("mark-wrong", Some("unchanged")),
         "mark_wrong_untagged": count("mark-wrong", None),
-        "review_runs": rows.iter().filter(|r| r.verb.as_deref() == Some("review")).count(),
-        "candidates": sum(&|r| r.candidates),
-        "components": sum(&|r| r.components),
-        "use_rows_read": sum(&|r| r.use_rows_read),
     })
 }
 
@@ -1332,7 +1326,7 @@ fn render_questions(questions: &Value, p: &Paint, out: &mut String) {
 }
 
 /// One line per host: the 2c forgetting counters, each printed only when nonzero (the
-/// questions section's rule), so a host with no use writes, mark-wrongs or reviews prints
+/// questions section's rule), so a host with no use writes or mark-wrongs prints
 /// its header and nothing else.
 fn render_forgetting(forgetting: &Value, p: &Paint, out: &mut String) {
     out.push('\n');
@@ -1367,10 +1361,6 @@ fn render_forgetting(forgetting: &Value, p: &Paint, out: &mut String) {
             "mark_wrong",
             "mark_wrong_unchanged",
             "mark_wrong_untagged",
-            "review_runs",
-            "candidates",
-            "components",
-            "use_rows_read",
         ] {
             let n = host[key].as_u64().unwrap_or(0);
             if n > 0 {

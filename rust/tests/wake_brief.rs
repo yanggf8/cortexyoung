@@ -467,11 +467,9 @@ fn related_hits_are_capped_at_five_with_claims_cut_at_120_bytes_inside_1200() {
 }
 
 #[test]
-fn related_line_marks_a_long_quiet_expired_hit_without_excluding_it() {
-    // Visibility degrade (2026-12-16): with the lifecycle switch on 80d ago, an entry
-    // recorded 70d ago is short-term-expired and quiet ≥60d (empty trail table, so fold
-    // activity is the last activity). Its related line carries ` [stale]` and still
-    // shows; the fresh hit for the same words carries no mark.
+fn related_line_keeps_an_old_hit_and_marks_nothing() {
+    // #52: a related line carries no stage mark -- knowing one would take a trail read this
+    // path does not make -- and an old entry is still shown.
     let f = Fixture::new();
     let now = now_ns();
     let day = 86_400_000_000_000i128;
@@ -499,19 +497,19 @@ fn related_line_marks_a_long_quiet_expired_hit_without_excluding_it() {
         .lines()
         .find(|line| line.starts_with("- stale-widget:"))
         .unwrap_or_else(|| panic!("the stale related line shows: {t}"));
-    assert!(stale_line.ends_with(" [stale]"), "{stale_line}");
+    assert!(stale_line.ends_with(" stale01"), "{stale_line}");
     let fresh_line = t
         .lines()
         .find(|line| line.starts_with("- fresh-widget:"))
         .expect("the fresh related line");
-    assert!(!fresh_line.contains("[stale]"), "{fresh_line}");
+    assert!(fresh_line.ends_with(" fresh01"), "{fresh_line}");
     assert_eq!(result.related_outcome, Some("hits"));
 }
 
 #[test]
-fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
+fn a_cut_related_line_keeps_its_id_inside_the_byte_cap() {
     // The first related hit alone blows the 1200-byte section budget: its claim is cut,
-    // but the line keeps ` <id8> [stale]` — the suffix length is reserved before the cut
+    // but the line keeps ` <id8>` — its length is reserved before the cut
     // (the waiting suffix's precedent), never spent past the cap.
     let f = Fixture::new();
     let now = now_ns();
@@ -542,7 +540,7 @@ fn related_stale_line_keeps_its_suffix_inside_the_byte_cap_when_cut() {
         .lines()
         .find(|line| line.starts_with("- stale-widget:"))
         .expect("the cut stale line");
-    assert!(line.ends_with(" stale01 [stale]"), "{line}");
+    assert!(line.ends_with(" stale01"), "{line}");
     assert_eq!(result.related_hits, 1);
 }
 
@@ -1132,4 +1130,45 @@ impl Fixture {
         )
         .unwrap();
     }
+}
+
+/// #52: a `wrong` or superseded entry is in no related line, corrected or not.
+#[test]
+fn a_wrong_or_superseded_entry_is_in_no_related_line() {
+    let f = Fixture::new();
+    let now = now_ns();
+    for (id, key, extra) in [
+        (
+            "old00001",
+            "new-widget",
+            json!({"claim":"deploywidget outdated"}),
+        ),
+        ("new00001", "new-widget", json!({"supersedes":"old00001"})),
+        ("bad00001", "bad-widget", json!({})),
+    ] {
+        let mut body = json!({"id":id,"key":key,"claim":"deploywidget explained","source":"s",
+            "source_line":1,"source_sha256":"","unsourced":true,"recorded_at":now.to_string(),
+            "corrected":"the human said so"});
+        for (field, value) in extra.as_object().unwrap() {
+            body[field.as_str()] = value.clone();
+        }
+        f.insert_table("project_memory", id, &body);
+    }
+    // `wrong` is a verb of an enabled project: switch it on first.
+    f.insert_table(
+        "project_memory_lifecycle",
+        "on1",
+        &json!({"id":"on1","kind":"on","entry":null,"recorded_at":(now - 1).to_string()}),
+    );
+    f.insert_table(
+        "project_memory_lifecycle",
+        "w1",
+        &json!({"id":"w1","kind":"wrong","entry":"bad00001","quote":"not so",
+            "recorded_at":now.to_string()}),
+    );
+    f.snap("s1", &["deploywidget"]);
+    let result = f.wake_seed("s1", Source::Compact);
+    let t = text(&result);
+    assert!(t.contains("new-widget"), "{t}");
+    assert!(!t.contains("outdated") && !t.contains("bad-widget"), "{t}");
 }

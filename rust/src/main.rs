@@ -51,7 +51,7 @@ fn usage_value() -> Value {
         "usage": "cort <command> [options]",
         "commands": {
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|archive|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|archive|restore|mark-wrong|use|lifecycle|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "snap": "cort snap [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event)",
@@ -92,7 +92,7 @@ fn memory_usage_value() -> Value {
     verbs_usage_value(
         MemoryArgs::command(),
         "cort memory",
-        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>. review enumerates the whole system (every enabled component, each entry once); the scores it and list show are display-only (score_basis=unmeasured) and enforce no threshold; explicit recall ranks by the same scores below its term-match keys, but they filter nothing. Cite an entry you relied on with cort memory use <id8>.",
+        "Commands read the project at --root (default: the cwd). resolve is an alias for record with repeated --supersedes. record --scope global writes a lesson every project reads; shape its claim: Lesson: <what happened>. Evidence: <concrete number, file or observation>. Why it recurred: <the cause that let it happen twice>. Rule: <the transferable imperative>. When the human corrected something, record it with --corrected '<their words>'. Cite an entry you relied on with cort memory use <id8>.",
     )
 }
 
@@ -1018,6 +1018,10 @@ enum MemoryAction {
         /// that date, recall and the wake brief mark it `[waiting since <date>]`.
         #[arg(long = "waiting-until", value_name = "YYYY-MM-DD")]
         waiting_until: Option<String>,
+        /// The human's words, when this entry records their correction (1-600 bytes, one line).
+        /// Only with --replace or --supersedes, or on a new key; recall shows it as `corrected`.
+        #[arg(long, value_name = "TEXT")]
+        corrected: Option<String>,
         #[arg(long, requires = "line")]
         source: Option<PathBuf>,
         #[arg(long, requires = "source")]
@@ -1106,13 +1110,13 @@ enum MemoryAction {
         #[arg(long)]
         json: bool,
     },
-    /// Read-only listing of the active entries with the tier each would get (issue #11 phase 0);
-    /// on a lifecycle-enabled project each non-hidden entry also carries a display-only score
-    /// (`score_basis=unmeasured`); writes nothing.
+    /// Read-only listing of the active entries with their tier: with the lifecycle on, the hidden
+    /// state or the stage (long_term, short_term, rare); off, what phase 0 would place. Writes
+    /// nothing.
     List {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Tiers epoch as a local date; default: today.
+        /// Tiers epoch as a local date; default: today. Refused with the lifecycle on.
         #[arg(long, value_name = "YYYY-MM-DD")]
         epoch: Option<String>,
         #[command(flatten)]
@@ -1219,24 +1223,6 @@ enum MemoryAction {
         scope: Option<String>,
         #[arg(long, value_parser = HARNESS_VALUES)]
         harness: Option<String>,
-        #[command(flatten)]
-        lean: LeanArg,
-    },
-    /// The entries a person must decide on, across the whole system (every enabled component plus
-    /// the global namespace, each entry once): long-term entries past their forgetting date,
-    /// oldest due first, each with the commands that settle it. Expired short-term entries are
-    /// only totalled (`expired_short_term`); `list` shows them.
-    /// --all adds hidden entries, superseded entries' events and orphan events. Read-only.
-    /// --scope global lists the global namespace alone. Scores shown are display-only
-    /// (`score_basis=unmeasured`); no threshold is enforced.
-    Review {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        #[arg(long)]
-        all: bool,
-        /// List only the global namespace (#20 §6.3's symmetric filter).
-        #[arg(long, value_name = "global", value_parser = ["global"])]
-        scope: Option<String>,
         #[command(flatten)]
         lean: LeanArg,
     },
@@ -3813,6 +3799,7 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             key,
             claim,
             waiting_until,
+            corrected,
             source,
             line,
             supersedes,
@@ -3823,13 +3810,19 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             // The waiting date's shape is answerable from the arguments alone (#29).
             cort::memory_store::check_waiting_until(waiting_until.as_deref())
                 .map_err(memory_ledger_error)?;
+            cort::memory_store::check_corrected(corrected.as_deref())
+                .map_err(memory_ledger_error)?;
             let scope = record_scope(&scope);
             let global = scope == cort::memory_store::RecordScope::Global;
+            // The row gains `scope: "global"` and `corrected: true`; each absent otherwise, and
+            // the second only once the entry is stored.
+            let mut row = json!({"v": 1});
             if global {
-                // §11: the existing record row gains `scope: "global"`; absent for project.
-                usage.args_summary = json!({"v": 1, "scope": "global"}).to_string();
+                row["scope"] = json!("global");
+                usage.args_summary = row.to_string();
                 usage.project_id = Some(cort::memory_store::global_project().to_string());
             }
+            let marked = corrected.is_some();
             let payload = cort::memory::entry_view(
                 &cort::memory_store::record_optional_scoped(
                     &root,
@@ -3840,9 +3833,14 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     replace,
                     scope,
                     waiting_until,
+                    corrected,
                 )
                 .map_err(memory_ledger_error)?,
             );
+            if marked {
+                row["corrected"] = json!(true);
+                usage.args_summary = row.to_string();
+            }
             if lean.on() {
                 return Ok(record_lean("recorded", &payload));
             }
@@ -3951,6 +3949,11 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
             }
             if counted.global_omitted > 0 {
                 row["global_omitted"] = json!(counted.global_omitted);
+            }
+            // #52: zeros too once computed; absent when nothing was staged.
+            if let Some(rare) = counted.rare {
+                row["rare_hits"] = json!(rare.rare);
+                row["archive60_hits"] = json!(rare.archive60);
             }
             usage.args_summary = row.to_string();
             if lean.on() {
@@ -4159,48 +4162,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                     binding,
                 ),
             );
-        }
-        MemoryAction::Review {
-            root,
-            all,
-            scope,
-            lean,
-        } => {
-            let review_scope = if scope.is_some() {
-                cort::lifecycle_store::ReviewScope::Global
-            } else {
-                cort::lifecycle_store::ReviewScope::Caller
-            };
-            usage.args_summary = json!({"v":1,"verb":"review"}).to_string();
-            usage.project_id = cort::memory_store::project(&root).ok();
-            let report = cort::lifecycle_store::review_scoped(&root, all, review_scope)
-                .map_err(|e| lifecycle_error("review", e))?;
-            // #20 §11 + 2c §9: the review usage row gains the global due count when the global
-            // namespace contributed (and the filter, when it was named), plus whole-system
-            // `candidates`, `components` and `use_rows_read` — counts only, never text.
-            {
-                let mut row = json!({"v":1,"verb":"review"});
-                if let Some(n) = report["globals_due"].as_u64() {
-                    row["globals_due"] = json!(n);
-                }
-                for field in ["candidates", "components", "use_rows_read"] {
-                    if let Some(n) = report[field].as_u64() {
-                        row[field] = json!(n);
-                    }
-                }
-                if scope.is_some() {
-                    row["scope"] = json!("global");
-                }
-                usage.args_summary = row.to_string();
-            }
-            if lean.on() {
-                return Ok(Emit {
-                    render_command: Some("memory-list-lean"),
-                    format: Format::Lean,
-                    payload: json!({"lean": cort::lifecycle_store::render_review_lean(&report)}),
-                });
-            }
-            report
         }
     };
     Ok(Emit {
@@ -6661,26 +6622,6 @@ mod tests {
         ] {
             assert_eq!(kind(args), ErrorKind::UnknownArgument, "{args:?}");
         }
-    }
-
-    #[test]
-    fn review_scope_global_is_the_only_scope_spelling() {
-        use clap::Parser as _;
-        let parsed = super::MemoryArgs::try_parse_from(["review", "--scope", "global"]).unwrap();
-        assert!(matches!(
-            parsed.action,
-            super::MemoryAction::Review {
-                scope: Some(ref s),
-                ..
-            } if s == "global"
-        ));
-        let parsed = super::MemoryArgs::try_parse_from(["review"]).unwrap();
-        assert!(matches!(
-            parsed.action,
-            super::MemoryAction::Review { scope: None, .. }
-        ));
-        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "project"]).is_err());
-        assert!(super::MemoryArgs::try_parse_from(["review", "--scope", "everywhere"]).is_err());
     }
 
     #[test]

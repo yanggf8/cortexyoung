@@ -1,7 +1,9 @@
 //! Cortexyoung-owned cross-machine project memory backed by a shared Turso database.
 
+use crate::memory::StagingRead;
 use crate::memory::{self, Haystack, MemoryEntry, MemoryLedger, MemoryRecall, Scope};
 use crate::memory_search::{self, query_terms, QueryTerms, Stage2, StageQuery};
+use crate::memory_stage::{Links, Stage, Staging};
 use crate::question::QuestionEvent;
 use crate::remind::{EventKind, ReminderEvent};
 use crate::remote::{
@@ -437,153 +439,22 @@ impl Ledger {
         })
     }
 
-    /// Whole-system review's one foreground read (2c §7.1/§7.2): every `project_memory` row,
-    /// every lifecycle row and every alias row in three statements of one pipeline — never one
-    /// statement per project — grouped client-side into alias components by union-find over the
-    /// alias rows. The namespace set is the union of the projects in the first two statements
-    /// plus `anchor` (the caller's project, or `GLOBAL_PROJECT` for a `--scope global` review),
-    /// which may hold no rows in either table yet (§7.1 step 1: a lifecycle-only namespace and
-    /// an empty caller are both visible). Each component's bodies are merged and decoded
-    /// separately (`Scope::Whole` per component, the rule every whole read uses), so a decode
-    /// failure is captured per component in its `Err` for the caller to isolate — never thrown
-    /// across components here. The global namespace is its own partition: an alias edge touching
-    /// it is ignored for grouping, since globals are read by scope, not by alias (#20).
-    pub fn read_review_components(
-        &self,
-        anchor: &str,
-    ) -> Result<Vec<ReviewComponent>, LedgerError> {
-        const MEMORY_SQL: &str = "SELECT project, body FROM project_memory";
-        const LIFECYCLE_SQL: &str = "SELECT project, body FROM project_memory_lifecycle";
-        const ALIASES_SQL: &str = "SELECT old_project, new_project FROM project_aliases";
-        let mut stmts = Vec::new();
-        let memory_at = stmts.len();
-        stmts.push(Stmt::new(MEMORY_SQL, vec![]));
-        let lifecycle_at = stmts.len();
-        stmts.push(Stmt::new(LIFECYCLE_SQL, vec![]));
-        let aliases_at = stmts.len();
-        stmts.push(Stmt::new(ALIASES_SQL, vec![]));
-        let results =
-            pipeline_provisioned(&self.db, &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
-        if results.len() != stmts.len() {
-            return Err(LedgerError::Message("missing remote memory result".into()));
-        }
-        let text = |row: &[Cell], index: usize| match row.get(index) {
-            Some(Cell::Text(value)) => Ok(value.clone()),
-            _ => Err(LedgerError::Message("invalid remote memory row".into())),
-        };
-        let mut bodies: Vec<(String, String)> = Vec::new();
-        let mut namespaces: BTreeSet<String> = BTreeSet::new();
-        for row in &results[memory_at].rows {
-            let project = text(row, 0)?;
-            namespaces.insert(project.clone());
-            bodies.push((project, text(row, 1)?));
-        }
-        // Raw lifecycle cells, kept per stored project: a non-text body counts unreadable in
-        // its own component below, exactly as `lifecycle_rows` counts it for one component.
-        let mut lifecycle: Vec<(String, Cell)> = Vec::new();
-        for row in &results[lifecycle_at].rows {
-            let project = text(row, 0)?;
-            let cell = row.get(1).cloned().unwrap_or(Cell::Null);
-            // A retired row reads as absent: alone, it does not make a component either.
-            if matches!(&cell, Cell::Text(body) if crate::memory_lifecycle::is_retired(body)) {
-                continue;
-            }
-            namespaces.insert(project.clone());
-            lifecycle.push((project, cell));
-        }
-        // The §7.1 enumeration proper: projects holding memory or lifecycle rows. Alias
-        // endpoints join the grouping below as connectors, but an alias-only component (no
-        // rows on either side) is not enumerated.
-        let row_projects = namespaces.clone();
-        let mut aliases: Vec<(String, String)> = Vec::new();
-        for row in &results[aliases_at].rows {
-            let old = text(row, 0)?;
-            let new = text(row, 1)?;
-            namespaces.insert(old.clone());
-            namespaces.insert(new.clone());
-            aliases.push((old, new));
-        }
-        namespaces.insert(anchor.to_string());
-
-        // Union-find over the namespace set; the global namespace never merges (§7.1 step 4:
-        // `GLOBAL_PROJECT` is its own partition).
-        let global = global_project();
-        let mut parent: BTreeMap<String, String> =
-            namespaces.iter().map(|p| (p.clone(), p.clone())).collect();
-        fn root(parent: &mut BTreeMap<String, String>, mut p: String) -> String {
-            while parent[&p] != p {
-                let next = parent[&p].clone();
-                parent.insert(p, next.clone());
-                p = next;
-            }
-            p
-        }
-        for (old, new) in &aliases {
-            if old == global || new == global {
-                continue;
-            }
-            let (a, b) = (
-                root(&mut parent, old.clone()),
-                root(&mut parent, new.clone()),
-            );
-            if a != b {
-                let (keep, drop) = if a < b { (a, b) } else { (b, a) };
-                parent.insert(drop, keep);
-            }
-        }
-        let mut by_root: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for p in &namespaces {
-            let r = root(&mut parent, p.clone());
-            by_root.entry(r).or_default().push(p.clone());
-        }
-        let mut components: Vec<ReviewComponent> = Vec::new();
-        for (rep, mut members) in by_root {
-            members.sort();
-            if !members
-                .iter()
-                .any(|m| row_projects.contains(m) || m == anchor)
-            {
-                continue;
-            }
-            let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
-            let component_bodies: Vec<(String, String)> = bodies
-                .iter()
-                .filter(|(project, _)| member_set.contains(project.as_str()))
-                .cloned()
-                .collect();
-            let component_lifecycle: Vec<Cell> = lifecycle
-                .iter()
-                .filter(|(project, _)| member_set.contains(project.as_str()))
-                .map(|(_, cell)| cell.clone())
-                .collect();
-            let data = review_component_data(component_bodies, component_lifecycle);
-            components.push(ReviewComponent {
-                projects: members,
-                representative: rep,
-                data,
-            });
-        }
-        // Deterministic order: the anchor's component first is the caller's business; sorted by
-        // representative here so two runs over one ledger fold in one order.
-        components.sort_by(|a, b| a.representative.cmp(&b.representative));
-        Ok(components)
-    }
-
-    /// The bounded use-row read whole-system review scores from (2c §7.2's stated bound): rows
-    /// for the entries the fold already called due — `entry IN (…)` over the due ids only, never
-    /// a full use-table scan. One pipeline however many chunks (400 ids per statement). Returns
-    /// `(entry, day, kind)` text triples; decoding is `memory_strength`'s job (§3).
-    pub fn read_use_rows(
+    /// The trail read the stages come from (#52): the use rows of exactly `entries`, never a use
+    /// table scan (400 ids per statement), and with `links_of` also that component's supersession
+    /// links, all in one pipeline. Use rows are `(entry, day, kind)` text triples; decoding is
+    /// `memory_stage`'s job.
+    pub fn read_trails(
         &self,
         entries: &[String],
-    ) -> Result<Vec<(String, String, String)>, LedgerError> {
+        links_of: Option<&str>,
+    ) -> Result<(TrailRows, Links), LedgerError> {
         let mut ids: Vec<&String> = entries.iter().collect();
         ids.sort();
         ids.dedup();
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Links::new()));
         }
-        let stmts: Vec<Stmt> = ids
+        let mut stmts: Vec<Stmt> = ids
             .chunks(400)
             .map(|chunk| {
                 let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -596,131 +467,53 @@ impl Ledger {
                 )
             })
             .collect();
+        let use_statements = stmts.len();
+        if let Some(project) = links_of {
+            stmts.push(Stmt::new(
+                format!(
+                    "SELECT json_extract(body, '$.id'), json_extract(body, '$.supersedes'), \
+                     json_extract(body, '$.resolves') FROM project_memory \
+                     WHERE project IN ({COMPONENT}) AND (json_extract(body, '$.supersedes') IS NOT NULL \
+                     OR json_extract(body, '$.resolves') IS NOT NULL)"
+                ),
+                vec![Cell::Text(project.to_string())],
+            ));
+        }
         let results =
             pipeline_provisioned(&self.db, &stmts).map_err(|e| LedgerError::Remote(e.kind))?;
         if results.len() != stmts.len() {
             return Err(LedgerError::Message("missing remote memory result".into()));
         }
+        let invalid = || LedgerError::Message("invalid remote use row".into());
         let mut rows = Vec::new();
-        for result in &results {
+        for result in &results[..use_statements] {
             for row in &result.rows {
                 let texts = |index: usize| match row.get(index) {
                     Some(Cell::Text(value)) => Ok(value.clone()),
-                    _ => Err(LedgerError::Message("invalid remote use row".into())),
+                    _ => Err(invalid()),
                 };
                 rows.push((texts(0)?, texts(1)?, texts(2)?));
             }
         }
-        Ok(rows)
-    }
-
-    /// The bounded, NON-provisioning recent-trail read the wake mark-only path uses
-    /// (visibility degrade review, 2026-12-16): `read_use_rows`' entry-IN chunks plus
-    /// `day >= bound_day`, sent through `pipeline_each` — never a CREATE, so a read-only
-    /// hook-wake cannot provision the table as a side effect. Any statement error or
-    /// non-text cell fails the whole read; the caller degrades to unmarked. The bound is
-    /// a validity bound, not a score input: rows older than it can never raise a
-    /// `last_activity` past the long-quiet window (see `trail_bound_day`).
-    pub(crate) fn read_recent_use_rows(
-        &self,
-        entries: &[String],
-        bound_day: &str,
-    ) -> Result<Vec<(String, String, String)>, LedgerError> {
-        let mut ids: Vec<&String> = entries.iter().collect();
-        ids.sort();
-        ids.dedup();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let stmts: Vec<Stmt> = ids
-            .chunks(400)
-            .map(|chunk| {
-                let placeholders = vec!["?"; chunk.len()].join(", ");
-                let sql = format!(
-                    "SELECT entry, day, kind FROM project_memory_use WHERE entry IN ({placeholders}) AND day >= ?"
-                );
-                let mut args: Vec<Cell> =
-                    chunk.iter().map(|id| Cell::Text((*id).clone())).collect();
-                args.push(Cell::Text(bound_day.to_string()));
-                Stmt::new(&sql, args)
-            })
-            .collect();
-        let results = self
-            .db
-            .pipeline_each(&stmts)
-            .map_err(|e| LedgerError::Remote(e.kind))?;
-        if results.len() != stmts.len() {
-            return Err(LedgerError::Message("missing remote memory result".into()));
-        }
-        let mut rows = Vec::new();
-        for result in &results {
-            let Ok(stmt) = result else {
-                return Err(LedgerError::Message("remote use read failed".into()));
+        let mut links = Links::new();
+        for row in results[use_statements..].iter().flat_map(|r| &r.rows) {
+            let text = |index: usize| match row.get(index) {
+                Some(Cell::Text(value)) => Ok(Some(value.clone())),
+                Some(Cell::Null) | None => Ok(None),
+                _ => Err(invalid()),
             };
-            for row in &stmt.rows {
-                let texts = |index: usize| match row.get(index) {
-                    Some(Cell::Text(value)) => Ok(value.clone()),
-                    _ => Err(LedgerError::Message("invalid remote use row".into())),
-                };
-                rows.push((texts(0)?, texts(1)?, texts(2)?));
+            let Some(id) = text(0)? else {
+                return Err(invalid());
+            };
+            let mut before: Vec<String> = text(1)?.into_iter().collect();
+            if let Some(resolves) = text(2)? {
+                before
+                    .extend(serde_json::from_str::<Vec<String>>(&resolves).map_err(|_| invalid())?);
             }
+            links.entry(id).or_default().extend(before);
         }
-        Ok(rows)
+        Ok((rows, links))
     }
-}
-
-/// One alias component of the whole-system review read (2c §7.1): its member project ids, a
-/// representative (the caller's id when the component is the caller's, else the smallest member;
-/// `GLOBAL_PROJECT` for the global partition), and the component's decoded ledger plus lifecycle
-/// events — or the decode error's message when this component alone failed to decode.
-pub struct ReviewComponent {
-    pub projects: Vec<String>,
-    pub representative: String,
-    pub data: Result<ReviewComponentData, String>,
-}
-
-/// A component that decoded: the merged ledger (`Scope::Whole` over its members), its lifecycle
-/// events with the unreadable count, and entry id → the stored project of its winning row (the
-/// `project` review labels items with and §6.5's `--project` commands name).
-pub struct ReviewComponentData {
-    pub ledger: MemoryLedger,
-    pub events: Vec<crate::memory_lifecycle::LifecycleEvent>,
-    pub unreadable: usize,
-    pub entry_projects: HashMap<String, String>,
-}
-
-/// Merge and decode one component's bodies exactly as a per-component read does —
-/// `merge_projected_bodies` dedup by id, then `ledger_from_bodies(.., Scope::Whole)` — with the
-/// alias hint on the failures that carry one. Any failure is this component's `Err` string;
-/// the caller isolates it unless the component is its own (§7.1 step 1).
-fn review_component_data(
-    bodies: Vec<(String, String)>,
-    lifecycle: Vec<Cell>,
-) -> Result<ReviewComponentData, String> {
-    let merged = merge_projected_bodies(bodies).map_err(with_alias_hint)?;
-    let body_strings: Vec<String> = merged.iter().map(|(_, body)| body.clone()).collect();
-    let ledger = ledger_from_bodies(body_strings, Scope::Whole).map_err(with_alias_hint)?;
-    let mut entry_projects = HashMap::new();
-    for (stored, body) in &merged {
-        let entry: MemoryEntry =
-            serde_json::from_str(body).map_err(|e| format!("invalid remote memory row: {e}"))?;
-        entry_projects.insert(entry.id, stored.clone());
-    }
-    let mut texts = Vec::new();
-    let mut not_text = 0;
-    for cell in lifecycle {
-        match cell {
-            Cell::Text(body) => texts.push(body),
-            _ => not_text += 1,
-        }
-    }
-    let (events, unreadable) = crate::memory_lifecycle::decode_rows(&texts);
-    Ok(ReviewComponentData {
-        ledger,
-        events,
-        unreadable: unreadable + not_text,
-        entry_projects,
-    })
 }
 
 /// `read_with_lifecycle`'s answer, and what the read cost: the `project_memory` rows returned
@@ -1351,16 +1144,16 @@ pub struct SessionRecall {
     /// an SQL error or its bodies did not decode. Read-only like every other block here: it
     /// writes no use rows (shown is not use, 2c §2.2).
     pub globals: Option<SessionGlobals>,
-    /// What the quiet-expired exclusion hid from the project ledger (#52), for the usage row
-    /// alone; `None` when the exclusion was not computed (switch off, or a lifecycle or trail
-    /// read that did not answer).
-    pub quiet_expired: Option<QuietExpired>,
+    /// What leaving out `rare` entries hid from the project ledger (#52), for the usage row
+    /// alone; `None` when nothing was staged (switch off, or a lifecycle or trail read that did
+    /// not answer).
+    pub rare: Option<RareCounts>,
 }
 
-/// Counts only: entries the quiet-expired exclusion left out, and how many of those the
-/// session-start caps would have printed.
+/// Counts only: `rare` entries left out, and how many of those the session-start caps would
+/// have printed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QuietExpired {
+pub struct RareCounts {
     pub left_out: usize,
     pub would_show: usize,
 }
@@ -1382,7 +1175,7 @@ pub struct QuietExpired {
 /// trail rows and read an entry quieter than it is); the two globals statements and the
 /// global trail statement bind `GLOBAL_PROJECT` as a literal, alias-independent, so
 /// they are sent in every attempt including that retry. A dropped or undecodable trail read
-/// drops only its scope's long-quiet exclusion (fail-open to the undegraded shown set).
+/// leaves only its scope unstaged: everything is shown, as when the switch is off.
 /// No `CREATE` is ever sent: on a
 /// database without the table the read fails with an SQL error, the normal dropped path. An
 /// optional read is dropped at most once, and every retry is subject to the remaining-budget
@@ -1494,15 +1287,13 @@ pub fn session_recall_with(
             at
         });
         // Last, so every earlier step keeps its position (the lifecycle/globals precedent).
-        // The hit/use trails the visibility degrade reads to name its quiet-expired set:
+        // The hit/use trails the stages are read from:
         // scoped like the ledger they belong to. The project trail is not sent under
         // the unaliased scope (its answer would be ignored, like lifecycle's); the global
         // trail binds `GLOBAL_PROJECT` as a literal and is sent in every attempt. No
         // CREATE: a missing table fails this read alone, and the exclusion fails open.
-        // Validity-only reads: the day bound keeps rows that cannot change any quiet
-        // verdict out of the pipeline (`trail_bound_day`, cut at the 60d window — every
-        // row that could veto the 7d SessionStart window, #37, is younger still); scores
-        // never truncate, but SessionStart computes no scores from these rows.
+        // The day bound keeps rows that cannot change any stage out of the pipeline
+        // (`trail_bound_day`).
         let trail_bound = trail_bound_day(now_ns);
         let use_step = (with_use && !retried_alias).then(|| {
             let at = statements.len();
@@ -1708,57 +1499,55 @@ pub fn session_recall_with(
     // build cannot decode is counted by `lifecycle_rows`, never a reason to drop the read.
     let lifecycle = lifecycle_rows_read.map(|rows| {
         let read = lifecycle_rows(rows);
-        crate::memory_lifecycle::fold(&ledger, read.events, read.unreadable, now_ns, None)
+        crate::memory_lifecycle::fold(&ledger, read.events, read.unreadable)
     });
-    // The visibility degrade's trail reads (2026-12-16): each scope's rows decode to
-    // grouped trails, or `None` when the statement was dropped or a cell was not text --
-    // and `None` drops only that scope's exclusion (fail-open to today's shown set, never
-    // a failed recall). Day/kind decoding keeps `memory_strength`'s skip-the-unreadable
-    // discipline, the same one explicit recall's scores use.
-    let decode_trails = |step: Option<usize>| {
+    // The stages' trail reads: each scope's rows, or `None` when the statement was dropped
+    // or a cell was not text -- and `None`, like a row that does not decode, leaves only that
+    // scope unstaged (never "no use", never a failed recall).
+    let trail_rows = |step: Option<usize>| -> Option<TrailRows> {
         let rows = step
             .and_then(|at| results.get(at))
             .and_then(|result| result.as_ref().ok())
             .map(|stmt| &stmt.rows)?;
-        let raw: Option<Vec<(String, String, String)>> = rows
-            .iter()
+        rows.iter()
             .map(|row| match (row.first(), row.get(1), row.get(2)) {
                 (Some(Cell::Text(entry)), Some(Cell::Text(day)), Some(Cell::Text(kind))) => {
                     Some((entry.clone(), day.clone(), kind.clone()))
                 }
                 _ => None,
             })
-            .collect();
-        raw.map(|raw| trails_by_entry(&raw))
+            .collect()
     };
-    // #37 (2026-12-18): SessionStart excludes a short_term_expired entry whose last activity
-    // (recorded_at, promote/restore, hit/use trail) is 7 days old or more — usually the
-    // moment it expires — while wake and explicit recall keep the 60-day window below.
-    let stale_ids = decode_trails(use_step).and_then(|trails| {
-        lifecycle.as_ref().map(|view| {
-            long_quiet_expired_ids(
-                &ledger.entries,
-                view,
-                &trails,
-                now_ns,
-                crate::memory_tiers::SHORT_TERM_NS,
-            )
-        })
+    let staging = trail_rows(use_step).and_then(|rows| {
+        crate::memory_stage::staging(
+            &ledger.entries,
+            lifecycle.as_ref()?,
+            &rows,
+            &crate::memory_stage::links_of(&ledger),
+            now_ns,
+        )
     });
-    let global_trails = decode_trails(global_use_step);
+    let global_rows = trail_rows(global_use_step);
     let (recall, omitted) =
-        memory::recall_ledger_for_hook_stale(&top, &ledger, lifecycle.as_ref(), stale_ids.as_ref());
+        memory::recall_ledger_for_hook(&top, &ledger, lifecycle.as_ref(), staging.as_ref(), true);
     // #52: the same cut without the exclusion, from the rows already read, so the usage row
-    // can say what expiry hid. Nothing here reaches the printed text.
-    let measured = stale_ids
-        .as_ref()
-        .filter(|_| lifecycle.as_ref().is_some_and(|view| view.enabled))
-        .map(|ids| {
-            let unexcluded = (!ids.is_empty()).then(|| {
-                memory::recall_ledger_for_hook_stale(&top, &ledger, lifecycle.as_ref(), None)
+    // can say what `rare` left out. Nothing here reaches the printed text.
+    let measured = staging.as_ref().map(|staging| {
+        let unexcluded = staging
+            .stages
+            .values()
+            .any(|stage| *stage == Stage::Rare)
+            .then(|| {
+                memory::recall_ledger_for_hook(
+                    &top,
+                    &ledger,
+                    lifecycle.as_ref(),
+                    Some(staging),
+                    false,
+                )
             });
-            (ids, unexcluded)
-        });
+        (staging, unexcluded)
+    });
     let briefs = note_rows
         .iter()
         .map(|row| {
@@ -1839,30 +1628,23 @@ pub fn session_recall_with(
                 .and_then(|result| result.as_ref().ok())
                 .map(|stmt| {
                     let read = lifecycle_rows(stmt.rows.clone());
-                    crate::memory_lifecycle::fold(
-                        &ledger,
-                        read.events,
-                        read.unreadable,
-                        now_ns,
-                        None,
-                    )
+                    crate::memory_lifecycle::fold(&ledger, read.events, read.unreadable)
                 });
-            let global_stale = global_trails.as_ref().and_then(|trails| {
-                lifecycle.as_ref().map(|view| {
-                    long_quiet_expired_ids(
-                        &ledger.entries,
-                        view,
-                        trails,
-                        now_ns,
-                        crate::memory_tiers::SHORT_TERM_NS,
-                    )
-                })
+            let staging = global_rows.as_ref().and_then(|rows| {
+                crate::memory_stage::staging(
+                    &ledger.entries,
+                    lifecycle.as_ref()?,
+                    rows,
+                    &crate::memory_stage::links_of(&ledger),
+                    now_ns,
+                )
             });
-            let (recall, omitted) = memory::recall_ledger_for_hook_stale(
+            let (recall, omitted) = memory::recall_ledger_for_hook(
                 &top,
                 &ledger,
                 lifecycle.as_ref(),
-                global_stale.as_ref(),
+                staging.as_ref(),
+                true,
             );
             Some(SessionGlobals {
                 recall,
@@ -1885,10 +1667,10 @@ pub fn session_recall_with(
         lifecycle,
         lifecycle_full_scope: !retried_alias,
         globals,
-        quiet_expired: None,
+        rare: None,
     };
-    session.quiet_expired = measured.map(|(ids, unexcluded)| {
-        crate::hook_recall::quiet_expired(&session, ids, unexcluded, now_ns)
+    session.rare = measured.map(|(staging, unexcluded)| {
+        crate::hook_recall::rare_counts(&session, staging, unexcluded, now_ns)
     });
     Ok(session)
 }
@@ -2810,221 +2592,60 @@ pub fn recall_with(root: &Path, query: &str, ledger: &Ledger) -> Result<MemoryRe
     recall_all_with(root, query, ledger, false)
 }
 
-/// Strength scores for explicit-recall ordering (2c §4.2 as amended 2026-12-15, owner
-/// reversal of D4): scores over `ids`' use rows, read bounded exactly as `list` reads them
-/// (`Ledger::read_use_rows`, entry-IN chunks over the candidate ids only — never a use-table
-/// scan) and computed by the one pure owner, `memory_strength`. A failed read degrades to an
-/// empty map — every candidate scores 0 and the ordering is today's, byte for byte — because
-/// recall must never fail on its score read (the §3 posture in its ordering form). An entry
-/// with no use rows is simply absent and reads as 0 at the sort site.
-fn strength_scores(ledger: &Ledger, ids: &[String], now_ns: i128) -> HashMap<String, f64> {
-    let Ok(raw) = ledger.read_use_rows(ids) else {
-        return HashMap::new();
-    };
-    let refs: Vec<crate::memory_strength::UseRow<'_>> = raw
-        .iter()
-        .map(|(entry, day, kind)| crate::memory_strength::UseRow { entry, day, kind })
-        .collect();
-    crate::memory_strength::score_entries(&refs, now_ns)
-        .by_entry
-        .into_iter()
-        .map(|(entry, scored)| (entry, scored.score))
-        .collect()
-}
-
-/// Group decoded trails by entry from raw `(entry, day, kind)` text triples: the one
-/// decoding every trail consumer here shares (`memory_strength` owns the arithmetic).
-fn trails_by_entry(
-    raw: &[(String, String, String)],
-) -> HashMap<String, Vec<crate::memory_strength::DecodedUse>> {
-    let refs: Vec<crate::memory_strength::UseRow<'_>> = raw
-        .iter()
-        .map(|(entry, day, kind)| crate::memory_strength::UseRow { entry, day, kind })
-        .collect();
-    let (decoded, _) = crate::memory_strength::decode_use_rows(&refs);
-    let mut trails: HashMap<String, Vec<crate::memory_strength::DecodedUse>> = HashMap::new();
-    for row in decoded {
-        trails.entry(row.entry.clone()).or_default().push(row);
-    }
-    trails
-}
-
-/// The quiet-expired ids among `entries` (visibility degrade, 2026-12-16; window a
-/// parameter since #37, 2026-12-18): entries whose fold state is `short_term_expired` and
-/// whose `last_activity` — recorded_at, promote/restore fold activity and the hit/use
-/// trail, the one `memory_strength` definition — is `window_ns` old. SessionStart passes
-/// `SHORT_TERM_NS` (7 days, #37); wake, explicit recall and the evals replay keep
-/// `FORGETTING_NS` (60 days, the long-quiet behaviour unchanged). A disabled view carries
-/// no states, hence no ids. Pure over its inputs; the trail read's failure posture is the
-/// caller's.
-fn long_quiet_expired_ids(
-    entries: &[memory::MemoryEntry],
+/// The stages of `entries`' active rows (#52) from one trail read over their ids, plus the
+/// supersession links when the caller does not hold the whole ledger. Nothing is read with the
+/// lifecycle off. A read or decode that fails leaves everything unstaged (`Failed`), never "no
+/// use".
+fn read_staging(
+    ledger: &Ledger,
+    project: &str,
+    entries: &MemoryLedger,
     view: &crate::memory_lifecycle::LifecycleView,
-    trails: &HashMap<String, Vec<crate::memory_strength::DecodedUse>>,
     now_ns: i128,
-    window_ns: i128,
-) -> std::collections::HashSet<String> {
-    let empty: &[crate::memory_strength::DecodedUse] = &[];
-    entries
-        .iter()
-        .filter(|entry| {
-            view.entries.get(&entry.id).is_some_and(|state| {
-                crate::memory_strength::is_quiet_expired_entry(
-                    entry,
-                    state,
-                    trails.get(&entry.id).map_or(empty, Vec::as_slice),
-                    now_ns,
-                    window_ns,
-                )
-            })
-        })
-        .map(|entry| entry.id.clone())
-        .collect()
+    links: Option<Links>,
+) -> (Option<Staging>, StagingRead) {
+    if !view.enabled {
+        return (None, StagingRead::Off);
+    }
+    let ids: Vec<String> = entries.entries.iter().map(|e| e.id.clone()).collect();
+    let staging = ledger
+        .read_trails(&ids, links.is_none().then_some(project))
+        .ok()
+        .and_then(|(rows, read)| {
+            crate::memory_stage::staging(
+                &entries.entries,
+                view,
+                &rows,
+                &links.unwrap_or(read),
+                now_ns,
+            )
+        });
+    let read = if staging.is_some() {
+        StagingRead::Done
+    } else {
+        StagingRead::Failed
+    };
+    (staging, read)
 }
 
-/// The day bound every *validity-only* trail read carries (visibility degrade review,
-/// 2026-12-16): rows on or after `utc_date(now - W - 1d)`. A row older than the bound
-/// pins to a midnight at least a day before `now - W`, so it can never raise a
-/// `last_activity` inside the window — it cannot change any ≥W-quiet verdict — while the
-/// 1-day cushion keeps every row that could veto (day within the last `W`) included.
-/// Score reads never use it: scores sum decayed rows, so they keep the full history.
+/// Raw `(entry, day, kind)` text triples of the use table.
+type TrailRows = Vec<(String, String, String)>;
+
+/// The day bound of the session-start trail read: rows on or after `utc_date(now - 61d)`. An
+/// older row can change no stage — every rule looks back 60 days at most, and an entry whose
+/// clock is older than that is `rare` with or without it.
 fn trail_bound_day(now_ns: i128) -> String {
-    memory::utc_date(
-        now_ns.saturating_sub(crate::memory_tiers::FORGETTING_NS + crate::memory_tiers::DAY_NS),
-    )
+    let days = crate::memory_stage::USE_WINDOW_DAYS + 1;
+    memory::utc_date(now_ns.saturating_sub(days as i128 * crate::memory_tiers::DAY_NS))
 }
 
-/// Wake's mark-only stale set (visibility degrade review, 2026-12-16): computed without
-/// provisioning and, in the common case, without any trail read at all. First the
-/// fold-only screen — `last_activity` with an empty trail can only move *later* once
-/// trail rows join, so fold-last inside `W` already proves the entry cannot be
-/// long-quiet, and no candidate at all means no read. Only screened ids are then read
-/// for, through the non-provisioning recent-trail read (`read_recent_use_rows`); a
-/// failed read degrades to unmarked — the SessionStart fail-open posture — rather than
-/// marking on fold activity alone.
-fn wake_stale_ids(
-    ledger: &Ledger,
-    entries: &[memory::MemoryEntry],
-    view: &crate::memory_lifecycle::LifecycleView,
-    now_ns: i128,
-) -> std::collections::HashSet<String> {
-    let screened = long_quiet_expired_ids(
-        entries,
-        view,
-        &HashMap::new(),
-        now_ns,
-        crate::memory_tiers::FORGETTING_NS,
-    );
-    if screened.is_empty() {
-        return screened;
-    }
-    let ids: Vec<String> = screened.iter().cloned().collect();
-    let Ok(raw) = ledger.read_recent_use_rows(&ids, &trail_bound_day(now_ns)) else {
-        return std::collections::HashSet::new();
-    };
-    let trails = trails_by_entry(&raw);
-    long_quiet_expired_ids(
-        entries,
-        view,
-        &trails,
-        now_ns,
-        crate::memory_tiers::FORGETTING_NS,
-    )
-}
-
-/// Scores and the long-quiet-expired id set over `entries` from ONE bounded trail read
-/// (`read_use_rows` over the candidate ids, as `strength_scores`): explicit recall's two
-/// orderings (score desc, then stale demotion above it) must be computed from the same
-/// decoded trail. A failed read degrades to today's order exactly as `strength_scores`
-/// does — no scores, no stale ids, no demotion or marking.
-fn strength_and_stale(
-    ledger: &Ledger,
-    entries: &[memory::MemoryEntry],
-    view: &crate::memory_lifecycle::LifecycleView,
-    now_ns: i128,
-) -> (HashMap<String, f64>, std::collections::HashSet<String>) {
-    let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
-    let Ok(raw) = ledger.read_use_rows(&ids) else {
-        return (HashMap::new(), std::collections::HashSet::new());
-    };
-    let trails = trails_by_entry(&raw);
-    let scores = trails
-        .iter()
-        .map(|(entry, trail)| {
-            (
-                entry.clone(),
-                crate::memory_strength::strength(trail, now_ns).score,
-            )
-        })
-        .collect();
-    let stale = long_quiet_expired_ids(
-        entries,
-        view,
-        &trails,
-        now_ns,
-        crate::memory_tiers::FORGETTING_NS,
-    );
-    (scores, stale)
-}
-
-/// `project_strength_scores` and the component's long-quiet-expired ids (visibility
-/// degrade, 2026-12-16) from ONE component read and ONE trail read — the pair the evals
-/// replay threads into both selectors, so the replay grades the shipped ordering
-/// (score, then stale demotion) with no extra reads to account for. A failed component
-/// or trail read degrades to empty scores and an empty stale set — today's order —
-/// exactly as a failed score read does in shipped recall.
-pub fn project_strength_and_stale(
-    ledger: &Ledger,
-    project: &str,
-    now_ns: i128,
-) -> (HashMap<String, f64>, std::collections::HashSet<String>) {
-    let Ok((entries, rows)) = ledger.read_with_lifecycle(project) else {
-        return (HashMap::new(), std::collections::HashSet::new());
-    };
-    let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
-    let ids: Vec<String> = entries
-        .entries
-        .iter()
-        .map(|entry| entry.id.clone())
-        .collect();
-    let Ok(raw) = ledger.read_use_rows(&ids) else {
-        return (HashMap::new(), std::collections::HashSet::new());
-    };
-    let trails = trails_by_entry(&raw);
-    let scores = trails
-        .iter()
-        .map(|(entry, trail)| {
-            (
-                entry.clone(),
-                crate::memory_strength::strength(trail, now_ns).score,
-            )
-        })
-        .collect();
-    let stale = long_quiet_expired_ids(
-        &entries.entries,
-        &view,
-        &trails,
-        now_ns,
-        crate::memory_tiers::FORGETTING_NS,
-    );
-    (scores, stale)
-}
-
-/// `strength_scores` over a whole project component's entries: the map the evals replay
-/// threads into both selectors (`select_whole_scored_with` / `select_search_scored_with`) so a
-/// replay grades the shipped ordering — the selector does no reading of its own, so its
-/// trips/rows account stays the search's. A failed component read degrades to an empty map,
-/// exactly as a failed score read does in shipped recall.
-pub fn project_strength_scores(
-    ledger: &Ledger,
-    project: &str,
-    now_ns: i128,
-) -> HashMap<String, f64> {
-    let Ok((data, _)) = ledger.read_with_lifecycle(project) else {
-        return HashMap::new();
-    };
-    let ids: Vec<String> = data.entries.iter().map(|entry| entry.id.clone()).collect();
-    strength_scores(ledger, &ids, now_ns)
+/// A whole component's stages, as explicit recall sees them: the evals replay threads them into
+/// both selectors. `None` with the lifecycle off or a failed read, the unstaged order.
+pub fn project_staging(ledger: &Ledger, project: &str, now_ns: i128) -> Option<Staging> {
+    let (entries, rows) = ledger.read_with_lifecycle(project).ok()?;
+    let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable);
+    let links = crate::memory_stage::links_of(&entries);
+    read_staging(ledger, project, &entries, &view, now_ns, Some(links)).0
 }
 
 /// The whole-ledger recall over the caller's project, with each hit's stored project beside
@@ -3041,13 +2662,11 @@ fn recall_whole_counted(
     let present = !entries.entries.is_empty();
     let unreadable = read.rows.unreadable;
     let now_ns = crate::remind_store::now_ns()?;
-    let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
-    // §4.2 as amended 2026-12-15: explicit recall ranks by strength below the term-match keys;
-    // candidates are this pool's entries (the whole read already holds them all).
-    // Visibility degrade (2026-12-16): the same one trail read also names the
-    // long-quiet-expired ids demoted within their tier below.
-    let (scores, stale_ids) = strength_and_stale(ledger, &entries.entries, &view, now_ns);
-    let mut recall = memory::recall_ledger_view_in_scored(
+    let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable);
+    let links = crate::memory_stage::links_of(&entries);
+    let (staging, staging_read) =
+        read_staging(ledger, &caller, &entries, &view, now_ns, Some(links));
+    let mut recall = memory::recall_ledger_view_staged(
         root,
         query,
         &entries,
@@ -3057,10 +2676,10 @@ fn recall_whole_counted(
         include_hidden,
         None,
         memory::Haystack::KeyClaim,
-        Some(&scores),
-        Some(&memory::StaleContext::demote(&stale_ids)),
+        staging.as_ref(),
         now_ns,
     );
+    recall.staging_read = staging_read;
     if unreadable > 0 {
         recall.lifecycle_unreadable = Some(unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -3109,7 +2728,8 @@ fn recall_all_internal(
     ) {
         let omitted = global.omitted.first().copied().unwrap_or(0);
         if let Some(grec) = global.recalls.into_iter().next() {
-            selections.push(global_selection(&grec));
+            let rare = global.rare.into_iter().next().unwrap_or_default();
+            selections.push(global_selection(&grec, omitted, rare));
             merge_global_into(&mut recall, grec, omitted);
         }
     }
@@ -3145,14 +2765,17 @@ fn recall_project_single(
             return recall_whole_counted(root, query, ledger, include_hidden)
         }
     };
-    // §4.2 as amended 2026-12-15: candidates are the searched pool's entries — only rows the
-    // search already returned are read for, and scores are taken before selection so the
-    // partial 5-cap is score-aware too.
-    // Visibility degrade (2026-12-16): the same one trail read names the
-    // long-quiet-expired ids demoted above score within their tier.
-    let (scores, stale_ids) =
-        strength_and_stale(ledger, &searched.ledger.entries, &searched.view, now_ns);
-    let mut recall = memory::recall_ledger_view_in_scored(
+    // Stages are read for the entries the search returned, and taken before selection so the
+    // partial 5-cap sees them too.
+    let (staging, staging_read) = read_staging(
+        ledger,
+        &caller,
+        &searched.ledger,
+        &searched.view,
+        now_ns,
+        None,
+    );
+    let mut recall = memory::recall_ledger_view_staged(
         root,
         query,
         &searched.ledger,
@@ -3162,10 +2785,10 @@ fn recall_project_single(
         include_hidden,
         Some(&searched.conflicts),
         Haystack::KeyClaim,
-        Some(&scores),
-        Some(&memory::StaleContext::demote(&stale_ids)),
+        staging.as_ref(),
         now_ns,
     );
+    recall.staging_read = staging_read;
     if searched.unreadable > 0 {
         recall.lifecycle_unreadable = Some(searched.unreadable);
         recall.lifecycle_hint = Some(memory::LIFECYCLE_UNREADABLE_HINT.to_string());
@@ -3191,6 +2814,7 @@ pub fn recall_whole_with(
 struct GlobalMany {
     recalls: Vec<MemoryRecall>,
     omitted: Vec<usize>,
+    rare: Vec<Vec<(String, bool)>>,
     view: crate::memory_lifecycle::LifecycleView,
 }
 
@@ -3198,58 +2822,24 @@ struct GlobalMany {
 /// second `search_with` trip bound to `GLOBAL_PROJECT` (its component is itself alone), the
 /// whole-ledger read past the term cap or after a suspect screen. Any failure — SQL error,
 /// undecodable global row — is `None`, never an error: globals are an optional read here.
-/// `score_ordering` is the layer-2 content recall's (§4.2 as amended 2026-12-15): layer 1
-/// (`--keys`) passes false and its global group keeps today's order and cap.
+/// `staged` is the layer-2 content recall's: layer 1 (`--keys`) passes false and reads no trail.
 fn global_many(
     root: &Path,
     queries: &[String],
     ledger: &Ledger,
     include_hidden: bool,
     haystack: Haystack,
-    score_ordering: bool,
+    staged: bool,
 ) -> Option<GlobalMany> {
     let global = global_project();
     let over_cap = queries
         .iter()
         .any(|q| q.split_whitespace().count() > memory_search::MAX_QUERY_TERMS);
-    let (raw, view, scores) = if over_cap {
-        let read = ledger.read_with_lifecycle_counted(global).ok()?;
-        let entries = read.ledger;
-        let present = !entries.entries.is_empty();
-        let unreadable = read.rows.unreadable;
-        let now_ns = crate::remind_store::now_ns().ok()?;
-        let view =
-            crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
-        let (scores, stale_ids) = if score_ordering {
-            let (scores, stale) = strength_and_stale(ledger, &entries.entries, &view, now_ns);
-            (Some(scores), Some(stale))
-        } else {
-            (None, None)
-        };
-        let stale_ctx = stale_ids.as_ref().map(memory::StaleContext::demote);
-        let recalls = queries
-            .iter()
-            .map(|q| {
-                memory::recall_ledger_view_in_scored(
-                    root,
-                    q,
-                    &entries,
-                    present,
-                    None,
-                    Some(&view),
-                    include_hidden,
-                    None,
-                    haystack,
-                    scores.as_ref(),
-                    stale_ctx.as_ref(),
-                    now_ns,
-                )
-            })
-            .collect::<Vec<_>>();
-        (recalls, view, scores)
+    let now_ns = crate::remind_store::now_ns().ok()?;
+    let searched = if over_cap {
+        whole_searched(ledger, global, 0, Some(0)).ok()?
     } else {
-        let now_ns = crate::remind_store::now_ns().ok()?;
-        let searched = match search_with(
+        match search_with(
             ledger,
             global,
             &SearchRequest {
@@ -3265,78 +2855,59 @@ fn global_many(
             SearchOutcome::Suspect {
                 trips,
                 server_rows_read,
-            } => whole_searched(ledger, global, now_ns, trips, server_rows_read).ok()?,
-        };
-        let (scores, stale_ids) = if score_ordering {
-            let (scores, stale) =
-                strength_and_stale(ledger, &searched.ledger.entries, &searched.view, now_ns);
-            (Some(scores), Some(stale))
-        } else {
-            (None, None)
-        };
-        let stale_ctx = stale_ids.as_ref().map(memory::StaleContext::demote);
-        let recalls = queries
-            .iter()
-            .map(|q| {
-                memory::recall_ledger_view_in_scored(
-                    root,
-                    q,
-                    &searched.ledger,
-                    searched.present,
-                    None,
-                    Some(&searched.view),
-                    include_hidden,
-                    Some(&searched.conflicts),
-                    haystack,
-                    scores.as_ref(),
-                    stale_ctx.as_ref(),
-                    now_ns,
-                )
-            })
-            .collect::<Vec<_>>();
-        let view = searched.view.clone();
-        (recalls, view, scores)
+            } => whole_searched(ledger, global, trips, server_rows_read).ok()?,
+        }
     };
-    let mut omitted = Vec::with_capacity(raw.len());
-    let mut recalls = Vec::with_capacity(raw.len());
-    for mut recall in raw {
-        omitted.push(cap_global_hits(&mut recall, scores.as_ref()));
+    let (staging, read) = if staged {
+        read_staging(
+            ledger,
+            global,
+            &searched.ledger,
+            &searched.view,
+            now_ns,
+            None,
+        )
+    } else {
+        (None, StagingRead::Off)
+    };
+    let mut omitted = Vec::with_capacity(queries.len());
+    let mut rare = Vec::with_capacity(queries.len());
+    let mut recalls = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut recall = memory::recall_ledger_view_staged(
+            root,
+            q,
+            &searched.ledger,
+            searched.present,
+            None,
+            Some(&searched.view),
+            include_hidden,
+            Some(&searched.conflicts),
+            haystack,
+            staging.as_ref(),
+            now_ns,
+        );
+        recall.staging_read = read;
+        rare.push(rare_matches(&recall));
+        omitted.push(cap_global_hits(&mut recall));
         recalls.push(recall);
     }
     Some(GlobalMany {
         recalls,
         omitted,
-        view,
+        rare,
+        view: searched.view,
     })
 }
 
-/// The 5-per-query global cap (#20 §4.1/D2): a full-term selection is chosen by recorded_at
-/// desc then id desc (SessionStart's order) and then displayed in key/id order; a partial
-/// selection keeps the partial ranking `select_terms` already capped it in. Every kept hit is
-/// labelled `scope: "global"` with its `origin_project`. Returns the omitted count.
-///
-/// Under explicit-recall score ordering (2c §4.2 as amended 2026-12-15) score desc sits above
-/// both tiebreak chains — the cap picks the top 5 by (score, recorded_at, id) and displays them
-/// by (score, key, id) — and with `scores` None or all-zero both chains are today's, so the
-/// kept set and their order are byte-identical to the pre-amendment cap. Visibility degrade
-/// (2026-12-16) sits above score in both chains, keyed on the hits' own `stale` mark (only
-/// layer-2 hits carry it): fresh globals fill the cap before long-quiet-expired ones, which
-/// are still returned when room remains. Partials keep `select_terms`' order (already
-/// stale-aware) and are simply truncated, as before.
-fn cap_global_hits(recall: &mut MemoryRecall, scores: Option<&HashMap<String, f64>>) -> usize {
-    let by_stale = |a: &memory::MemoryHit, b: &memory::MemoryHit| a.stale.cmp(&b.stale);
-    let by_score = |a: &memory::MemoryHit, b: &memory::MemoryHit| {
-        scores
-            .and_then(|scores| scores.get(b.entry.id.as_str()))
-            .copied()
-            .unwrap_or(0.0)
-            .partial_cmp(
-                &scores
-                    .and_then(|scores| scores.get(a.entry.id.as_str()))
-                    .copied()
-                    .unwrap_or(0.0),
-            )
-            .unwrap_or(std::cmp::Ordering::Equal)
+/// The 5-per-query global cap (#20 §4.1/D2): a full-term selection is chosen by stage
+/// (`long_term` first, `rare` last), then recorded_at desc and id desc, and then displayed by
+/// stage, key and id; a partial selection keeps the partial ranking `select_terms` already capped
+/// it in. Every kept hit is labelled `scope: "global"` with its `origin_project`. Returns the
+/// omitted count.
+fn cap_global_hits(recall: &mut MemoryRecall) -> usize {
+    let by_stage = |a: &memory::MemoryHit, b: &memory::MemoryHit| {
+        crate::memory_stage::rank(a.stage).cmp(&crate::memory_stage::rank(b.stage))
     };
     for hit in &mut recall.hits {
         hit.scope = Some("global".into());
@@ -3358,15 +2929,13 @@ fn cap_global_hits(recall: &mut MemoryRecall, scores: Option<&HashMap<String, f6
     }
     let mut hits = std::mem::take(&mut recall.hits);
     hits.sort_by(|a, b| {
-        by_stale(a, b)
-            .then_with(|| by_score(a, b))
+        by_stage(a, b)
             .then(b.entry.recorded_at.cmp(&a.entry.recorded_at))
             .then(b.entry.id.cmp(&a.entry.id))
     });
     hits.truncate(CAP);
     hits.sort_by(|a, b| {
-        by_stale(a, b)
-            .then_with(|| by_score(a, b))
+        by_stage(a, b)
             .then(a.entry.key.cmp(&b.entry.key))
             .then(a.entry.id.cmp(&b.entry.id))
     });
@@ -3388,18 +2957,35 @@ fn merge_global_into(project: &mut MemoryRecall, global: MemoryRecall, omitted: 
 }
 
 /// One scope selection for one query, as `write_hit_rows` consumes it: the scope's own
-/// full/partial status computed inside that selection, and each hit's entry-own stored
-/// project with whether the lifecycle fold hides it.
+/// full/partial status computed inside that selection, how many entries matched before any cap,
+/// and each hit's entry-own stored project with whether the lifecycle fold hides it.
 struct ScopeSelection {
     full_term: bool,
+    full_matches: usize,
     hits: Vec<(String, String, bool)>,
+    staging_read: StagingRead,
+    /// Full-term matches that are `rare` (id, rare long enough to have been archived).
+    rare: Vec<(String, bool)>,
 }
 
 fn hit_hidden(hit: &memory::MemoryHit) -> bool {
     hit.lifecycle
         .as_deref()
-        .and_then(crate::memory_lifecycle::State::parse)
-        .is_some_and(|state| state.is_hidden())
+        .and_then(crate::memory_lifecycle::State::parse_hidden)
+        .is_some()
+}
+
+/// The `rare` matches of a full-term recall, before any cap.
+fn rare_matches(recall: &MemoryRecall) -> Vec<(String, bool)> {
+    if recall.match_kind.is_some() {
+        return Vec::new();
+    }
+    recall
+        .hits
+        .iter()
+        .filter(|hit| hit.stage == Some(Stage::Rare))
+        .map(|hit| (hit.entry.id.clone(), hit.long_rare))
+        .collect()
 }
 
 fn project_selection(
@@ -3409,6 +2995,7 @@ fn project_selection(
 ) -> ScopeSelection {
     ScopeSelection {
         full_term: recall.match_kind.is_none(),
+        full_matches: recall.hits.len(),
         hits: recall
             .hits
             .iter()
@@ -3423,14 +3010,22 @@ fn project_selection(
                 )
             })
             .collect(),
+        staging_read: recall.staging_read,
+        rare: rare_matches(recall),
     }
 }
 
-fn global_selection(recall: &MemoryRecall) -> ScopeSelection {
+/// `recall` is the capped global selection; `omitted` and `rare` were taken before the cap.
+fn global_selection(
+    recall: &MemoryRecall,
+    omitted: usize,
+    rare: Vec<(String, bool)>,
+) -> ScopeSelection {
     ScopeSelection {
         // The global selection's own status, never the project `match` field (#20 §6.5).
         full_term: recall.global_match_kind.as_deref() != Some("partial")
             && recall.match_kind.is_none(),
+        full_matches: recall.hits.len() + omitted,
         hits: recall
             .hits
             .iter()
@@ -3442,6 +3037,8 @@ fn global_selection(recall: &MemoryRecall) -> ScopeSelection {
                 )
             })
             .collect(),
+        staging_read: recall.staging_read,
+        rare,
     }
 }
 
@@ -3512,8 +3109,8 @@ pub(crate) fn write_use_row(
 }
 
 /// The one hit writer (2c §2.3, adopted by #20 §6.5): the only code that writes `hit` use
-/// rows. One selection per query per scope; full-term selections of 1–5 hits write, hidden
-/// hits never do, duplicate `(project, entry)` pairs across queries write once, in one
+/// rows. One selection per query per scope; a full-term selection writes when it matched 1–5 entries (counted before the global cap of
+/// 5), hidden hits never do, duplicate `(project, entry)` pairs across queries write once, in one
 /// best-effort pipeline of `INSERT OR IGNORE` keyed by each entry's own stored project
 /// (`GLOBAL_PROJECT` for globals). Every failure is swallowed into the counts. Storage lands
 /// here with #20 t3 because 2c t2 has not shipped yet — when it does, it adopts this table
@@ -3521,7 +3118,7 @@ pub(crate) fn write_use_row(
 fn write_hit_rows(ledger: &Ledger, selections: &[ScopeSelection]) -> HitCounts {
     let mut rows: Vec<(String, String)> = Vec::new();
     for selection in selections {
-        if !selection.full_term || selection.hits.is_empty() || selection.hits.len() > 5 {
+        if !selection.full_term || !(1..=5).contains(&selection.full_matches) {
             continue;
         }
         for (stored, entry, hidden) in &selection.hits {
@@ -3581,6 +3178,35 @@ pub struct RecallRequest<'a> {
     pub include_hidden: bool,
 }
 
+/// Full-term matches that were `rare`, and of those how many had been rare for
+/// [`crate::memory_stage::ARCHIVE_TRIAL_DAYS`] (#52): what automatic archiving would have hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RareHits {
+    pub rare: usize,
+    pub archive60: usize,
+}
+
+/// `None` unless some scope was staged and none that should have been failed to be.
+fn rare_hits(selections: &[ScopeSelection]) -> Option<RareHits> {
+    if selections
+        .iter()
+        .any(|s| s.staging_read == StagingRead::Failed)
+        || !selections
+            .iter()
+            .any(|s| s.staging_read == StagingRead::Done)
+    {
+        return None;
+    }
+    let found: std::collections::BTreeMap<&str, bool> = selections
+        .iter()
+        .flat_map(|s| s.rare.iter().map(|(id, long)| (id.as_str(), *long)))
+        .collect();
+    Some(RareHits {
+        rare: found.len(),
+        archive60: found.values().filter(|long| **long).count(),
+    })
+}
+
 /// What `cort memory recall` answers, with the counts its usage row carries (#20 §11,
 /// 2c §2.3): the report value, the hit writer's counts, and how many global hits the merge
 /// showed and omitted. `main.rs` copies the counts into the usage row and changes nothing
@@ -3590,6 +3216,7 @@ pub struct RecallReport {
     pub hits_written: HitCounts,
     pub global_hits: usize,
     pub global_omitted: usize,
+    pub rare: Option<RareHits>,
 }
 
 /// What `cort memory recall` answers. One query without `--also` or `--keys` is
@@ -3633,6 +3260,7 @@ pub fn recall_report_counted_with(
             hits_written,
             global_hits,
             global_omitted,
+            rare: rare_hits(&selections),
         });
     }
     let queries: Vec<String> = std::iter::once(req.query.to_string())
@@ -3646,6 +3274,7 @@ pub fn recall_report_counted_with(
             hits_written: HitCounts::default(),
             global_hits,
             global_omitted,
+            rare: None,
         })
     } else {
         let (mut value, selections, global_hits, global_omitted) =
@@ -3658,6 +3287,7 @@ pub fn recall_report_counted_with(
             hits_written,
             global_hits,
             global_omitted,
+            rare: rare_hits(&selections),
         })
     }
 }
@@ -3679,14 +3309,8 @@ fn add_miss(
     }
     let miss = || -> Result<memory::RecallMiss, LedgerError> {
         let read = ledger.read_with_lifecycle_counted(&project(root)?)?;
-        let now_ns = crate::remind_store::now_ns()?;
-        let view = crate::memory_lifecycle::fold(
-            &read.ledger,
-            read.rows.events,
-            read.rows.unreadable,
-            now_ns,
-            None,
-        );
+        let view =
+            crate::memory_lifecycle::fold(&read.ledger, read.rows.events, read.rows.unreadable);
         Ok(memory::recall_miss(
             queries,
             &read.ledger,
@@ -3855,8 +3479,8 @@ pub fn recalled_with(
     )
 }
 
-/// The body of `recalled_with`; `score_ordering` (2c §4.2 as amended 2026-12-15) is explicit
-/// layer-2 recall only — `recalled_with`'s wake callers pass false and keep their order.
+/// The body of `recalled_with`; `staged` is explicit layer-2 recall only (#52) — wake and layer 1
+/// pass false, keep their order and read no trail.
 #[allow(clippy::too_many_arguments)]
 fn recalled_ordered(
     root: &Path,
@@ -3865,7 +3489,7 @@ fn recalled_ordered(
     include_hidden: bool,
     haystack: Haystack,
     escalate_suspect: bool,
-    score_ordering: bool,
+    staged: bool,
 ) -> Result<(Recalled, Option<Searched>), LedgerError> {
     let project = project(root)?;
     let now_ns = crate::remind_store::now_ns()?;
@@ -3893,47 +3517,26 @@ fn recalled_ordered(
                     None,
                 ));
             }
-            whole_searched(ledger, &project, now_ns, trips, server_rows_read)?
+            whole_searched(ledger, &project, trips, server_rows_read)?
         }
     };
-    // §4.2 as amended 2026-12-15: one bounded score read over the searched pool serves every
-    // query in the batch; a failed read degrades to all-zero scores inside `strength_scores`.
-    // Visibility degrade (2026-12-16): the same trail read also names the
-    // long-quiet-expired ids. Explicit recall (score ordering) demotes them within their
-    // tier — its provisioning score read is unchanged. Wake's related-memory (no score
-    // ordering) only marks them, for its `[stale]` suffix, and must not pay a provisioning
-    // read inside the read-only hook: `wake_stale_ids` screens fold-only first (usually
-    // no read at all) and otherwise reads recent rows without creating anything. Layer 1
-    // keeps no stale context at all — its rows are unmarked and unordered by degrade.
-    let content = matches!(haystack, Haystack::KeyClaim);
-    let (scores, stale_ids) = if score_ordering && content {
-        let (scores, stale) =
-            strength_and_stale(ledger, &searched.ledger.entries, &searched.view, now_ns);
-        (Some(scores), Some(stale))
-    } else if content {
-        (
+    // One trail read over the searched pool serves every query in the batch.
+    let (staging, read) = if staged {
+        read_staging(
+            ledger,
+            &project,
+            &searched.ledger,
+            &searched.view,
+            now_ns,
             None,
-            Some(wake_stale_ids(
-                ledger,
-                &searched.ledger.entries,
-                &searched.view,
-                now_ns,
-            )),
         )
     } else {
-        (None, None)
+        (None, StagingRead::Off)
     };
-    let stale_ctx = stale_ids.as_ref().map(|ids| {
-        if score_ordering {
-            memory::StaleContext::demote(ids)
-        } else {
-            memory::StaleContext::mark_only(ids)
-        }
-    });
     let recalls = queries
         .iter()
         .map(|query| {
-            memory::recall_ledger_view_in_scored(
+            let mut recall = memory::recall_ledger_view_staged(
                 root,
                 query,
                 &searched.ledger,
@@ -3943,10 +3546,11 @@ fn recalled_ordered(
                 include_hidden,
                 Some(&searched.conflicts),
                 haystack,
-                scores.as_ref(),
-                stale_ctx.as_ref(),
+                staging.as_ref(),
                 now_ns,
-            )
+            );
+            recall.staging_read = read;
+            recall
         })
         .collect();
     Ok((Recalled::Hits(recalls), Some(searched)))
@@ -3976,8 +3580,8 @@ fn recall_each(
         }
     }
     // Escalating, as recall always has: a suspect screen answers through the whole read.
-    // Score ordering rides the content haystack only (2c §4.2 as amended 2026-12-15): layer 1
-    // (`--keys`, `Haystack::Key`) keeps today's order.
+    // Stage ordering rides the content haystack only: layer 1
+    // (`--keys`, `Haystack::Key`) keeps its order.
     let (recalled, searched) = recalled_ordered(
         root,
         queries,
@@ -4113,14 +3717,18 @@ fn recall_many_internal(
         Haystack::KeyClaim,
         true,
     ) {
-        for (recall, (grec, omitted)) in recalls.iter_mut().zip(
-            global
-                .recalls
-                .into_iter()
-                .zip(global.omitted.iter().copied()),
-        ) {
+        for ((recall, (grec, omitted)), rare) in recalls
+            .iter_mut()
+            .zip(
+                global
+                    .recalls
+                    .into_iter()
+                    .zip(global.omitted.iter().copied()),
+            )
+            .zip(global.rare)
+        {
             global_omitted += omitted;
-            selections.push(global_selection(&grec));
+            selections.push(global_selection(&grec, omitted, rare));
             merge_global_into(recall, grec, omitted);
         }
     }
@@ -4199,7 +3807,10 @@ fn recall_keys_internal(
             } else {
                 Some(&searched.view)
             };
-            if let Some(state) = view.and_then(|v| v.state_of(&hit.entry.id)) {
+            if let Some(state) = view
+                .and_then(|v| v.state_of(&hit.entry.id))
+                .filter(|s| s.is_hidden())
+            {
                 row.insert("state".into(), json!(state.as_str()));
             }
             if hit.evidence_status == "conflict" {
@@ -4235,10 +3846,7 @@ fn recall_keys_internal(
 /// `--keys --lean`: one line per hit, `key id recorded_at_utc state conflict`, five
 /// TAB-separated fields always and none empty (`-` for no state, `-` or `conflict` last). Then
 /// status lines, which hold no TAB: `ledger absent`, or `no hits`, or one line per partial query
-/// that has rows. The `next` line is last. Layer-1 rows never carry the layer-2
-/// `stale: true` mark (visibility degrade, 2026-12-16), and `--lean` exists only with
-/// `--keys`, so this renderer prints no stale suffix — the mark is JSON-only on layer-2
-/// hits (wake lines carry their own ` [stale]`).
+/// that has rows. The `next` line is last.
 pub fn render_keys_lean(report: &Value) -> String {
     use crate::memory_tiers::lean_field;
     let mut out = String::new();
@@ -4382,8 +3990,13 @@ fn recall_lean_status(hit: &Value) -> String {
         marks.push("file_changed".into());
     }
     marks.extend(text("lifecycle").map(str::to_string));
-    if hit["stale"] == true {
-        marks.push("stale".into());
+    // Only a hidden hit carries one: why it was hidden, for judging a restore.
+    marks.extend(text("quote").map(|quote| {
+        let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("quote=\"{quote}\"")
+    }));
+    if hit["corrected"].is_string() {
+        marks.push("corrected".into());
     }
     marks.extend(text("waiting_until").map(|date| format!("waiting_since={date}")));
     marks.extend(
@@ -4507,14 +4120,14 @@ fn search_counted(
     ledger: &Ledger,
     project: &str,
     req: &SearchRequest,
-    now_ns: i128,
+    _now_ns: i128,
 ) -> Result<(SearchOutcome, usize), LedgerError> {
     let terms: Vec<QueryTerms> = req
         .queries
         .iter()
         .map(|q| query_terms(q, req.haystack))
         .collect();
-    let first = match ledger.search_trip(project, req, &terms, true, now_ns)? {
+    let first = match ledger.search_trip(project, req, &terms, true)? {
         Trip::Read(read) => *read,
         Trip::Suspect {
             rows,
@@ -4533,7 +4146,7 @@ fn search_counted(
         return Ok((SearchOutcome::Searched(Box::new(searched)), first.rows));
     }
     let first_server = first.searched.server_rows_read;
-    match ledger.search_trip(project, req, &terms, false, now_ns)? {
+    match ledger.search_trip(project, req, &terms, false)? {
         Trip::Read(second) => {
             let mut searched = second.searched;
             searched.trips = 2;
@@ -4557,20 +4170,19 @@ fn search_counted(
 }
 
 /// The whole-ledger read in `Searched`'s shape, for `--also` and `--keys` after a suspect screen:
-/// `read_with_lifecycle`'s ledger and errors, its lifecycle folded at `now_ns`, and the conflict
+/// `read_with_lifecycle`'s ledger and errors, its lifecycle folded, and the conflict
 /// keys counted over its active entries as `recall_whole_with` counts them. `trips` and
 /// `server_rows_read` are the search's before it, to which the whole read adds its own.
 fn whole_searched(
     ledger: &Ledger,
     project: &str,
-    now_ns: i128,
     trips: usize,
     server_rows_read: Option<u64>,
 ) -> Result<Searched, LedgerError> {
     let read = ledger.read_with_lifecycle_counted(project)?;
     let entries = read.ledger;
     let unreadable = read.rows.unreadable;
-    let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable, now_ns, None);
+    let view = crate::memory_lifecycle::fold(&entries, read.rows.events, unreadable);
     let conflicts: BTreeSet<String> = {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for entry in memory::active_entries(&entries) {
@@ -4650,7 +4262,6 @@ impl Ledger {
         req: &SearchRequest,
         terms: &[QueryTerms],
         narrow: bool,
-        now_ns: i128,
     ) -> Result<Trip, LedgerError> {
         let archived_in_sql = narrow && !req.include_hidden;
         let mut stmts: Vec<Stmt> = Vec::new();
@@ -4811,8 +4422,6 @@ impl Ledger {
             checked.as_ref().unwrap_or(&answer),
             lifecycle.events,
             lifecycle.unreadable,
-            now_ns,
-            None,
         );
         let hidden = |id: &str| view.state_of(id).is_some_and(|s| s.is_hidden());
 
@@ -4874,24 +4483,20 @@ fn stage_projected(rows: &[Vec<Cell>]) -> Result<Vec<(String, String)>, LedgerEr
 }
 
 /// The ids and partial flag recall would print over `ledger`'s active entries, hidden ones left
-/// out unless `include_hidden`. `scores` is explicit-recall strength ordering (2c §4.2 as
-/// amended 2026-12-15); `None` is the pre-amendment order. `stale_ids` is the visibility
-/// degrade (2026-12-16): the long-quiet-expired ids demoted within their tier; `None` is
-/// the undegraded order.
+/// out unless `include_hidden`, in the stage order when `staging` is given.
 fn select_visible(
     query: &str,
     ledger: &MemoryLedger,
     view: &crate::memory_lifecycle::LifecycleView,
     include_hidden: bool,
-    scores: Option<&HashMap<String, f64>>,
-    stale_ids: Option<&std::collections::HashSet<String>>,
+    staging: Option<&Staging>,
 ) -> (Vec<String>, bool) {
     let visible: Vec<MemoryEntry> = memory::active_entries(ledger)
         .into_iter()
         .filter(|e| include_hidden || !view.state_of(&e.id).is_some_and(|s| s.is_hidden()))
         .cloned()
         .collect();
-    memory::recall_selection_in_scored_stale(query, &visible, Haystack::KeyClaim, scores, stale_ids)
+    memory::recall_selection_staged(query, &visible, Haystack::KeyClaim, staging)
 }
 
 /// One query's selection as recall would print it, with no root and no source checks, and what
@@ -4922,65 +4527,19 @@ pub fn select_whole_with(
     include_hidden: bool,
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
-    select_whole_impl(ledger, project, query, include_hidden, now_ns, None, None)
+    select_whole_staged_with(ledger, project, query, include_hidden, now_ns, None)
 }
 
-/// `select_whole_with` under explicit-recall strength ordering (2c §4.2 as amended
-/// 2026-12-15): `scores` (from `project_strength_scores`) orders the selection exactly as
-/// shipped recall orders it. The selector reads nothing extra — the caller's score read is
-/// outside its trips/rows accounting, in the replay and in shipped recall alike.
-pub fn select_whole_scored_with(
+/// `select_whole_with` under the stage ordering shipped recall applies (`staging` from
+/// `project_staging`). The selector reads nothing extra: the caller's trail read is outside its
+/// trips/rows accounting, in the replay and in shipped recall alike.
+pub fn select_whole_staged_with(
     ledger: &Ledger,
     project: &str,
     query: &str,
     include_hidden: bool,
-    now_ns: i128,
-    scores: &HashMap<String, f64>,
-) -> Result<Selection, LedgerError> {
-    select_whole_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        now_ns,
-        Some(scores),
-        None,
-    )
-}
-
-/// `select_whole_scored_with` under the visibility degrade (2026-12-16): `stale_ids`
-/// (from `project_strength_and_stale`) demotes the long-quiet-expired ids within their tier
-/// exactly as shipped recall does. The selector reads nothing extra for either map.
-#[allow(clippy::too_many_arguments)]
-pub fn select_whole_scored_stale_with(
-    ledger: &Ledger,
-    project: &str,
-    query: &str,
-    include_hidden: bool,
-    now_ns: i128,
-    scores: &HashMap<String, f64>,
-    stale_ids: &std::collections::HashSet<String>,
-) -> Result<Selection, LedgerError> {
-    select_whole_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        now_ns,
-        Some(scores),
-        Some(stale_ids),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn select_whole_impl(
-    ledger: &Ledger,
-    project: &str,
-    query: &str,
-    include_hidden: bool,
-    now_ns: i128,
-    scores: Option<&HashMap<String, f64>>,
-    stale_ids: Option<&std::collections::HashSet<String>>,
+    _now_ns: i128,
+    staging: Option<&Staging>,
 ) -> Result<Selection, LedgerError> {
     let WholeRead {
         ledger: entries,
@@ -4989,8 +4548,8 @@ fn select_whole_impl(
         server_rows_read,
         projects: _,
     } = ledger.read_with_lifecycle_counted(project)?;
-    let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable, now_ns, None);
-    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, scores, stale_ids);
+    let view = crate::memory_lifecycle::fold(&entries, rows.events, rows.unreadable);
+    let (ids, partial) = select_visible(query, &entries, &view, include_hidden, staging);
     Ok(Selection {
         ids,
         partial,
@@ -5010,75 +4569,24 @@ pub fn select_search_with(
     include_hidden: bool,
     now_ns: i128,
 ) -> Result<Selection, LedgerError> {
-    select_search_impl(ledger, project, query, include_hidden, now_ns, None, None)
+    select_search_staged_with(ledger, project, query, include_hidden, now_ns, None)
 }
 
-/// `select_search_with` under explicit-recall strength ordering (2c §4.2 as amended
-/// 2026-12-15): the twin of `select_whole_scored_with` on the search path, suspect-screen
-/// fallback included (the whole read it falls back to is scored by the same map).
-pub fn select_search_scored_with(
+/// The twin of `select_whole_staged_with` on the search path, suspect-screen fallback included
+/// (the whole read it falls back to is ordered by the same stages).
+pub fn select_search_staged_with(
     ledger: &Ledger,
     project: &str,
     query: &str,
     include_hidden: bool,
     now_ns: i128,
-    scores: &HashMap<String, f64>,
+    staging: Option<&Staging>,
 ) -> Result<Selection, LedgerError> {
-    select_search_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        now_ns,
-        Some(scores),
-        None,
-    )
-}
-
-/// `select_search_scored_with` under the visibility degrade (2026-12-16): the twin of
-/// `select_whole_scored_stale_with` on the search path, suspect-screen fallback included
-/// (the whole read it falls back to is demoted by the same set).
-#[allow(clippy::too_many_arguments)]
-pub fn select_search_scored_stale_with(
-    ledger: &Ledger,
-    project: &str,
-    query: &str,
-    include_hidden: bool,
-    now_ns: i128,
-    scores: &HashMap<String, f64>,
-    stale_ids: &std::collections::HashSet<String>,
-) -> Result<Selection, LedgerError> {
-    select_search_impl(
-        ledger,
-        project,
-        query,
-        include_hidden,
-        now_ns,
-        Some(scores),
-        Some(stale_ids),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn select_search_impl(
-    ledger: &Ledger,
-    project: &str,
-    query: &str,
-    include_hidden: bool,
-    now_ns: i128,
-    scores: Option<&HashMap<String, f64>>,
-    stale_ids: Option<&std::collections::HashSet<String>>,
-) -> Result<Selection, LedgerError> {
+    let whole = |ledger: &Ledger| {
+        select_whole_staged_with(ledger, project, query, include_hidden, now_ns, staging)
+    };
     if query.split_whitespace().count() > memory_search::MAX_QUERY_TERMS {
-        return select_whole_impl(
-            ledger,
-            project,
-            query,
-            include_hidden,
-            now_ns,
-            scores,
-            stale_ids,
-        );
+        return whole(ledger);
     }
     let queries = [query.to_string()];
     let req = SearchRequest {
@@ -5093,15 +4601,7 @@ fn select_search_impl(
             trips,
             server_rows_read,
         } => {
-            let whole = select_whole_impl(
-                ledger,
-                project,
-                query,
-                include_hidden,
-                now_ns,
-                scores,
-                stale_ids,
-            )?;
+            let whole = whole(ledger)?;
             return Ok(Selection {
                 rows: rows + whole.rows,
                 trips: trips + whole.trips,
@@ -5115,8 +4615,7 @@ fn select_search_impl(
         &searched.ledger,
         &searched.view,
         include_hidden,
-        scores,
-        stale_ids,
+        staging,
     );
     Ok(Selection {
         ids,
@@ -5128,8 +4627,8 @@ fn select_search_impl(
 }
 
 /// `cort memory list`: every active entry, hidden ones included and labelled. A disabled project
-/// is listed exactly as phase 0 did (`epoch` or today's local midnight); an enabled one speaks in
-/// lifecycle states, folded with its own epoch -- or with `epoch` when given, events still applied.
+/// is listed by the phase 0 report (`epoch` or today's local midnight); an enabled one shows each
+/// entry's stage (#52), `unstaged` when the use trail could not be read.
 pub fn list_report_with(
     root: &Path,
     ledger: &Ledger,
@@ -5141,95 +4640,34 @@ pub fn list_report_with(
     let (data, rows) = ledger.read_with_lifecycle(&project)?;
     let unreadable = rows.unreadable;
     let present = !data.entries.is_empty();
-    let real = crate::memory_lifecycle::fold(&data, rows.events.clone(), unreadable, now_ns, None);
+    let view = crate::memory_lifecycle::fold(&data, rows.events, unreadable);
     let recall =
-        memory::recall_ledger_view(root, "", &data, present, None, Some(&real), true, None);
-    let (label, epoch_ns, view) = match (epoch, real.enabled) {
-        (Some((label, ns)), false) => (label, ns, None),
-        (None, false) => {
-            let (label, ns) = default_epoch(now_ns).map_err(LedgerError::Message)?;
-            (label, ns, None)
+        memory::recall_ledger_view(root, "", &data, present, None, Some(&view), true, None);
+    let report = if view.enabled {
+        if epoch.is_some() {
+            return Err(LedgerError::Message(
+                "memory_list_epoch_unused: lifecycle is on, so tiers come from no epoch; drop --epoch"
+                    .into(),
+            ));
         }
-        (Some((label, ns)), true) => {
-            let view =
-                crate::memory_lifecycle::fold(&data, rows.events, unreadable, now_ns, Some(ns));
-            (label, ns, Some(view))
-        }
-        (None, true) => {
-            let ns = real
-                .epoch_ns
-                .ok_or_else(|| LedgerError::Message("lifecycle epoch missing".into()))?;
-            // The label is the local date, as phase 0 and `--epoch` give it.
-            let label = crate::memory_tiers::local_date_of(ns).ok_or_else(|| {
-                LedgerError::Message(
-                    "memory_list_epoch_unresolved: local time zone unavailable; pass --epoch YYYY-MM-DD"
-                        .into(),
-                )
-            })?;
-            (label, ns, Some(real))
-        }
-    };
-    let mut report = build(&project, &label, epoch_ns, now_ns, &recall, view.as_ref())
-        .with_lifecycle_unreadable(unreadable);
-    // t5 (§4.2/§11): on a lifecycle-enabled list — the real epoch, or `--epoch`'s
-    // override fold, whose events still apply — each listed non-hidden entry carries its
-    // display-only strength. Scores are computed at `now_ns` whoever supplied the epoch:
-    // `--epoch` places tiers, it does not time-travel the trail. Hidden entries are not
-    // scored (§6.3: their trail is kept but inert) and so are not read either.
-    // Bounded read (§7.2's time-due bound, list form): only the listed entries' ids go
-    // into the `entry IN (…)` read, chunked inside `read_use_rows` — never a use-table
-    // scan. §3's list posture: a failed use read strips the score fields and reports
-    // `use_unreadable=<listed entries>`; the listing itself never fails for use rows.
-    // Ordering is untouched: `build` sorted by recorded_at before any score existed,
-    // and scores attach afterwards, consulted by no sort, filter or placement (A3).
-    if let Some(view) = &view {
-        let listed: Vec<&MemoryEntry> = recall
-            .hits
-            .iter()
-            .map(|hit| &hit.entry)
-            .filter(|entry| {
-                view.entries
-                    .get(&entry.id)
-                    .is_some_and(|state| !state.state.is_hidden())
-            })
-            .collect();
-        let ids: Vec<String> = listed.iter().map(|entry| entry.id.clone()).collect();
-        report = match ledger.read_use_rows(&ids) {
-            Ok(raw) => {
-                let refs: Vec<crate::memory_strength::UseRow<'_>> = raw
-                    .iter()
-                    .map(|(entry, day, kind)| crate::memory_strength::UseRow { entry, day, kind })
-                    .collect();
-                let (decoded, use_unreadable) = crate::memory_strength::decode_use_rows(&refs);
-                let mut trails: HashMap<String, Vec<crate::memory_strength::DecodedUse>> =
-                    HashMap::new();
-                for row in decoded {
-                    trails.entry(row.entry.clone()).or_default().push(row);
-                }
-                let empty: Vec<crate::memory_strength::DecodedUse> = Vec::new();
-                let mut scores = HashMap::new();
-                for entry in &listed {
-                    let trail = trails.get(&entry.id).unwrap_or(&empty);
-                    let scored = crate::memory_strength::strength(trail, now_ns);
-                    let last_activity_ns = view.entries.get(&entry.id).and_then(|state| {
-                        crate::memory_strength::last_activity(entry, state, trail, now_ns)
-                    });
-                    scores.insert(
-                        entry.id.clone(),
-                        crate::memory_tiers::ScoreFields {
-                            score: scored.score,
-                            last_activity_ns,
-                            last_use_ns: scored.last_use_ns,
-                            last_hit_ns: scored.last_hit_ns,
-                        },
-                    );
-                }
-                report.with_scores(Some(scores), use_unreadable)
-            }
-            Err(_) => report.with_scores(None, listed.len()),
+        let links = crate::memory_stage::links_of(&data);
+        let (staging, _) = read_staging(ledger, &project, &data, &view, now_ns, Some(links));
+        build(
+            &project,
+            "",
+            0,
+            now_ns,
+            &recall,
+            Some((&view, staging.as_ref())),
+        )
+    } else {
+        let (label, epoch_ns) = match epoch {
+            Some(epoch) => epoch,
+            None => default_epoch(now_ns).map_err(LedgerError::Message)?,
         };
-    }
-    Ok(report)
+        build(&project, &label, epoch_ns, now_ns, &recall, None)
+    };
+    Ok(report.with_lifecycle_unreadable(unreadable))
 }
 
 fn conflicts(ledger: &MemoryLedger) -> Vec<MemoryConflict> {
@@ -6444,6 +5882,7 @@ pub fn record_optional(
         replace,
         RecordScope::Project,
         None,
+        None,
     )
 }
 
@@ -6457,6 +5896,40 @@ pub fn check_waiting_until(waiting_until: Option<&str>) -> Result<(), LedgerErro
     }
 }
 
+/// The human's words behind a `--corrected` entry: at most this many bytes.
+pub const MAX_CORRECTED: usize = 600;
+
+/// The `--corrected` check (#52), refused from the argument alone with the text never echoed:
+/// the secret screen, a word in it, no control characters or U+2028/U+2029, at most
+/// [`MAX_CORRECTED`] bytes.
+pub fn check_corrected(corrected: Option<&str>) -> Result<(), LedgerError> {
+    let Some(text) = corrected else {
+        return Ok(());
+    };
+    let refuse = |code: &'static str, message: &str| LedgerError::Refused {
+        code,
+        message: format!("{message}; nothing was written"),
+        detail: json!({"bytes": text.len(), "limit": MAX_CORRECTED}),
+    };
+    if notes::looks_secret(text).is_some() {
+        return Err(refuse(
+            "memory_corrected_secret",
+            "--corrected looks like a secret; rewrite it without it",
+        ));
+    }
+    let control = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    if !text.chars().any(char::is_alphanumeric)
+        || text.chars().any(control)
+        || text.len() > MAX_CORRECTED
+    {
+        return Err(refuse(
+            "memory_corrected_invalid",
+            "--corrected takes the human's words: 1-600 bytes, one line, not blank",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn record_optional_scoped(
     root: &Path,
@@ -6467,8 +5940,9 @@ pub fn record_optional_scoped(
     replace: bool,
     scope: RecordScope,
     waiting_until: Option<String>,
+    corrected: Option<String>,
 ) -> Result<MemoryEntry, LedgerError> {
-    record_optional_with_scope_waiting(
+    record_marked_with(
         root,
         key,
         claim,
@@ -6478,6 +5952,7 @@ pub fn record_optional_scoped(
         &Ledger::open()?,
         scope,
         waiting_until,
+        corrected,
     )
 }
 
@@ -6530,12 +6005,43 @@ pub fn record_optional_with_scope_waiting(
     scope: RecordScope,
     waiting_until: Option<String>,
 ) -> Result<MemoryEntry, LedgerError> {
+    record_marked_with(
+        root,
+        key,
+        claim,
+        source,
+        supersedes,
+        replace,
+        ledger,
+        scope,
+        waiting_until,
+        None,
+    )
+}
+
+/// Every `record` option: `corrected` is the human's words (#52). Like every record, it lands
+/// only with `replace`/`supersedes` or on a key with no active entry.
+#[allow(clippy::too_many_arguments)]
+pub fn record_marked_with(
+    root: &Path,
+    key: &str,
+    claim: &str,
+    source: Option<(&Path, usize)>,
+    supersedes: &[String],
+    replace: bool,
+    ledger: &Ledger,
+    scope: RecordScope,
+    waiting_until: Option<String>,
+    corrected: Option<String>,
+) -> Result<MemoryEntry, LedgerError> {
     if replace && !supersedes.is_empty() {
         return Err("--replace conflicts with --supersedes".into());
     }
     check_waiting_until(waiting_until.as_deref())?;
+    check_corrected(corrected.as_deref())?;
     let mut entry = make_entry(root, key, claim, source)?;
     entry.waiting_until = waiting_until;
+    entry.corrected = corrected;
     let (target, caller) = scope.target(root)?;
     if scope == RecordScope::Global {
         entry.origin_project = Some(caller.clone());
@@ -6824,7 +6330,7 @@ pub fn globalize_with(
     // A hidden lesson (archived/dropped/wrong on an enabled project) is not silently
     // resurrected fleet-wide; an off project's view names no hidden state, as everywhere.
     let now = crate::remind_store::now_ns()?;
-    let view = crate::memory_lifecycle::fold(&data, rows.events, rows.unreadable, now, None);
+    let view = crate::memory_lifecycle::fold(&data, rows.events, rows.unreadable);
     if let Some(state) = view.state_of(&full).filter(|state| state.is_hidden()) {
         return Err(globalize_refuse(
             "memory_entry_hidden",
@@ -6859,6 +6365,8 @@ pub fn globalize_with(
     let mut entry = origin.clone();
     if let Some(text) = claim_override {
         entry.claim = text.to_string();
+        // The human's words were about the origin's text, not a reshaped one.
+        entry.corrected = None;
     }
     // A new id is minted (§3): reusing the origin id under `GLOBAL_PROJECT` would make
     // bare-id lookup across scopes ambiguous forever; `origin_entry` carries the trace.
@@ -6895,21 +6403,18 @@ pub fn globalize_with(
 mod tests {
     use super::*;
 
-    /// Visibility degrade (2026-12-16) at the global ≤5 cap: fresh hits fill the cap
-    /// before long-quiet-expired ones however the stale hits score; the kept stale hits
-    /// follow them in score order, all labelled global, and the omitted count is exact.
+    /// The global ≤5 cap keeps `long_term` before `short_term` before `rare`; the omitted count
+    /// is exact.
     #[test]
-    fn cap_global_hits_keeps_fresh_above_stale() {
-        fn entry(id: &str, key: &str, recorded_at: &str) -> MemoryEntry {
-            serde_json::from_value(json!({
-                "id": id, "key": key, "claim": "c", "recorded_at": recorded_at,
-                "source": "unused", "source_line": 1, "source_sha256": "", "unsourced": true
-            }))
-            .unwrap()
-        }
-        fn hit(id: &str, key: &str, recorded_at: &str, stale: bool) -> memory::MemoryHit {
+    fn cap_global_hits_keeps_long_term_first_and_rare_last() {
+        use crate::memory_stage::Stage;
+        fn hit(key: &str, recorded_at: &str, stage: Stage) -> memory::MemoryHit {
             memory::MemoryHit {
-                entry: entry(id, key, recorded_at),
+                entry: serde_json::from_value(json!({
+                    "id": key, "key": key, "claim": "c", "recorded_at": recorded_at,
+                    "source": "unused", "source_line": 1, "source_sha256": "", "unsourced": true
+                }))
+                .unwrap(),
                 matched_terms: None,
                 evidence_status: "unsourced".into(),
                 source_file_changed: None,
@@ -6919,24 +6424,20 @@ mod tests {
                 scope: None,
                 origin_project: None,
                 waiting_until: None,
-                stale,
+                stage: Some(stage),
+                long_rare: false,
+                release: None,
             }
         }
-        let mut hits: Vec<memory::MemoryHit> = vec![
-            hit("fresh1", "aaa-fresh1", "20", false),
-            hit("fresh2", "aaa-fresh2", "19", false),
-        ];
+        let mut hits = vec![hit("a-long", "01", Stage::LongTerm)];
         for n in 1..=5 {
             hits.push(hit(
-                &format!("stale{n}"),
-                &format!("zzz-stale{n}"),
-                &format!("{}", 30 - n),
-                true,
+                &format!("b-short{n}"),
+                &format!("2{n}"),
+                Stage::ShortTerm,
             ));
         }
-        let scores: HashMap<String, f64> = (1..=5)
-            .map(|n| (format!("stale{n}"), (10 - n) as f64))
-            .collect();
+        hits.push(hit("a-rare", "99", Stage::Rare));
         let mut recall = MemoryRecall {
             ledger_status: "present".into(),
             sync_status: None,
@@ -6946,18 +6447,18 @@ mod tests {
             lifecycle_hint: None,
             global_match_kind: None,
             global_omitted: None,
+            staging_read: memory::StagingRead::Done,
         };
-        let omitted = cap_global_hits(&mut recall, Some(&scores));
-        assert_eq!(omitted, 2);
+        assert_eq!(cap_global_hits(&mut recall), 2);
         let ids: Vec<&str> = recall.hits.iter().map(|h| h.entry.id.as_str()).collect();
-        // Fresh first (key order at equal zero score), then stale by score desc; the
-        // two lowest-scoring stale hits are the ones the cap leaves out.
-        assert_eq!(ids, ["fresh1", "fresh2", "stale1", "stale2", "stale3"]);
+        assert_eq!(
+            ids,
+            ["a-long", "b-short2", "b-short3", "b-short4", "b-short5"]
+        );
         assert!(recall
             .hits
             .iter()
             .all(|h| h.scope.as_deref() == Some("global")));
-        assert!(recall.hits[2].stale && !recall.hits[0].stale);
     }
 
     #[cfg(unix)]
@@ -7287,6 +6788,7 @@ mod tests {
             unsourced: false,
             source_line_sha256: None,
             recorded_at: "1".into(),
+            corrected: None,
             supersedes: None,
             resolves: Vec::new(),
             recorded_machine: None,

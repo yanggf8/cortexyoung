@@ -100,8 +100,8 @@ pub struct QuestionRow {
     pub similar_count: Option<i64>,
 }
 
-/// One 2c forgetting-relevant `cort memory` usage row (spec §9): a `use`, `mark-wrong` or
-/// `review` verb row, or a `recall` row carrying `use_hits_written`/`use_hits_failed`. Every
+/// One 2c forgetting-relevant `cort memory` usage row (spec §9): a `use` or `mark-wrong`
+/// verb row, or a `recall` row carrying `use_hits_written`/`use_hits_failed`. Every
 /// count is `None` when the row predates the field (or the summary is not JSON); a recall row
 /// with no hit-write fields is not selected at all, as it contributes zero either way. Counts
 /// only — ids and claim text never enter a usage row, so none can reach this struct.
@@ -113,9 +113,6 @@ pub struct ForgettingRow {
     pub already: bool,
     pub use_hits_written: Option<i64>,
     pub use_hits_failed: Option<i64>,
-    pub candidates: Option<i64>,
-    pub components: Option<i64>,
-    pub use_rows_read: Option<i64>,
 }
 
 pub trait MeasureStore {
@@ -384,7 +381,7 @@ SELECT machine_id,
   CAST(json_extract(args_summary, '$.outcome') AS TEXT),
   CAST(json_extract(args_summary, '$.similar_count') AS TEXT)
 FROM valid_args";
-/// 2c forgetting counters (spec §9): the `use`/`mark-wrong`/`review` verb rows plus any
+/// 2c forgetting counters (spec §9): the `use`/`mark-wrong` verb rows plus any
 /// `recall` row that carried hit-write counts. Counts are cast to TEXT and parsed in Rust, as
 /// the question rows are, so a non-numeric value is dropped rather than failing the report.
 /// This statement touches `telemetry_events` only — the forgetting section never reads a ledger.
@@ -403,12 +400,9 @@ SELECT machine_id,
   CAST(json_extract(args_summary, '$.outcome') AS TEXT),
   CAST(json_extract(args_summary, '$.already') AS TEXT),
   CAST(json_extract(args_summary, '$.use_hits_written') AS TEXT),
-  CAST(json_extract(args_summary, '$.use_hits_failed') AS TEXT),
-  CAST(json_extract(args_summary, '$.candidates') AS TEXT),
-  CAST(json_extract(args_summary, '$.components') AS TEXT),
-  CAST(json_extract(args_summary, '$.use_rows_read') AS TEXT)
+  CAST(json_extract(args_summary, '$.use_hits_failed') AS TEXT)
 FROM valid_args
-WHERE json_extract(args_summary, '$.verb') IN ('use', 'mark-wrong', 'review')
+WHERE json_extract(args_summary, '$.verb') IN ('use', 'mark-wrong')
    OR json_extract(args_summary, '$.use_hits_written') IS NOT NULL
    OR json_extract(args_summary, '$.use_hits_failed') IS NOT NULL";
 /// Events per transaction: a commit per row is minutes on a 130k-row first upload.
@@ -591,9 +585,6 @@ fn forgetting_from_cells(c: &[Cell]) -> Result<ForgettingRow, String> {
         already: matches!(optional_text(&c[3])?.as_deref(), Some("1" | "true")),
         use_hits_written: ms(&c[4])?,
         use_hits_failed: ms(&c[5])?,
-        candidates: ms(&c[6])?,
-        components: ms(&c[7])?,
-        use_rows_read: ms(&c[8])?,
     })
 }
 
@@ -752,7 +743,7 @@ impl MeasureStore for SqliteStore {
     }
 
     fn forgetting_rows_since(&mut self, since_ms: i64) -> Result<Vec<ForgettingRow>, String> {
-        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 9)?
+        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 6)?
             .iter()
             .map(|r| forgetting_from_cells(r))
             .collect()
@@ -1196,7 +1187,7 @@ impl MeasureStore for RemoteStore {
     }
 
     fn forgetting_rows_since(&mut self, since_ms: i64) -> Result<Vec<ForgettingRow>, String> {
-        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 9)?
+        self.query(SELECT_FORGETTING_ROWS, vec![Cell::Int(since_ms)], 6)?
             .iter()
             .map(|r| forgetting_from_cells(r))
             .collect()

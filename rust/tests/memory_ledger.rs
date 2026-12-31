@@ -3709,9 +3709,9 @@ fn a_failing_use_write_still_returns_the_full_recall_and_counts_the_failure() {
     let f = Fixture::new();
     record_project(&f, "pk", "alpha projhit");
     record_global(&f, "gk", "alpha globhit").unwrap();
-    // Post 1 is the project search, post 2 its score read, post 3 the global search, post 4
-    // its score read, post 5 the writer's pipeline (2c §4.2 as amended 2026-12-15).
-    f.arm(5, Action::Fail(503));
+    // Post 1 is the project search, post 2 the global search, post 3 the writer's pipeline
+    // (switch off: no trail read).
+    f.arm(3, Action::Fail(503));
     let report = counted(&f, "alpha", &[], false, false);
     assert_eq!(report.value["hits"].as_array().unwrap().len(), 2);
     assert_eq!(report.global_hits, 1);
@@ -3789,4 +3789,123 @@ fn record_waiting_until_stores_the_date_and_expired_recall_marks_it() {
     // The refused record wrote nothing under its key.
     let rows = f.ledger.read(&f.project()).unwrap();
     assert!(rows.entries.iter().all(|e| e.key != "ap101-bad"));
+}
+
+fn record_corrected(
+    f: &Fixture,
+    key: &str,
+    claim: &str,
+    replace: bool,
+    corrected: &str,
+) -> Result<cort::memory::MemoryEntry, LedgerError> {
+    memory_store::record_marked_with(
+        f.root(),
+        key,
+        claim,
+        None,
+        &[],
+        replace,
+        &f.ledger,
+        memory_store::RecordScope::Project,
+        None,
+        Some(corrected.into()),
+    )
+}
+
+/// #52: the correction mark takes the human's words under the quote rules, lands on a new key
+/// or with a replace, and does not pass on to the entry that supersedes it.
+#[test]
+fn record_corrected_checks_the_words_and_does_not_pass_on() {
+    let f = Fixture::new();
+    let refused = [
+        (" \t ".to_string(), "memory_corrected_invalid"),
+        ("a".repeat(601), "memory_corrected_invalid"),
+        ("two\nlines".to_string(), "memory_corrected_invalid"),
+        (
+            format!("use ghp_{}", "A1b2C3d4".repeat(5)),
+            "memory_corrected_secret",
+        ),
+    ];
+    for (words, want) in refused {
+        let err = record_corrected(&f, "bad", "claim", false, &words).unwrap_err();
+        assert!(
+            matches!(&err, LedgerError::Refused { code, .. } if *code == want),
+            "{want}: {err:?}"
+        );
+    }
+    assert!(f.ledger.read(&f.project()).unwrap().entries.is_empty());
+
+    let longest = "a".repeat(600);
+    let first = record_corrected(&f, "fact", "alpha port is 1", false, &longest).unwrap();
+    assert_eq!(first.corrected.as_deref(), Some(longest.as_str()));
+    // A second correction of the same key needs --replace, as any record does.
+    assert!(record_corrected(&f, "fact", "alpha port is 2", false, "no, 2").is_err());
+    let second = record_corrected(&f, "fact", "alpha port is 2", true, "no, 2").unwrap();
+    let recall = memory_store::recall_all_with(f.root(), "alpha port", &f.ledger, false).unwrap();
+    assert_eq!(recall.hits.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&recall.hits[0]).unwrap()["corrected"],
+        "no, 2"
+    );
+
+    // A plain record that supersedes a corrected entry is not itself a correction, and an
+    // entry without the mark serializes without the field (older readers see nothing new).
+    let third = memory_store::record_optional_with(
+        f.root(),
+        "fact",
+        "alpha port is 3",
+        None,
+        std::slice::from_ref(&second.id),
+        false,
+        &f.ledger,
+    )
+    .unwrap();
+    assert!(third.corrected.is_none());
+    let body = serde_json::to_value(&third).unwrap();
+    assert!(body.get("corrected").is_none(), "{body}");
+}
+
+/// #52: the recall counts name what archiving would have hidden: full matches that are
+/// `rare`, and of those the ones `rare` for over 60 days. Absent when nothing was staged.
+#[test]
+fn recall_counts_rare_and_long_rare_full_matches_only_when_staged() {
+    let f = Fixture::new();
+    let now = i128::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let day = 86_400_000_000_000i128;
+    record_project(&f, "fresh", "countword fresh");
+    for (id, age) in [("rare0001", 30), ("rare0002", 100)] {
+        let body = json!({"id":id,"key":id,"claim":"countword old","source":format!(".cort-unsourced/{id}"),
+            "source_line":1,"source_sha256":"","unsourced":true,"recorded_at":(now - age * day).to_string()});
+        f.sql(&format!(
+            "INSERT INTO project_memory VALUES ('{}', '{id}', '{body}')",
+            f.project()
+        ));
+    }
+    // A query that matches nothing: a matching one would write hit rows and restart the clocks.
+    assert!(counted(&f, "nomatchword", &[], false, false).rare.is_none());
+    cort::lifecycle_store::switch_with(f.root(), &f.ledger, true, None).unwrap();
+    let rare = counted(&f, "countword", &[], false, false)
+        .rare
+        .expect("staged");
+    assert_eq!((rare.rare, rare.archive60), (2, 1));
+}
+
+/// #52: "1-5 results" is judged on the full matches before the global cap of 5.
+#[test]
+fn six_global_matches_write_no_hit_row() {
+    let f = Fixture::new();
+    for n in 0..6 {
+        record_global(&f, &format!("gwide{n}"), "globwide lesson").unwrap();
+    }
+    let report = counted(&f, "globwide", &[], false, false);
+    assert_eq!(report.value["hits"].as_array().unwrap().len(), 5);
+    assert_eq!(report.global_omitted, 1);
+    assert_eq!(report.hits_written.written, 0);
+    assert!(use_rows(&f).is_empty());
 }

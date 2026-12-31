@@ -499,7 +499,6 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
                 "record",
                 "resolve",
                 "restore",
-                "review",
                 "status",
                 "use",
             ]
@@ -537,13 +536,15 @@ fn memory_help_lists_each_memory_verb_with_its_options() {
             .as_str()
             .unwrap()
             .contains("--supersedes"));
-        // 2c t8: the shipped note must not still describe review as caller+global or present
-        // scores as readings; `use` binds its namespace like the other lifecycle verbs.
+        // #52: the note says how to file a correction and names nothing removed; `use` binds its
+        // namespace like the other lifecycle verbs.
         let note = p["note"].as_str().unwrap();
         assert!(
-            note.contains("whole system")
-                && note.contains("score_basis=unmeasured")
-                && note.contains("cort memory use <id8>"),
+            note.contains("--corrected") && note.contains("cort memory use <id8>"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("review") && !note.contains("score"),
             "{note}"
         );
         for needle in ["--project", "--scope"] {
@@ -2146,7 +2147,6 @@ fn recall_also_keys_and_lean_parse() {
         vec!["memory", "recall", "--keys", "deploy", "-f", "lean"],
         vec!["memory", "recall", "deploy", "-f", "lean"],
         vec!["memory", "list", "-f", "lean"],
-        vec!["memory", "review", "-f", "lean"],
         vec!["memory", "use", "0123456789", "-f", "lean"],
         vec![
             "memory", "record", "--key", "k", "--claim", "c", "-f", "lean",

@@ -15,7 +15,7 @@ summarizes measured pairs. These commands do not run a Claude Code trial or esta
 
 The harness is the `evals/` crate (`cort-evals`): dev-only, never installed by `install.sh`.
 `cort-evals --help` lists the subcommands: transcript reports (`demand`, `capture-gap`, `hook-timeouts`,
-`recall-hits`, `recall-sql`, `memory-uptake`, `cost-*`), `strength-replay` over a database snapshot,
+`recall-hits`, `recall-sql`, `memory-uptake`, `cost-*`),
 `ci-triage`, and `gate`, the repository's own check before a commit.
 
 `run-agents`, `summarize`, `verify-impact`, `recall-exp` and `gate-audit`, with their task files, graded

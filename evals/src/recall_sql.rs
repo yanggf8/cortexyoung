@@ -10,10 +10,8 @@
 //! It compares the selection (ids in order and the partial flag), not the rendered recall output.
 //! Hidden entries are left out on both sides, as a plain `recall` leaves them out. Both reads
 //! create any of the five memory tables that are missing (`CREATE TABLE IF NOT EXISTS`) and write
-//! nothing else. Since 2c A4 (2026-12-15) both selectors are the scored variants when the report
-//! threads one `project_strength_and_stale` pair per scope into both sides alike, so the replay
-//! grades the strength ordering shipped recall applies (§4.2) and, since 2026-12-16, its
-//! long-quiet-expired demotion; the pair's own read is the
+//! nothing else. When a scope's lifecycle is on, one `project_staging` per scope is threaded into
+//! both sides alike, so the replay grades the ordering shipped recall applies; its read is the
 //! harness's, outside the selectors' trips/rows accounting.
 //!
 //! The same replay runs a second time bound to `GLOBAL_PROJECT` (#20 t6): explicit recall merges
@@ -32,8 +30,7 @@
 
 use crate::recall_hits::{queries, Found};
 use cort::memory_store::{
-    project_strength_and_stale, select_search_scored_stale_with, select_whole_scored_stale_with,
-    Ledger,
+    project_staging, select_search_staged_with, select_whole_staged_with, Ledger,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -130,15 +127,11 @@ pub fn report(
     }
     let n = queries.len();
     let global = cort::memory_store::global_project();
-    // Explicit-recall strength ordering (2c §4.2 as amended 2026-12-15): one score map per
-    // scope, read once through the shipped bounded read, threaded identically into both
-    // selectors — the replay grades the ordering shipped recall applies, with no eval-side
-    // copy of the sort. A failed read degrades to all-zero scores on both sides alike.
-    // Visibility degrade (2026-12-16): the same one read per scope also names its
-    // long-quiet-expired ids, threaded identically — the replay grades the demotion
-    // shipped recall applies, and a failed read degrades to no demotion on both sides.
-    let (project_scores, project_stale) = project_strength_and_stale(ledger, project, now_ns);
-    let (global_scores, global_stale) = project_strength_and_stale(ledger, global, now_ns);
+    // One staging per scope, threaded identically into both selectors -- the replay grades the
+    // ordering shipped recall applies, with no eval-side copy of the sort. `None` (switch off,
+    // or a read that failed) leaves both sides unstaged alike.
+    let project_stages = project_staging(ledger, project, now_ns);
+    let global_stages = project_staging(ledger, global, now_ns);
     let mut groups: BTreeMap<&'static str, Group> = BTreeMap::new();
     let mut mismatches = Vec::new();
     let mut equal = 0u64;
@@ -163,26 +156,24 @@ pub fn report(
         };
         let group = group_of(query);
         let started = Instant::now();
-        let base = select_whole_scored_stale_with(
+        let base = select_whole_staged_with(
             ledger,
             project,
             query,
             false,
             now_ns,
-            &project_scores,
-            &project_stale,
+            project_stages.as_ref(),
         )
         .map_err(|e| failed("baseline", e, equal))?;
         let baseline_ms = elapsed_ms(started);
         let started = Instant::now();
-        let got = select_search_scored_stale_with(
+        let got = select_search_staged_with(
             ledger,
             project,
             query,
             false,
             now_ns,
-            &project_scores,
-            &project_stale,
+            project_stages.as_ref(),
         )
         .map_err(|e| failed("replay", e, equal))?;
         let ms = elapsed_ms(started);
@@ -209,29 +200,15 @@ pub fn report(
         // whose component is itself alone. Trips are counted per scope, so ≤2 holds for the
         // global search exactly as for the project search.
         let started = Instant::now();
-        let gbase = select_whole_scored_stale_with(
-            ledger,
-            global,
-            query,
-            false,
-            now_ns,
-            &global_scores,
-            &global_stale,
-        )
-        .map_err(|e| failed("global-baseline", e, equal))?;
+        let gbase =
+            select_whole_staged_with(ledger, global, query, false, now_ns, global_stages.as_ref())
+                .map_err(|e| failed("global-baseline", e, equal))?;
         let gbaseline_ms = elapsed_ms(started);
         global_present |= gbase.rows > 0;
         let started = Instant::now();
-        let ggot = select_search_scored_stale_with(
-            ledger,
-            global,
-            query,
-            false,
-            now_ns,
-            &global_scores,
-            &global_stale,
-        )
-        .map_err(|e| failed("global-replay", e, equal))?;
+        let ggot =
+            select_search_staged_with(ledger, global, query, false, now_ns, global_stages.as_ref())
+                .map_err(|e| failed("global-replay", e, equal))?;
         let gms = elapsed_ms(started);
         let g = global_groups.entry(group).or_default();
         g.queries += 1;
@@ -492,50 +469,33 @@ mod tests {
                 select_whole_with(&self.ledger, PROJECT, query, include_hidden, self.now).unwrap();
             (s.ids, s.partial)
         }
-        /// Both scored selectors over `project` for one query (2c §4.2 as amended 2026-12-15):
-        /// one score map from the shipped bounded read, threaded into both sides alike.
-        fn scored_pair(
+        /// Both selectors over `project` for one query, threaded with the one staging the
+        /// report would thread.
+        fn staged_pair(
             &self,
             project: &str,
             query: &str,
         ) -> (cort::memory_store::Selection, cort::memory_store::Selection) {
-            let (scores, stale) = project_strength_and_stale(&self.ledger, project, self.now);
-            let whole = select_whole_scored_stale_with(
+            let staging = project_staging(&self.ledger, project, self.now);
+            let whole = select_whole_staged_with(
                 &self.ledger,
                 project,
                 query,
                 false,
                 self.now,
-                &scores,
-                &stale,
+                staging.as_ref(),
             )
             .unwrap();
-            let search = select_search_scored_stale_with(
+            let search = select_search_staged_with(
                 &self.ledger,
                 project,
                 query,
                 false,
                 self.now,
-                &scores,
-                &stale,
+                staging.as_ref(),
             )
             .unwrap();
             (whole, search)
-        }
-        fn seed_use(&self, project: &str, entry: &str, days_ago: i128, kind: &str) {
-            self.db
-                .execute(
-                    "CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))",
-                    vec![],
-                )
-                .unwrap();
-            let day = cort::memory_tiers::utc_iso(self.now - days_ago * DAY)[..10].to_string();
-            self.db
-                .execute(
-                    &format!("INSERT OR IGNORE INTO project_memory_use VALUES ('{project}', '{entry}', '{day}', '{kind}')"),
-                    vec![],
-                )
-                .unwrap();
         }
         fn report(&self, queries: &[&str]) -> Result<Value, String> {
             let queries: Vec<String> = queries.iter().map(|q| q.to_string()).collect();
@@ -627,76 +587,34 @@ mod tests {
         "",
     ];
 
-    /// 2c §4.2 as amended 2026-12-15 (owner reversal of D4): both scored selectors rank the
-    /// seeded same-tier pair by strength and still agree with each other; the unscored pair
-    /// keeps the pre-amendment key order, so the flip is the score's doing, not a fixture quirk.
+    /// #52: on a staged scope a `rare` entry sorts below a recent one on both selectors alike,
+    /// and the transcript replay (`report`) still grades equal.
     #[test]
-    fn scored_replay_ranks_by_strength_on_both_selectors() {
-        let f = fixture();
-        f.entry("aaa00001", "aaa-scored-key", "scoreneedle claim");
-        f.entry("zzz00001", "zzz-scored-key", "scoreneedle claim");
-        let (whole, _) = f.scored_pair(PROJECT, "scoreneedle");
-        assert_eq!(
-            whole.ids,
-            ["aaa00001", "zzz00001"],
-            "no use rows: today's order"
+    fn a_rare_hit_sorts_last_on_both_selectors() {
+        let f = Fixture::new();
+        f.life("on1", "on", None, 80);
+        f.entry_in(
+            PROJECT,
+            "rare0001",
+            "aaa-rare",
+            "stageneedle claim",
+            json!({"recorded_at": (f.now - 70 * DAY).to_string()}),
         );
-        for days_ago in [1, 2, 3] {
-            f.seed_use(PROJECT, "zzz00001", days_ago, "use");
-        }
-        let (whole, search) = f.scored_pair(PROJECT, "scoreneedle");
-        assert_eq!(whole.ids, ["zzz00001", "aaa00001"], "{whole:?}");
+        f.entry_in(
+            PROJECT,
+            "zfresh01",
+            "zzz-fresh",
+            "stageneedle claim",
+            json!({"recorded_at": (f.now - DAY).to_string()}),
+        );
+        let (whole, search) = f.staged_pair(PROJECT, "stageneedle");
+        assert_eq!(whole.ids, ["zfresh01", "rare0001"], "{whole:?}");
         assert_eq!(
             (search.ids, search.partial),
             (whole.ids, whole.partial),
             "replay grades the shipped ordering"
         );
-        assert!((1..=2).contains(&search.trips), "trips {}", search.trips);
-        // The transcript replay itself (scores threaded through `report`) still grades equal
-        // on this ledger, now under the scored ordering.
-        let report = f.report(&["scoreneedle"]).unwrap();
-        assert_eq!(report["equal"], 1, "{report}");
-        assert!(
-            report["mismatches"].as_array().unwrap().is_empty(),
-            "{report}"
-        );
-    }
-
-    /// Visibility degrade (2026-12-16): a long-quiet-expired hit (switch on 80d ago,
-    /// recorded 70d ago, one `use` 65d ago so it outscores the fresh hit) is demoted
-    /// below the fresh hit on BOTH scored selectors alike, and the transcript replay
-    /// (`report`, threading `project_strength_and_stale`) still grades equal.
-    #[test]
-    fn scored_stale_replay_demotes_a_long_quiet_expired_hit_on_both_selectors() {
-        let f = Fixture::new();
-        f.life("on1", "on", None, 80);
-        f.entry_in(
-            PROJECT,
-            "fresh001",
-            "aaa-fresh",
-            "staleneedle claim",
-            json!({"recorded_at": (f.now - DAY).to_string()}),
-        );
-        f.entry_in(
-            PROJECT,
-            "stale001",
-            "zzz-stale",
-            "staleneedle claim",
-            json!({"recorded_at": (f.now - 70 * DAY).to_string()}),
-        );
-        f.seed_use(PROJECT, "stale001", 65, "use");
-        // Shipped parity point: the stale set names exactly the quiet entry.
-        let (_, stale) = project_strength_and_stale(&f.ledger, PROJECT, f.now);
-        assert!(stale.contains("stale001"), "{stale:?}");
-        assert!(!stale.contains("fresh001"), "{stale:?}");
-        let (whole, search) = f.scored_pair(PROJECT, "staleneedle");
-        assert_eq!(whole.ids, ["fresh001", "stale001"], "{whole:?}");
-        assert_eq!(
-            (search.ids, search.partial),
-            (whole.ids, whole.partial),
-            "replay grades the shipped demotion"
-        );
-        let report = f.report(&["staleneedle"]).unwrap();
+        let report = f.report(&["stageneedle"]).unwrap();
         assert_eq!(report["equal"], 1, "{report}");
         assert!(
             report["mismatches"].as_array().unwrap().is_empty(),
@@ -940,7 +858,7 @@ mod tests {
         assert_eq!(partials, 3, "{global:#}");
     }
 
-    /// Seed the project scope's 2c groups (t7, §6.2/a5/a16): a wrong-marked entry that is the
+    /// Seed the project X (t7, §6.2/a5/a16): a wrong-marked entry that is the
     /// only full match of its query, a partial sibling sharing one term, and an entry archived
     /// then restored. The wrong row carries its evidence quote like a real `mark-wrong` writes.
     fn seed_project_wrong_and_restored(f: &Fixture) {
@@ -1014,8 +932,8 @@ mod tests {
         let f = fixture();
         seed_globals(&f);
         let queries = vec!["deploy".to_string()];
-        // Requests 0-5 are the two scopes' score reads (2c §4.2 as amended; seeded globals
-        // pay a global use read too), 6-7 the project pair, 8 the global baseline; request 9
+        // Requests 0-5 are the two scopes' reads before the replay (the ledger with its
+        // lifecycle rows, for the stages), 6-7 the project pair, 8 the global baseline; request 9
         // is the global replay's trip, whose step 6 is its stage 1.
         let ledger = f.tampered(9, Act::FailStep(6, "SQLITE_ERROR"));
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
@@ -1030,8 +948,8 @@ mod tests {
     #[test]
     fn a_ledger_changed_between_the_two_reads_is_one_mismatch() {
         let f = fixture();
-        // Request 5 is "zebra"'s baseline (one pipeline; 0-4 are the scopes' score reads,
-        // 2c §4.2 as amended); the row lands before its replay, so only "zebra" sees the two
+        // Request 5 is "zebra"'s baseline (one pipeline; 0-4 are the scopes' stage
+        // reads); the row lands before its replay, so only "zebra" sees the two
         // sides disagree. Every later query reads it on both sides.
         let row = f.body("z1000001", "zebra", "zebra crossing", json!({}));
         let sql = format!(
@@ -1065,15 +983,15 @@ mod tests {
             .map(|q| q.to_string())
             .collect();
         // Each query takes four requests (project baseline and one-trip replay, then the same
-        // pair bound to `GLOBAL_PROJECT`: #20 t6), and requests 0-4 are the scopes' score
-        // reads (2c §4.2 as amended), so request 9 is "rollout"'s baseline.
+        // pair bound to `GLOBAL_PROJECT`: #20 t6), and requests 0-4 are the scopes' stage
+        // reads, so request 9 is "rollout"'s baseline.
         let ledger = f.tampered(9, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
         assert!(
             err.starts_with("query 2 of 3 \"rollout\": baseline failed after 1 equal: "),
             "{err}"
         );
-        // The first report provisioned the use table, so this one's score reads are 3 posts
+        // The first report provisioned the use table, so this one's stage reads are 3 posts
         // (0-2) and "rollout"'s replay is request 8.
         let ledger = f.tampered(8, Act::Break);
         let err = report(&ledger, PROJECT, &queries, 0, f.now).unwrap_err();
@@ -1087,7 +1005,7 @@ mod tests {
     fn a_refused_search_statement_is_named_in_the_error() {
         let f = fixture();
         let queries = vec!["deploy".to_string()];
-        // Requests 0-4 are the scopes' score reads (2c §4.2 as amended), 5 the baseline;
+        // Requests 0-4 are the scopes' stage reads, 5 the baseline;
         // request 6 the replay's trip, whose step 6 is the first query's stage 1 (BEGIN is
         // step 0, then count, conflicts, screen, lifecycle, excluded).
         let ledger = f.tampered(6, Act::FailStep(6, "SQLITE_ERROR"));

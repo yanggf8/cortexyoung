@@ -463,7 +463,7 @@ fn wrong_entries_are_excluded_by_the_sql_condition() {
         schema: 1,
         entries: fx.client_active(),
     };
-    let view = fold(&ledger, events, unreadable, 10_000, None);
+    let view = fold(&ledger, events, unreadable);
     assert!(!view.state_of("e1").is_some_and(|s| s.is_hidden()));
 }
 
@@ -488,7 +488,7 @@ fn assert_agrees_with_fold(fx: &Fx, name: &str) -> Vec<String> {
         entries: fx.client_active(),
     };
     let (events, unreadable) = decode_rows(&fx.bodies("project_memory_lifecycle"));
-    let view = fold(&ledger, events, unreadable, 10_000, None);
+    let view = fold(&ledger, events, unreadable);
     for id in &sql {
         assert!(
             view.state_of(id).is_some_and(|s| s.is_hidden()),
@@ -1642,15 +1642,9 @@ mod search {
         // ... and visible hits that carry a lifecycle state (only due ones can, unhidden).
         assert!(due > 0, "{due}");
         let deploy = assert_same(&f, "deploy", false);
-        assert_eq!(
-            hit(&deploy, "v1000001").unwrap()["lifecycle"],
-            "forgetting_candidate"
-        );
+        assert_eq!(hit(&deploy, "v1000001").unwrap()["lifecycle"], "rare");
         let timeout = assert_same(&f, "timeout", false);
-        assert_eq!(
-            hit(&timeout, "v1000002").unwrap()["lifecycle"],
-            "short_term_expired"
-        );
+        assert_eq!(hit(&timeout, "v1000002").unwrap()["lifecycle"], "rare");
         // The cross-alias predecessor is superseded, and its successor is no conflict.
         assert!(hit(&deploy, "s1000001").is_none());
         assert_ne!(
@@ -1792,8 +1786,8 @@ mod search {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 2c §4.2 as amended 2026-12-15 (owner reversal of D4): explicit recall ranks by strength
-    // below the term-match keys. Seeded use rows on the temp transport only.
+    // #52: explicit recall orders by stage below the term-match keys on a lifecycle-on scope:
+    // `rare` last, `long_term` first. Seeded use rows on the temp transport only.
     // ---------------------------------------------------------------------------------------
 
     fn seed_use(f: &Fixture, project: &str, entry: &str, days_ago: i128, kind: &str) {
@@ -1834,129 +1828,85 @@ mod search {
         }
     }
 
+    fn switch_on(f: &Fixture) {
+        f.life("sw000001", "on", None, now_ns() - 100 * DAY);
+    }
+
+    fn labels(recall: &Value) -> Vec<(String, Option<String>)> {
+        recall["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["id"].as_str().unwrap().to_string(),
+                    h["lifecycle"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn recall_ranks_full_matches_by_strength_below_term_keys() {
+    fn recall_puts_rare_last_and_labels_it_and_use_makes_long_term_first() {
         let f = fixture();
+        switch_on(&f);
         let now = now_ns();
-        // Today's full-term order is key asc: aaa before zzz, however new each is.
-        f.entry("aa000001", "aaa-key", "alpha beta", now - DAY);
-        f.entry("bb000001", "zzz-key", "alpha beta", now - 30 * DAY);
-        assert_eq!(
-            ids(&f.new_recall("alpha beta", false).unwrap()),
-            ["aa000001", "bb000001"]
-        );
-        // The older entry gains a recent trail; the newer stays unused (score 0).
-        for days_ago in [1, 2, 3] {
-            seed_use(&f, &f.project(), "bb000001", days_ago, "use");
-        }
+        f.entry("aa000001", "aaa-key", "alpha beta", now - 20 * DAY);
+        f.entry("bb000001", "bbb-key", "alpha beta", now - DAY);
+        f.entry("cc000001", "ccc-key", "alpha beta", now - 30 * DAY);
+        seed_use(&f, &f.project(), "cc000001", 2, "use");
+        seed_use(&f, &f.project(), "cc000001", 3, "hit");
         let shipped = f.new_recall("alpha beta", false).unwrap();
-        assert_eq!(ids(&shipped), ["bb000001", "aa000001"], "{shipped}");
-        // The whole-read oracle ranks identically (both are scored now).
         assert_eq!(
-            ids(&f.old_recall("alpha beta", false).unwrap()),
-            ["bb000001", "aa000001"]
+            ids(&shipped),
+            ["cc000001", "bb000001", "aa000001"],
+            "{shipped}"
         );
-        // The unscored selectors keep the pre-amendment order byte for byte.
+        assert_eq!(labels(&shipped)[2].1.as_deref(), Some("rare"), "{shipped}");
+        assert!(labels(&shipped)[..2].iter().all(|(_, l)| l.is_none()));
+        assert_eq!(
+            f.old_recall("alpha beta", false).unwrap()["hits"],
+            shipped["hits"]
+        );
+        // The unstaged selectors keep the key order; the staged pair ranks as recall does.
+        let project = f.project();
         let whole =
-            memory_store::select_whole_with(&f.ledger, &f.project(), "alpha beta", false, now)
-                .unwrap();
-        assert_eq!(whole.ids, ["aa000001", "bb000001"]);
-        // The scored selectors flip it, whole and search alike (the replay's pair).
-        let scores = memory_store::project_strength_scores(&f.ledger, &f.project(), now);
-        let whole_scored = memory_store::select_whole_scored_with(
+            memory_store::select_whole_with(&f.ledger, &project, "alpha beta", false, now).unwrap();
+        assert_eq!(whole.ids, ["aa000001", "bb000001", "cc000001"]);
+        let staging = memory_store::project_staging(&f.ledger, &project, now);
+        let staged = memory_store::select_search_staged_with(
             &f.ledger,
-            &f.project(),
+            &project,
             "alpha beta",
             false,
             now,
-            &scores,
+            staging.as_ref(),
         )
         .unwrap();
-        let search_scored = memory_store::select_search_scored_with(
-            &f.ledger,
-            &f.project(),
-            "alpha beta",
-            false,
-            now,
-            &scores,
-        )
-        .unwrap();
-        assert_eq!(whole_scored.ids, ["bb000001", "aa000001"]);
-        assert_eq!(search_scored.ids, whole_scored.ids);
-        assert_eq!(search_scored.partial, whole_scored.partial);
+        assert_eq!(staged.ids, ids(&shipped));
     }
 
     #[test]
-    fn recall_partial_matched_terms_beat_score_and_score_beats_recency() {
+    fn a_switched_off_recall_ignores_the_trail() {
         let f = fixture();
         let now = now_ns();
-        f.entry("p300001", "p-three", "alpha beta gamma", now - 40 * DAY);
-        f.entry("p2h0001", "p-two-scored", "alpha beta", now - 50 * DAY);
-        for (n, ago) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
-            f.entry(
-                &format!("pz{n}00001"),
-                &format!("p-zero-{n}"),
-                "alpha beta",
-                now - ago * DAY,
-            );
-        }
-        for days_ago in [1, 2, 3] {
-            seed_use(&f, &f.project(), "p2h0001", days_ago, "use");
-        }
-        let v = f.new_recall("alpha beta gamma delta", false).unwrap();
-        assert_eq!(v["match"], "partial", "{v}");
-        // Six partial candidates, cap 5: matched-3 first (score cannot promote matched-2 above
-        // it), then the scored matched-2 despite the oldest recorded_at, then recency order;
-        // the newest zero-score candidate falls off the cap the scored one would have missed
-        // under the pre-amendment order.
-        assert_eq!(
-            ids(&v),
-            ["p300001", "p2h0001", "pz100001", "pz200001", "pz300001"],
-            "{v}"
-        );
-    }
-
-    #[test]
-    fn recall_global_cap_picks_top_by_score() {
-        let f = fixture();
-        let now = now_ns();
-        let global = memory_store::global_project();
-        // g1 is newest, g6 oldest; scores run the other way (g6 highest).
-        for n in 1..=6 {
-            let id = format!("g{n}000001");
-            f.entry_in(
-                global,
-                &id,
-                &format!("glob-{n}"),
-                "globneedle claim",
-                now - n as i128 * DAY,
-            );
-        }
-        for (n, uses) in [(6, 5), (5, 4), (4, 3), (3, 2), (2, 1)] {
-            for days_ago in 1..=uses {
-                seed_use(&f, global, &format!("g{n}000001"), days_ago, "use");
-            }
-        }
-        let v = f.new_recall("globneedle", false).unwrap();
-        assert_eq!(v["global_omitted"], 1, "{v}");
-        // The cap drops scoreless-but-newest g1, not the oldest: kept set is top-5 by score,
-        // displayed score-desc. Zero-score tiebreaks would have kept g1..g5 by recency.
-        assert_eq!(
-            ids(&v),
-            ["g6000001", "g5000001", "g4000001", "g3000001", "g2000001"],
-            "{v}"
-        );
-    }
-
-    #[test]
-    fn recall_score_read_failure_degrades_to_pre_amendment_order() {
-        let f = fixture();
-        let now = now_ns();
-        f.entry("aa000001", "aaa-key", "alpha beta", now - DAY);
-        f.entry("bb000001", "zzz-key", "alpha beta", now - 30 * DAY);
+        f.entry("aa000001", "aaa-key", "alpha beta", now - 90 * DAY);
+        f.entry("bb000001", "zzz-key", "alpha beta", now - DAY);
         for days_ago in [1, 2, 3] {
             seed_use(&f, &f.project(), "bb000001", days_ago, "use");
         }
+        let v = f.new_recall("alpha beta", false).unwrap();
+        assert_eq!(ids(&v), ["aa000001", "bb000001"], "{v}");
+        assert!(labels(&v).iter().all(|(_, l)| l.is_none()), "{v}");
+    }
+
+    #[test]
+    fn a_failed_trail_read_shows_everything_unstaged() {
+        let f = fixture();
+        switch_on(&f);
+        let now = now_ns();
+        f.entry("aa000001", "aaa-key", "alpha beta", now - 90 * DAY);
+        f.entry("bb000001", "zzz-key", "alpha beta", now - DAY);
         let ledger = Ledger::with_transport(
             "https://example.test",
             "test",
@@ -1968,6 +1918,70 @@ mod search {
         let v = memory_store::recall_all_with(f.root(), "alpha beta", &ledger, false).unwrap();
         let value = serde_json::to_value(&v).unwrap();
         assert_eq!(ids(&value), ["aa000001", "bb000001"], "{value}");
+        assert!(labels(&value).iter().all(|(_, l)| l.is_none()), "{value}");
+    }
+
+    #[test]
+    fn an_aliased_entrys_use_under_the_alias_counts() {
+        let f = fixture();
+        switch_on(&f);
+        let now = now_ns();
+        let alias = "b".repeat(64);
+        f.alias(&alias);
+        f.entry_in(
+            &alias,
+            "al000001",
+            "zzz-alias",
+            "alpha beta",
+            now - 30 * DAY,
+        );
+        f.entry("aa000001", "aaa-key", "alpha beta", now - DAY);
+        seed_use(&f, &alias, "al000001", 1, "use");
+        seed_use(&f, &alias, "al000001", 2, "use");
+        let v = f.new_recall("alpha beta", false).unwrap();
+        assert_eq!(ids(&v), ["al000001", "aa000001"], "{v}");
+    }
+
+    #[test]
+    fn the_global_cap_drops_rare_first_and_six_full_matches_write_no_hit() {
+        let f = fixture();
+        let now = now_ns();
+        let global = memory_store::global_project();
+        f.insert_in(
+            "project_memory_lifecycle",
+            global,
+            "sw000002",
+            &json!({"id":"sw000002","kind":"on","recorded_at":(now - 100 * DAY).to_string()})
+                .to_string(),
+        );
+        // g1 is newest; g1 alone is old enough to be rare after the loop below.
+        for n in 1..=5 {
+            f.entry_in(
+                global,
+                &format!("g{n}000001"),
+                &format!("glob-{n}"),
+                "globneedle claim",
+                now - n as i128 * DAY,
+            );
+        }
+        f.entry_in(
+            global,
+            "g0000001",
+            "glob-0",
+            "globneedle claim",
+            now - 50 * DAY,
+        );
+        let v = f.new_recall("globneedle", false).unwrap();
+        assert_eq!(v["global_omitted"], 1, "{v}");
+        assert!(!ids(&v).contains(&"g0000001".to_string()), "{v}");
+        let written =
+            f.db.execute("SELECT COUNT(*) FROM project_memory_use", vec![])
+                .unwrap();
+        assert_eq!(
+            written.rows[0][0],
+            Cell::Int(0),
+            "6 full matches: no hit row"
+        );
     }
 
     #[test]
@@ -2066,8 +2080,8 @@ mod search {
         assert_eq!(ids(&answer), ["k1000001", "k1000002"]);
         assert_eq!(
             f.trips("café 部署", false),
-            3,
-            "project search + score read, then one global search trip (#20 t3; 2c §4.2 amended)"
+            2,
+            "switch off: one search trip per scope (#20 t3), no trail read"
         );
         assert_eq!(f.search_trips("café 部署", false), 1);
     }
@@ -2087,7 +2101,7 @@ mod search {
         assert_eq!(
             f.trips("deploy plan", false),
             4,
-            "two project search trips + score read, then one global (#20 t3; 2c §4.2 amended)"
+            "two project search trips + trail read, then one global (#20 t3; #52)"
         );
         assert_eq!(f.search_trips("deploy plan", false), 2);
         // With hidden entries kept the dropped one is the full match, in one search trip.
@@ -2096,27 +2110,27 @@ mod search {
         assert_eq!(
             f.trips("deploy plan", true),
             3,
-            "one project search trip + score read, then one global"
+            "one project search trip + trail read, then one global"
         );
     }
 
     #[test]
-    fn no_match_costs_search_score_and_global_trips() {
+    fn no_match_costs_search_and_global_trips() {
         let f = rich();
         assert_same(&f, "zzz qqq", false);
-        // A query nothing screens in leaves both pools empty, so no score read is sent at all
-        // (2c §4.2 as amended 2026-12-15): search + global search only. A matching query pays
-        // the bounded score read over its pool.
+        // A query nothing screens in leaves both pools empty, so no trail read is sent at all:
+        // search + global search only. A matching query on a lifecycle-on scope pays the
+        // trail read over its pool.
         assert_eq!(
             f.trips("zzz qqq", false),
             2,
-            "one trip per scope (#20 t3); empty pools, no score read"
+            "one trip per scope (#20 t3); empty pools, no trail read"
         );
         assert_eq!(f.trips("zzz qqq", true), 2);
         assert_eq!(
             f.trips("deploy", false),
             3,
-            "project search + score read, then global"
+            "project search + trail read, then global"
         );
     }
 
@@ -2157,7 +2171,7 @@ mod search {
             assert_eq!(
                 f.trips("alpha", false),
                 4,
-                "{name}: two project search trips + score read, then one global"
+                "{name}: two project search trips + trail read, then one global"
             );
             assert_eq!(f.search_trips("alpha", false), 2, "{name}");
         }
@@ -2237,7 +2251,7 @@ mod search {
         .map(answered)
         .unwrap();
         let (whole, rows) = f.ledger.read_with_lifecycle(&f.project()).unwrap();
-        let view = fold(&whole, rows.events, rows.unreadable, at, None);
+        let view = fold(&whole, rows.events, rows.unreadable);
         assert_eq!(searched.ledger.entries.len(), 2);
         for entry in &searched.ledger.entries {
             let (a, b) = (
@@ -2245,7 +2259,7 @@ mod search {
                 view.entries.get(&entry.id).unwrap(),
             );
             assert_eq!(a.state, b.state, "{}", entry.id);
-            assert_eq!(a.due_at_ns, b.due_at_ns, "{}", entry.id);
+            assert_eq!(a.restored_ns, b.restored_ns, "{}", entry.id);
         }
     }
 
@@ -2583,8 +2597,8 @@ mod search {
         assert_eq!(found, ["   ", "s1000001"]);
         assert_eq!(
             f.trips("deploy", false),
-            4,
-            "the search, then the whole read + score read, then the global search (#20 t3; 2c §4.2 amended)"
+            3,
+            "the search, then the whole read, then the global search (#20 t3; switch off: no trail read)"
         );
         let (ledger, sql) = f.logging();
         memory_store::recall_all_with(f.root(), "deploy", &ledger, false).unwrap();
@@ -2606,9 +2620,8 @@ mod search {
         let queries = strings(&["deploy", "nuc"]);
         let before = f.posts.load(Ordering::SeqCst);
         let v = memory_store::recall_many_with(f.root(), &queries, &f.ledger, false).unwrap();
-        // Search + whole read (suspect) + project score read, then the global search
-        // (2c §4.2 as amended 2026-12-15); `--keys` below stays at 3, unscored.
-        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 4);
+        // Search + whole read (suspect), then the global search; `--keys` below is the same.
+        assert_eq!(f.posts.load(Ordering::SeqCst) - before, 3);
         for (i, query) in queries.iter().enumerate() {
             let alone = f.old_recall(query, false).unwrap();
             assert_eq!(query_ids(&v["queries"][i]), ids(&alone), "{query}");
@@ -2876,7 +2889,8 @@ mod search {
             for id in ["c1000001", "c1000002"] {
                 assert_eq!(row(id).unwrap()["conflict"], true, "{id}");
             }
-            assert_eq!(row("v1000001").unwrap()["state"], "forgetting_candidate");
+            // `--keys` reads no trail: it names hidden states only.
+            assert!(row("v1000001").unwrap().get("state").is_none());
             // Superseded and resolved entries are left out; their successors are not.
             for gone in ["a1000001", "a1000002", "r1000001", "r1000002"] {
                 assert!(row(gone).is_none(), "{gone}");
@@ -3060,8 +3074,10 @@ mod search {
         let f = rich();
         for query in ["deploy plan", "部署", "alpha zzz"] {
             for include_hidden in [false, true] {
-                let new = without_prompt(report(&f, &request(query, &[], false, include_hidden)));
+                // The oracle first: the shipped path records its hits afterwards, and a hit
+                // restarts a rare entry's clock.
                 let old = f.old_recall(query, include_hidden).unwrap();
+                let new = without_prompt(report(&f, &request(query, &[], false, include_hidden)));
                 assert_eq!(
                     serde_json::to_string_pretty(&new).unwrap(),
                     serde_json::to_string_pretty(&old).unwrap(),
@@ -3094,8 +3110,8 @@ mod search {
         let v = memory_store::recall_many_with(f.root(), &queries, &f.ledger, false).unwrap();
         assert_eq!(
             f.posts.load(Ordering::SeqCst) - before,
-            5,
-            "one search per scope (#20 t3) + the project score read, whose first touch of the use table provisions it (miss + create + retry); the global pool is empty, so no global score read"
+            2,
+            "switch off: one search per scope (#20 t3), no trail read"
         );
         assert_eq!(
             without_prompt(report(&f, &request("部署", &queries[1..], false, false))),
@@ -3263,28 +3279,18 @@ mod search {
         }
     }
 
+    /// #52: a hidden hit under `--all` says why it is hidden, so it can be judged and restored.
     #[test]
-    fn keys_lean_never_suffixes_a_hit() {
-        // Visibility degrade (2026-12-16, review fix): the `stale` mark is JSON-only on
-        // layer-2 hits; `--keys --lean` lines are unchanged — exactly five TAB fields
-        // and no suffix, even if a crafted row carries `stale: true`.
-        let report = json!({
-            "ledger_status": "present",
-            "hits": [
-                {"key":"fresh-key","id":"fresh01","recorded_at_utc":"2026-11-01T00:00:00Z"},
-                {"key":"stale-key","id":"stale01","recorded_at_utc":"2026-09-01T00:00:00Z","stale":true},
-            ],
-            "next": "cort memory recall \"deploy\"",
-        });
-        let lean = memory_store::render_keys_lean(&report);
-        assert_eq!(
-            lean,
-            "fresh-key\tfresh01\t2026-11-01T00:00:00Z\t-\t-\n\
-             stale-key\tstale01\t2026-09-01T00:00:00Z\t-\t-\n\
-             cort memory recall \"deploy\"\n"
-        );
-        assert_five_fields(&lean);
-        assert!(!lean.contains("[stale]"), "{lean}");
+    fn recall_lean_shows_the_quote_that_hid_a_hit() {
+        let report = json!({"ledger_status":"present","match":"all","hits":[
+            {"id":"aaaaaaaa1111","key":"deploy","recorded_at_utc":"2026-11-01T02:03:04Z",
+             "evidence_status":"unsourced","lifecycle":"wrong","quote":"port is 2,\nnot 1",
+             "claim":"port 1"}]});
+        let lean = memory_store::render_recall_lean(&report);
+        let row: Vec<&str> = lean.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(row.len(), 7, "{row:?}");
+        assert_eq!(row[0], "aaaaaaaa");
+        assert_eq!(row[3], "unsourced,wrong,quote=\"port is 2, not 1\"");
     }
 
     /// `-f lean` on a content recall: a counting first line, seven non-empty fields per hit with
@@ -3304,7 +3310,7 @@ mod search {
                  "matched_terms":["deploy","plan"],"claim":format!("a\tb\n{long}end")},
                 {"id":"bbbbbbbb2222","key":"deploy","recorded_at_utc":"2026-11-02T00:00:00Z",
                  "evidence_status":"conflict","source":"a.md","source_line":3,
-                 "source_line_status":"changed","lifecycle":"forgetting_candidate","stale":true,
+                 "source_line_status":"changed","lifecycle":"rare","corrected":"no, it is B",
                  "waiting_until":"2026-11-05","claim":"x"},
                 {"id":"cccccccc3333","key":"lesson","recorded_at_utc":"2026-11-03T00:00:00Z",
                  "evidence_status":"unsourced","scope":"global",
@@ -3342,7 +3348,7 @@ mod search {
         assert_eq!(
             rows[1][3..6],
             [
-                "conflict,line_changed,forgetting_candidate,stale,waiting_since=2026-11-05",
+                "conflict,line_changed,rare,corrected,waiting_since=2026-11-05",
                 "a.md:3",
                 "all"
             ]
@@ -3559,7 +3565,7 @@ mod search {
                 "cort memory: 1 lifecycle rows could not be read; {rest}"
             ))
         );
-        assert!(rest.starts_with("cort memory review --all"), "{rest}");
+        assert!(rest.starts_with("cort memory list"), "{rest}");
         // Stdout's lean text does not carry it.
         let lean = memory_store::render_keys_lean(&v);
         assert!(!lean.contains("lifecycle"), "{lean}");
@@ -3588,8 +3594,8 @@ mod search {
         assert_eq!(ids(&all), ["k3000001", "k3000002", "k3000003"]);
         assert_eq!(hit(&all, "k3000002").unwrap()["state"], "archived");
         for id in ["k3000001", "k3000003"] {
-            let state = hit(&all, id).unwrap()["state"].as_str().unwrap();
-            assert!(!state.is_empty() && state != "archived", "{id} {state}");
+            let row = hit(&all, id).unwrap();
+            assert!(row.get("state").is_none(), "{id} {row}");
         }
         for (id, matched) in [("k3000001", [0]), ("k3000002", [0]), ("k3000003", [1])] {
             assert_eq!(hit(&all, id).unwrap()["matched_queries"], json!(matched));

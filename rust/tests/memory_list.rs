@@ -424,7 +424,7 @@ fn list_enabled_shows_state_and_hidden() {
     );
     let report = f.list(None);
     let v = report.to_json();
-    assert_eq!(v["epoch_utc"], "2026-10-15T00:00:00Z", "{v}");
+    assert!(v.get("epoch_utc").is_none(), "{v}");
     assert_eq!(v["lifecycle"], "on");
     let tiers: Vec<(&str, &str)> = v["entries"]
         .as_array()
@@ -435,7 +435,7 @@ fn list_enabled_shows_state_and_hidden() {
     assert_eq!(
         tiers,
         [
-            ("aaaaaaaa11111111", "long_term"),
+            ("aaaaaaaa11111111", "rare"),
             ("dddddddd44444444", "archived"),
             ("cccccccc33333333", "short_term"),
         ]
@@ -451,53 +451,6 @@ fn list_enabled_shows_state_and_hidden() {
     assert!(header.contains(" hidden=1"), "{header}");
     let row: Vec<&str> = lean.lines().nth(2).unwrap().split('\t').collect();
     assert_eq!(row[3], "archived", "{lean}");
-}
-
-#[test]
-fn list_epoch_override_keeps_events() {
-    let f = Fixture::new();
-    seed(&f);
-    f.event("on000001", "on", None, EPOCH_NS - 30 * DAY);
-    f.event(
-        "arc00001",
-        "archive",
-        Some("dddddddd44444444"),
-        EPOCH_NS + DAY / 2,
-    );
-    // epoch = 2026-11-14: the archive still holds; alpha (45 days old) is long-term.
-    let v = f.list(Some(("2026-11-14", EPOCH_NS))).to_json();
-    assert_eq!(v["epoch_utc"], "2026-11-14T00:00:00Z");
-    assert_eq!(v["lifecycle"], "on");
-    assert_eq!(v["summary"]["by_state"]["archived"], 1, "{v}");
-    assert_eq!(v["summary"]["by_state"]["long_term"], 1);
-    let by_id = |v: &Value, id: &str| -> Value {
-        v["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["id"] == id)
-            .unwrap()
-            .clone()
-    };
-    // The override epoch (not the real one, 2026-10-15) places cccccccc: EPOCH + 7d.
-    assert_eq!(
-        by_id(&v, "cccccccc33333333")["expires_at_utc"],
-        "2026-11-21T00:00:00Z",
-        "{v}"
-    );
-    let real = f.list(None).to_json();
-    assert_eq!(
-        by_id(&real, "cccccccc33333333")["expires_at_utc"],
-        "2026-11-20T00:00:00Z",
-        "{real}"
-    );
-    // Disabled project with --epoch: phase 0, no lifecycle field, events not applied.
-    let g = Fixture::new();
-    seed(&g);
-    g.event("arc00001", "archive", Some("dddddddd44444444"), NOW_NS);
-    let v = g.list(Some(("2026-11-14", EPOCH_NS))).to_json();
-    assert!(v.get("lifecycle").is_none(), "{v}");
-    assert_eq!(by_id(&v, "dddddddd44444444")["tier"], "short", "{v}");
 }
 
 #[test]

@@ -2555,6 +2555,7 @@ impl Fixture {
             origin_project: None,
             origin_entry: None,
             waiting_until: waiting_until.map(str::to_string),
+            corrected: None,
         }
     }
     fn insert_memory(&self, entry: &cort::memory::MemoryEntry) {

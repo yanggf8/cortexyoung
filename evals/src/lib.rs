@@ -12,7 +12,6 @@ pub mod demand;
 pub mod hook_timeouts;
 pub mod recall_hits;
 pub mod recall_sql;
-pub mod strength_replay;
 pub mod time;
 pub mod tokens;
 pub mod uptake;

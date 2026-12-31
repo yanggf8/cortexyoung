@@ -291,7 +291,7 @@ fn disabled_project_still_reports_a_bad_row() {
     assert!(shown["lifecycle_hint"]
         .as_str()
         .unwrap()
-        .contains("review --all"));
+        .contains("cort memory list"));
     // Apart from the two disclosure fields the answer is the pre-lifecycle one.
     let mut rest = shown.clone();
     rest.as_object_mut().unwrap().remove("lifecycle_unreadable");
@@ -314,11 +314,11 @@ fn recall_reports_unreadable_rows() {
     assert_eq!(ids(&recall), ["live0001"]);
     assert_eq!(recall["lifecycle_unreadable"], 2);
     let hint = recall["lifecycle_hint"].as_str().unwrap();
-    assert!(hint.contains("cort memory review --all") && hint.contains("cort memory recall --all"));
+    assert!(hint.contains("cort memory list") && hint.contains("cort memory recall --all"));
 }
 
 #[test]
-fn record_replace_on_archived_key_starts_short_term() {
+fn record_replace_on_archived_key_is_shown_again() {
     let f = Fixture::new();
     let first = memory_store::record_with(
         f.root(),
@@ -375,17 +375,8 @@ fn record_replace_on_archived_key_starts_short_term() {
     assert!(shown["hits"][0].get("lifecycle").is_none());
 
     let (ledger, rows) = f.ledger.read_with_lifecycle(&f.project()).unwrap();
-    let view = fold(&ledger, rows.events, rows.unreadable, now_ns(), None);
-    assert_eq!(view.state_of(&replacement.id), Some(State::ShortTerm));
-    // The archive event now names a superseded entry: listed there, not as an orphan.
-    assert!(view.orphans.is_empty(), "{:?}", view.orphans);
-    assert!(
-        view.superseded
-            .iter()
-            .any(|(id, events)| *id == first.id && events.iter().any(|e| e.id == "arc00001")),
-        "{:?}",
-        view.superseded
-    );
+    let view = fold(&ledger, rows.events, rows.unreadable);
+    assert_eq!(view.state_of(&replacement.id), Some(State::Active));
 }
 
 /// The global merge (#20) is capped at 5 hits and reports the rest: seven global matches,
@@ -418,56 +409,78 @@ fn recall_caps_global_hits_at_five() {
     assert_eq!(recall["global_omitted"], 2, "{recall}");
 }
 
-/// Visibility degrade (2026-12-16) through the public recall seam: a long-quiet-expired
-/// full match (recorded 70d ago, switch on 80d ago, one `use` 65d ago so it outscores
-/// the fresh hit) is demoted below the fresh hit within the tier and alone carries
-/// `stale: true` in the JSON.
+/// #52 through the public recall seam: a 70-day entry whose one use is 65 days old is `rare`,
+/// sorted below the recent hit and labelled; an 8-day entry is still `short_term`, unlabelled.
 #[test]
-fn explicit_recall_demotes_and_marks_a_long_quiet_expired_hit() {
+fn explicit_recall_sorts_and_labels_a_rare_hit() {
     let f = Fixture::new();
     let now = now_ns();
     f.lifecycle("on1", "on", None, now - 80 * DAY);
-    f.entry("fresh001", "aaa-fresh", "storematch words here", now - DAY);
     f.entry(
-        "stale001",
-        "zzz-stale",
+        "rare0001",
+        "aaa-rare",
         "storematch words here",
         now - 70 * DAY,
     );
-    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))");
-    let day = cort::memory_tiers::utc_iso(now - 65 * DAY)[..10].to_string();
-    f.sql(&format!(
-        "INSERT INTO project_memory_use VALUES ('{}', 'stale001', '{day}', 'use')",
-        f.project()
-    ));
-    let recall = f.recall("storematch", false);
-    assert_eq!(ids(&recall), ["fresh001", "stale001"], "{recall}");
-    let hits = recall["hits"].as_array().unwrap();
-    assert!(hits[0].get("stale").is_none(), "{}", hits[0]);
-    assert_eq!(hits[1]["stale"], json!(true), "{}", hits[1]);
-}
-
-/// #37 (2026-12-18): SessionStart's 7-day exclusion window changes nothing here — the same
-/// expired entry quiet 8 days (no trail; the case SessionStart now leaves out) is still
-/// returned by explicit recall, unmarked: demotion and `stale: true` keep the 60-day
-/// long-quiet window.
-#[test]
-fn explicit_recall_returns_an_eight_day_quiet_expired_hit_unmarked() {
-    let f = Fixture::new();
-    let now = now_ns();
-    f.lifecycle("on1", "on", None, now - 20 * DAY);
-    f.entry("fresh001", "aaa-fresh", "storematch words here", now - DAY);
     f.entry(
         "eight001",
         "zzz-eight",
         "storematch words here",
         now - 8 * DAY,
     );
+    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))");
+    let day = cort::memory_tiers::utc_iso(now - 65 * DAY)[..10].to_string();
+    f.sql(&format!(
+        "INSERT INTO project_memory_use VALUES ('{}', 'rare0001', '{day}', 'use')",
+        f.project()
+    ));
     let recall = f.recall("storematch", false);
-    assert_eq!(ids(&recall), ["fresh001", "eight001"], "{recall}");
+    assert_eq!(ids(&recall), ["eight001", "rare0001"], "{recall}");
     let hits = recall["hits"].as_array().unwrap();
+    assert!(hits[0].get("lifecycle").is_none(), "{}", hits[0]);
+    assert_eq!(hits[1]["lifecycle"], "rare", "{}", hits[1]);
+    assert_eq!(hits[1]["claim"], "storematch words here");
     assert!(
         hits.iter().all(|hit| hit.get("stale").is_none()),
         "{recall}"
     );
+}
+
+/// #52: an entry stored under a former project id is staged like any other: its use rows and
+/// its supersession links are read across the whole alias component.
+#[test]
+fn an_aliased_entry_is_staged_from_its_own_trail_and_links() {
+    let f = Fixture::new();
+    let now = now_ns();
+    f.lifecycle("on1", "on", None, now - 80 * DAY);
+    f.sql(&format!(
+        "INSERT INTO project_aliases VALUES ('former', '{}', 'now', 'test')",
+        f.project()
+    ));
+    f.entry_in(
+        "former",
+        "used0001",
+        "aaa",
+        "aliasmatch used",
+        now - 50 * DAY,
+    );
+    f.entry_in(
+        "former",
+        "idle0001",
+        "bbb",
+        "aliasmatch idle",
+        now - 50 * DAY,
+    );
+    f.sql("CREATE TABLE IF NOT EXISTS project_memory_use (project TEXT NOT NULL, entry TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (project, entry, day, kind))");
+    for (ago, kind) in [(30, "use"), (20, "hit")] {
+        let day = cort::memory_tiers::utc_iso(now - ago * DAY)[..10].to_string();
+        f.sql(&format!(
+            "INSERT INTO project_memory_use VALUES ('former', 'used0001', '{day}', '{kind}')"
+        ));
+    }
+    let recall = f.recall("aliasmatch", false);
+    assert_eq!(ids(&recall), ["used0001", "idle0001"], "{recall}");
+    let hits = recall["hits"].as_array().unwrap();
+    assert!(hits[0].get("lifecycle").is_none(), "{}", hits[0]);
+    assert_eq!(hits[1]["lifecycle"], "rare", "{}", hits[1]);
 }
