@@ -28,9 +28,8 @@ pub const TMP_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The seed-sweep lock, directly under the memory data directory (not inside `seeds/`, whose
 /// files it guards): an ending session holds it shared from before it reads its seed file
-/// until it returns (its settle paths release it just before they write the seed themselves),
-/// and a write's sweep takes it exclusive (#48), so a sweep can never fall between that read
-/// and the marker write that names the file.
+/// until its last use of that file, and a sweep takes it exclusive (#48), so a sweep can never
+/// fall between that read and the marker write that names the file.
 const SWEEP_LOCK_NAME: &str = ".seed-sweep.lock";
 /// How long [`try_sweep_shared_lock`] retries without blocking before the end runs unguarded:
 /// the sweep it guards against is best-effort, and a hook must never wait on another end
@@ -198,16 +197,27 @@ pub fn write_seed(base: &Path, session: &str, seed: &mut Seed) -> Result<usize, 
 pub fn write_seed_capped(base: &Path, session: &str, seed: &Seed) -> Result<(), String> {
     let dir = seed_dir(base);
     private_dir(&dir)?;
-    // The sweep runs only under the exclusive side of the seed-sweep lock, taken in one
-    // non-blocking try and released before the seed is written (#48): while an ending
-    // session holds the shared side the sweep is skipped this time -- a later write sweeps --
-    // and the seed itself is always written. The marker check stays inside the locked section.
-    if let Some(_sweep) = try_sweep_exclusive(base) {
-        sweep_except(&dir, |name| marker_needs_seed(base, name));
-    }
+    sweep_seeds(base, None);
 
     let body = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
     replace_file(&dir, &seed_path(base, session), &body)
+}
+
+/// Sweep the seeds directory, sparing what a live ended marker still needs (#46) and the file of
+/// the session `keep`. Only under the exclusive side of the sweep lock, in one non-blocking try
+/// (#48): beside a running end it does nothing, and a later write sweeps.
+pub fn sweep_seeds(base: &Path, keep: Option<&str>) {
+    if seeds_dir_is_symlink(base) {
+        return;
+    }
+    let keep = keep.map(|session| seed_path(base, session));
+    let dir = seed_dir(base);
+    if let Some(_sweep) = try_sweep_exclusive(base) {
+        sweep_except(&dir, |name| {
+            keep.as_ref().is_some_and(|path| *path == dir.join(name))
+                || marker_needs_seed(base, name)
+        });
+    }
 }
 
 /// Whether the seed file called `name` still has a marker that can be re-sent: a session's marker

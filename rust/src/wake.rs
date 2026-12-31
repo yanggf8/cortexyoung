@@ -2332,11 +2332,9 @@ fn run_snap_core(
 /// The seed thread reads the local file and the transcript window in parallel
 /// with the network read and never writes the local file; on every path the file is removed
 /// only when its bytes are still those read (§13.8). The run holds the shared side of the
-/// seed-sweep lock from before the seed file is read until it returns -- its settle paths
-/// release it just before they write the seed themselves, so that write's own sweep still runs
-/// -- so another process's sweep cannot remove the file before the ended marker names it
-/// (#48). The sleep is never delayed
-/// or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
+/// seed-sweep lock from before the seed file is read until its last use of that file, so another
+/// process's sweep cannot remove the file before the ended marker names it (#48). The sleep is
+/// never delayed or skipped because of the seed. Must finish inside the 5 s hook limit (4 s network deadline).
 #[allow(clippy::too_many_arguments)]
 pub fn run_sleep(
     root: &Path,
@@ -2366,18 +2364,22 @@ pub fn run_sleep(
     // and the marker write that names it. `None` (the retry budget ran out, or the lock file
     // cannot be opened or is not a regular file) runs on exactly as today.
     let (hold, rx, local) = spawn_seed_locked(&session, &opts, started);
-    // The settle paths (no database, no project, a failed read) release the hold before they
-    // write the seed themselves -- by then either the marker is written or none will be -- so
-    // that write's own sweep still runs on a machine where only hook-sleep writes seeds.
+    // The settle paths (no database, no project, a failed read) write the seed under the hold, so
+    // that write skips its sweep. They sweep after it is released instead: on a machine without a
+    // database an end may be the only thing that ever writes a seed.
     let hold = std::cell::Cell::new(hold);
     // #41 A: a failure never removes a non-headless session's local file -- with the ended
     // marker it is what the next wake re-sends, and without one (no project is known for the
     // session, or no database is configured) a resume still finds it.
     let settle = |outcome: &'static str| {
+        let seed = settle_seed_error(&rx, started, &opts, &session, headless);
         drop(hold.take());
+        if !headless && !seed.seed_join_timed_out {
+            crate::seed_store::sweep_seeds(&opts.base_dir, Some(&session));
+        }
         HookEndResult {
             outcome,
-            seed: Some(settle_seed_error(&rx, started, &opts, &session, headless)),
+            seed: Some(seed),
         }
     };
     let (url, token) = match crate::memory_store::session_config() {

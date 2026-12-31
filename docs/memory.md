@@ -813,9 +813,9 @@ A `fork` source reads as startup for the brief's behaviour; the usage row record
     a seed file whose session has an ended marker (below) that can still be re-sent (#46). The sweep runs
     only when the write can take the exclusive side of `.seed-sweep.lock` under the memory data dir (a
     symlink or a FIFO in its place means no lock: the write skips its sweep, an end runs unguarded,
-    nothing blocks); a `hook-sleep` holds the shared side from before it reads its seed file until it
-    returns -- its settle paths release it just before they write the seed themselves, so that write's
-    own sweep still runs -- so no sweep can fall between that read and the marker write (#48).
+    nothing blocks); a `hook-sleep` holds the shared side from before it reads its seed file until its
+    last use of it, so no sweep can fall between that read and the marker write (#48). One that ends
+    without reaching the database sweeps itself after releasing the lock, sparing its own file.
     The local file may hold a background task's output path; that path never leaves the machine.
     `hook-sleep` reads it, and once the handover is stored removes it only when the bytes are still
     the ones it read, so a later write is never lost; an end that could not hand over keeps it and

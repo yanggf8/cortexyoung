@@ -5412,11 +5412,12 @@ fn end_on_thread(f: &Fixture, session: &str) -> String {
         .unwrap_or_else(|_| "TIMED OUT".to_string())
 }
 
-/// #48: the shared lock is taken before the seed is read. While the test holds the exclusive
-/// side the end cannot pass the lock's 200 ms retry, so no ended marker may exist within
-/// 100 ms of its start. A sample only counts when it completed inside that window; with none
-/// (a loaded machine) the test starts over with a fresh session, up to 20 times, so load can
-/// never make it fail falsely.
+/// #48: the shared lock is taken before the seed is read. The end starts while the test holds the
+/// exclusive side; the test then rewrites the note and lets go. No ended marker may exist until
+/// then, and the end must hand over the rewritten note: with the read before the lock it would
+/// hand over the first one. A round counts only when all of that took under 150 ms from before
+/// the end started, inside its 200 ms retry; a slower one (a loaded machine) starts over with a
+/// fresh session, so load can never make it fail falsely.
 #[test]
 fn the_shared_lock_is_taken_before_the_seed_is_read() {
     let f = Fixture::new();
@@ -5430,6 +5431,7 @@ fn the_shared_lock_is_taken_before_the_seed_is_read() {
         let opts = f.opts(None, None);
         let sess = session.clone();
         let (done, rx) = std::sync::mpsc::channel();
+        let began = Instant::now();
         std::thread::spawn(move || {
             let ledger = Ledger::with_transport(
                 "https://example.test",
@@ -5454,42 +5456,46 @@ fn the_shared_lock_is_taken_before_the_seed_is_read() {
                 },
             );
         });
-        let began = Instant::now();
-        let mut sampled = false;
-        let mut marker_seen = false;
-        while began.elapsed() < Duration::from_millis(100) {
-            let marker = seed_store::read_ended_marker(&f.seed_base, &session);
-            if began.elapsed() < Duration::from_millis(100) {
-                sampled = true;
-                if marker.is_some() {
-                    marker_seen = true;
-                    break;
-                }
-            }
+        while began.elapsed() < Duration::from_millis(60) {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let marker_seen = seed_store::read_ended_marker(&f.seed_base, &session).is_some();
+        let rewritten = Note {
+            next: Some("the rewritten note".into()),
+            ..sample_note(6)
+        };
+        write_local_seed(&f, &session, Some(rewritten), Vec::new());
         drop(held);
-        assert!(
-            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
-            "the end finished (attempt {attempt})"
-        );
-        assert!(
-            !marker_seen,
-            "an ended marker existed while the exclusive lock was held and the 200 ms budget \
-             had not run out (attempt {attempt})"
-        );
-        if sampled {
-            return;
+        let counts = began.elapsed() < Duration::from_millis(150);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the end finished");
+        if !counts {
+            continue;
         }
+        assert!(!marker_seen, "a marker was written without the lock");
+        assert!(
+            open_texts(&f).contains(&"next: the rewritten note".to_string()),
+            "the seed was read before the lock was taken: {:?}",
+            open_texts(&f)
+        );
+        return;
     }
-    panic!("no sample completed inside the 100 ms window in 20 attempts");
+    panic!("no round finished in time in 20 attempts");
 }
 
 /// #48, the production entry: while `cort hook-sleep` waits on its database read it holds the
 /// shared lock, so the test's own exclusive try is refused. Dropping the connection lets the
-/// hook finish. Every wait is bounded.
+/// hook finish. Every wait is bounded, and a round so slow that the hook may already have given up
+/// at its own 4 s deadline does not count.
 #[test]
 fn the_binary_holds_the_shared_lock_while_its_database_read_waits() {
+    assert!(
+        (0..5).any(|_| the_binary_refused_a_sweep_in_time()),
+        "no round finished in time in 5 attempts"
+    );
+}
+
+fn the_binary_refused_a_sweep_in_time() -> bool {
     let bin = std::sync::Arc::new(Bin::new());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // https, as the recall tests' silent server: the connect is what the test needs, not the
@@ -5506,11 +5512,11 @@ fn the_binary_holds_the_shared_lock_while_its_database_read_waits() {
     .to_string();
     let (done, rx) = std::sync::mpsc::channel();
     let runner = std::sync::Arc::clone(&bin);
+    let began = Instant::now();
     std::thread::spawn(move || {
         let _ = done.send(runner.run("hook-sleep", &payload, &[]));
     });
     listener.set_nonblocking(true).unwrap();
-    let began = Instant::now();
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -5533,10 +5539,15 @@ fn the_binary_holds_the_shared_lock_while_its_database_read_waits() {
             Err(error) => panic!("{error}"),
         }
     };
-    match cort::upgrade::try_exclusive_lock(&seed_store::sweep_lock_path(&bin.data)) {
-        Err(cort::upgrade::LockError::AdmissionBusy) => {}
-        other => panic!("the hook must hold the shared lock, got {other:?}"),
+    let tried = cort::upgrade::try_exclusive_lock(&seed_store::sweep_lock_path(&bin.data));
+    let in_time = began.elapsed() < Duration::from_secs(3);
+    if in_time {
+        assert!(
+            matches!(tried, Err(cort::upgrade::LockError::AdmissionBusy)),
+            "the hook must hold the shared lock, got {tried:?}"
+        );
     }
+    drop(tried);
     drop(stream);
     drop(listener);
     let out = rx
@@ -5544,31 +5555,36 @@ fn the_binary_holds_the_shared_lock_while_its_database_read_waits() {
         .expect("the hook finished");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    in_time
 }
 
-/// #48: the settle paths (here: no database configured) release the hold before they write
-/// the seed themselves, so that write's own sweep still runs -- a machine where only
-/// hook-sleep writes seeds keeps sweeping.
+/// #48: an end that settles without the database (here: none configured) still sweeps, after it
+/// has let its hold go, so a machine where only hook-sleep writes seeds keeps sweeping. Its own
+/// old file, note included, is not swept.
 #[test]
 fn an_unconfigured_end_still_sweeps_through_its_own_settle_write() {
     let bin = Bin::new();
     let mut old = Seed::default();
     bin_seed(&bin, "s-old", &mut old);
+    let mut own = Seed {
+        note: Some(sample_note(5)),
+        ..Seed::default()
+    };
+    bin_seed(&bin, "s-own", &mut own);
     age_seed_file(&bin.data, "s-old");
+    age_seed_file(&bin.data, "s-own");
     let payload = json!({
-        "hook_event_name": "SessionEnd", "session_id": "s-fresh", "cwd": bin.root,
+        "hook_event_name": "SessionEnd", "session_id": "s-own", "cwd": bin.root,
     })
     .to_string();
     let out = bin.run("hook-sleep", &payload, &[]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(last_row(&bin, "hook-sleep")["hook"], "not_configured");
-    assert!(
-        seed_store::seed_file_exists(&bin.data, "s-fresh"),
-        "the end wrote its own seed"
-    );
+    let (kept, _) = seed_store::read_seed(&bin.data, "s-own").expect("its own seed stays");
+    assert_eq!(kept.note, Some(sample_note(5)));
     assert!(
         !seed_store::seed_file_exists(&bin.data, "s-old"),
-        "the settle write's own sweep runs"
+        "the end sweeps after it settled"
     );
 }
 
