@@ -309,15 +309,19 @@ cort memory resolve --key <k> --claim <c> --supersedes <gid> --scope global
   SessionStart and the wake brief emit nothing.
 - **SessionStart** renders globals under `global lessons (from other projects; labelled with
   origin):`, one line each `- [<key>] <claim> (global, from <origin-id8>, <evidence>)
-  <entry-id8> [<state>]`, from two optional pipeline reads pushed last (the global ledger and
-  its lifecycle rows), each dropped alone on a SQL error or an undecodable body — the project
-  block is then byte-identical, the usage row records `globals: "dropped"`, and a failed
-  global read never consumes a retry on its own (it is resent in the unaliased retry under its
-  literal binding, and dropped from a notes retry it already failed in). The sub-cap is 4
+  <entry-id8>`. Beside the project ledger, the pipeline's optional reads are: the notes list and
+  count, the project's questions, its reminders, its lifecycle rows, the AFK presence record, every
+  project's questions (the prompt hook's count), the global ledger, the global lifecycle rows, the
+  project use trail and the global use trail. Each is dropped alone on its SQL error. A global
+  ledger read that fails or does not decode leaves the project block byte-identical and records
+  `globals: "dropped"`; a global lifecycle or use trail that fails or does not decode only leaves
+  the globals unstaged. A failed global read never consumes a retry on its own (it is resent in the
+  unaliased retry under its literal binding, and dropped from a notes retry it already failed in). The sub-cap is 4
   entries / 1200 bytes **inside** the ledger's 6000 bytes / 20 entries (the header spends
   inside the 1200); the project share shrinks to 4800 bytes and 20-minus-globals-shown entries
   only when at least one global renders. Hidden and `rare` globals are left out before the
-  cut and global corrections come first, under the global namespace's own lifecycle switch — a
+  cut and global corrections come first — newest first, while they fit the block's own caps; the
+  rest compete by date — under the global namespace's own lifecycle switch — a
   caller project with its switch off still sees globals. At shaped-lesson lengths the byte cap binds before the
   4-entry ceiling (roughly 2–3 whole lessons fit). Global and project lines alike carry their
   entry id8 token after the evidence parenthesis (2c §2.2.1), riding through the byte cut.
@@ -368,11 +372,16 @@ decide what fits in the session-start summary and what sorts last in a search. E
   `corrected`. The entry that supersedes it is not corrected unless it is recorded so; `globalize`
   keeps the mark unless `--claim` reshapes the claim. An older cort reads such an entry normally.
 - **Session start:** `rare` entries are left out and not counted as omitted. Corrections come
-  first, newest first, at most 5 entries and 1500 bytes of the existing budget; the rest follow,
-  newest first; total caps unchanged, no stage suffixes. The trail read is one more optional
-  statement per scope in the same pipeline.
+  first, newest first, at most 5 entries and 1500 bytes of the existing budget, stopping at the
+  first that does not fit (a newest one longer than that is cut to it); this is decided before the
+  20-entry cut, and every other entry, corrections included, competes and follows by date; total
+  caps unchanged, no stage suffixes. The trail read is one more optional statement per scope in the
+  same pipeline; a row whose day is not `YYYY-MM-DD` is returned whatever its age, so it leaves the
+  scope unstaged.
 - **Explicit recall:** full matches before partial, then matched terms, then `rare` last, then
-  `long_term` first, then recorded_at/key/id. A `rare` hit is shown whole with
+  `long_term` first; after that full matches go by key then id, partial ones by recorded time
+  (newest first) then id. With lifecycle off there is no stage, so ties are ordered the same way:
+  key and id for full matches, recorded time and id for partial ones. A `rare` hit is shown whole with
   `lifecycle: "rare"`. `--keys` and wake related-memory lines are neither reordered nor marked.
 - **Verbs** (each takes an id or a unique hex prefix of 8+ characters; `--note` up to 300 bytes):
   `archive` (hide an entry), `restore` (bring a hidden entry back and restart its clock). A verb
