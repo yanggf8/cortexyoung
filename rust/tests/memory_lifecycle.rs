@@ -263,9 +263,14 @@ impl Fixture {
         self.entry(id, &format!("k-{id}"), "plain claim", self.now - DAY);
     }
 
-    /// Recorded 20 days ago under a 30-day-old epoch: short-term, expired, due for review.
+    /// Recorded 20 days ago under a 30-day-old epoch: short-term and expired.
     fn due(&self, id: &str) {
         self.entry(id, &format!("k-{id}"), "plain claim", self.now - 20 * DAY);
+    }
+
+    /// Recorded 70 days ago: long-term and time-due, the one kind `review` lists.
+    fn candidate(&self, id: &str) {
+        self.entry(id, &format!("k-{id}"), "plain claim", self.now - 70 * DAY);
     }
 
     /// Recorded 45 days ago: long-term, not yet a forgetting candidate.
@@ -409,8 +414,8 @@ fn each_verb_writes_one_insert_or_ignore() {
     f.long("bbbbbbb1f0");
     let start = f.count();
 
-    let v = f.plain(Verb::Promote, "aaaaaaa1").unwrap();
-    assert_eq!(state(&v), "long_term");
+    let v = f.plain(Verb::Archive, "aaaaaaa1").unwrap();
+    assert_eq!(state(&v), "archived");
     assert_eq!(v["entry"]["id"], "aaaaaaa1f0");
     assert_eq!(f.count(), start + 1);
 
@@ -422,8 +427,8 @@ fn each_verb_writes_one_insert_or_ignore() {
     assert_eq!(state(&v), "long_term");
     assert_eq!(f.count(), start + 3);
 
-    let v = f.plain(Verb::Drop, "aaaaaaa2").unwrap();
-    assert_eq!(state(&v), "dropped");
+    // A `drop` stored by an older cort: the fold honours it and `restore` still undoes it.
+    f.lifecycle("drop0001", "drop", Some("aaaaaaa2f0"), f.now - 1);
     assert_eq!(f.count(), start + 4);
 
     let v = f
@@ -438,7 +443,7 @@ fn each_verb_writes_one_insert_or_ignore() {
         .filter(|b| b["kind"] != "on")
         .map(|b| b["kind"].as_str().unwrap())
         .collect();
-    for kind in ["promote", "archive", "restore", "drop"] {
+    for kind in ["archive", "restore", "drop"] {
         assert!(kinds.contains(&kind), "{kind} in {kinds:?}");
     }
     let last_restore = bodies
@@ -454,7 +459,7 @@ fn each_verb_writes_one_insert_or_ignore() {
     }
     // One INSERT OR IGNORE per verb, and only those wrote to the table.
     let writes = f.lifecycle_writes();
-    assert_eq!(writes.len(), 5, "{writes:?}");
+    assert_eq!(writes.len(), 4, "{writes:?}");
     for w in &writes {
         assert!(
             w.contains("INSERT OR IGNORE INTO project_memory_lifecycle"),
@@ -480,9 +485,9 @@ fn refusals_write_nothing() {
     );
     let before = f.count();
     let cases: Vec<(&str, Result<Value, LedgerError>)> = vec![
-        ("memory_id_unknown", f.plain(Verb::Promote, "deadbeef")),
-        ("memory_id_unknown", f.plain(Verb::Promote, "zz")),
-        ("memory_id_ambiguous", f.plain(Verb::Promote, "abcdef01")),
+        ("memory_id_unknown", f.plain(Verb::Archive, "deadbeef")),
+        ("memory_id_unknown", f.plain(Verb::Archive, "zz")),
+        ("memory_id_ambiguous", f.plain(Verb::Archive, "abcdef01")),
         (
             "memory_entry_superseded",
             f.plain(Verb::Archive, "dddddd01"),
@@ -492,16 +497,8 @@ fn refusals_write_nothing() {
             f.plain(Verb::Restore, "bbbbbbb1"),
         ),
         (
-            "memory_lifecycle_not_allowed",
-            f.plain(Verb::Promote, "bbbbbbb1"),
-        ),
-        (
             "memory_archive_needs_release",
             f.plain(Verb::Archive, "cccccc01"),
-        ),
-        (
-            "memory_archive_needs_release",
-            f.plain(Verb::Drop, "cccccc01"),
         ),
         (
             "memory_quote_invalid",
@@ -509,7 +506,7 @@ fn refusals_write_nothing() {
         ),
         (
             "memory_release_unexpected",
-            f.act(Verb::Promote, "abcdef01aa", quoted("words"), None),
+            f.act(Verb::Restore, "abcdef01aa", quoted("words"), None),
         ),
         (
             "memory_release_unexpected",
@@ -537,7 +534,7 @@ fn refusals_write_nothing() {
         ),
         (
             "memory_note_invalid",
-            f.act(Verb::Promote, "abcdef01aa", none(), Some(&"n".repeat(301))),
+            f.act(Verb::Archive, "abcdef01aa", none(), Some(&"n".repeat(301))),
         ),
     ];
     for (code, result) in cases {
@@ -553,11 +550,11 @@ fn refusals_write_nothing() {
     let (code, detail) = refusal(f.plain(Verb::Restore, "bbbbbbb1"));
     assert_eq!(code, "memory_lifecycle_not_allowed");
     assert_eq!(detail["state"], "long_term");
-    assert_eq!(detail["allowed"], json!(["archive", "wrong"]));
+    assert_eq!(detail["allowed"], json!(["archive", "mark-wrong"]));
     let (code, detail) = refusal(f.plain(Verb::Archive, "dddddd01"));
     assert_eq!(code, "memory_entry_superseded");
     assert_eq!(detail["successor"], "dddddd02");
-    let (code, detail) = refusal(f.plain(Verb::Promote, "abcdef01"));
+    let (code, detail) = refusal(f.plain(Verb::Archive, "abcdef01"));
     assert_eq!(code, "memory_id_ambiguous");
     assert_eq!(detail["matches"], json!(["abcdef01aa", "abcdef01bb"]));
     assert_eq!(f.count(), before);
@@ -605,11 +602,11 @@ fn lean_keeps_the_unreadable_count() {
         "INSERT INTO project_memory_lifecycle VALUES ('{}', 'bad00001', 'not json')",
         f.project()
     ));
-    let v = f.plain(Verb::Promote, "aaaaaaa1").unwrap();
+    let v = f.plain(Verb::Archive, "aaaaaaa1").unwrap();
     assert_eq!(v["lifecycle_unreadable"], 1);
     assert_eq!(
-        render_lean("promote", &v),
-        "promoted aaaaaaa1 long_term lifecycle_unreadable=1\n"
+        render_lean("archive", &v),
+        "archived aaaaaaa1 archived lifecycle_unreadable=1\n"
     );
 }
 
@@ -635,14 +632,14 @@ fn write_failure_paths() {
     f.short("aaaaaaa1");
     f.arm(2, Action::ForwardThenTimeout);
     let before = f.count();
-    let v = f.plain(Verb::Promote, "aaaaaaa1").unwrap();
-    assert_eq!(state(&v), "long_term");
+    let v = f.plain(Verb::Archive, "aaaaaaa1").unwrap();
+    assert_eq!(state(&v), "archived");
     assert_eq!(f.count(), before + 1);
 
     f.short("aaaaaaa2");
     f.arm(2, Action::TimeoutOnly);
     let before = f.count();
-    match f.plain(Verb::Promote, "aaaaaaa2") {
+    match f.plain(Verb::Archive, "aaaaaaa2") {
         Err(LedgerError::NotRecorded { .. }) => {}
         other => panic!("expected NotRecorded, got {other:?}"),
     }
@@ -650,7 +647,7 @@ fn write_failure_paths() {
 
     f.arm(2, Action::ForwardThenTimeout);
     f.arm(3, Action::ForwardThenTimeout);
-    match f.plain(Verb::Promote, "aaaaaaa2") {
+    match f.plain(Verb::Archive, "aaaaaaa2") {
         Err(LedgerError::OutcomeUnknown { id, key, .. }) => {
             assert_eq!(id.len(), 16);
             assert_eq!(key.as_deref(), Some("aaaaaaa2"));
@@ -695,7 +692,7 @@ fn switch_write_failure_paths() {
 fn disabled_project_writes_nothing_but_on() {
     let f = Fixture::new();
     f.short("aaaaaaa1");
-    for verb in [Verb::Promote, Verb::Archive, Verb::Drop, Verb::Restore] {
+    for verb in [Verb::Archive, Verb::Restore] {
         let m = message(f.plain(verb, "aaaaaaa1"));
         assert!(m.starts_with("memory_lifecycle_off"), "{m}");
         assert!(m.contains("cort memory lifecycle on"), "{m}");
@@ -711,8 +708,8 @@ fn disabled_project_writes_nothing_but_on() {
     assert_eq!(f.count(), 1);
 
     assert_eq!(
-        state(&f.plain(Verb::Promote, "aaaaaaa1").unwrap()),
-        "long_term"
+        state(&f.plain(Verb::Archive, "aaaaaaa1").unwrap()),
+        "archived"
     );
     let off = switch_with(f.root(), &f.ledger, false, Some("pause".into())).unwrap();
     assert_eq!(off["outcome"], "lifecycle_off");
@@ -746,15 +743,15 @@ fn guard_user_in_key() {
 fn guard_user_in_claim() {
     let f = Fixture::enabled();
     f.entry("aaaaaaa1", "k-plain", "the user chose A", f.now - DAY);
-    let m = message(f.plain(Verb::Drop, "aaaaaaa1"));
+    let m = message(f.plain(Verb::Archive, "aaaaaaa1"));
     assert!(m.starts_with("memory_archive_needs_release"), "{m}");
     let v = f
-        .act(Verb::Drop, "aaaaaaa1", quoted("not needed"), None)
+        .act(Verb::Archive, "aaaaaaa1", quoted("not needed"), None)
         .unwrap();
-    assert_eq!(state(&v), "dropped");
+    assert_eq!(state(&v), "archived");
     let bodies = f.bodies();
-    let drop = bodies.iter().find(|b| b["kind"] == "drop").unwrap();
-    assert_eq!(drop["quote"], "not needed");
+    let archive = bodies.iter().find(|b| b["kind"] == "archive").unwrap();
+    assert_eq!(archive["quote"], "not needed");
 }
 
 #[test]
@@ -877,7 +874,7 @@ fn quote_empty_blank_601_bytes_refused() {
 fn prefix_exact_non_hex_id() {
     let f = Fixture::enabled();
     f.entry("imported-note", "k-imp", "plain", f.now - DAY);
-    let v = f.plain(Verb::Promote, "imported-note").unwrap();
+    let v = f.plain(Verb::Archive, "imported-note").unwrap();
     assert_eq!(v["entry"]["id"], "imported-note");
     // A prefix of it is not hex, so it names nothing.
     let m = message(f.plain(Verb::Archive, "imported"));
@@ -890,11 +887,11 @@ fn prefix_ambiguous() {
     f.entry("abcdef01aa", "k-a", "x", f.now - DAY);
     f.entry("abcdef01bb", "k-b", "x", f.now - DAY);
     let before = f.count();
-    let m = message(f.plain(Verb::Promote, "abcdef01"));
+    let m = message(f.plain(Verb::Archive, "abcdef01"));
     assert!(m.starts_with("memory_id_ambiguous"), "{m}");
     assert!(m.contains("abcdef01aa") && m.contains("abcdef01bb"), "{m}");
     assert_eq!(f.count(), before);
-    let v = f.plain(Verb::Promote, "abcdef01a").unwrap();
+    let v = f.plain(Verb::Archive, "abcdef01a").unwrap();
     assert_eq!(v["entry"]["id"], "abcdef01aa");
 }
 
@@ -949,9 +946,9 @@ fn switch_stamps_after_a_later_switch_event() {
 fn lean_lines_have_no_empty_field() {
     let f = Fixture::enabled();
     f.short("aaaaaaa1");
-    let v = f.plain(Verb::Promote, "aaaaaaa1").unwrap();
-    let line = render_lean("promote", &v);
-    assert_eq!(line, "promoted aaaaaaa1 long_term\n");
+    let v = f.plain(Verb::Archive, "aaaaaaa1").unwrap();
+    let line = render_lean("archive", &v);
+    assert_eq!(line, "archived aaaaaaa1 archived\n");
     let on = switch_with(f.root(), &f.ledger, false, None).unwrap();
     assert_eq!(render_lean("lifecycle", &on), "lifecycle_off\n");
     let off_again = switch_with(f.root(), &f.ledger, false, None).unwrap();
@@ -975,7 +972,7 @@ fn review(f: &Fixture, all: bool) -> Value {
 }
 
 #[test]
-fn review_lists_due_oldest_first_with_commands() {
+fn review_lists_only_time_due_long_entries_and_totals_the_expired_ones() {
     let f = Fixture::enabled();
     f.short("sssssss1f0");
     f.due("ddddddd1f0");
@@ -986,23 +983,21 @@ fn review_lists_due_oldest_first_with_commands() {
         "old plain claim",
         f.now - 70 * DAY,
     );
-    // Mentions the user, expired 18 days ago: the oldest due entry.
-    f.entry("uuuuuuu1f0", "k-user", "the user chose A", f.now - 25 * DAY);
+    // Recorded 80 days ago and mentions the user: the oldest due entry.
+    f.entry("uuuuuuu1f0", "k-user", "the user chose A", f.now - 80 * DAY);
     let v = review(&f, false);
     assert_eq!(v["lifecycle"], "on");
     assert!(v["epoch_utc"].as_str().unwrap().ends_with('Z'));
     assert_eq!(v["counts"]["short_term"], 1, "{v}");
-    assert_eq!(v["counts"]["short_term_expired"], 2);
-    assert_eq!(v["counts"]["forgetting_candidate"], 1);
+    assert_eq!(v["counts"]["short_term_expired"], 1);
+    assert_eq!(v["counts"]["forgetting_candidate"], 2);
     assert_eq!(v["counts"]["archived"], 0);
-    assert_eq!(
-        ids(&v, "items"),
-        ["uuuuuuu1f0", "ddddddd1f0", "fffffff1f0"],
-        "{v}"
-    );
+    assert_eq!(v["expired_short_term"], 1, "{v}");
+    assert_eq!(v["candidates"], 2, "{v}");
+    assert_eq!(ids(&v, "items"), ["uuuuuuu1f0", "fffffff1f0"], "{v}");
     assert!(v.get("hidden").is_none());
     let items = v["items"].as_array().unwrap();
-    assert_eq!(items[0]["state"], "short_term_expired");
+    assert_eq!(items[0]["state"], "forgetting_candidate");
     assert_eq!(items[0]["mentions_user"], true);
     assert_eq!(items[0]["key"], "k-user");
     assert!(items[0]["due_at_utc"].as_str().unwrap().ends_with('Z'));
@@ -1019,18 +1014,15 @@ fn review_lists_due_oldest_first_with_commands() {
         cmds(0),
         [
             // `u` is not hex, so the id is named whole.
-            "cort memory promote uuuuuuu1f0",
-            "cort memory drop uuuuuuu1f0 --superseded-by <id>",
-            "cort memory drop uuuuuuu1f0 --quote '<the user's words>'",
+            "cort memory archive uuuuuuu1f0 --superseded-by <id>",
+            "cort memory archive uuuuuuu1f0 --quote '<the user's words>'",
         ]
     );
-    assert_eq!(
-        cmds(1),
-        ["cort memory promote ddddddd1", "cort memory drop ddddddd1"]
-    );
-    assert_eq!(cmds(2), ["cort memory archive fffffff1"]);
-    // The plain commands are accepted by the verbs.
-    f.plain(Verb::Promote, "ddddddd1").unwrap();
+    assert_eq!(cmds(1), ["cort memory archive fffffff1"]);
+    let lean = render_review_lean(&v);
+    let header = lean.lines().next().unwrap();
+    assert!(header.contains(" due=2 expired_short_term=1 "), "{header}");
+    // The plain command is accepted by the verb.
     f.plain(Verb::Archive, "fffffff1").unwrap();
     let again = review(&f, false);
     assert_eq!(ids(&again, "items"), ["uuuuuuu1f0"]);
@@ -1056,7 +1048,7 @@ fn review_all_adds_hidden_superseded_orphans() {
         Some("cleanup"),
     )
     .unwrap();
-    f.plain(Verb::Drop, "bbbbbbb1").unwrap();
+    f.lifecycle("drop0001", "drop", Some("bbbbbbb1f0"), f.now - 1);
     f.lifecycle("sup00001", "promote", Some("ccccccc1f0"), f.now - DAY);
     f.lifecycle("orph0001", "archive", Some("nosuchentry"), f.now - DAY);
     // A later `drop` on the archived entry is inert: its quote must not be reported.
@@ -1111,9 +1103,9 @@ fn review_all_adds_hidden_superseded_orphans() {
 fn review_commands_use_unique_id_refs() {
     let f = Fixture::enabled();
     // Two ids share their first 8 characters; one id is not hex at all (imported).
-    f.due("abcdef01aa");
-    f.due("abcdef01bb");
-    f.due("ABC-import");
+    f.candidate("abcdef01aa");
+    f.candidate("abcdef01bb");
+    f.candidate("ABC-import");
     let v = review(&f, false);
     let refs: Vec<(String, String)> = v["items"]
         .as_array()
@@ -1127,16 +1119,16 @@ fn review_commands_use_unique_id_refs() {
         })
         .collect();
     let cmd = |id: &str| refs.iter().find(|(i, _)| i == id).unwrap().1.clone();
-    assert_eq!(cmd("abcdef01aa"), "cort memory promote abcdef01a");
-    assert_eq!(cmd("abcdef01bb"), "cort memory promote abcdef01b");
-    assert_eq!(cmd("ABC-import"), "cort memory promote ABC-import");
+    assert_eq!(cmd("abcdef01aa"), "cort memory archive abcdef01a");
+    assert_eq!(cmd("abcdef01bb"), "cort memory archive abcdef01b");
+    assert_eq!(cmd("ABC-import"), "cort memory archive ABC-import");
     let lean = render_review_lean(&v);
     for r in ["abcdef01a\t", "abcdef01b\t", "ABC-import\t"] {
         assert!(lean.lines().any(|l| l.starts_with(r)), "{r}: {lean}");
     }
     // The printed references are accepted by the verbs.
-    f.plain(Verb::Promote, "abcdef01a").unwrap();
-    f.plain(Verb::Promote, "ABC-import").unwrap();
+    f.plain(Verb::Archive, "abcdef01a").unwrap();
+    f.plain(Verb::Archive, "ABC-import").unwrap();
 }
 
 #[test]
@@ -1201,6 +1193,8 @@ fn review_disabled_reports_off_and_what_if_with_events() {
     assert_eq!(v["counts"]["forgetting_candidate"], 1);
     assert_eq!(v["counts"]["archived"], 1);
     assert_eq!(ids(&v, "items"), ["ooooooo1f0"]);
+    // The total is the same what-if as the items: at epoch = now nothing has expired yet.
+    assert_eq!(v["expired_short_term"], 0, "{v}");
     assert_eq!(ids(&v, "hidden"), ["aaaaaaa1f0"]);
     assert_eq!(
         v["epoch_utc"].as_str().unwrap(),
@@ -1226,9 +1220,10 @@ fn review_lean_has_no_empty_field() {
         "uuuuuuu1f0",
         "k\tuser",
         "the user chose A",
-        f.now - 25 * DAY,
+        f.now - 80 * DAY,
     );
-    f.entry("ddddddd1f0", "k-plain", "plain", f.now - 20 * DAY);
+    f.entry("ddddddd1f0", "k-plain", "plain", f.now - 70 * DAY);
+    f.due("eeeeeee1f0");
     let v = review(&f, false);
     let lean = render_review_lean(&v);
     let mut lines = lean.lines();
@@ -1237,8 +1232,8 @@ fn review_lean_has_no_empty_field() {
         header.starts_with("review lifecycle=on epoch_utc="),
         "{header}"
     );
-    assert!(header.contains(" due=2 "), "{header}");
-    assert!(header.contains(" short_term_expired=2"), "{header}");
+    assert!(header.contains(" due=2 expired_short_term=1 "), "{header}");
+    assert!(header.contains(" short_term_expired=1"), "{header}");
     let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
     assert_eq!(rows.len(), 2);
     for row in &rows {
@@ -1246,7 +1241,7 @@ fn review_lean_has_no_empty_field() {
         assert!(row.iter().all(|c| !c.trim().is_empty()), "{row:?}");
     }
     assert_eq!(rows[0][0], "uuuuuuu1f0");
-    assert_eq!(rows[0][1], "short_term_expired");
+    assert_eq!(rows[0][1], "forgetting_candidate");
     assert_eq!(rows[0][3], "y");
     assert_eq!(rows[0][4], "k user");
     assert_eq!(rows[1][3], "n");
@@ -1345,13 +1340,11 @@ fn mark_wrong_needs_evidence_and_prunes_immediately() {
         "unchanged aaaaaaa1f0 wrong\n"
     );
 
-    // Archive/drop/promote FROM wrong are refused, naming restore as the only way back (a4).
-    for verb in [Verb::Archive, Verb::Drop, Verb::Promote] {
-        let (code, detail) = refusal(f.plain(verb, "aaaaaaa1"));
-        assert_eq!(code, "memory_lifecycle_not_allowed", "{verb:?}");
-        assert_eq!(detail["state"], "wrong");
-        assert_eq!(detail["allowed"], json!(["restore"]));
-    }
+    // Archive FROM wrong is refused, naming restore as the only way back (a4).
+    let (code, detail) = refusal(f.plain(Verb::Archive, "aaaaaaa1"));
+    assert_eq!(code, "memory_lifecycle_not_allowed");
+    assert_eq!(detail["state"], "wrong");
+    assert_eq!(detail["allowed"], json!(["restore"]));
     assert_eq!(f.count(), start + 1);
 
     // Restore is the deliberate way back; the wrong event stays in history (a4).
@@ -1529,23 +1522,26 @@ fn review_scope_global_lists_only_globals_labelled_with_origin_and_commands() {
     let f = Fixture::enabled();
     let g = memory_store::global_project().to_string();
     f.lifecycle_under(&g, "gon000002", "on", None, f.now - 30 * DAY);
-    // A due global (recorded 20 days ago under a 30-day-old epoch) stamped with its origin,
-    // a not-yet-due global, and a due caller entry the scoped review must not list.
+    // A time-due global stamped with its origin, a not-yet-due global, an expired one, and
+    // caller entries the scoped review must neither list nor total.
     f.entry_under_with(
         &g,
         "610b0002f0",
         "k-global-due",
         "plain global claim",
-        f.now - 20 * DAY,
+        f.now - 70 * DAY,
         json!({"origin_project": f.project()}),
     );
     f.entry_under(&g, "610b0003f0", "k-global-short", "fresh", f.now - DAY);
-    f.due("ddddddd2f0");
+    f.entry_under(&g, "610b0009f0", "k-global-exp", "gone", f.now - 20 * DAY);
+    f.candidate("ddddddd2f0");
+    f.due("eeeeeee2f0");
     let scoped = review_with_scope(f.root(), &f.ledger, false, f.now, ReviewScope::Global).unwrap();
     assert_eq!(scoped["scope"], "global", "{scoped}");
     assert_eq!(scoped["globals_due"], 1);
     assert_eq!(scoped["lifecycle"], "on");
     assert_eq!(scoped["counts"]["short_term_expired"], 1);
+    assert_eq!(scoped["expired_short_term"], 1);
     assert_eq!(scoped["counts"]["short_term"], 1);
     let items = scoped["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{scoped}");
@@ -1554,16 +1550,13 @@ fn review_scope_global_lists_only_globals_labelled_with_origin_and_commands() {
     assert_eq!(items[0]["origin_project"], f.project());
     assert_eq!(
         items[0]["commands"],
-        json!([
-            "cort memory promote 610b0002 --scope global",
-            "cort memory drop 610b0002 --scope global"
-        ])
+        json!(["cort memory archive 610b0002 --scope global"])
     );
     // The printed command runs as printed, from this (foreign) root.
     let v = f
-        .act_scope(Verb::Promote, "610b0002", none(), None, global())
+        .act_scope(Verb::Archive, "610b0002", none(), None, global())
         .unwrap();
-    assert_eq!(state(&v), "long_term");
+    assert_eq!(state(&v), "archived");
     // The lean header names the scope and the count, with no empty field.
     let lean = render_review_lean(&scoped);
     assert!(lean.contains("scope=global"), "{lean}");
@@ -1585,10 +1578,13 @@ fn review_default_merges_enabled_global_dues_once_in_due_order() {
         "610b0004f0",
         "k-global-old",
         "plain global claim",
-        f.now - 25 * DAY,
+        f.now - 80 * DAY,
     );
-    f.due("ddddddd3f0"); // recorded 20 days ago
-                         // A global forgetting candidate: recorded 70 days ago (due 10 days ago).
+    f.entry("ddddddd3f0", "k-caller", "plain claim", f.now - 75 * DAY);
+    // One expired entry on each side: totalled, never listed.
+    f.due("eeeeeee3f0");
+    f.entry_under(&g, "610b000af0", "k-global-exp", "gone", f.now - 20 * DAY);
+    // Another global candidate: recorded 70 days ago (due 10 days ago).
     f.entry_under(
         &g,
         "610b0005f0",
@@ -1599,11 +1595,12 @@ fn review_default_merges_enabled_global_dues_once_in_due_order() {
     let v = review(&f, false);
     assert_eq!(v["globals_due"], 2, "{v}");
     assert_eq!(v["counts"]["short_term_expired"], 2, "{v}");
-    assert_eq!(v["counts"]["forgetting_candidate"], 1);
+    assert_eq!(v["expired_short_term"], 2, "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 3);
     assert_eq!(
         ids(&v, "items"),
-        // due_at order: global-old (recorded -25d, due -18d), caller (-20d, due -13d),
-        // global-forget (recorded -70d, candidate due -10d) — one merged order.
+        // due_at order: global-old (recorded -80d), caller (-75d), global-forget (-70d) --
+        // one merged order.
         ["610b0004f0", "ddddddd3f0", "610b0005f0"],
         "{v}"
     );
@@ -1616,7 +1613,7 @@ fn review_default_merges_enabled_global_dues_once_in_due_order() {
     assert_eq!(items[2]["scope"], "global");
     assert_eq!(
         items[0]["commands"][0],
-        "cort memory promote 610b0004 --scope global"
+        "cort memory archive 610b0004 --scope global"
     );
     assert_eq!(
         items[2]["commands"][0],
@@ -1633,12 +1630,12 @@ fn review_default_merges_enabled_global_dues_once_in_due_order() {
 #[test]
 fn review_default_without_globals_is_the_caller_review() {
     let f = Fixture::enabled();
-    f.due("ddddddd4f0");
+    f.candidate("ddddddd4f0");
     let v = review(&f, false);
     assert!(v.get("globals_due").is_none(), "{v}");
     assert!(v.get("scope").is_none());
     assert_eq!(ids(&v, "items"), ["ddddddd4f0"]);
-    assert_eq!(v["items"][0]["commands"][0], "cort memory promote ddddddd4");
+    assert_eq!(v["items"][0]["commands"][0], "cort memory archive ddddddd4");
     assert!(v["items"][0].get("scope").is_none());
 }
 
@@ -1660,6 +1657,7 @@ fn review_default_disabled_global_contributes_no_what_if_dues() {
     assert_eq!(v["globals_due"], 0, "{v}");
     assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
     assert_eq!(v["counts"]["short_term_expired"], 0);
+    assert_eq!(v["expired_short_term"], 0, "{v}");
     // The scoped review of that same off namespace keeps the caller's what-if posture for
     // the named namespace: labelled off, items present, no settling commands.
     let scoped = review_with_scope(f.root(), &f.ledger, false, f.now, ReviewScope::Global).unwrap();
@@ -1974,14 +1972,18 @@ fn whole_system_review_lists_third_project_dues_once_with_project_commands() {
         "44444441f0",
         "k-sibling",
         "plain sibling claim",
-        f.now - 20 * DAY,
+        f.now - 75 * DAY,
     );
+    // Expired under the foreign component: in the total, never an item.
+    f.entry_under(&third, "55555551f0", "k-gone", "gone", f.now - 20 * DAY);
     let v = review(&f, false);
     let got = ids(&v, "items");
     assert_eq!(got.iter().filter(|i| *i == "33333331f0").count(), 1, "{v}");
     assert_eq!(got.iter().filter(|i| *i == "44444441f0").count(), 1, "{v}");
-    assert_eq!(v["counts"]["forgetting_candidate"], 1, "{v}");
+    assert!(!got.contains(&"55555551f0".to_string()), "{v}");
+    assert_eq!(v["counts"]["forgetting_candidate"], 2, "{v}");
     assert_eq!(v["counts"]["short_term_expired"], 1, "{v}");
+    assert_eq!(v["expired_short_term"], 1, "{v}");
     let items = v["items"].as_array().unwrap();
     let third_item = items.iter().find(|i| i["id"] == "33333331f0").unwrap();
     assert_eq!(third_item["project"], third);
@@ -2000,12 +2002,12 @@ fn whole_system_review_lists_third_project_dues_once_with_project_commands() {
     assert_eq!(sibling_item["project"], sibling);
     assert_eq!(
         sibling_item["commands"][0],
-        format!("cort memory promote 44444441 --project {sibling}")
+        format!("cort memory archive 44444441 --project {sibling}")
     );
     // One component for the alias pair, tallied under its smallest member.
     let tally = &v["counts_by_project"][&third];
     assert_eq!(tally["enabled"], true, "{v}");
-    assert_eq!(tally["counts"]["forgetting_candidate"], 1);
+    assert_eq!(tally["counts"]["forgetting_candidate"], 2);
     assert_eq!(tally["counts"]["short_term_expired"], 1);
     assert!(v["components"].as_u64().unwrap() >= 2, "{v}");
     // The printed settling command runs as printed, from this foreign root.
@@ -2018,7 +2020,7 @@ fn whole_system_review_lists_third_project_dues_once_with_project_commands() {
 #[test]
 fn whole_system_review_isolates_corrupt_third_component_but_caller_corruption_aborts() {
     let f = Fixture::enabled();
-    f.due("ddddddd9f0");
+    f.candidate("ddddddd9f0");
     let corrupt = "e".repeat(64);
     f.query(&format!(
         "INSERT INTO project_memory VALUES ('{corrupt}', 'badentry01', 'not json')"
@@ -2146,6 +2148,8 @@ fn whole_system_review_activity_veto_and_bounded_use_read() {
     // A use row on a not-due entry: the bounded read must not read it (§7.2).
     f.short("eeeee999f0");
     seed_use(&f, &f.project(), "eeeee999f0", f.now - DAY, "use");
+    f.due("fffff998f0");
+    seed_use(&f, &f.project(), "fffff998f0", f.now - 15 * DAY, "use");
     let v = review(&f, false);
     assert_eq!(ids(&v, "items"), ["ccccc999f0", "ddddd999f0"], "{v}");
     let items = v["items"].as_array().unwrap();
@@ -2168,13 +2172,13 @@ fn whole_system_review_activity_veto_and_bounded_use_read() {
         "only due entries' rows are read: {v}"
     );
     // Reviewing wrote no use rows of its own.
-    assert_eq!(use_rows(&f).len(), 2);
+    assert_eq!(use_rows(&f).len(), 3);
 }
 
 #[test]
-fn review_short_term_expired_quiet_at_least_sixty_days_is_candidate() {
-    // #31: an expired short quiet ≥60d is flagged a forgetting candidate (and counted),
-    // while a recently-expired short is not. The fold state stays short_term_expired.
+fn review_never_lists_an_expired_short_entry_however_quiet() {
+    // #52 ends #31's candidacy in review: an expired short leaves the session-start summary by
+    // itself and needs no person, freshly expired or quiet for more than 60 days.
     let f = Fixture::new();
     // Epoch 90d ago: entries recorded after epoch-7d are short-tier, expiring +7d.
     f.lifecycle("on000031", "on", None, f.now - 90 * DAY);
@@ -2193,16 +2197,16 @@ fn review_short_term_expired_quiet_at_least_sixty_days_is_candidate() {
         f.now - 15 * DAY,
     );
     let v = review(&f, false);
-    assert_eq!(ids(&v, "items"), ["aaaaaaa31f0", "bbbbbbb31f0"], "{v}");
-    let items = v["items"].as_array().unwrap();
-    assert_eq!(items[0]["state"], "short_term_expired", "{v}");
-    assert_eq!(items[0]["forgetting_candidate"], true, "{v}");
-    assert_eq!(items[1]["state"], "short_term_expired", "{v}");
-    assert_eq!(items[1]["forgetting_candidate"], false, "{v}");
-    assert_eq!(v["candidates"], 1, "{v}");
-    // Fold states do not change: no entry became a forgetting_candidate state.
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["candidates"], 0, "{v}");
+    assert_eq!(v["use_rows_read"], 0, "{v}");
+    assert_eq!(v["expired_short_term"], 2, "{v}");
+    // Fold states do not change.
     assert_eq!(v["counts"]["short_term_expired"], 2, "{v}");
     assert_eq!(v["counts"]["forgetting_candidate"], 0, "{v}");
+    let lean = render_review_lean(&v);
+    assert!(lean.contains(" due=0 expired_short_term=2 "), "{lean}");
+    assert_eq!(lean.lines().count(), 1, "{lean}");
 }
 
 #[test]
@@ -2802,4 +2806,22 @@ fn stored_parent_and_tag_rows_change_no_recall_list_or_review_answer() {
         assert_eq!(before, after, "answer {n}");
     }
     assert_eq!(f.count(), count + rows.len() + 1, "no row is deleted");
+}
+
+/// #52: the verbs are gone, the stored events are not: an older cort may still write `promote`
+/// and `drop`, and the fold honours both exactly as before.
+#[test]
+fn stored_promote_and_drop_events_still_fold() {
+    let f = Fixture::enabled();
+    f.due("aaaaaaa1f0");
+    f.due("aaaaaaa2f0");
+    f.lifecycle("pro00001", "promote", Some("aaaaaaa1f0"), f.now - DAY);
+    f.lifecycle("drop0001", "drop", Some("aaaaaaa2f0"), f.now - DAY);
+    let v = review(&f, true);
+    assert_eq!(v["counts"]["long_term"], 1, "{v}");
+    assert_eq!(v["counts"]["dropped"], 1, "{v}");
+    assert_eq!(v["expired_short_term"], 0, "{v}");
+    assert_eq!(ids(&v, "hidden"), ["aaaaaaa2f0"]);
+    let restored = f.plain(Verb::Restore, "aaaaaaa2").unwrap();
+    assert_eq!(state(&restored), "short_term");
 }

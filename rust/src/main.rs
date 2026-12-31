@@ -51,7 +51,7 @@ fn usage_value() -> Value {
         "usage": "cort <command> [options]",
         "commands": {
             "usage": "cort usage [days] [-f json|lean]",
-            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|promote|archive|drop|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
+            "memory": "cort memory <configure|import-config|record|globalize|resolve|recall|status|list|check|archive|restore|mark-wrong|use|lifecycle|review|notes|alias> [options]",
             "question": "cort question <add|list|answer|close> [options]  (questions for the human, kept per repo in the memory database; cort question --help lists each verb)",
             "snap": "cort snap [--session S] [--item <text>]... [--probe <cmd>]... [--until <date|text>]...  (records this session's working set, replacing its previous snap; --session defaults to CORT_SESSION; --probe and --until are parallel lists applied to --item by index: a list needs exactly one entry per --item, an empty entry means that item gets none, and a snap with no --item carries the previous snap's items forward)",
             "zoneout": "cort zoneout [--session S] [--doing <text>] [--next <text>] [--promised <text>]... [--waiting <text>]... [--clear] [--root P] [-f json|lean]  (writes this session's working-state note, replacing the whole note; --session defaults to CORT_SESSION; each text is at most 280 bytes, never blank, with at most 8 texts in all; --clear removes the note and cannot be combined with a field; the note also rides in one seed event)",
@@ -1122,48 +1122,8 @@ enum MemoryAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Short-term entry to long-term (needs `lifecycle on`).
-    Promote {
-        id: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Bind the stored project id verbatim (never re-digested); default: this project.
-        #[arg(long, value_name = "STORED-ID")]
-        project: Option<String>,
-        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
-        #[arg(long, value_name = "global", value_parser = ["global"])]
-        scope: Option<String>,
-        #[arg(long, value_parser = HARNESS_VALUES)]
-        harness: Option<String>,
-        #[command(flatten)]
-        lean: LeanArg,
-    },
     /// Hide an entry from recall; an entry that mentions the user needs --superseded-by or --quote.
     Archive {
-        id: String,
-        #[arg(long = "superseded-by", value_name = "ID", conflicts_with = "quote")]
-        superseded_by: Option<String>,
-        #[arg(long, value_name = "TEXT")]
-        quote: Option<String>,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Bind the stored project id verbatim (never re-digested); default: this project.
-        #[arg(long, value_name = "STORED-ID")]
-        project: Option<String>,
-        /// Bind the global namespace; sugar for --project <GLOBAL_PROJECT>. Not with --project.
-        #[arg(long, value_name = "global", value_parser = ["global"])]
-        scope: Option<String>,
-        #[arg(long, value_parser = HARNESS_VALUES)]
-        harness: Option<String>,
-        #[command(flatten)]
-        lean: LeanArg,
-    },
-    /// Discard a short-term entry; same release rule as archive.
-    Drop {
         id: String,
         #[arg(long = "superseded-by", value_name = "ID", conflicts_with = "quote")]
         superseded_by: Option<String>,
@@ -1262,8 +1222,10 @@ enum MemoryAction {
         #[command(flatten)]
         lean: LeanArg,
     },
-    /// Entries due for review across the whole system (every enabled component plus the global
-    /// namespace, each entry once), oldest due first, each with the commands that settle it;
+    /// The entries a person must decide on, across the whole system (every enabled component plus
+    /// the global namespace, each entry once): long-term entries past their forgetting date,
+    /// oldest due first, each with the commands that settle it. Expired short-term entries are
+    /// only totalled (`expired_short_term`); `list` shows them.
     /// --all adds hidden entries, superseded entries' events and orphan events. Read-only.
     /// --scope global lists the global namespace alone. Scores shown are display-only
     /// (`score_basis=unmeasured`); no threshold is enforced.
@@ -1272,7 +1234,7 @@ enum MemoryAction {
         root: PathBuf,
         #[arg(long)]
         all: bool,
-        /// List only the global namespace's dues (#20 §6.3's symmetric filter).
+        /// List only the global namespace (#20 §6.3's symmetric filter).
         #[arg(long, value_name = "global", value_parser = ["global"])]
         scope: Option<String>,
         #[command(flatten)]
@@ -4049,36 +4011,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
         MemoryAction::Check { root } => {
             cort::memory_store::check(&root).map_err(memory_read_error)?
         }
-        MemoryAction::Promote {
-            id,
-            note,
-            root,
-            project,
-            scope,
-            harness,
-            lean,
-        } => {
-            let binding = lifecycle_scope(&project, &scope);
-            let bound = binding.project_id();
-            return lifecycle_emit(
-                usage,
-                "promote",
-                &root,
-                &harness,
-                lean.on(),
-                bound,
-                scope.is_some(),
-                cort::lifecycle_store::act_scoped(
-                    &root,
-                    cort::lifecycle_store::Verb::Promote,
-                    &id,
-                    cort::lifecycle_store::Release::default(),
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-            );
-        }
         MemoryAction::Restore {
             id,
             note,
@@ -4133,41 +4065,6 @@ fn cmd_memory(args: &[String], usage: &mut UsageEvent) -> Result<Emit, CortError
                 cort::lifecycle_store::act_scoped(
                     &root,
                     cort::lifecycle_store::Verb::Archive,
-                    &id,
-                    cort::lifecycle_store::Release {
-                        superseded_by,
-                        quote,
-                    },
-                    note,
-                    harness.clone(),
-                    binding,
-                ),
-            );
-        }
-        MemoryAction::Drop {
-            id,
-            superseded_by,
-            quote,
-            note,
-            root,
-            project,
-            scope,
-            harness,
-            lean,
-        } => {
-            let binding = lifecycle_scope(&project, &scope);
-            let bound = binding.project_id();
-            return lifecycle_emit(
-                usage,
-                "drop",
-                &root,
-                &harness,
-                lean.on(),
-                bound,
-                scope.is_some(),
-                cort::lifecycle_store::act_scoped(
-                    &root,
-                    cort::lifecycle_store::Verb::Drop,
                     &id,
                     cort::lifecycle_store::Release {
                         superseded_by,
@@ -6741,8 +6638,8 @@ mod tests {
     }
 
     #[test]
-    fn removed_tag_and_parent_commands_and_flags_are_refused() {
-        // #50 item 5: no alias and no stub -- clap answers as for any unknown word.
+    fn removed_tag_parent_promote_and_drop_commands_and_flags_are_refused() {
+        // #50 item 5, and #52 for promote and drop: no alias and no stub -- clap answers as for any unknown word.
         use clap::error::ErrorKind;
         use clap::Parser as _;
         let kind = |args: &[&str]| match super::MemoryArgs::try_parse_from(args.iter()) {
@@ -6752,13 +6649,15 @@ mod tests {
         for args in [
             &["tag", "aaaaaaaa", "area=deploy"][..],
             &["parent", "aaaaaaaa", "--none"],
+            &["promote", "aaaaaaaa"],
+            &["drop", "aaaaaaaa"],
         ] {
             assert_eq!(kind(args), ErrorKind::InvalidSubcommand, "{args:?}");
         }
         for args in [
             &["record", "--key", "k", "--claim", "c", "--tag", "a=b"][..],
             &["recall", "deploy", "--tag", "area"],
-            &["promote", "aaaaaaaa", "--parent", "bbbbbbbb"],
+            &["archive", "aaaaaaaa", "--parent", "bbbbbbbb"],
         ] {
             assert_eq!(kind(args), ErrorKind::UnknownArgument, "{args:?}");
         }

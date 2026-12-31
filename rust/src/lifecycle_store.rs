@@ -1,6 +1,6 @@
 //! Write verbs of the memory lifecycle (issue #11, phase 1a; wrong-marking and `--project`
-//! binding from phase 2c t1; the cited `use` verb from phase 2c t2): `promote`, `archive`,
-//! `drop`, `restore`, `mark-wrong`, `use` and the per-project switch.
+//! binding from phase 2c t1; the cited `use` verb from phase 2c t2): `archive`,
+//! `restore`, `mark-wrong`, `use` and the per-project switch.
 //! Each reads the ledger and the lifecycle rows in one pipeline, folds them
 //! at the current time, checks the transition, and writes one event under the bound project id
 //! (the caller's by default, a stored id verbatim under `--project`, the global namespace under
@@ -33,9 +33,7 @@ const MAX_NOTE: usize = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
-    Promote,
     Archive,
-    Drop,
     Restore,
     Wrong,
 }
@@ -43,9 +41,7 @@ pub enum Verb {
 impl Verb {
     fn kind(self) -> Kind {
         match self {
-            Self::Promote => Kind::Promote,
             Self::Archive => Kind::Archive,
-            Self::Drop => Kind::Drop,
             Self::Restore => Kind::Restore,
             Self::Wrong => Kind::Wrong,
         }
@@ -53,18 +49,16 @@ impl Verb {
 
     fn outcome(self) -> &'static str {
         match self {
-            Self::Promote => "promoted",
             Self::Archive => "archived",
-            Self::Drop => "dropped",
             Self::Restore => "restored",
             Self::Wrong => "marked_wrong",
         }
     }
 
-    /// `archive`/`drop` release a user-mentioning entry only with evidence; `mark-wrong`
+    /// `archive` releases a user-mentioning entry only with evidence; `mark-wrong`
     /// demands evidence for every entry, on its own arm in `act_inner`.
     fn releases(self) -> bool {
-        matches!(self, Self::Archive | Self::Drop)
+        self == Self::Archive
     }
 
     /// The refusal code a bad `--superseded-by` target carries for this verb.
@@ -378,7 +372,17 @@ fn allowed_or_refuse(entry: &MemoryEntry, state: State, kind: Kind) -> Result<()
     if allowed(state).contains(&kind) {
         return Ok(());
     }
-    let verbs: Vec<&str> = allowed(state).iter().map(|k| kind_name(*k)).collect();
+    // The fold's table also holds `promote` and `drop`, which stored events still carry but no
+    // verb writes: a refusal names only the commands that exist.
+    let verbs: Vec<&str> = allowed(state)
+        .iter()
+        .filter_map(|k| match k {
+            Kind::Archive => Some("archive"),
+            Kind::Restore => Some("restore"),
+            Kind::Wrong => Some("mark-wrong"),
+            _ => None,
+        })
+        .collect();
     Err(refuse(
         "memory_lifecycle_not_allowed",
         format!(
@@ -530,7 +534,7 @@ fn act_inner(
     } else if !verb.releases() && (release.superseded_by.is_some() || release.quote.is_some()) {
         return Err(refuse(
             "memory_release_unexpected",
-            "--superseded-by and --quote belong to archive, drop and mark-wrong",
+            "--superseded-by and --quote belong to archive and mark-wrong",
             json!({}),
         ));
     }
@@ -795,7 +799,7 @@ struct DueItem {
 }
 
 /// One component's review, before the merge: counts over its fold (what-if when disabled and
-/// counted that way), its due items when it contributes to the queue, and its `--all` sections.
+/// counted that way), its items when it contributes to the queue, and its `--all` sections.
 struct ComponentReview {
     projects: Vec<String>,
     enabled: bool,
@@ -810,14 +814,16 @@ struct ComponentReview {
     included: bool,
 }
 
-/// What is due for review, and how to settle each item. Read-only. A project whose lifecycle is
+/// What a person must decide on, and how to settle each item. Items are the
+/// `forgetting_candidate` entries only; `short_term_expired` ones are totalled as
+/// `expired_short_term` (#52). Read-only. A project whose lifecycle is
 /// off answers `lifecycle: "off"` with a what-if: the fold with the epoch set to `now_ns` and
 /// every existing event applied, which is what `cort memory lifecycle on` would place today.
 ///
 /// Whole-system since 2c t4 (spec §7): the default scope enumerates every namespace in
 /// `project_memory` ∪ `project_memory_lifecycle` plus the caller's project, groups them into
 /// alias components and folds each once, so every due entry appears exactly once across the
-/// ledger. Enabled components contribute dues; a disabled non-caller component contributes
+/// ledger. Enabled components contribute items; a disabled non-caller component contributes
 /// none (its what-if tally rides in `counts_by_project`), while the caller's own component
 /// keeps the what-if behaviour above. A component whose ledger fails to decode is isolated in
 /// `unreadable_components` — unless it is the caller's own, which fails the review exactly as
@@ -829,12 +835,12 @@ struct ComponentReview {
 /// Pre-freeze (A3, spec §4.2/§5.2): the queue merges in the one 1a `(due_at, id)` order and the
 /// score never orders it; each due item carries its unmeasured `score`, `last_activity_utc`,
 /// the told-apart `last_used_utc`/`last_hit_utc` channels when they fired, and the
-/// `forgetting_candidate` flag — long time-due or short-term-expired long-quiet (#31),
-/// plus the activity veto, computed by
+/// `forgetting_candidate` flag — long time-due plus the activity veto, computed by
 /// `memory_strength` with `theta: None`, so a recently hit/used entry is present but flagged
-/// not-a-candidate. Use rows are read only for due entries (§7.2's bound) and counted in
-/// `use_rows_read`; nothing is written. The SessionStart weekend line is unchanged (§7.3):
-/// it still counts caller + global only.
+/// not-a-candidate. Use rows are read only for the items (§7.2's bound) and counted in
+/// `use_rows_read`; nothing is written. The SessionStart weekend line counts the same kind of
+/// entry (§7.3),
+/// but for the caller + global namespaces only.
 pub fn review_with(
     root: &Path,
     ledger: &Ledger,
@@ -964,8 +970,9 @@ pub fn review_with_scope(
                 .iter()
                 .filter_map(|e| {
                     let s = view.entries.get(&e.id)?;
-                    s.state
-                        .is_due()
+                    // Only what a person must decide (#52): an expired short entry leaves
+                    // the session-start summary by itself and is totalled, never listed.
+                    (s.state == State::ForgettingCandidate)
                         .then(|| (s.due_at_ns.unwrap_or(i128::MAX), *e, s.state))
                 })
                 .collect();
@@ -1110,7 +1117,7 @@ pub fn review_with_scope(
         });
     }
 
-    // Bounded use read (§7.2): only the due entries just folded need scores and trails.
+    // Bounded use read (§7.2): only the items just folded need scores and trails.
     // A failure here fails the review (§3's review posture) — no partial queue as whole.
     let due_ids: Vec<String> = reviews
         .iter()
@@ -1146,8 +1153,7 @@ pub fn review_with_scope(
             if let Some(last_hit) = scored.last_hit_ns {
                 due_item.item["last_hit_utc"] = json!(crate::memory_tiers::utc_iso(last_hit));
             }
-            // A3: theta stays inert pre-freeze — long time-due or short-term-expired
-            // long-quiet (#31), plus the activity veto only.
+            // A3: theta stays inert pre-freeze — long time-due plus the activity veto only.
             let candidate = is_forgetting_candidate(
                 &due_item.entry,
                 &due_item.state_entry,
@@ -1215,6 +1221,9 @@ pub fn review_with_scope(
             .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
     });
     let items: Vec<Value> = merged_due.into_iter().map(|(_, item)| item).collect();
+    // The counts already sum the included components, each entry once: the total of what the
+    // items leave out follows the items' own component and what-if rules.
+    let expired_short_term = counts[State::ShortTermExpired.as_str()].clone();
     let components_folded = counts_by_project
         .values()
         .filter(|v| v.get("unreadable").is_none())
@@ -1227,6 +1236,7 @@ pub fn review_with_scope(
         "score_basis": crate::memory_strength::SCORE_BASIS_UNMEASURED,
         "use_rows_read": use_rows_read,
         "candidates": candidates,
+        "expired_short_term": expired_short_term,
         "components": components_folded,
         "counts_by_project": counts_by_project,
     });
@@ -1255,7 +1265,7 @@ pub fn review_with_scope(
     Ok(with_unreadable(out, lifecycle_unreadable))
 }
 
-/// What an `archive`/`drop` command names an entry by: the 8-character prefix when the id is
+/// What an `archive` command names an entry by: the 8-character prefix when the id is
 /// lowercase hex and no other ledger id starts with it, else the shortest prefix (8 or more) that
 /// is unique, else the full id (a non-hex, imported id is only accepted whole).
 pub(crate) fn id_ref(data: &MemoryLedger, id: &str) -> String {
@@ -1306,7 +1316,7 @@ fn last_applied_release(state: State, history: &[LifecycleEvent]) -> Option<&Lif
 /// for globals, `--project <stored-id>` verbatim for every other component — runnable as
 /// printed from any project.
 fn commands(id8: &str, entry: &MemoryEntry, state: State, suffix: &str) -> Vec<String> {
-    let release = |verb: &str| {
+    let release = |verb: &str| -> Vec<String> {
         if mentions_user(&entry.key, &entry.claim) {
             vec![
                 format!("cort memory {verb} {id8} --superseded-by <id>{suffix}"),
@@ -1317,11 +1327,6 @@ fn commands(id8: &str, entry: &MemoryEntry, state: State, suffix: &str) -> Vec<S
         }
     };
     match state {
-        State::ShortTermExpired => {
-            let mut out = vec![format!("cort memory promote {id8}{suffix}")];
-            out.extend(release("drop"));
-            out
-        }
         State::ForgettingCandidate => release("archive"),
         _ => Vec::new(),
     }
@@ -1334,10 +1339,11 @@ fn commands(id8: &str, entry: &MemoryEntry, state: State, suffix: &str) -> Vec<S
 /// empty (`-`).
 pub fn render_review_lean(report: &Value) -> String {
     let mut out = format!(
-        "review lifecycle={} epoch_utc={} due={}",
+        "review lifecycle={} epoch_utc={} due={} expired_short_term={}",
         lean_field(report["lifecycle"].as_str().unwrap_or("")),
         lean_field(report["epoch_utc"].as_str().unwrap_or("")),
-        report["items"].as_array().map_or(0, Vec::len)
+        report["items"].as_array().map_or(0, Vec::len),
+        report["expired_short_term"].as_u64().unwrap_or(0)
     );
     for state in STATES {
         let n = report["counts"][state.as_str()].as_u64().unwrap_or(0);
